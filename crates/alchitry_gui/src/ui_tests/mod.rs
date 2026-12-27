@@ -25,5 +25,6 @@ mod simulation;
 mod status_bar;
 mod support;
 mod sv_preview;
+mod timing;
 mod toolbar_and_builds;
 mod welcome;

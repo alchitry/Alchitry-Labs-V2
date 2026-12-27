@@ -110,7 +110,7 @@ pub(crate) enum JobEvent {
     Load(LoadEvent),
     TestReport(alchitry_sim::TestReport),
     BuildReport {
-        timing: Option<TimingSummary>,
+        timing: Option<Box<TimingSummary>>,
         utilization: Option<UtilizationSummary>,
     },
     Finished {

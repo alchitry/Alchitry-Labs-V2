@@ -9,9 +9,9 @@ pub(crate) use project_workspace::{load_project_workspace, update_project_worksp
 #[cfg(test)]
 pub(crate) use schema::MAX_RECENT_PROJECTS;
 pub(crate) use schema::{
-    AppWindowMode, EditorLayout, KeymapPreset, LineWrapTarget, RecentProject, SavedPane,
-    SavedPaneAxis, SavedPaneChild, SavedTab, SavedWindowBounds, SavedWindowMode, ScrollbarStyle,
-    StaleBuildBehavior, ThemeMode, ToolSettings, WorkspaceLayout,
+    AppWindowMode, EditorLayout, FailedTimingLoadBehavior, KeymapPreset, LineWrapTarget,
+    RecentProject, SavedPane, SavedPaneAxis, SavedPaneChild, SavedTab, SavedWindowBounds,
+    SavedWindowMode, ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings, WorkspaceLayout,
 };
 pub(crate) use store::SettingsStore;
 pub(crate) use validation::{
@@ -23,12 +23,12 @@ pub(crate) use validation::{
 mod tests {
     use std::{collections::BTreeMap, fs, path::PathBuf};
 
-    use alchitry_build::{Artix7Backend, Ice40Backend};
+    use alchitry_build::{Artix7Backend, BuildTimingStrategy, Ice40Backend};
 
     use super::{
-        KeymapPreset, LineWrapTarget, MAX_RECENT_PROJECTS, RecentProject, SavedWindowBounds,
-        SavedWindowMode, ScrollbarStyle, SettingsStore, StaleBuildBehavior, ThemeMode,
-        ToolSettings,
+        FailedTimingLoadBehavior, KeymapPreset, LineWrapTarget, MAX_RECENT_PROJECTS, RecentProject,
+        SavedWindowBounds, SavedWindowMode, ScrollbarStyle, SettingsStore, StaleBuildBehavior,
+        ThemeMode, ToolSettings,
     };
 
     #[test]
@@ -73,6 +73,9 @@ mod tests {
             cu_open_source_build: true,
             au_pt_open_source_build: true,
             stale_build_behavior: StaleBuildBehavior::Rebuild,
+            failed_timing_load_behavior: FailedTimingLoadBehavior::Block,
+            always_save_vivado_checkpoint: true,
+            build_timing_strategy: BuildTimingStrategy::HighEffort,
             last_project: Some(root.join("demo/demo.alp")),
             recent_projects: vec![
                 RecentProject {
@@ -123,6 +126,11 @@ mod tests {
         assert_eq!(build_config.icecube_license, Some(license));
         assert_eq!(build_config.ice40_backend, Ice40Backend::OpenSource);
         assert_eq!(build_config.artix7_backend, Artix7Backend::OpenSource);
+        assert_eq!(
+            build_config.timing_strategy,
+            BuildTimingStrategy::HighEffort
+        );
+        assert!(build_config.always_save_vivado_checkpoint);
 
         let _ = fs::remove_dir_all(root);
     }

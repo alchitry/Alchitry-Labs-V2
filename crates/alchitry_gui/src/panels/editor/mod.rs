@@ -1224,6 +1224,19 @@ impl Render for EditorTabPanel {
                         )
                 }),
         );
+        let timing_highlight = self.shared.timing_highlight.clone();
+        let current_doc_path = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .map(|doc| doc.path.to_string_lossy().replace('\\', "/"));
+        let project_root_norm = self.shared.session.borrow().as_ref().and_then(|s| {
+            s.info
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+        });
         let editor_view = EditorChrome::new(&self.editor, &self.smooth_scroll, editor_view)
             .editor_style(Rc::new(code_editor_style))
             .on_scrollability(Rc::new(move |scrollable, window, cx| {
@@ -1237,9 +1250,42 @@ impl Render for EditorTabPanel {
             }))
             .line_bands(Rc::new(move |cx| {
                 let mut bands = Vec::new();
+                let state = editor_for_bands.read(cx);
+                let text = state.text();
+                if let Some(highlight) = timing_highlight.borrow().as_ref()
+                    && let Some(doc_path) = current_doc_path.as_deref()
+                {
+                    let rel_doc = project_root_norm
+                        .as_deref()
+                        .and_then(|root| doc_path.strip_prefix(root))
+                        .map(|s| s.trim_start_matches('/'))
+                        .unwrap_or(doc_path);
+                    let theme = cx.theme();
+                    for entry in &highlight.entries {
+                        let target = entry.lucid_file.replace('\\', "/");
+                        if doc_path == target
+                            || rel_doc == target
+                            || doc_path.ends_with(&format!("/{target}"))
+                        {
+                            let offset = entry.offset.min(text.len());
+                            let row = text.offset_to_position(offset).line as usize;
+                            let color = if highlight.is_failing {
+                                if entry.is_endpoint {
+                                    theme.danger.alpha(0.24)
+                                } else {
+                                    theme.warning.alpha(0.16)
+                                }
+                            } else if entry.is_endpoint {
+                                theme.warning.alpha(0.20)
+                            } else {
+                                theme.primary.alpha(0.14)
+                            };
+                            bands.push((row, color));
+                        }
+                    }
+                }
                 if let Some(color) = cx.theme().highlight_theme.style.editor_active_line {
-                    let state = editor_for_bands.read(cx);
-                    let row = state.text().offset_to_position(state.cursor()).line as usize;
+                    let row = text.offset_to_position(state.cursor()).line as usize;
                     bands.push((row, color));
                 }
                 bands

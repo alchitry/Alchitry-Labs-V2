@@ -160,6 +160,37 @@ impl DocumentStore {
         self.documents.values()
     }
 
+    pub fn open_read_only(&mut self, path: PathBuf, text: String) -> FileId {
+        if let Some(existing) = self.documents.values().find(|doc| doc.path == path) {
+            return existing.id;
+        }
+        let next_raw = self
+            .documents
+            .keys()
+            .map(|id| id.0)
+            .max()
+            .map_or(100_000, |max| max.saturating_add(1).max(100_000));
+        let id = FileId(next_raw);
+        self.documents.insert(
+            id,
+            DocumentModel {
+                id,
+                path,
+                language: Language::Alp,
+                role: FileRole::Library,
+                read_only: true,
+                external_state: ExternalFileState::InSync,
+                saved_text: text.clone(),
+                disk_text: text.clone(),
+                disk_fingerprint: None,
+                text,
+                revision: 0,
+                dirty: false,
+            },
+        );
+        id
+    }
+
     pub fn update_text(&mut self, id: FileId, text: String) -> bool {
         let Some(document) = self.documents.get_mut(&id) else {
             return false;

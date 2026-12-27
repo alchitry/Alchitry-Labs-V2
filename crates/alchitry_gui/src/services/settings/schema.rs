@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, path::PathBuf};
 
 use alchitry_build::{
-    Artix7Backend, BuildConfig, Ice40Backend, resolve_icecube_paths, resolve_vivado_executable,
+    Artix7Backend, BuildConfig, BuildTimingStrategy, Ice40Backend, resolve_icecube_paths,
+    resolve_vivado_executable,
 };
 use alchitry_library::ComponentLibrary;
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,12 @@ pub(crate) struct ToolSettings {
     pub au_pt_open_source_build: bool,
     #[serde(default)]
     pub stale_build_behavior: StaleBuildBehavior,
+    #[serde(default)]
+    pub failed_timing_load_behavior: FailedTimingLoadBehavior,
+    #[serde(default)]
+    pub always_save_vivado_checkpoint: bool,
+    #[serde(default)]
+    pub build_timing_strategy: BuildTimingStrategy,
     pub last_project: Option<PathBuf>,
     #[serde(default)]
     pub recent_projects: Vec<RecentProject>,
@@ -91,6 +98,9 @@ impl Default for ToolSettings {
             cu_open_source_build: false,
             au_pt_open_source_build: false,
             stale_build_behavior: StaleBuildBehavior::default(),
+            failed_timing_load_behavior: FailedTimingLoadBehavior::default(),
+            always_save_vivado_checkpoint: false,
+            build_timing_strategy: BuildTimingStrategy::default(),
             last_project: None,
             recent_projects: Vec::new(),
             workspace: None,
@@ -210,6 +220,7 @@ pub(crate) enum SavedTab {
     RegisterInterface,
     Simulation,
     PinPlanner,
+    TimingAnalyzer,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -242,6 +253,15 @@ pub(crate) enum StaleBuildBehavior {
     Ask,
     Rebuild,
     Skip,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum FailedTimingLoadBehavior {
+    #[default]
+    Ask,
+    Load,
+    Block,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -318,6 +338,10 @@ impl ToolSettings {
                 Artix7Backend::Vivado
             },
             jobs: std::thread::available_parallelism().map_or(1, usize::from),
+            timing_strategy: self.build_timing_strategy,
+            always_save_vivado_checkpoint: self.always_save_vivado_checkpoint,
+            skip_bitstream: false,
+            nextpnr_seed: None,
         }
     }
 

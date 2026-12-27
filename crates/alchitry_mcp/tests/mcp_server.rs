@@ -554,3 +554,54 @@ fn build_status_board_sim_list_and_toolchain_status_work_without_hardware() {
     assert_eq!(sims["isError"], false);
     assert_eq!(sims["structuredContent"]["sessions"], json!([]));
 }
+
+#[test]
+fn get_timing_report_returns_structured_timing_summary_and_filters_paths() {
+    let dir = TempDir::new("timing-report");
+    let src_dir = dir.0.join("source");
+    let build_dir = dir.0.join("build");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::write(src_dir.join("top.luc"), "module top () {}\n").unwrap();
+    let project_path = dir.0.join("project.alp");
+    fs::write(
+        &project_path,
+        r#"{"project":{"type":"V1.3","projectName":"Timing MCP","board":"Alchitry Au","sourceFiles":[{"file":{"type":"DiskFile","path":"source/top.luc"},"top":true}]}}"#,
+    )
+    .unwrap();
+    fs::write(
+        build_dir.join("timing_summary_routed.rpt"),
+        "WNS(ns): 0.12 TNS(ns): 0.0 WHS(ns): 0.04 THS(ns): 0.0",
+    )
+    .unwrap();
+    fs::write(
+        build_dir.join("alchitry_timing_meta.json"),
+        r#"{"post_route_phys_opt_ran":true,"pre_wns_ns":-0.20,"pre_whs_ns":0.05,"post_wns_ns":0.12,"post_whs_ns":0.04,"closed_timing":true}"#,
+    )
+    .unwrap();
+
+    let mut server = McpServer::new(McpConfig {
+        default_project: Some(project_path),
+        ..McpConfig::default()
+    });
+    let tools = rpc(&mut server, 1, "tools/list", json!({}))["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert!(tools.contains(&"get_timing_report".to_owned()));
+
+    let res = call_tool(
+        &mut server,
+        2,
+        "get_timing_report",
+        json!({ "maxPaths": 5, "failingOnly": false }),
+    );
+    assert_eq!(res["isError"], false, "{res}");
+    let sc = &res["structuredContent"];
+    assert_eq!(sc["board"], "Alchitry Au");
+    assert_eq!(sc["timing"]["status"], "met_with_warning");
+    assert_eq!(sc["timing"]["constraintsMet"], true);
+    assert!(sc["timing"]["marginalWarning"].is_string());
+}

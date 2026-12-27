@@ -1773,6 +1773,7 @@ b0011 %
                         end: 11,
                     },
                 ],
+                instances: Vec::new(),
             }],
         }
     }
@@ -2701,6 +2702,7 @@ b0101 !
                     start: 0,
                     end: 8,
                 }],
+                instances: Vec::new(),
             }],
         };
 

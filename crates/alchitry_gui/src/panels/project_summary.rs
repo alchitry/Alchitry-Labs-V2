@@ -361,13 +361,16 @@ impl Render for ProjectSummaryPanel {
             .aria_label(format!("Build status: {build_status}"))
             .text_color(build_status_color)
             .child(format!("Build · {build_status}"));
-        let (timing_line, timing_path_line) = if let Some(timing) = timing {
+        let (timing_line, timing_marginal_line, timing_path_line) = if let Some(timing) = timing {
+            let is_marginal = timing.status == alchitry_build::TimingStatus::MetWithWarning;
             let mut label = format!(
                 "Timing {}",
-                if timing.constraints_met {
-                    "met"
-                } else {
+                if !timing.constraints_met {
                     "not met"
+                } else if is_marginal {
+                    "met (marginal)"
+                } else {
+                    "met"
                 }
             );
             if let Some(wns) = timing.wns_ns {
@@ -379,31 +382,62 @@ impl Render for ProjectSummaryPanel {
             if let Some(fmax) = timing.estimated_fmax_mhz() {
                 label.push_str(&format!(" · Fmax {fmax:.1} MHz"));
             }
-            if let Some(failing) = timing.failing_endpoints.filter(|&count| count > 0) {
+            let failing_count = timing.total_failing_endpoints();
+            if failing_count > 0 {
                 label.push_str(&format!(
                     " · {} failing endpoint{}",
-                    failing,
-                    if failing == 1 { "" } else { "s" }
+                    failing_count,
+                    if failing_count == 1 { "" } else { "s" }
                 ));
             }
-            let path_line = timing.worst_path.as_ref().and_then(|path| {
-                let endpoints = match (&path.source, &path.destination) {
-                    (Some(src), Some(dst)) => format!("{src} → {dst}"),
-                    (Some(src), None) => src.clone(),
-                    (None, Some(dst)) => dst.clone(),
-                    (None, None) => return None,
-                };
-                let mut detail = format!("Critical path: {endpoints}");
-                if let Some(delay) = path.data_path_delay_ns {
-                    detail.push_str(&format!(" · {delay:.2} ns"));
-                }
-                if let Some(levels) = path.logic_levels {
-                    detail.push_str(&format!(
-                        " · {levels} logic level{}",
-                        if levels == 1 { "" } else { "s" }
-                    ));
-                }
-                Some(
+            let timing_color = if !timing.constraints_met {
+                theme.danger
+            } else if is_marginal {
+                theme.warning
+            } else {
+                theme.success
+            };
+            let shell_for_timing = self.shell.clone();
+            let shell_for_path = self.shell.clone();
+            let marginal_line = timing.marginal_warning.as_ref().map(|warn| {
+                div()
+                    .id("summary-timing-marginal-warning")
+                    .test_support()
+                    .aria_label(warn.clone())
+                    .text_xs()
+                    .text_color(theme.warning)
+                    .child(format!("⚠ {warn}"))
+            });
+            let path_line = timing
+                .paths
+                .first()
+                .map(|path| {
+                    let endpoints =
+                        format!("{} → {}", path.display_source(), path.display_destination());
+                    (endpoints, path.data_path_delay_ns, path.logic_levels)
+                })
+                .or_else(|| {
+                    timing.worst_path.as_ref().and_then(|path| {
+                        let endpoints = match (&path.source, &path.destination) {
+                            (Some(src), Some(dst)) => format!("{src} → {dst}"),
+                            (Some(src), None) => src.clone(),
+                            (None, Some(dst)) => dst.clone(),
+                            (None, None) => return None,
+                        };
+                        Some((endpoints, path.data_path_delay_ns, path.logic_levels))
+                    })
+                })
+                .map(|(endpoints, delay, levels)| {
+                    let mut detail = format!("Critical path: {endpoints}");
+                    if let Some(delay) = delay {
+                        detail.push_str(&format!(" · {delay:.2} ns"));
+                    }
+                    if let Some(levels) = levels {
+                        detail.push_str(&format!(
+                            " · {levels} logic level{}",
+                            if levels == 1 { "" } else { "s" }
+                        ));
+                    }
                     div()
                         .id("summary-timing-path")
                         .test_support()
@@ -414,22 +448,51 @@ impl Render for ProjectSummaryPanel {
                         } else {
                             theme.danger
                         })
-                        .child(detail),
-                )
-            });
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(hover_bg))
+                        .rounded_sm()
+                        .px_1()
+                        .on_click(move |_, window, cx| {
+                            let shell = shell_for_path.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.open_timing_panel(window, cx);
+                                });
+                            });
+                        })
+                        .child(detail)
+                });
             (
                 Some(
                     div()
                         .id("summary-timing")
                         .test_support()
                         .aria_label(label.clone())
-                        .text_color(if timing.constraints_met {
-                            theme.success
-                        } else {
-                            theme.danger
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(hover_bg))
+                        .rounded_sm()
+                        .px_1()
+                        .on_click(move |_, window, cx| {
+                            let shell = shell_for_timing.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.open_timing_panel(window, cx);
+                                });
+                            });
                         })
-                        .child(label),
+                        .child(div().text_color(timing_color).child(label))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.primary)
+                                .child("Inspect Timing →"),
+                        ),
                 ),
+                marginal_line,
                 path_line,
             )
         } else if build_started && matches!(build_status.as_str(), "Succeeded" | "Previous build") {
@@ -443,9 +506,10 @@ impl Render for ProjectSummaryPanel {
                         .child("Timing report not found"),
                 ),
                 None,
+                None,
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let utilization_rows = utilization
             .map(|summary| {
@@ -568,6 +632,7 @@ impl Render for ProjectSummaryPanel {
             .child(status_line.font_semibold())
             .children(sim_line)
             .children(timing_line)
+            .children(timing_marginal_line)
             .children(timing_path_line)
             .child(div().flex().flex_wrap().gap_2().children(utilization_rows));
 

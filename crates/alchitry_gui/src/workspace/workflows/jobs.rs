@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_build::{
-    Artix7Backend, BitstreamStatus, BuildConfig, Ice40Backend, bitstream_status,
-    board_bitstream_path,
+    Artix7Backend, BitstreamStatus, BuildConfig, BuildTimingStrategy, Ice40Backend,
+    bitstream_status, board_bitstream_path, read_build_timing_meta, vivado_open_checkpoint_command,
 };
 use alchitry_sim::Simulator;
 
@@ -16,9 +16,9 @@ use crate::{
             BUILD_FAILED, JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget,
             SimulationJobConfig, build_completed_status,
         },
-        settings::StaleBuildBehavior,
+        settings::{FailedTimingLoadBehavior, StaleBuildBehavior},
     },
-    ui::{StaleBuildChoice, StaleBuildPrompt},
+    ui::{FailedTimingChoice, FailedTimingPrompt, StaleBuildChoice, StaleBuildPrompt},
 };
 use gpui_kit::{Context, Window, component::dock::PanelId};
 
@@ -56,12 +56,111 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_build_inner(None, window, cx);
+        self.start_build_with_options(None, None, false, None, window, cx);
     }
 
-    fn start_build_inner(
+    pub(crate) fn start_timing_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_build_with_options(None, None, true, None, window, cx);
+    }
+
+    pub(crate) fn start_high_effort_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_build_with_options(
+            None,
+            Some(BuildTimingStrategy::HighEffort),
+            false,
+            None,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn start_nextpnr_retry_seed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.nextpnr_seed_counter = self.nextpnr_seed_counter.wrapping_add(1);
+        let seed = (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() as u64)
+            .unwrap_or(1)
+            .wrapping_add(self.nextpnr_seed_counter))
+            % 999_999
+            + 1;
+        self.start_build_with_options(None, None, false, Some(seed), window, cx);
+    }
+
+    pub(crate) fn open_vivado_checkpoint(&mut self, checkpoint: &Path, cx: &mut Context<Self>) {
+        if !checkpoint.is_file() {
+            *self.shared.status.borrow_mut() =
+                format!("Vivado checkpoint not found: {}", checkpoint.display());
+            cx.notify();
+            return;
+        }
+        let configured_vivado = self.settings_store.settings().to_build_config().vivado_path;
+        match vivado_open_checkpoint_command(configured_vivado.as_deref(), checkpoint) {
+            Ok(mut cmd) => {
+                cmd.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                match cmd.spawn() {
+                    Ok(_) => {
+                        *self.shared.status.borrow_mut() =
+                            format!("Opening {} in Vivado…", checkpoint.display());
+                    }
+                    Err(error) => {
+                        *self.shared.status.borrow_mut() =
+                            format!("Could not launch Vivado: {error}");
+                    }
+                }
+            }
+            Err(error) => {
+                *self.shared.status.borrow_mut() = format!("Could not locate Vivado: {error}");
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_external_report_file(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_file() {
+            *self.shared.status.borrow_mut() = format!("Report file not found: {}", path.display());
+            cx.notify();
+            return;
+        }
+        let existing_id = self
+            .shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|doc| doc.path == path)
+            .map(|doc| doc.id);
+        if let Some(file_id) = existing_id {
+            self.open_file(file_id, window, cx);
+            return;
+        }
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let file_id = self
+                    .shared
+                    .documents
+                    .borrow_mut()
+                    .open_read_only(path.to_path_buf(), text);
+                self.open_file(file_id, window, cx);
+            }
+            Err(error) => {
+                *self.shared.status.borrow_mut() = format!("Could not read report file: {error}");
+                cx.notify();
+            }
+        }
+    }
+
+    fn start_build_with_options(
         &mut self,
         load_after: Option<LoadTarget>,
+        strategy_override: Option<BuildTimingStrategy>,
+        skip_bitstream: bool,
+        nextpnr_seed: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -93,7 +192,12 @@ impl WorkspaceShell {
                     cx.notify();
                     return;
                 }
-                let config = shell.settings_store.settings().to_build_config();
+                let mut config = shell.settings_store.settings().to_build_config();
+                if let Some(strategy) = strategy_override {
+                    config.timing_strategy = strategy;
+                }
+                config.skip_bitstream = skip_bitstream;
+                config.nextpnr_seed = nextpnr_seed;
                 let library = shell.settings_store.settings().component_library();
                 let board_name = board.map_or("Unknown", Board::name);
                 let toolchain = build_toolchain_name(board, &config);
@@ -118,7 +222,17 @@ impl WorkspaceShell {
                 };
                 #[cfg(not(test))]
                 let job = JobHandle::build(project, config, library);
-                shell.launch_job(job, "Building project", window, cx);
+                let job_title = if skip_bitstream {
+                    "Running timing check"
+                } else if strategy_override == Some(BuildTimingStrategy::HighEffort) {
+                    "Building project (High Effort)"
+                } else if let Some(seed) = nextpnr_seed {
+                    let _ = seed;
+                    "Building project (new seed)"
+                } else {
+                    "Building project"
+                };
+                shell.launch_job(job, job_title, window, cx);
             },
         );
     }
@@ -129,7 +243,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_build_inner(Some(target), window, cx);
+        self.start_build_with_options(Some(target), None, false, None, window, cx);
     }
 
     pub(in crate::workspace) fn start_simulation(
@@ -370,7 +484,7 @@ impl WorkspaceShell {
                                                         "Could not save stale build setting: {error}"
                                                     );
                                                 }
-                                                shell.begin_load_job(
+                                                shell.check_failed_timing_then_load(
                                                     info.path,
                                                     Some(board),
                                                     target,
@@ -387,9 +501,152 @@ impl WorkspaceShell {
                         }
                     }
                 }
-                shell.begin_load_job(info.path, info.board, target, window, cx);
+                shell.check_failed_timing_then_load(info.path, info.board, target, window, cx);
             },
         );
+    }
+
+    fn failed_timing_details_for_load(
+        &self,
+        project_path: &Path,
+        board: Option<Board>,
+    ) -> Option<String> {
+        let build_dir = project_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("build");
+        if let Some(board) = board
+            && let Some(meta) = read_build_timing_meta(&build_dir, board)
+        {
+            if !meta.constraints_met || meta.status == alchitry_build::TimingStatus::Failed {
+                let mut parts = Vec::new();
+                if let Some(wns) = meta.wns_ns {
+                    parts.push(format!("WNS {wns:+.3} ns"));
+                }
+                if let Some(whs) = meta.whs_ns
+                    && whs < 0.0
+                {
+                    parts.push(format!("WHS {whs:+.3} ns"));
+                }
+                if let Some(failing) = meta.failing_endpoints
+                    && failing > 0
+                {
+                    parts.push(format!("{failing} failing endpoints"));
+                }
+                return Some(if parts.is_empty() {
+                    "Timing constraints were not met.".to_owned()
+                } else {
+                    parts.join(" · ")
+                });
+            }
+            return None;
+        }
+        let last_build = self.shared.last_build.borrow();
+        let timing = match last_build.as_ref() {
+            Some(BuildState::Succeeded { timing, .. })
+            | Some(BuildState::Previous { timing, .. }) => timing.as_ref(),
+            _ => None,
+        }?;
+        if !timing.is_failed() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        if let Some(wns) = timing.wns_ns {
+            parts.push(format!("WNS {wns:+.3} ns"));
+        }
+        if let Some(whs) = timing.whs_ns()
+            && whs < 0.0
+        {
+            parts.push(format!("WHS {whs:+.3} ns"));
+        }
+        let failing = timing.total_failing_endpoints();
+        if failing > 0 {
+            parts.push(format!("{failing} failing endpoints"));
+        }
+        Some(if parts.is_empty() {
+            "Timing constraints were not met.".to_owned()
+        } else {
+            parts.join(" · ")
+        })
+    }
+
+    fn check_failed_timing_then_load(
+        &mut self,
+        project_path: PathBuf,
+        board: Option<Board>,
+        target: LoadTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if target == LoadTarget::Erase {
+            self.begin_load_job(project_path, board, target, window, cx);
+            return;
+        }
+        let Some(details) = self.failed_timing_details_for_load(&project_path, board) else {
+            self.begin_load_job(project_path, board, target, window, cx);
+            return;
+        };
+        match self.settings_store.settings().failed_timing_load_behavior {
+            FailedTimingLoadBehavior::Load => {
+                self.begin_load_job(project_path, board, target, window, cx);
+            }
+            FailedTimingLoadBehavior::Block => {
+                *self.shared.status.borrow_mut() =
+                    "Load blocked: bitstream failed timing closure. Inspect the Timing Analyzer."
+                        .to_owned();
+                self.open_timing_panel(window, cx);
+                cx.notify();
+            }
+            FailedTimingLoadBehavior::Ask => {
+                let project_revision = self.project_revision;
+                self.open_failed_timing_dialog(
+                    "Bitstream failed timing",
+                    FailedTimingPrompt::new(
+                        "This bitstream failed timing closure and may behave unpredictably or fail to work on hardware. Would you like to load it anyway, or inspect the timing report?",
+                        Some(details),
+                    ),
+                    window,
+                    cx,
+                    move |shell, choice, remember, window, cx| {
+                        if shell.project_revision != project_revision || shell.active_job.is_some()
+                        {
+                            return;
+                        }
+                        match choice {
+                            FailedTimingChoice::LoadAnyway => {
+                                if remember
+                                    && let Err(error) = shell
+                                        .settings_store
+                                        .set_failed_timing_load_behavior(
+                                            FailedTimingLoadBehavior::Load,
+                                        )
+                                {
+                                    *shell.shared.status.borrow_mut() = format!(
+                                        "Could not save failed-timing setting: {error}"
+                                    );
+                                }
+                                shell.begin_load_job(project_path, board, target, window, cx);
+                            }
+                            FailedTimingChoice::InspectTiming => {
+                                if remember
+                                    && let Err(error) = shell
+                                        .settings_store
+                                        .set_failed_timing_load_behavior(
+                                            FailedTimingLoadBehavior::Block,
+                                        )
+                                {
+                                    *shell.shared.status.borrow_mut() = format!(
+                                        "Could not save failed-timing setting: {error}"
+                                    );
+                                }
+                                shell.open_timing_panel(window, cx);
+                            }
+                            FailedTimingChoice::Cancel => {}
+                        }
+                    },
+                );
+            }
+        }
     }
 
     fn pause_serial_panels_for_load(&mut self, cx: &mut Context<Self>) {
@@ -645,7 +902,7 @@ impl WorkspaceShell {
                     Some(BuildState::Running)
                 ) {
                     *self.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
-                        timing,
+                        timing: timing.map(|summary| *summary),
                         utilization,
                     });
                 }

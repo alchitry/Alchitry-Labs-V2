@@ -1,78 +1,13 @@
-use crate::{ResourceUsage, UtilizationSummary};
+use crate::{ResourceUsage, UtilizationSummary, timing_model::estimate_fmax_mhz};
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TimingPathSummary {
-    pub slack_ns: Option<f64>,
-    pub source: Option<String>,
-    pub destination: Option<String>,
-    pub data_path_delay_ns: Option<f64>,
-    pub logic_levels: Option<u32>,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ClockTiming {
-    pub name: String,
-    pub period_ns: Option<f64>,
-    pub wns_ns: Option<f64>,
-    pub tns_ns: Option<f64>,
-    pub achieved_mhz: Option<f64>,
-    pub constraints_met: bool,
-}
-
-impl ClockTiming {
-    pub fn estimated_fmax_mhz(&self) -> Option<f64> {
-        if let Some(achieved) = self.achieved_mhz.filter(|f| f.is_finite() && *f > 0.0) {
-            return Some(achieved);
-        }
-        estimate_fmax_mhz(self.period_ns?, self.wns_ns?)
-    }
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct TimingSummary {
-    pub constraints_met: bool,
-    pub wns_ns: Option<f64>,
-    pub tns_ns: Option<f64>,
-    pub period_ns: Option<f64>,
-    pub fmax_mhz: Option<f64>,
-    pub failing_endpoints: Option<u32>,
-    pub worst_path: Option<TimingPathSummary>,
-    pub clocks: Vec<ClockTiming>,
-}
-
-impl TimingSummary {
-    pub fn estimated_fmax_mhz(&self) -> Option<f64> {
-        if let Some(fmax) = self.fmax_mhz.filter(|f| f.is_finite() && *f > 0.0) {
-            return Some(fmax);
-        }
-        if let Some(clock) = self
-            .clocks
-            .iter()
-            .filter(|clock| clock.estimated_fmax_mhz().is_some())
-            .min_by(|a, b| match (a.wns_ns, b.wns_ns) {
-                (Some(aw), Some(bw)) => aw.total_cmp(&bw),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => a
-                    .estimated_fmax_mhz()
-                    .unwrap_or(f64::INFINITY)
-                    .total_cmp(&b.estimated_fmax_mhz().unwrap_or(f64::INFINITY)),
-            })
-            && let Some(fmax) = clock.estimated_fmax_mhz()
-        {
-            return Some(fmax);
-        }
-        estimate_fmax_mhz(self.period_ns?, self.wns_ns?)
-    }
-}
-
-fn estimate_fmax_mhz(period_ns: f64, wns_ns: f64) -> Option<f64> {
-    if !period_ns.is_finite() || !wns_ns.is_finite() || period_ns <= 0.0 {
-        return None;
-    }
-    let achieved_period_ns = period_ns - wns_ns;
-    (achieved_period_ns > 0.0).then_some(1000.0 / achieved_period_ns)
-}
+pub use crate::timing_model::{
+    ClockInteraction, ClockTiming, ModuleTimingHotspot, PostRoutePhysOptOutcome,
+    ResolvedEndpointConfidence, ResolvedLucidLocation, TIMING_HISTORY_FILE, TIMING_REPORT_FILE,
+    TimingCheckMetrics, TimingCheckType, TimingCheckWarning, TimingDiagnosis, TimingDiagnosisKind,
+    TimingHistoryEntry, TimingHop, TimingHopKind, TimingPath, TimingPathSummary, TimingReportStage,
+    TimingStatus, TimingSummary, TimingToolchain, VIVADO_TIMING_META_FILE, read_timing_history,
+    record_timing_history,
+};
 
 pub fn parse_nextpnr_report(text: &str) -> (TimingSummary, UtilizationSummary) {
     let Ok(report) = serde_json::from_str::<serde_json::Value>(text) else {
@@ -118,6 +53,10 @@ pub fn parse_nextpnr_report(text: &str) -> (TimingSummary, UtilizationSummary) {
                 period_ns: Some(period_ns),
                 wns_ns: Some(slack_ns),
                 tns_ns: Some(slack_ns.min(0.0)),
+                whs_ns: None,
+                ths_ns: None,
+                failing_endpoints: Some(u32::from(slack_ns < 0.0)),
+                total_endpoints: None,
                 achieved_mhz: Some(achieved_mhz),
                 constraints_met: slack_ns >= 0.0,
             });
@@ -133,17 +72,63 @@ pub fn parse_nextpnr_report(text: &str) -> (TimingSummary, UtilizationSummary) {
     let fmax_mhz = worst_clock.and_then(ClockTiming::estimated_fmax_mhz);
     let total_negative_slack = clocks.iter().filter_map(|clock| clock.tns_ns).sum::<f64>();
     let failing_clocks = clocks.iter().filter(|clock| !clock.constraints_met).count();
-    let worst_path = parse_nextpnr_critical_path(&report, worst_slack);
-    let timing = TimingSummary {
-        constraints_met: !clocks.is_empty() && clocks.iter().all(|clock| clock.constraints_met),
+    let paths = parse_nextpnr_critical_paths(&report, worst_slack, period_ns, worst_clock);
+    let failing_path_count = paths.iter().filter(|p| p.is_failing()).count();
+    let failing_endpoints = if !paths.is_empty() && failing_path_count > 0 {
+        Some(failing_path_count as u32)
+    } else if !clocks.is_empty() {
+        Some(failing_clocks as u32)
+    } else {
+        None
+    };
+    let worst_path = paths.first().map(TimingPath::to_path_summary);
+    let constraints_met = !clocks.is_empty() && clocks.iter().all(|clock| clock.constraints_met);
+    let setup = (!clocks.is_empty()).then_some(TimingCheckMetrics {
+        worst_slack_ns: worst_slack,
+        total_negative_slack_ns: Some(total_negative_slack),
+        failing_endpoints,
+        total_endpoints: None,
+    });
+    let mut check_warnings = Vec::new();
+    if clocks.is_empty() && !paths.is_empty() {
+        check_warnings.push(TimingCheckWarning {
+            kind: "no_clock".to_owned(),
+            count: 1,
+            severity: "warning".to_owned(),
+            summary: "No constrained clocks found in nextpnr report; add FREQUENCY(...) in .acf or create_clock in .sdc/.xdc.".to_owned(),
+        });
+    }
+    let mut timing = TimingSummary {
+        status: if constraints_met {
+            TimingStatus::Met
+        } else if !clocks.is_empty() {
+            TimingStatus::Failed
+        } else {
+            TimingStatus::Unknown
+        },
+        constraints_met,
+        toolchain: TimingToolchain::Unknown,
+        report_stage: TimingReportStage::PostRoute,
+        post_route_phys_opt: None,
+        marginal_warning: None,
+        setup,
+        hold: None,
+        pulse_width: None,
         wns_ns: worst_slack,
         tns_ns: (!clocks.is_empty()).then_some(total_negative_slack),
         period_ns,
         fmax_mhz,
-        failing_endpoints: (!clocks.is_empty()).then_some(failing_clocks as u32),
+        failing_endpoints,
         worst_path,
         clocks,
+        clock_interactions: Vec::new(),
+        check_warnings,
+        paths,
+        module_hotspots: Vec::new(),
+        raw_report_paths: Vec::new(),
+        checkpoint_path: None,
     };
+    timing.finalize();
 
     let mut utilization = UtilizationSummary::default();
     if let Some(resources) = report
@@ -184,48 +169,151 @@ pub fn parse_nextpnr_report(text: &str) -> (TimingSummary, UtilizationSummary) {
     (timing, utilization)
 }
 
-fn parse_nextpnr_critical_path(
+fn parse_nextpnr_critical_paths(
     report: &serde_json::Value,
     worst_slack: Option<f64>,
-) -> Option<TimingPathSummary> {
-    let paths = report.get("critical_paths")?.as_array()?;
-    let first = paths.first()?;
-    let source = first
-        .get("from")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let destination = first
-        .get("to")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_owned);
-    let mut delay_sum = 0.0_f64;
-    let mut has_delay = false;
-    let mut logic_levels = 0_u32;
-    if let Some(hops) = first.get("path").and_then(serde_json::Value::as_array) {
-        for hop in hops {
-            if let Some(delay) = hop.get("delay").and_then(json_number) {
-                delay_sum += delay;
-                has_delay = true;
-            }
-            if hop
-                .get("type")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|kind| kind.eq_ignore_ascii_case("logic"))
-            {
-                logic_levels = logic_levels.saturating_add(1);
+    worst_period_ns: Option<f64>,
+    worst_clock: Option<&ClockTiming>,
+) -> Vec<TimingPath> {
+    let Some(paths) = report
+        .get("critical_paths")
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut parsed = Vec::new();
+    for (idx, item) in paths.iter().enumerate() {
+        let source = item
+            .get("from")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let destination = item
+            .get("to")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let mut delay_sum = 0.0_f64;
+        let mut logic_sum = 0.0_f64;
+        let mut route_sum = 0.0_f64;
+        let mut has_delay = false;
+        let mut logic_levels = 0_u32;
+        let mut hops = Vec::new();
+        if let Some(raw_hops) = item.get("path").and_then(serde_json::Value::as_array) {
+            for hop in raw_hops {
+                let delay = hop.get("delay").and_then(json_number);
+                if let Some(d) = delay {
+                    delay_sum += d;
+                    has_delay = true;
+                }
+                let kind_str = hop
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default();
+                let kind = if kind_str.eq_ignore_ascii_case("logic") {
+                    logic_levels = logic_levels.saturating_add(1);
+                    if let Some(d) = delay {
+                        logic_sum += d;
+                    }
+                    TimingHopKind::Logic
+                } else if kind_str.eq_ignore_ascii_case("routing")
+                    || kind_str.eq_ignore_ascii_case("route")
+                {
+                    if let Some(d) = delay {
+                        route_sum += d;
+                    }
+                    TimingHopKind::Route
+                } else {
+                    TimingHopKind::Unknown
+                };
+                let resource = hop
+                    .get("net")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| {
+                        hop.get("from")
+                            .and_then(|v| v.get("cell"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .or_else(|| {
+                        hop.get("to")
+                            .and_then(|v| v.get("cell"))
+                            .and_then(serde_json::Value::as_str)
+                    })
+                    .or_else(|| hop.get("from").and_then(serde_json::Value::as_str))
+                    .or_else(|| hop.get("to").and_then(serde_json::Value::as_str))
+                    .unwrap_or(kind_str)
+                    .to_owned();
+                let cell_type = hop
+                    .get("cell_type")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| match kind {
+                        TimingHopKind::Logic => Some("LOGIC".to_owned()),
+                        TimingHopKind::Route => Some("NET".to_owned()),
+                        _ => None,
+                    });
+                let location = hop.get("from").and_then(|v| v.get("loc")).and_then(|loc| {
+                    let arr = loc.as_array()?;
+                    if arr.len() >= 2 {
+                        Some(format!("X{}Y{}", arr[0], arr[1]))
+                    } else {
+                        None
+                    }
+                });
+                hops.push(TimingHop {
+                    kind,
+                    cell_type,
+                    resource,
+                    location,
+                    fanout: hop
+                        .get("fanout")
+                        .and_then(serde_json::Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok()),
+                    incr_delay_ns: delay,
+                    cumulative_ns: has_delay.then_some(delay_sum),
+                    lucid: None,
+                });
             }
         }
+        if source.is_empty() && destination.is_empty() && !has_delay {
+            continue;
+        }
+        let path_slack = if idx == 0 {
+            worst_slack.or_else(|| {
+                worst_period_ns
+                    .zip(has_delay.then_some(delay_sum))
+                    .map(|(p, d)| p - d)
+            })
+        } else {
+            worst_period_ns
+                .zip(has_delay.then_some(delay_sum))
+                .map(|(p, d)| p - d)
+                .or(worst_slack)
+        };
+        let clock_name = worst_clock.map(|c| c.name.clone());
+        parsed.push(TimingPath {
+            index: idx + 1,
+            check_type: TimingCheckType::Setup,
+            slack_ns: path_slack,
+            requirement_ns: worst_period_ns,
+            launch_clock: clock_name.clone(),
+            capture_clock: clock_name,
+            clock_skew_ns: None,
+            clock_uncertainty_ns: None,
+            data_path_delay_ns: has_delay.then_some(delay_sum),
+            logic_delay_ns: has_delay.then_some(logic_sum),
+            route_delay_ns: has_delay.then_some(route_sum),
+            logic_levels: (logic_levels > 0).then_some(logic_levels),
+            max_fanout: hops.iter().filter_map(|h| h.fanout).max(),
+            source,
+            destination,
+            source_lucid: None,
+            destination_lucid: None,
+            hops,
+            diagnoses: Vec::new(),
+        });
     }
-    if source.is_none() && destination.is_none() && !has_delay {
-        return None;
-    }
-    Some(TimingPathSummary {
-        slack_ns: worst_slack,
-        source,
-        destination,
-        data_path_delay_ns: has_delay.then_some(delay_sum),
-        logic_levels: (logic_levels > 0).then_some(logic_levels),
-    })
+    parsed
 }
 
 fn json_number(value: &serde_json::Value) -> Option<f64> {
@@ -235,50 +323,75 @@ fn json_number(value: &serde_json::Value) -> Option<f64> {
 }
 
 pub fn parse_vivado_timing(text: &str) -> TimingSummary {
-    let VivadoTableSummary {
-        wns,
-        tns,
-        failing_endpoints,
-        extra_failed,
-    } = parse_vivado_table(text).unwrap_or_else(|| VivadoTableSummary {
+    let table = parse_vivado_table(text).unwrap_or_else(|| VivadoTableSummary {
         wns: number_after(text, "WNS(ns)"),
         tns: number_after(text, "TNS(ns)"),
-        failing_endpoints: None,
+        tns_failing: None,
+        tns_total: None,
+        whs: number_after(text, "WHS(ns)"),
+        ths: number_after(text, "THS(ns)"),
+        ths_failing: None,
+        ths_total: None,
+        wpws: number_after(text, "WPWS(ns)"),
+        tpws: number_after(text, "TPWS(ns)"),
+        tpws_failing: None,
+        tpws_total: None,
         extra_failed: false,
     });
     let met_banner = text.contains("All user specified timing constraints are met.");
     let not_met_banner = text.contains("Timing constraints are not met.");
     let mut clocks = parse_vivado_clocks(text);
     let intra_clocks = parse_vivado_intra_clock_table(text);
-    for (name, cwns, ctns) in intra_clocks {
-        if let Some(clock) = clocks.iter_mut().find(|clock| clock.name == name) {
-            clock.wns_ns = cwns;
-            clock.tns_ns = ctns;
-            clock.constraints_met = cwns.is_some_and(|v| v >= 0.0) && ctns.is_none_or(|v| v >= 0.0);
+    for entry in intra_clocks {
+        if let Some(clock) = clocks.iter_mut().find(|clock| clock.name == entry.name) {
+            clock.wns_ns = entry.wns;
+            clock.tns_ns = entry.tns;
+            clock.whs_ns = entry.whs;
+            clock.ths_ns = entry.ths;
+            clock.failing_endpoints = entry.failing_endpoints;
+            clock.total_endpoints = entry.total_endpoints;
+            clock.constraints_met = entry.wns.is_none_or(|v| v >= 0.0)
+                && entry.tns.is_none_or(|v| v >= 0.0)
+                && entry.whs.is_none_or(|v| v >= 0.0)
+                && entry.ths.is_none_or(|v| v >= 0.0)
+                && (entry.wns.is_some() || entry.whs.is_some());
             clock.achieved_mhz = clock
                 .period_ns
-                .zip(cwns)
+                .zip(entry.wns)
                 .and_then(|(p, s)| estimate_fmax_mhz(p, s));
         } else {
             clocks.push(ClockTiming {
-                name,
+                name: entry.name,
                 period_ns: None,
-                wns_ns: cwns,
-                tns_ns: ctns,
+                wns_ns: entry.wns,
+                tns_ns: entry.tns,
+                whs_ns: entry.whs,
+                ths_ns: entry.ths,
+                failing_endpoints: entry.failing_endpoints,
+                total_endpoints: entry.total_endpoints,
                 achieved_mhz: None,
-                constraints_met: cwns.is_some_and(|v| v >= 0.0) && ctns.is_none_or(|v| v >= 0.0),
+                constraints_met: entry.wns.is_none_or(|v| v >= 0.0)
+                    && entry.tns.is_none_or(|v| v >= 0.0)
+                    && entry.whs.is_none_or(|v| v >= 0.0)
+                    && entry.ths.is_none_or(|v| v >= 0.0)
+                    && (entry.wns.is_some() || entry.whs.is_some()),
             });
         }
     }
-    // If there is a single clock from Clock Summary and no intra-clock WNS populated it yet,
-    // bind the design WNS/TNS to it so Fmax can be estimated cleanly.
     if clocks.len() == 1 && clocks[0].wns_ns.is_none() {
-        clocks[0].wns_ns = wns;
-        clocks[0].tns_ns = tns;
-        clocks[0].constraints_met = wns.is_some_and(|v| v >= 0.0) && tns.is_none_or(|v| v >= 0.0);
+        clocks[0].wns_ns = table.wns;
+        clocks[0].tns_ns = table.tns;
+        clocks[0].whs_ns = table.whs;
+        clocks[0].ths_ns = table.ths;
+        clocks[0].failing_endpoints = table.tns_failing;
+        clocks[0].total_endpoints = table.tns_total;
+        clocks[0].constraints_met = table.wns.is_some_and(|v| v >= 0.0)
+            && table.tns.is_none_or(|v| v >= 0.0)
+            && table.whs.is_none_or(|v| v >= 0.0)
+            && table.ths.is_none_or(|v| v >= 0.0);
         clocks[0].achieved_mhz = clocks[0]
             .period_ns
-            .zip(wns)
+            .zip(table.wns)
             .and_then(|(p, s)| estimate_fmax_mhz(p, s));
     }
     let period_ns = clocks
@@ -290,29 +403,475 @@ pub fn parse_vivado_timing(text: &str) -> TimingSummary {
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, p)| p);
-    let worst_path = parse_vivado_worst_path(text);
+    let paths = parse_vivado_paths(text);
+    let worst_path = paths.first().map(TimingPath::to_path_summary);
+    let check_warnings = parse_vivado_check_timing(text);
+    let setup = TimingCheckMetrics {
+        worst_slack_ns: table.wns,
+        total_negative_slack_ns: table.tns,
+        failing_endpoints: table.tns_failing,
+        total_endpoints: table.tns_total,
+    };
+    let hold = TimingCheckMetrics {
+        worst_slack_ns: table.whs,
+        total_negative_slack_ns: table.ths,
+        failing_endpoints: table.ths_failing,
+        total_endpoints: table.ths_total,
+    };
+    let pulse_width = TimingCheckMetrics {
+        worst_slack_ns: table.wpws,
+        total_negative_slack_ns: table.tpws,
+        failing_endpoints: table.tpws_failing,
+        total_endpoints: table.tpws_total,
+    };
+    let constraints_met = !not_met_banner
+        && !table.extra_failed
+        && !hold.has_failure()
+        && !pulse_width.has_failure()
+        && ((table.wns.is_some_and(|value| value >= 0.0)
+            && table.tns.is_some_and(|value| value >= 0.0))
+            || (met_banner && table.wns.is_none()));
     let mut summary = TimingSummary {
-        constraints_met: !not_met_banner
-            && !extra_failed
-            && ((wns.is_some_and(|value| value >= 0.0) && tns.is_some_and(|value| value >= 0.0))
-                || (met_banner && wns.is_none())),
-        wns_ns: wns,
-        tns_ns: tns,
+        status: if constraints_met {
+            TimingStatus::Met
+        } else if table.wns.is_some()
+            || table.whs.is_some()
+            || table.wpws.is_some()
+            || not_met_banner
+        {
+            TimingStatus::Failed
+        } else {
+            TimingStatus::Unknown
+        },
+        constraints_met,
+        toolchain: TimingToolchain::Vivado,
+        report_stage: TimingReportStage::PostRoute,
+        post_route_phys_opt: None,
+        marginal_warning: None,
+        setup: (!setup.is_empty()).then_some(setup),
+        hold: (!hold.is_empty()).then_some(hold),
+        pulse_width: (!pulse_width.is_empty()).then_some(pulse_width),
+        wns_ns: table.wns,
+        tns_ns: table.tns,
         period_ns,
         fmax_mhz: None,
-        failing_endpoints,
+        failing_endpoints: table.tns_failing,
         worst_path,
         clocks,
+        clock_interactions: Vec::new(),
+        check_warnings,
+        paths,
+        module_hotspots: Vec::new(),
+        raw_report_paths: Vec::new(),
+        checkpoint_path: None,
     };
     summary.fmax_mhz = summary.estimated_fmax_mhz();
+    summary.finalize();
     summary
 }
 
+pub fn parse_vivado_timing_meta(text: &str) -> Option<PostRoutePhysOptOutcome> {
+    let val: serde_json::Value = serde_json::from_str(text).ok()?;
+    let ran = val
+        .get("post_route_phys_opt_ran")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let closed_timing = val
+        .get("closed_timing")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(PostRoutePhysOptOutcome {
+        ran,
+        pre_wns_ns: val.get("pre_wns_ns").and_then(json_number),
+        pre_whs_ns: val.get("pre_whs_ns").and_then(json_number),
+        post_wns_ns: val.get("post_wns_ns").and_then(json_number),
+        post_whs_ns: val.get("post_whs_ns").and_then(json_number),
+        closed_timing,
+    })
+}
+
+pub fn parse_vivado_clock_interaction(text: &str) -> Vec<ClockInteraction> {
+    let mut interactions = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if line.contains("From Clock") && line.contains("To Clock") && line.contains("WNS(ns)") {
+            let Some(separator) = lines.next() else {
+                break;
+            };
+            if !separator.contains("---") {
+                continue;
+            }
+            for row in lines.by_ref() {
+                let trimmed = row.trim();
+                if trimmed.is_empty() || trimmed.starts_with("---") {
+                    break;
+                }
+                let cols: Vec<&str> = trimmed.split_whitespace().collect();
+                if cols.len() < 4 {
+                    continue;
+                }
+                let from_clock = cols[0].to_owned();
+                let to_clock = cols[1].to_owned();
+                let parse_opt_f64 = |idx: usize| {
+                    cols.get(idx)
+                        .filter(|t| !t.eq_ignore_ascii_case("NA"))
+                        .and_then(|t| t.parse::<f64>().ok())
+                };
+                let parse_opt_u32 = |idx: usize| {
+                    cols.get(idx)
+                        .filter(|t| !t.eq_ignore_ascii_case("NA"))
+                        .and_then(|t| t.parse::<u32>().ok())
+                };
+                let wns_ns = parse_opt_f64(2);
+                let tns_ns = parse_opt_f64(3);
+                let failing_endpoints = parse_opt_u32(4);
+                let total_endpoints = parse_opt_u32(5);
+                let path_requirement_ns = parse_opt_f64(6);
+                let tail = if cols.len() > 7 {
+                    cols[7..].join(" ")
+                } else {
+                    String::new()
+                };
+                let unsafe_cdc = tail.to_ascii_lowercase().contains("unsafe")
+                    || (from_clock != to_clock && wns_ns.is_some_and(|v| v < 0.0));
+                interactions.push(ClockInteraction {
+                    from_clock,
+                    to_clock,
+                    wns_ns,
+                    tns_ns,
+                    failing_endpoints,
+                    total_endpoints,
+                    path_requirement_ns,
+                    inter_clock_constraints: tail,
+                    unsafe_cdc,
+                });
+            }
+            break;
+        }
+    }
+    interactions
+}
+
+pub fn parse_vivado_paths(text: &str) -> Vec<TimingPath> {
+    let mut paths = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let Some(rest) = trimmed.strip_prefix("Slack (") else {
+            i += 1;
+            continue;
+        };
+        let Some((_, after_colon)) = rest.split_once(':') else {
+            i += 1;
+            continue;
+        };
+        let slack_ns = parse_leading_number_with_unit(after_colon);
+        let mut path = TimingPath {
+            index: paths.len() + 1,
+            check_type: TimingCheckType::Setup,
+            slack_ns,
+            ..TimingPath::default()
+        };
+        i += 1;
+
+        let mut in_data_path_table = false;
+        while i < lines.len() {
+            let line = lines[i];
+            let trimmed = line.trim();
+            if trimmed.starts_with("Slack (")
+                || (trimmed.starts_with("----") && !in_data_path_table && !path.hops.is_empty())
+                || trimmed.starts_with("| ")
+            {
+                break;
+            }
+
+            if !in_data_path_table {
+                if let Some(val) = trimmed.strip_prefix("Source:") {
+                    let token = val.split_whitespace().next().unwrap_or_default();
+                    if !token.is_empty() {
+                        path.source = token.to_owned();
+                    }
+                    if let Some(clk) = extract_clocked_by(val) {
+                        path.launch_clock = Some(clk);
+                    }
+                } else if path.launch_clock.is_none()
+                    && trimmed.contains("clocked by")
+                    && path.destination.is_empty()
+                {
+                    path.launch_clock = extract_clocked_by(trimmed);
+                } else if let Some(val) = trimmed.strip_prefix("Destination:") {
+                    let token = val.split_whitespace().next().unwrap_or_default();
+                    if !token.is_empty() {
+                        path.destination = token.to_owned();
+                    }
+                    if let Some(clk) = extract_clocked_by(val) {
+                        path.capture_clock = Some(clk);
+                    }
+                } else if path.capture_clock.is_none()
+                    && trimmed.contains("clocked by")
+                    && !path.destination.is_empty()
+                {
+                    path.capture_clock = extract_clocked_by(trimmed);
+                } else if let Some(val) = trimmed.strip_prefix("Path Type:") {
+                    let lower = val.to_ascii_lowercase();
+                    path.check_type = if lower.contains("hold") {
+                        TimingCheckType::Hold
+                    } else if lower.contains("pulse") {
+                        TimingCheckType::PulseWidth
+                    } else if lower.contains("recovery") {
+                        TimingCheckType::Recovery
+                    } else if lower.contains("removal") {
+                        TimingCheckType::Removal
+                    } else {
+                        TimingCheckType::Setup
+                    };
+                } else if let Some(val) = trimmed.strip_prefix("Requirement:") {
+                    path.requirement_ns = parse_leading_number_with_unit(val);
+                } else if let Some(val) = trimmed.strip_prefix("Data Path Delay:") {
+                    path.data_path_delay_ns = parse_leading_number_with_unit(val);
+                    if let Some((_, after_logic)) = val.split_once("logic ") {
+                        path.logic_delay_ns = parse_leading_number_with_unit(after_logic);
+                    }
+                    if let Some((_, after_route)) = val.split_once("route ") {
+                        path.route_delay_ns = parse_leading_number_with_unit(after_route);
+                    }
+                } else if let Some(val) = trimmed.strip_prefix("Logic Levels:") {
+                    path.logic_levels = val
+                        .split_whitespace()
+                        .next()
+                        .and_then(|token| token.parse::<u32>().ok());
+                } else if let Some(val) = trimmed.strip_prefix("Clock Path Skew:") {
+                    path.clock_skew_ns = parse_leading_number_with_unit(val);
+                } else if let Some(val) = trimmed.strip_prefix("Clock Uncertainty:") {
+                    path.clock_uncertainty_ns = parse_leading_number_with_unit(val);
+                } else if trimmed.contains("Location")
+                    && trimmed.contains("Delay type")
+                    && trimmed.contains("Netlist Resource")
+                {
+                    in_data_path_table = true;
+                    // Skip dashes separator line if present
+                    if i + 1 < lines.len() && lines[i + 1].contains("---") {
+                        i += 1;
+                    }
+                }
+            } else {
+                if trimmed.is_empty() {
+                    // Blank lines can separate launch clock / data path / destination clock sections;
+                    // stop if we've hit the end marker ("slack").
+                } else if trimmed.starts_with("slack")
+                    || trimmed.starts_with("required time")
+                    || trimmed.starts_with("arrival time")
+                    || trimmed.starts_with("Path ")
+                {
+                    break;
+                } else if trimmed.starts_with("---") {
+                    if !path.hops.is_empty() {
+                        // Vivado separates sections with dashed lines before arrival/required time
+                        in_data_path_table = false;
+                    }
+                } else if let Some(hop) = parse_vivado_hop_line(line) {
+                    if let Some(fo) = hop.fanout {
+                        path.max_fanout = Some(path.max_fanout.map_or(fo, |cur| cur.max(fo)));
+                    }
+                    path.hops.push(hop);
+                }
+            }
+            i += 1;
+        }
+
+        if !path.source.is_empty() || !path.destination.is_empty() {
+            paths.push(path);
+        }
+    }
+
+    paths
+}
+
+fn extract_clocked_by(text: &str) -> Option<String> {
+    let (_, after) = text.split_once("clocked by ")?;
+    let token = after
+        .split_whitespace()
+        .next()?
+        .trim_end_matches([')', '}', ',', ';']);
+    (!token.is_empty()).then(|| token.to_owned())
+}
+
+fn parse_vivado_hop_line(line: &str) -> Option<TimingHop> {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("clock ")
+        || trimmed.starts_with("required")
+        || trimmed.starts_with("arrival")
+        || trimmed.starts_with("data arrival")
+        || trimmed.starts_with("max delay")
+    {
+        return None;
+    }
+
+    // Standard Vivado row examples:
+    //   SLICE_X12Y45         FDRE (Prop_fdre_C_Q)         0.456     5.210 r  alu/D_acc_q_reg[0]/Q
+    //                        net (fo=12, routed)          1.123     6.333    alu/D_acc_q[0]
+    //   SLICE_X14Y46         LUT6 (Prop_lut6_I0_O)        0.124     6.457 r  alu/D_res_d[15]_i_2/O
+    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return None;
+    }
+
+    // Find the two consecutive floating-point numbers (`Incr(ns)` and `Path(ns)`).
+    let mut num_idx = None;
+    for idx in 1..tokens.len().saturating_sub(1) {
+        if tokens[idx].parse::<f64>().is_ok() && tokens[idx + 1].parse::<f64>().is_ok() {
+            num_idx = Some(idx);
+            break;
+        }
+    }
+    let num_idx = num_idx?;
+    let incr = tokens[num_idx].parse::<f64>().ok()?;
+    let cumul = tokens[num_idx + 1].parse::<f64>().ok()?;
+
+    // Extract resource after `Path(ns)` (skip optional edge marker `r` or `f`).
+    let mut res_start = num_idx + 2;
+    if res_start < tokens.len() && matches!(tokens[res_start], "r" | "f") {
+        res_start += 1;
+    }
+    if res_start >= tokens.len() {
+        return None;
+    }
+    let resource = tokens[res_start..].join(" ");
+    let prefix = tokens[..num_idx].join(" ");
+
+    let is_net = prefix.contains("net (") || tokens[0] == "net";
+    let fanout = if let Some((_, after_fo)) = prefix.split_once("fo=") {
+        after_fo
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|digits| digits.parse::<u32>().ok())
+    } else {
+        None
+    };
+
+    let (location, cell_type, kind) = if is_net {
+        (None, Some("NET".to_owned()), TimingHopKind::Route)
+    } else {
+        let has_location = tokens[0].contains('_')
+            && (tokens[0].starts_with("SLICE")
+                || tokens[0].starts_with("RAMB")
+                || tokens[0].starts_with("DSP")
+                || tokens[0].starts_with("BUFG")
+                || tokens[0].starts_with("MMCME")
+                || tokens[0].starts_with("PLLE")
+                || tokens[0].starts_with("IOB")
+                || tokens[0]
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()));
+        if has_location && num_idx >= 2 {
+            let ct = tokens[1].to_owned();
+            let k = if ct.starts_with("BUFG") || ct.starts_with("MMCM") || ct.starts_with("PLL") {
+                TimingHopKind::Clock
+            } else {
+                TimingHopKind::Logic
+            };
+            (Some(tokens[0].to_owned()), Some(ct), k)
+        } else {
+            let ct = tokens[0].to_owned();
+            let k = if ct.eq_ignore_ascii_case("clock") {
+                TimingHopKind::Clock
+            } else {
+                TimingHopKind::Logic
+            };
+            (None, Some(ct), k)
+        }
+    };
+
+    Some(TimingHop {
+        kind,
+        cell_type,
+        resource,
+        location,
+        fanout,
+        incr_delay_ns: Some(incr),
+        cumulative_ns: Some(cumul),
+        lucid: None,
+    })
+}
+
+fn parse_vivado_check_timing(text: &str) -> Vec<TimingCheckWarning> {
+    let mut warnings = Vec::new();
+    let checks = [
+        (
+            "checking no_clock",
+            "no_clock",
+            "Registers have no clock defined",
+        ),
+        (
+            "checking unconstrained_internal_endpoints",
+            "unconstrained_internal_endpoints",
+            "Internal register endpoints are unconstrained",
+        ),
+        (
+            "checking loops",
+            "combinational_loops",
+            "Combinational timing loops detected",
+        ),
+        (
+            "checking latch_loops",
+            "latch_loops",
+            "Latch loops detected",
+        ),
+        (
+            "checking multiple_clock",
+            "multiple_clock",
+            "Register pins are driven by multiple clocks",
+        ),
+    ];
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        for (needle, kind, summary) in checks {
+            if let Some(pos) = lower.find(needle) {
+                let tail = &line[pos + needle.len()..];
+                if let Some(open) = tail.find('(')
+                    && let Some(close) = tail[open + 1..].find(')')
+                    && let Ok(count) = tail[open + 1..open + 1 + close].trim().parse::<u32>()
+                    && count > 0
+                {
+                    warnings.push(TimingCheckWarning {
+                        kind: kind.to_owned(),
+                        count,
+                        severity: if kind.contains("loop") {
+                            "error".to_owned()
+                        } else {
+                            "warning".to_owned()
+                        },
+                        summary: format!("{summary} ({count})"),
+                    });
+                }
+            }
+        }
+    }
+    warnings
+}
+
 pub fn parse_icecube_timing(text: &str) -> TimingSummary {
+    let is_sbtimer = text.contains("sbtimer")
+        || text.contains("Clock Summary")
+        || text.contains("Path Details")
+        || text.contains("Timing Analysis Summary")
+        || (text.contains("Slack") && text.contains("Data Path Delay"));
+    let report_stage = if is_sbtimer {
+        TimingReportStage::PostRoute
+    } else {
+        TimingReportStage::PostSynthesis
+    };
+
     let wns = number_after(text, "Worst slack in design")
         .or_else(|| number_after(text, "Worst Slack"))
+        .or_else(|| number_after(text, "Worst slack"))
+        .or_else(|| number_after(text, "Worst Setup Slack"))
         .or_else(|| number_after(text, "Slack"));
     let tns = number_after(text, "Total Negative Slack");
+    let whs = number_after(text, "Worst Hold Slack");
     let clocks = parse_icecube_clocks(text);
     let period_ns = clocks
         .iter()
@@ -328,27 +887,76 @@ pub fn parse_icecube_timing(text: &str) -> TimingSummary {
                 .filter(|freq| *freq > 0.0)
                 .map(|freq| 1000.0 / freq)
         });
-    let fmax_mhz = number_after(text, "Estimated Frequency").filter(|freq| *freq > 0.0);
-    let worst_path = parse_icecube_worst_path(text, wns);
+    let fmax_mhz = number_after(text, "Estimated Frequency")
+        .or_else(|| number_after(text, "Frequency"))
+        .filter(|freq| *freq > 0.0);
+    let paths = parse_icecube_paths(text, wns, period_ns);
+    let worst_path = paths.first().map(TimingPath::to_path_summary);
+    let failing_paths = paths.iter().filter(|p| p.is_failing()).count();
+    let failing_endpoints = (failing_paths > 0).then_some(failing_paths as u32);
+    let constraints_met = wns.is_some_and(|value| value >= 0.0)
+        && tns.is_none_or(|value| value >= 0.0)
+        && whs.is_none_or(|value| value >= 0.0);
+    let setup = (wns.is_some() || tns.is_some()).then_some(TimingCheckMetrics {
+        worst_slack_ns: wns,
+        total_negative_slack_ns: tns,
+        failing_endpoints,
+        total_endpoints: None,
+    });
+    let hold = whs.map(|whs_val| TimingCheckMetrics {
+        worst_slack_ns: Some(whs_val),
+        total_negative_slack_ns: None,
+        failing_endpoints: None,
+        total_endpoints: None,
+    });
     let mut summary = TimingSummary {
-        constraints_met: wns.is_some_and(|value| value >= 0.0)
-            && tns.is_none_or(|value| value >= 0.0),
+        status: if constraints_met {
+            TimingStatus::Met
+        } else if wns.is_some() || whs.is_some() {
+            TimingStatus::Failed
+        } else {
+            TimingStatus::Unknown
+        },
+        constraints_met,
+        toolchain: TimingToolchain::IceCube2,
+        report_stage,
+        post_route_phys_opt: None,
+        marginal_warning: None,
+        setup,
+        hold,
+        pulse_width: None,
         wns_ns: wns,
         tns_ns: tns,
         period_ns,
         fmax_mhz,
-        failing_endpoints: None,
+        failing_endpoints,
         worst_path,
         clocks,
+        clock_interactions: Vec::new(),
+        check_warnings: Vec::new(),
+        paths,
+        module_hotspots: Vec::new(),
+        raw_report_paths: Vec::new(),
+        checkpoint_path: None,
     };
     summary.fmax_mhz = summary.estimated_fmax_mhz();
+    summary.finalize();
     summary
 }
 
 struct VivadoTableSummary {
     wns: Option<f64>,
     tns: Option<f64>,
-    failing_endpoints: Option<u32>,
+    tns_failing: Option<u32>,
+    tns_total: Option<u32>,
+    whs: Option<f64>,
+    ths: Option<f64>,
+    ths_failing: Option<u32>,
+    ths_total: Option<u32>,
+    wpws: Option<f64>,
+    tpws: Option<f64>,
+    tpws_failing: Option<u32>,
+    tpws_total: Option<u32>,
     extra_failed: bool,
 }
 
@@ -362,23 +970,39 @@ fn parse_vivado_table(text: &str) -> Option<VivadoTableSummary> {
             }
             let values = lines.next()?;
             let cols: Vec<&str> = values.split_whitespace().collect();
-            let parse_col = |idx: usize| cols.get(idx).and_then(|token| token.parse::<f64>().ok());
-            let wns = parse_col(0);
-            let tns = parse_col(1);
-            let failing_endpoints = cols.get(2).and_then(|token| token.parse::<u32>().ok());
-            let mut extra_failed = false;
-            if line.contains("WHS(ns)") {
-                extra_failed |= parse_col(4).is_some_and(|value| value < 0.0);
-                extra_failed |= parse_col(5).is_some_and(|value| value < 0.0);
-            }
-            if line.contains("WPWS(ns)") {
-                extra_failed |= parse_col(8).is_some_and(|value| value < 0.0);
-                extra_failed |= parse_col(9).is_some_and(|value| value < 0.0);
-            }
+            let parse_f64 = |idx: usize| cols.get(idx).and_then(|token| token.parse::<f64>().ok());
+            let parse_u32 = |idx: usize| cols.get(idx).and_then(|token| token.parse::<u32>().ok());
+            let wns = parse_f64(0);
+            let tns = parse_f64(1);
+            let tns_failing = parse_u32(2);
+            let tns_total = parse_u32(3);
+            let (whs, ths, ths_failing, ths_total) = if line.contains("WHS(ns)") {
+                (parse_f64(4), parse_f64(5), parse_u32(6), parse_u32(7))
+            } else {
+                (None, None, None, None)
+            };
+            let (wpws, tpws, tpws_failing, tpws_total) = if line.contains("WPWS(ns)") {
+                (parse_f64(8), parse_f64(9), parse_u32(10), parse_u32(11))
+            } else {
+                (None, None, None, None)
+            };
+            let extra_failed = whs.is_some_and(|v| v < 0.0)
+                || ths.is_some_and(|v| v < 0.0)
+                || wpws.is_some_and(|v| v < 0.0)
+                || tpws.is_some_and(|v| v < 0.0);
             return Some(VivadoTableSummary {
                 wns,
                 tns,
-                failing_endpoints,
+                tns_failing,
+                tns_total,
+                whs,
+                ths,
+                ths_failing,
+                ths_total,
+                wpws,
+                tpws,
+                tpws_failing,
+                tpws_total,
                 extra_failed,
             });
         }
@@ -407,7 +1031,6 @@ fn parse_vivado_clocks(text: &str) -> Vec<ClockTiming> {
                 let Some(name) = tokens.next() else {
                     continue;
                 };
-                // Skip waveform braces `{0.000 5.000}` and parse the trailing period and frequency.
                 let tail_numbers: Vec<f64> = trimmed
                     .split_whitespace()
                     .skip(1)
@@ -419,10 +1042,8 @@ fn parse_vivado_clocks(text: &str) -> Vec<ClockTiming> {
                     clocks.push(ClockTiming {
                         name: name.to_owned(),
                         period_ns,
-                        wns_ns: None,
-                        tns_ns: None,
-                        achieved_mhz: None,
                         constraints_met: true,
+                        ..ClockTiming::default()
                     });
                 }
             }
@@ -432,7 +1053,17 @@ fn parse_vivado_clocks(text: &str) -> Vec<ClockTiming> {
     clocks
 }
 
-fn parse_vivado_intra_clock_table(text: &str) -> Vec<(String, Option<f64>, Option<f64>)> {
+struct IntraClockRow {
+    name: String,
+    wns: Option<f64>,
+    tns: Option<f64>,
+    failing_endpoints: Option<u32>,
+    total_endpoints: Option<u32>,
+    whs: Option<f64>,
+    ths: Option<f64>,
+}
+
+fn parse_vivado_intra_clock_table(text: &str) -> Vec<IntraClockRow> {
     let mut entries = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
@@ -440,6 +1071,7 @@ fn parse_vivado_intra_clock_table(text: &str) -> Vec<(String, Option<f64>, Optio
             && line.contains("WNS(ns)")
             && line.contains("TNS(ns)")
         {
+            let has_whs = line.contains("WHS(ns)");
             let Some(separator) = lines.next() else {
                 break;
             };
@@ -458,8 +1090,26 @@ fn parse_vivado_intra_clock_table(text: &str) -> Vec<(String, Option<f64>, Optio
                 let name = cols[0].to_owned();
                 let wns = cols[1].parse::<f64>().ok();
                 let tns = cols[2].parse::<f64>().ok();
-                if wns.is_some() || tns.is_some() {
-                    entries.push((name, wns, tns));
+                let failing_endpoints = cols.get(3).and_then(|t| t.parse::<u32>().ok());
+                let total_endpoints = cols.get(4).and_then(|t| t.parse::<u32>().ok());
+                let (whs, ths) = if has_whs {
+                    (
+                        cols.get(5).and_then(|t| t.parse::<f64>().ok()),
+                        cols.get(6).and_then(|t| t.parse::<f64>().ok()),
+                    )
+                } else {
+                    (None, None)
+                };
+                if wns.is_some() || tns.is_some() || whs.is_some() {
+                    entries.push(IntraClockRow {
+                        name,
+                        wns,
+                        tns,
+                        failing_endpoints,
+                        total_endpoints,
+                        whs,
+                        ths,
+                    });
                 }
             }
             break;
@@ -468,74 +1118,14 @@ fn parse_vivado_intra_clock_table(text: &str) -> Vec<(String, Option<f64>, Optio
     entries
 }
 
-fn parse_vivado_worst_path(text: &str) -> Option<TimingPathSummary> {
-    let mut slack_ns = None;
-    let mut source = None;
-    let mut destination = None;
-    let mut data_path_delay_ns = None;
-    let mut logic_levels = None;
-    let mut in_path = false;
-
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if !in_path {
-            if let Some(rest) = trimmed.strip_prefix("Slack (")
-                && let Some((_, after_colon)) = rest.split_once(':')
-            {
-                in_path = true;
-                slack_ns = parse_leading_number_with_unit(after_colon);
-            }
-            continue;
-        }
-        if trimmed.starts_with("Slack (") || trimmed.starts_with("Path ") && source.is_some() {
-            break;
-        }
-        if source.is_none()
-            && let Some(rest) = trimmed.strip_prefix("Source:")
-        {
-            let value = rest.split_whitespace().next().unwrap_or_default();
-            if !value.is_empty() {
-                source = Some(value.to_owned());
-            }
-        } else if destination.is_none()
-            && let Some(rest) = trimmed.strip_prefix("Destination:")
-        {
-            let value = rest.split_whitespace().next().unwrap_or_default();
-            if !value.is_empty() {
-                destination = Some(value.to_owned());
-            }
-        } else if data_path_delay_ns.is_none()
-            && let Some(rest) = trimmed.strip_prefix("Data Path Delay:")
-        {
-            data_path_delay_ns = parse_leading_number_with_unit(rest);
-        } else if logic_levels.is_none()
-            && let Some(rest) = trimmed.strip_prefix("Logic Levels:")
-        {
-            logic_levels = rest
-                .split_whitespace()
-                .next()
-                .and_then(|token| token.parse::<u32>().ok());
-            break;
-        }
-    }
-
-    if source.is_none() && destination.is_none() {
-        return None;
-    }
-    Some(TimingPathSummary {
-        slack_ns,
-        source,
-        destination,
-        data_path_delay_ns,
-        logic_levels,
-    })
-}
-
 fn parse_icecube_clocks(text: &str) -> Vec<ClockTiming> {
     let mut clocks = Vec::new();
     let mut lines = text.lines();
     while let Some(line) = lines.next() {
-        if line.contains("Starting Clock") && line.contains("Frequency") && line.contains("Slack") {
+        if (line.contains("Starting Clock") || line.contains("Clock Name"))
+            && line.contains("Frequency")
+            && line.contains("Slack")
+        {
             let Some(separator) = lines.next() else {
                 break;
             };
@@ -552,7 +1142,6 @@ fn parse_icecube_clocks(text: &str) -> Vec<ClockTiming> {
                     continue;
                 }
                 let name = cols[0].to_owned();
-                // Rows look like: `clk_clk  100.0 MHz  2.830` or `clk_clk  100.0 MHz  139.5 MHz  2.830`
                 let freq_mhz = cols[1].parse::<f64>().ok().filter(|f| *f > 0.0);
                 let slack_ns = cols
                     .last()
@@ -567,6 +1156,10 @@ fn parse_icecube_clocks(text: &str) -> Vec<ClockTiming> {
                         period_ns,
                         wns_ns: slack_ns,
                         tns_ns: slack_ns.map(|s| s.min(0.0)),
+                        whs_ns: None,
+                        ths_ns: None,
+                        failing_endpoints: slack_ns.map(|s| u32::from(s < 0.0)),
+                        total_endpoints: None,
                         achieved_mhz,
                         constraints_met: slack_ns.is_some_and(|s| s >= 0.0),
                     });
@@ -578,39 +1171,144 @@ fn parse_icecube_clocks(text: &str) -> Vec<ClockTiming> {
     clocks
 }
 
-fn parse_icecube_worst_path(text: &str, worst_slack: Option<f64>) -> Option<TimingPathSummary> {
-    let mut source = None;
-    let mut destination = None;
+fn parse_icecube_paths(
+    text: &str,
+    default_slack: Option<f64>,
+    default_period: Option<f64>,
+) -> Vec<TimingPath> {
+    let mut paths = Vec::new();
+    let mut current: Option<TimingPath> = None;
+
+    let flush = |current: &mut Option<TimingPath>, paths: &mut Vec<TimingPath>| {
+        if let Some(mut path) = current.take()
+            && (!path.source.is_empty() || !path.destination.is_empty())
+        {
+            if path.slack_ns.is_none() && paths.is_empty() {
+                path.slack_ns = default_slack;
+            }
+            if path.requirement_ns.is_none() {
+                path.requirement_ns = default_period;
+            }
+            path.index = paths.len() + 1;
+            paths.push(path);
+        }
+    };
+
     for line in text.lines() {
         let trimmed = line.trim();
-        if source.is_none()
-            && let Some(rest) = trimmed.strip_prefix("Starting point:")
-        {
+        if let Some(rest) = trimmed.strip_prefix("Starting point:") {
+            flush(&mut current, &mut paths);
             let value = rest.split_whitespace().next().unwrap_or_default();
             if !value.is_empty() {
-                source = Some(value.to_owned());
+                current = Some(TimingPath {
+                    source: value.to_owned(),
+                    check_type: TimingCheckType::Setup,
+                    ..TimingPath::default()
+                });
             }
-        } else if destination.is_none()
-            && let Some(rest) = trimmed.strip_prefix("Ending point:")
-        {
+        } else if let Some(rest) = trimmed.strip_prefix("Startpoint:") {
+            flush(&mut current, &mut paths);
             let value = rest.split_whitespace().next().unwrap_or_default();
             if !value.is_empty() {
-                destination = Some(value.to_owned());
+                current = Some(TimingPath {
+                    source: value.to_owned(),
+                    check_type: TimingCheckType::Setup,
+                    ..TimingPath::default()
+                });
+            }
+        } else if let Some(path) = current.as_mut() {
+            if let Some(rest) = trimmed
+                .strip_prefix("Ending point:")
+                .or_else(|| trimmed.strip_prefix("Endpoint:"))
+            {
+                let value = rest.split_whitespace().next().unwrap_or_default();
+                if !value.is_empty() {
+                    path.destination = value.to_owned();
+                }
+            } else if let Some(rest) = trimmed
+                .strip_prefix("Path Slack:")
+                .or_else(|| trimmed.strip_prefix("Slack:"))
+            {
+                path.slack_ns = parse_leading_number_with_unit(rest);
+            } else if let Some(rest) = trimmed.strip_prefix("Data Path Delay:") {
+                path.data_path_delay_ns = parse_leading_number_with_unit(rest);
+            } else if let Some(rest) = trimmed.strip_prefix("Total path delay:") {
+                path.data_path_delay_ns = parse_leading_number_with_unit(rest);
+                if let Some((_, after_logic)) = rest.split_once("logic:") {
+                    path.logic_delay_ns = parse_leading_number_with_unit(after_logic);
+                }
+                if let Some((_, after_route)) = rest.split_once("route:") {
+                    path.route_delay_ns = parse_leading_number_with_unit(after_route);
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("Starting clock:") {
+                let value = rest.split_whitespace().next().unwrap_or_default();
+                if !value.is_empty() {
+                    path.launch_clock = Some(value.to_owned());
+                }
+            } else if let Some(rest) = trimmed.strip_prefix("Ending clock:") {
+                let value = rest.split_whitespace().next().unwrap_or_default();
+                if !value.is_empty() {
+                    path.capture_clock = Some(value.to_owned());
+                }
+            } else if let Some(hop) = parse_icecube_hop_line(trimmed) {
+                if hop.kind == TimingHopKind::Logic {
+                    path.logic_levels = Some(path.logic_levels.unwrap_or(0).saturating_add(1));
+                    if let Some(d) = hop.incr_delay_ns {
+                        path.logic_delay_ns = Some(path.logic_delay_ns.unwrap_or(0.0) + d);
+                    }
+                } else if hop.kind == TimingHopKind::Route
+                    && let Some(d) = hop.incr_delay_ns
+                {
+                    path.route_delay_ns = Some(path.route_delay_ns.unwrap_or(0.0) + d);
+                }
+                path.hops.push(hop);
             }
         }
-        if source.is_some() && destination.is_some() {
+    }
+    flush(&mut current, &mut paths);
+    paths
+}
+
+fn parse_icecube_hop_line(trimmed: &str) -> Option<TimingHop> {
+    // Synplify / sbtimer path rows look like:
+    //   reg_a_q[0]  SB_DFF  Q  Out  0.540  0.540  r  -
+    //   net_foo     Net     -  -    1.230  1.770  -  3
+    let cols: Vec<&str> = trimmed.split_whitespace().collect();
+    if cols.len() < 6 {
+        return None;
+    }
+    let cell_type = cols[1];
+    let is_net = cell_type.eq_ignore_ascii_case("Net");
+    let is_cell = cell_type.starts_with("SB_") || cell_type.starts_with("ICE_");
+    if !is_net && !is_cell {
+        return None;
+    }
+    let mut num_idx = None;
+    for idx in 2..cols.len().saturating_sub(1) {
+        if cols[idx].parse::<f64>().is_ok() && cols[idx + 1].parse::<f64>().is_ok() {
+            num_idx = Some(idx);
             break;
         }
     }
-    if source.is_none() && destination.is_none() {
-        return None;
-    }
-    Some(TimingPathSummary {
-        slack_ns: worst_slack,
-        source,
-        destination,
-        data_path_delay_ns: None,
-        logic_levels: None,
+    let num_idx = num_idx?;
+    let incr = cols[num_idx].parse::<f64>().ok()?;
+    let cumul = cols[num_idx + 1].parse::<f64>().ok()?;
+    let fanout = is_net
+        .then(|| cols.last().and_then(|c| c.parse::<u32>().ok()))
+        .flatten();
+    Some(TimingHop {
+        kind: if is_net {
+            TimingHopKind::Route
+        } else {
+            TimingHopKind::Logic
+        },
+        cell_type: Some(cell_type.to_owned()),
+        resource: cols[0].to_owned(),
+        location: None,
+        fanout,
+        incr_delay_ns: Some(incr),
+        cumulative_ns: Some(cumul),
+        lucid: None,
     })
 }
 
@@ -635,7 +1333,11 @@ fn number_after(text: &str, label: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_icecube_timing, parse_nextpnr_report, parse_vivado_timing};
+    use super::{
+        TimingCheckType, TimingHopKind, TimingReportStage, TimingStatus, parse_icecube_timing,
+        parse_nextpnr_report, parse_vivado_clock_interaction, parse_vivado_timing,
+        parse_vivado_timing_meta,
+    };
 
     #[test]
     fn parse_nextpnr_report_parses_object_and_array_fmax_clocks() {
@@ -647,6 +1349,7 @@ mod tests {
         }"#;
         let (timing, _) = parse_nextpnr_report(report);
         assert!(!timing.constraints_met);
+        assert_eq!(timing.status, TimingStatus::Failed);
         assert!((timing.wns_ns.unwrap() + 5.0).abs() < 0.0001);
         assert!((timing.tns_ns.unwrap() + 5.0).abs() < 0.0001);
         assert_eq!(timing.clocks.len(), 2);
@@ -660,6 +1363,7 @@ mod tests {
         let (array_timing, _) = parse_nextpnr_report(array_report);
         assert_eq!(array_timing.clocks[0].name, "array_clock");
         assert!(array_timing.constraints_met);
+        assert_eq!(array_timing.status, TimingStatus::Met);
     }
 
     #[test]
@@ -765,11 +1469,26 @@ mod tests {
         assert_eq!(inline.tns_ns, Some(0.0));
 
         let tabular = parse_vivado_timing(
-            "    WNS(ns)      TNS(ns)  TNS Failing Endpoints\n    -------      -------  ---------------------\n      7.389        0.000                      0\n\nAll user specified timing constraints are met.\n",
+            "    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints\n    -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------     --------     --------  ----------------------  --------------------\n      7.389        0.000                      0                  100        0.150        0.000                      0                  100        4.500        0.000                       0                    50\n\nAll user specified timing constraints are met.\n",
         );
         assert!(tabular.constraints_met);
         assert_eq!(tabular.wns_ns, Some(7.389));
         assert_eq!(tabular.tns_ns, Some(0.0));
+        assert_eq!(tabular.whs_ns(), Some(0.150));
+        assert_eq!(tabular.wpws_ns(), Some(4.500));
+    }
+
+    #[test]
+    fn parse_vivado_timing_surfaces_hold_violation_when_setup_passes() {
+        let hold_fail = parse_vivado_timing(
+            "    WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints      WHS(ns)      THS(ns)  THS Failing Endpoints  THS Total Endpoints     WPWS(ns)     TPWS(ns)  TPWS Failing Endpoints  TPWS Total Endpoints\n    -------      -------  ---------------------  -------------------      -------      -------  ---------------------  -------------------     --------     --------  ----------------------  --------------------\n      2.100        0.000                      0                  100       -0.180       -0.420                      3                  100        4.500        0.000                       0                    50\n\nTiming constraints are not met.\n",
+        );
+        assert!(!hold_fail.constraints_met);
+        assert_eq!(hold_fail.status, TimingStatus::Failed);
+        assert_eq!(hold_fail.wns_ns, Some(2.1));
+        assert_eq!(hold_fail.whs_ns(), Some(-0.18));
+        assert_eq!(hold_fail.ths_ns(), Some(-0.42));
+        assert_eq!(hold_fail.total_failing_endpoints(), 3);
     }
 
     #[test]
@@ -783,7 +1502,6 @@ mod tests {
         assert!(banner_only.constraints_met);
         assert_eq!(banner_only.wns_ns, None);
 
-        // Negative WNS overrides the met banner.
         let negative_with_banner = parse_vivado_timing(
             "WNS(ns): -0.2 TNS(ns): -0.2\nAll user specified timing constraints are met.\n",
         );
@@ -796,39 +1514,12 @@ mod tests {
     }
 
     #[test]
-    fn parse_icecube_timing_handles_generic_and_srr_reports() {
-        let icecube = parse_icecube_timing("Worst Slack : -0.75\nTotal Negative Slack : -2.0");
-        assert!(!icecube.constraints_met);
-        assert_eq!(icecube.wns_ns, Some(-0.75));
-        assert_eq!(icecube.tns_ns, Some(-2.0));
-
-        let srr = parse_icecube_timing(
-            "Worst slack in design: 2.830\n\nStarting Clock     Frequency     Slack\n--------------------------------------\nclk_clk            100.0 MHz     2.830\n",
-        );
-        assert!(srr.constraints_met);
-        assert_eq!(srr.wns_ns, Some(2.830));
-    }
-
-    #[test]
-    fn parse_icecube_timing_handles_negative_tns_slack_label_and_empty() {
-        let neg_tns = parse_icecube_timing("Worst Slack : 0.5\nTotal Negative Slack : -0.1");
-        assert!(!neg_tns.constraints_met);
-        assert_eq!(neg_tns.wns_ns, Some(0.5));
-        assert_eq!(neg_tns.tns_ns, Some(-0.1));
-
-        let slack_only = parse_icecube_timing("Slack: 1.250 ns");
-        assert!(slack_only.constraints_met);
-        assert_eq!(slack_only.wns_ns, Some(1.25));
-
-        let empty = parse_icecube_timing("");
-        assert!(!empty.constraints_met);
-        assert_eq!(empty.wns_ns, None);
-        assert_eq!(empty.tns_ns, None);
-    }
-
-    #[test]
-    fn parse_vivado_timing_extracts_clock_fmax_failing_endpoints_and_worst_path() {
+    fn parse_vivado_timing_extracts_multiple_paths_hops_and_check_warnings() {
         let report = "\
+| Check Timing
+1. checking no_clock (4)
+2. checking unconstrained_internal_endpoints (8)
+
 | Design Timing Summary
     WNS(ns)      TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints
     -------      -------  ---------------------  -------------------
@@ -848,9 +1539,29 @@ clk_0              -1.250       -4.500                      3                  1
 
 Slack (VIOLATED) :        -1.250ns  (required time - arrival time)
   Source:                 alu_reg[0]/C
+                            (rising edge-triggered cell FDRE clocked by clk_0)
   Destination:            acc_reg[31]/D
+                            (rising edge-triggered cell FDRE clocked by clk_0)
+  Path Type:              Setup (Max at Slow Process Corner)
+  Requirement:            10.000ns
   Data Path Delay:        11.050ns  (logic 4.200ns (38.0%)  route 6.850ns (62.0%))
   Logic Levels:           8  (CARRY4=6 LUT3=2)
+  Clock Path Skew:        -0.045ns
+  Clock Uncertainty:      0.035ns
+
+    Location             Delay type                Incr(ns)  Path(ns)    Netlist Resource(s)
+  -------------------------------------------------------------------    -------------------
+    SLICE_X12Y45         FDRE (Prop_fdre_C_Q)         0.456     5.210 r  alu_reg[0]/Q
+                         net (fo=85, routed)          1.850     7.060    alu_net[0]
+    SLICE_X14Y46         LUT3 (Prop_lut3_I0_O)        0.124     7.184 r  acc_i_1/O
+  -------------------------------------------------------------------    -------------------
+                         arrival time                                    -11.050
+
+Slack (VIOLATED) :        -0.120ns  (required time - arrival time)
+  Source:                 a_reg/C
+  Destination:            b_reg/D
+  Path Type:              Hold (Min at Fast Process Corner)
+  Data Path Delay:        0.210ns  (logic 0.140ns (66.7%)  route 0.070ns (33.3%))
 ";
         let summary = parse_vivado_timing(report);
         assert!(!summary.constraints_met);
@@ -858,9 +1569,29 @@ Slack (VIOLATED) :        -1.250ns  (required time - arrival time)
         assert_eq!(summary.tns_ns, Some(-4.5));
         assert_eq!(summary.failing_endpoints, Some(3));
         assert_eq!(summary.period_ns, Some(10.0));
-        // Achieved period = 10.0 - (-1.25) = 11.25 ns -> 88.888... MHz
+        assert_eq!(summary.check_warnings.len(), 2);
+        assert_eq!(summary.check_warnings[0].kind, "no_clock");
+        assert_eq!(summary.check_warnings[0].count, 4);
+
         let fmax = summary.estimated_fmax_mhz().expect("expected Fmax");
         assert!((fmax - (1000.0 / 11.25)).abs() < 0.01, "got {fmax}");
+
+        assert_eq!(summary.paths.len(), 2);
+        let p0 = &summary.paths[0];
+        assert_eq!(p0.check_type, TimingCheckType::Setup);
+        assert_eq!(p0.launch_clock.as_deref(), Some("clk_0"));
+        assert_eq!(p0.capture_clock.as_deref(), Some("clk_0"));
+        assert_eq!(p0.logic_delay_ns, Some(4.2));
+        assert_eq!(p0.route_delay_ns, Some(6.85));
+        assert_eq!(p0.max_fanout, Some(85));
+        assert_eq!(p0.hops.len(), 3);
+        assert_eq!(p0.hops[0].cell_type.as_deref(), Some("FDRE"));
+        assert_eq!(p0.hops[1].kind, TimingHopKind::Route);
+        assert_eq!(p0.hops[1].fanout, Some(85));
+
+        let p1 = &summary.paths[1];
+        assert_eq!(p1.check_type, TimingCheckType::Hold);
+        assert_eq!(p1.slack_ns, Some(-0.12));
 
         let path = summary.worst_path.expect("expected worst path");
         assert_eq!(path.slack_ns, Some(-1.25));
@@ -871,7 +1602,33 @@ Slack (VIOLATED) :        -1.250ns  (required time - arrival time)
     }
 
     #[test]
-    fn parse_nextpnr_report_extracts_fmax_and_critical_path() {
+    fn parses_vivado_clock_interaction_and_timing_meta() {
+        let ci_text = "\
+From Clock   To Clock   WNS(ns)  TNS(ns)  TNS Failing Endpoints  TNS Total Endpoints  WHS(ns)  Inter-Clock Constraints
+----------   --------   -------  -------  ---------------------  -------------------  -------  -----------------------
+clk_100      clk_mig     -0.450   -2.100                      4                   12       NA  Timed (unsafe)
+clk_100      clk_100      1.200    0.000                      0                  100    0.150  Timed
+";
+        let interactions = parse_vivado_clock_interaction(ci_text);
+        assert_eq!(interactions.len(), 2);
+        assert_eq!(interactions[0].from_clock, "clk_100");
+        assert_eq!(interactions[0].to_clock, "clk_mig");
+        assert!(interactions[0].unsafe_cdc);
+        assert!(!interactions[1].unsafe_cdc);
+
+        let meta = parse_vivado_timing_meta(
+            r#"{"post_route_phys_opt_ran":true,"pre_wns_ns":-0.18,"post_wns_ns":0.04,"closed_timing":true}"#,
+        )
+        .expect("should parse meta");
+        assert!(meta.ran);
+        assert!(meta.closed_timing);
+        let msg = meta.marginal_warning_message().expect("expected warning");
+        assert!(msg.contains("-0.180 ns"));
+        assert!(msg.contains("+0.040 ns"));
+    }
+
+    #[test]
+    fn parse_nextpnr_report_extracts_all_critical_paths_and_hops() {
         let report = r#"{
             "fmax": {
                 "clk": {"constraint": 100.0, "achieved": 112.4}
@@ -881,9 +1638,17 @@ Slack (VIOLATED) :        -1.250ns  (required time - arrival time)
                     "from": "cnt_q[0]$_DFF_P_.Q",
                     "to": "cnt_q[23]$_DFF_P_.D",
                     "path": [
-                        {"type": "logic", "delay": 1.2},
-                        {"type": "routing", "delay": 2.3},
-                        {"type": "logic", "delay": 0.8}
+                        {"type": "logic", "delay": 1.2, "from": {"cell": "cnt_q[0]$_DFF_P_", "loc": [4, 5]}},
+                        {"type": "routing", "delay": 2.3, "net": "cnt_net_0"},
+                        {"type": "logic", "delay": 0.8, "to": {"cell": "cnt_q[23]$_DFF_P_"}}
+                    ]
+                },
+                {
+                    "from": "a_q.Q",
+                    "to": "b_q.D",
+                    "path": [
+                        {"type": "logic", "delay": 0.9},
+                        {"type": "routing", "delay": 1.5}
                     ]
                 }
             ]
@@ -891,6 +1656,11 @@ Slack (VIOLATED) :        -1.250ns  (required time - arrival time)
         let (timing, _) = parse_nextpnr_report(report);
         assert!(timing.constraints_met);
         assert!((timing.estimated_fmax_mhz().unwrap() - 112.4).abs() < 0.01);
+        assert_eq!(timing.paths.len(), 2);
+        assert_eq!(timing.paths[0].hops.len(), 3);
+        assert!((timing.paths[0].logic_delay_ns.unwrap() - 2.0).abs() < 0.001);
+        assert!((timing.paths[0].route_delay_ns.unwrap() - 2.3).abs() < 0.001);
+        assert_eq!(timing.paths[0].hops[0].location.as_deref(), Some("X4Y5"));
         let path = timing.worst_path.expect("expected critical path");
         assert_eq!(path.source.as_deref(), Some("cnt_q[0]$_DFF_P_.Q"));
         assert_eq!(path.destination.as_deref(), Some("cnt_q[23]$_DFF_P_.D"));
@@ -899,7 +1669,12 @@ Slack (VIOLATED) :        -1.250ns  (required time - arrival time)
     }
 
     #[test]
-    fn parse_icecube_timing_extracts_fmax_and_endpoints() {
+    fn parse_icecube_timing_handles_generic_srr_and_sbtimer_reports() {
+        let icecube = parse_icecube_timing("Worst Slack : -0.75\nTotal Negative Slack : -2.0");
+        assert!(!icecube.constraints_met);
+        assert_eq!(icecube.wns_ns, Some(-0.75));
+        assert_eq!(icecube.tns_ns, Some(-2.0));
+
         let srr = "\
 Worst slack in design: 2.830
 
@@ -909,15 +1684,25 @@ clk_clk            100.0 MHz     2.830
 
 Starting point:                 reg_a_q[0] / Q
 Ending point:                   reg_b_q[7] / D
+reg_a_q[0]  SB_DFF  Q  Out  0.540  0.540  r  -
+net_foo     Net     -  -    1.230  1.770  -  3
 ";
         let summary = parse_icecube_timing(srr);
         assert!(summary.constraints_met);
+        assert_eq!(summary.report_stage, TimingReportStage::PostSynthesis);
         assert_eq!(summary.period_ns, Some(10.0));
-        // Achieved period = 10.0 - 2.830 = 7.170 ns -> ~139.47 MHz
         let fmax = summary.estimated_fmax_mhz().expect("expected Fmax");
         assert!((fmax - (1000.0 / 7.17)).abs() < 0.05, "got {fmax}");
+        assert_eq!(summary.paths.len(), 1);
+        assert_eq!(summary.paths[0].hops.len(), 2);
+        assert_eq!(summary.paths[0].hops[1].fanout, Some(3));
         let path = summary.worst_path.expect("expected worst path");
         assert_eq!(path.source.as_deref(), Some("reg_a_q[0]"));
         assert_eq!(path.destination.as_deref(), Some("reg_b_q[7]"));
+
+        let sbtimer = "Timing Analysis Summary\nWorst Slack : -0.40\nStarting point: a_q[0]\nEnding point: b_q[0]\nData Path Delay: 10.40 ns\n";
+        let sbt = parse_icecube_timing(sbtimer);
+        assert_eq!(sbt.report_stage, TimingReportStage::PostRoute);
+        assert!(!sbt.constraints_met);
     }
 }

@@ -1,4 +1,5 @@
 pub(crate) mod confirmation;
+pub(crate) mod failed_timing;
 pub(crate) mod form;
 pub(crate) mod stale_build;
 pub(crate) mod telemetry;
@@ -6,6 +7,7 @@ pub(crate) mod telemetry;
 pub(crate) use confirmation::{
     ChoiceDialog, ChoicePrompt, ConfirmationDialog, ConfirmationPrompt, DialogChoice,
 };
+pub(crate) use failed_timing::{FailedTimingChoice, FailedTimingDialog, FailedTimingPrompt};
 pub(crate) use form::{
     PathField, ValidatedInput, form_error, path_input_state, section_description,
 };

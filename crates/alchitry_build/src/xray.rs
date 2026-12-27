@@ -19,6 +19,7 @@ const NEXT_PNR_REPORT: &str = "alchitry_nextpnr.json";
 
 pub(crate) fn build(
     prepared: &PreparedBuild,
+    config: &crate::BuildConfig,
     cancelled: &AtomicBool,
     output: &mut impl FnMut(&str),
 ) -> Result<ExitStatus, BuildError> {
@@ -66,6 +67,7 @@ pub(crate) fn build(
     let json = prepared.directory.join("alchitry.json");
     let routed_json = prepared.directory.join("alchitry_routed.json");
     let report = prepared.directory.join(NEXT_PNR_REPORT);
+    let timing_report = prepared.directory.join(crate::TIMING_REPORT_FILE);
     let xdc = prepared.directory.join("alchitry_nextpnr.xdc");
     let fasm = prepared.directory.join("alchitry.fasm");
     let frames = prepared.directory.join("alchitry.frames");
@@ -78,6 +80,7 @@ pub(crate) fn build(
         &json,
         &routed_json,
         &report,
+        &timing_report,
         &xdc,
         &fasm,
         &frames,
@@ -121,17 +124,22 @@ pub(crate) fn build(
             })?,
         prepared.board,
     );
+    let mut nextpnr_arguments = nextpnr_args(
+        prepared.board,
+        &chipdb,
+        &json,
+        &routed_json,
+        &xdc,
+        &fasm,
+        &report,
+    );
+    if let Some(seed) = config.nextpnr_seed {
+        nextpnr_arguments.push("--seed".to_owned());
+        nextpnr_arguments.push(seed.to_string());
+    }
     let mut nextpnr = toolchain.command(Tool::NextpnrXilinx);
     nextpnr
-        .args(nextpnr_args(
-            prepared.board,
-            &chipdb,
-            &json,
-            &routed_json,
-            &xdc,
-            &fasm,
-            &report,
-        ))
+        .args(nextpnr_arguments)
         .current_dir(&prepared.directory);
     let status = run_tool(
         &mut nextpnr,
@@ -141,6 +149,10 @@ pub(crate) fn build(
         output,
     )?;
     ensure_success(status, "nextpnr-xilinx")?;
+
+    if config.skip_bitstream {
+        return Ok(status);
+    }
 
     output("Starting fasm2frames...");
     let mut fasm2frames = toolchain.command(Tool::Fasm2Frames);
@@ -469,6 +481,7 @@ fn nextpnr_args(
         routed_json.to_string_lossy().into_owned(),
         "--report".to_owned(),
         report.to_string_lossy().into_owned(),
+        "--opt-timing".to_owned(),
         "--timing-allow-fail".to_owned(),
         "-o".to_owned(),
         format!("xdc={}", xdc.display()),

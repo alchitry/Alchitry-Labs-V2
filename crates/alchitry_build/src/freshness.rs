@@ -28,11 +28,60 @@ pub(crate) fn build_meta_path(build_dir: impl AsRef<Path>, board: Board) -> Path
         .join(format!("{}.build_meta.json", sanitized_board_name(board)))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildTimingMeta {
+    pub status: crate::TimingStatus,
+    pub constraints_met: bool,
+    pub wns_ns: Option<f64>,
+    pub whs_ns: Option<f64>,
+    pub failing_endpoints: Option<u32>,
+}
+
+pub fn read_build_timing_meta(
+    build_dir: impl AsRef<Path>,
+    board: Board,
+) -> Option<BuildTimingMeta> {
+    let text = fs::read_to_string(build_meta_path(build_dir, board)).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let status_str = value.get("timing_status")?.as_str()?;
+    let status = match status_str {
+        "met" => crate::TimingStatus::Met,
+        "met_with_warning" => crate::TimingStatus::MetWithWarning,
+        "failed" => crate::TimingStatus::Failed,
+        _ => crate::TimingStatus::Unknown,
+    };
+    let constraints_met = value
+        .get("timing_met")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| status.is_met());
+    Some(BuildTimingMeta {
+        status,
+        constraints_met,
+        wns_ns: value.get("wns_ns").and_then(serde_json::Value::as_f64),
+        whs_ns: value.get("whs_ns").and_then(serde_json::Value::as_f64),
+        failing_endpoints: value
+            .get("failing_endpoints")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn write_build_meta(
     build_dir: &Path,
     board: Board,
     bitstream_path: &Path,
     started_at: SystemTime,
+) {
+    write_build_meta_with_timing(build_dir, board, bitstream_path, started_at, None);
+}
+
+pub(crate) fn write_build_meta_with_timing(
+    build_dir: &Path,
+    board: Board,
+    bitstream_path: &Path,
+    started_at: SystemTime,
+    timing: Option<&crate::TimingSummary>,
 ) {
     let Ok(bitstream_meta) = fs::metadata(bitstream_path) else {
         return;
@@ -46,13 +95,35 @@ pub(crate) fn write_build_meta(
     let Ok(started_since_epoch) = started_at.duration_since(UNIX_EPOCH) else {
         return;
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "bin_len": bitstream_meta.len(),
         "bin_mtime_secs": bitstream_since_epoch.as_secs(),
         "bin_mtime_nanos": bitstream_since_epoch.subsec_nanos(),
         "started_secs": started_since_epoch.as_secs(),
         "started_nanos": started_since_epoch.subsec_nanos(),
     });
+    if let Some(timing) = timing
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "timing_status".to_owned(),
+            serde_json::Value::String(timing.status.as_str().to_owned()),
+        );
+        obj.insert(
+            "timing_met".to_owned(),
+            serde_json::Value::Bool(timing.constraints_met),
+        );
+        if let Some(wns) = timing.wns_ns {
+            obj.insert("wns_ns".to_owned(), serde_json::json!(wns));
+        }
+        if let Some(whs) = timing.whs_ns() {
+            obj.insert("whs_ns".to_owned(), serde_json::json!(whs));
+        }
+        obj.insert(
+            "failing_endpoints".to_owned(),
+            serde_json::json!(timing.total_failing_endpoints()),
+        );
+    }
     if let Ok(text) = serde_json::to_string(&payload) {
         let _ = fs::write(build_meta_path(build_dir, board), text);
     }

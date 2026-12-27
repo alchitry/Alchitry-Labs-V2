@@ -5,7 +5,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use alchitry_build::{Artix7Backend, BuildConfig, Ice40Backend, build as build_project};
+use alchitry_build::{
+    Artix7Backend, BuildConfig, BuildTimingStrategy, Ice40Backend, TimingSummary,
+    build as build_project, read_build_reports, read_timing_history,
+};
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{SOURCE_DIR, Workspace};
 
@@ -23,6 +26,15 @@ pub(crate) struct TranslateArgs {
 pub(crate) struct BuildArgs {
     pub(crate) path: PathBuf,
     pub(crate) config: BuildConfig,
+    pub(crate) fail_on_timing: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TimingArgs {
+    pub(crate) path: PathBuf,
+    pub(crate) max_paths: usize,
+    pub(crate) failing_only: bool,
+    pub(crate) json: bool,
 }
 
 pub(crate) fn parse_translate_args(args: &[OsString]) -> Result<TranslateArgs, Box<dyn Error>> {
@@ -48,6 +60,7 @@ pub(crate) fn parse_build_args(args: &[OsString]) -> Result<BuildArgs, Box<dyn E
     let path = PathBuf::from(args.first().ok_or_else(usage_error)?);
     require_alp_path(&path, "build expects a .alp project file")?;
     let mut config = BuildConfig::default();
+    let mut fail_on_timing = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].to_str() {
@@ -68,11 +81,68 @@ pub(crate) fn parse_build_args(args: &[OsString]) -> Result<BuildArgs, Box<dyn E
                 let value = next_arg_str(args, &mut index, usage_error)?;
                 config.jobs = parse_jobs(value, "--jobs must be positive")?;
             }
+            Some("--strategy") => {
+                let value = next_arg_str(args, &mut index, usage_error)?;
+                config.timing_strategy = match value {
+                    "default" => BuildTimingStrategy::Default,
+                    "high-effort" | "high_effort" => BuildTimingStrategy::HighEffort,
+                    _ => return Err(usage_error().into()),
+                };
+            }
+            Some("--save-dcp") => {
+                config.always_save_vivado_checkpoint = true;
+            }
+            Some("--no-bitstream") => {
+                config.skip_bitstream = true;
+            }
+            Some("--seed") => {
+                let value = next_arg_str(args, &mut index, usage_error)?;
+                let seed = value.parse::<u64>().map_err(|_| usage_error())?;
+                config.nextpnr_seed = Some(seed);
+            }
+            Some("--fail-on-timing") => {
+                fail_on_timing = true;
+            }
             _ => return Err(usage_error().into()),
         }
         index += 1;
     }
-    Ok(BuildArgs { path, config })
+    Ok(BuildArgs {
+        path,
+        config,
+        fail_on_timing,
+    })
+}
+
+pub(crate) fn parse_timing_args(args: &[OsString]) -> Result<TimingArgs, Box<dyn Error>> {
+    let path = PathBuf::from(args.first().ok_or_else(usage_error)?);
+    require_alp_path(&path, "timing expects a .alp project file")?;
+    let mut max_paths = 10usize;
+    let mut failing_only = false;
+    let mut json = false;
+    let mut index = 1;
+    while index < args.len() {
+        match args[index].to_str() {
+            Some("--paths") => {
+                let value = next_arg_str(args, &mut index, usage_error)?;
+                max_paths = value.parse::<usize>().map_err(|_| usage_error())?.max(1);
+            }
+            Some("--failing-only") => {
+                failing_only = true;
+            }
+            Some("--json") => {
+                json = true;
+            }
+            _ => return Err(usage_error().into()),
+        }
+        index += 1;
+    }
+    Ok(TimingArgs {
+        path,
+        max_paths,
+        failing_only,
+        json,
+    })
 }
 
 pub(crate) fn run_translate(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
@@ -147,14 +217,131 @@ pub(crate) fn run_build(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     if let Some(bitstream) = result.bitstream {
         println!("Bitstream: {}", bitstream.display());
     }
+    let mut timing_failed = false;
     if let Some(timing) = result.timing {
-        println!("Timing constraints met: {}", timing.constraints_met);
-        if let Some(wns) = timing.wns_ns {
-            println!("Worst negative slack: {wns} ns");
-        }
-        if let Some(tns) = timing.tns_ns {
-            println!("Total negative slack: {tns} ns");
-        }
+        timing_failed = !timing.constraints_met;
+        print_timing_summary(&timing, 5, false);
+    }
+    if parsed.fail_on_timing && timing_failed {
+        return Ok(1);
     }
     Ok(0)
+}
+
+pub(crate) fn run_timing(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
+    let parsed = parse_timing_args(args)?;
+    let mut workspace = Workspace::new();
+    load_project_workspace(&mut workspace, &parsed.path, &ComponentLibrary::default())?;
+    let board = workspace
+        .project_info()
+        .and_then(|info| info.board)
+        .ok_or("project does not specify a board")?;
+    let directory = parsed
+        .path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("build");
+    let reports = read_build_reports(&directory, board, None);
+    let Some(timing) = reports.timing else {
+        eprintln!("No timing report found in `{}`.", directory.display());
+        return Ok(1);
+    };
+    if parsed.json {
+        let history = read_timing_history(&directory);
+        let payload = serde_json::json!({
+            "timing": timing,
+            "history": history,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        print_timing_summary(&timing, parsed.max_paths, parsed.failing_only);
+    }
+    Ok(i32::from(!timing.constraints_met))
+}
+
+fn print_timing_summary(timing: &TimingSummary, max_paths: usize, failing_only: bool) {
+    println!("Timing constraints met: {}", timing.constraints_met);
+    println!(
+        "Timing stage: {} ({})",
+        timing.report_stage.label(),
+        timing.toolchain.label()
+    );
+    if let Some(warning) = &timing.marginal_warning {
+        println!("WARNING: {warning}");
+    }
+    if let Some(wns) = timing.wns_ns {
+        println!("Worst negative slack: {wns:.3} ns");
+    }
+    if let Some(tns) = timing.tns_ns {
+        println!("Total negative slack: {tns:.3} ns");
+    }
+    if let Some(whs) = timing.whs_ns() {
+        println!("Worst hold slack: {whs:.3} ns");
+    }
+    if let Some(wpws) = timing.wpws_ns() {
+        println!("Worst pulse width slack: {wpws:.3} ns");
+    }
+    if let Some(fmax) = timing.estimated_fmax_mhz() {
+        println!("Estimated Fmax: {fmax:.1} MHz");
+    }
+    let failing = timing.total_failing_endpoints();
+    if failing > 0 {
+        println!("Failing endpoints: {failing}");
+    }
+    if !timing.clocks.is_empty() {
+        println!("Clocks:");
+        for clk in &timing.clocks {
+            let fmax = clk
+                .estimated_fmax_mhz()
+                .map(|f| format!("{f:.1} MHz"))
+                .unwrap_or_else(|| "—".to_owned());
+            let wns = clk
+                .wns_ns
+                .map(|w| format!("{w:+.3} ns"))
+                .unwrap_or_else(|| "—".to_owned());
+            println!("  {} · WNS {wns} · Fmax {fmax}", clk.name);
+        }
+    }
+    let filtered: Vec<_> = timing
+        .paths
+        .iter()
+        .filter(|p| !failing_only || p.is_failing())
+        .take(max_paths)
+        .collect();
+    if !filtered.is_empty() {
+        println!("Top paths ({}):", filtered.len());
+        for path in filtered {
+            let slack = path
+                .slack_ns
+                .map(|s| format!("{s:+.3} ns"))
+                .unwrap_or_else(|| "—".to_owned());
+            let mut line = format!(
+                "  #{} [{}] {slack}  {} -> {}",
+                path.index,
+                path.check_type.label(),
+                path.display_source(),
+                path.display_destination()
+            );
+            if let Some(delay) = path.data_path_delay_ns {
+                line.push_str(&format!(" ({delay:.2} ns"));
+                if let (Some(lp), Some(rp)) = (path.logic_percent(), path.route_percent()) {
+                    line.push_str(&format!(", logic {lp:.0}% / route {rp:.0}%"));
+                }
+                line.push(')');
+            }
+            if !path.diagnoses.is_empty() {
+                let badges = path
+                    .diagnoses
+                    .iter()
+                    .map(|d| d.badge.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                line.push_str(&format!(" [{badges}]"));
+            }
+            println!("{line}");
+        }
+    }
+    if let Some(dcp) = &timing.checkpoint_path {
+        println!("Vivado checkpoint: {}", dcp.display());
+    }
 }

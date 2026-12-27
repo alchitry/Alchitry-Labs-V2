@@ -337,20 +337,186 @@ pub fn project_info_summary_json(info: &alchitry_project::ProjectInfo) -> Value 
 }
 
 pub fn timing_to_json(timing: &alchitry_build::TimingSummary) -> Value {
+    timing_to_json_filtered(timing, 25, false, true, None)
+}
+
+pub fn timing_to_json_filtered(
+    timing: &alchitry_build::TimingSummary,
+    max_paths: usize,
+    failing_only: bool,
+    include_hops: bool,
+    module_filter: Option<&str>,
+) -> Value {
+    let module_needle = module_filter.map(|m| m.to_ascii_lowercase());
+    let paths: Vec<Value> = timing
+        .paths
+        .iter()
+        .filter(|path| !failing_only || path.is_failing())
+        .filter(|path| {
+            let Some(needle) = module_needle.as_deref() else {
+                return true;
+            };
+            path.display_source().to_ascii_lowercase().contains(needle)
+                || path
+                    .display_destination()
+                    .to_ascii_lowercase()
+                    .contains(needle)
+                || path.source.to_ascii_lowercase().contains(needle)
+                || path.destination.to_ascii_lowercase().contains(needle)
+        })
+        .take(max_paths)
+        .map(|path| timing_path_to_json(path, include_hops))
+        .collect();
+
+    let metrics_json = |m: &alchitry_build::TimingCheckMetrics| {
+        json!({
+            "worstSlackNs": m.worst_slack_ns,
+            "totalNegativeSlackNs": m.total_negative_slack_ns,
+            "failingEndpoints": m.failing_endpoints,
+            "totalEndpoints": m.total_endpoints,
+        })
+    };
+
     json!({
+        "status": timing.status.as_str(),
         "constraintsMet": timing.constraints_met,
+        "toolchain": timing.toolchain.label(),
+        "reportStage": timing.report_stage.label(),
+        "marginalWarning": timing.marginal_warning,
+        "postRoutePhysOpt": timing.post_route_phys_opt.as_ref().map(|p| json!({
+            "ran": p.ran,
+            "preWnsNs": p.pre_wns_ns,
+            "preWhsNs": p.pre_whs_ns,
+            "postWnsNs": p.post_wns_ns,
+            "postWhsNs": p.post_whs_ns,
+            "closedTiming": p.closed_timing,
+        })),
         "wnsNs": timing.wns_ns,
         "tnsNs": timing.tns_ns,
+        "whsNs": timing.whs_ns(),
+        "wpwsNs": timing.wpws_ns(),
+        "periodNs": timing.period_ns,
+        "fmaxMhz": timing.estimated_fmax_mhz(),
+        "failingEndpoints": timing.total_failing_endpoints(),
+        "setup": timing.setup.as_ref().map(metrics_json),
+        "hold": timing.hold.as_ref().map(metrics_json),
+        "pulseWidth": timing.pulse_width.as_ref().map(metrics_json),
         "clocks": timing.clocks.iter().map(|clock| {
             json!({
                 "name": clock.name,
                 "periodNs": clock.period_ns,
+                "targetMhz": clock.target_mhz(),
+                "achievedMhz": clock.estimated_fmax_mhz(),
                 "wnsNs": clock.wns_ns,
                 "tnsNs": clock.tns_ns,
+                "whsNs": clock.whs_ns,
+                "thsNs": clock.ths_ns,
+                "failingEndpoints": clock.failing_endpoints,
+                "totalEndpoints": clock.total_endpoints,
                 "constraintsMet": clock.constraints_met,
             })
         }).collect::<Vec<_>>(),
+        "clockInteractions": timing.clock_interactions.iter().map(|ci| {
+            json!({
+                "fromClock": ci.from_clock,
+                "toClock": ci.to_clock,
+                "wnsNs": ci.wns_ns,
+                "tnsNs": ci.tns_ns,
+                "failingEndpoints": ci.failing_endpoints,
+                "totalEndpoints": ci.total_endpoints,
+                "pathRequirementNs": ci.path_requirement_ns,
+                "interClockConstraints": ci.inter_clock_constraints,
+                "unsafeCdc": ci.unsafe_cdc,
+            })
+        }).collect::<Vec<_>>(),
+        "checkWarnings": timing.check_warnings.iter().map(|w| {
+            json!({
+                "kind": w.kind,
+                "count": w.count,
+                "severity": w.severity,
+                "summary": w.summary,
+            })
+        }).collect::<Vec<_>>(),
+        "moduleHotspots": timing.module_hotspots.iter().map(|h| {
+            json!({
+                "instancePath": h.instance_path,
+                "moduleName": h.module_name,
+                "file": h.file,
+                "failingPaths": h.failing_paths,
+                "totalPaths": h.total_paths,
+                "worstSlackNs": h.worst_slack_ns,
+            })
+        }).collect::<Vec<_>>(),
+        "paths": paths,
+        "rawReportPaths": timing.raw_report_paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+        "checkpointPath": timing.checkpoint_path.as_ref().map(|p| p.display().to_string()),
     })
+}
+
+fn timing_path_to_json(path: &alchitry_build::TimingPath, include_hops: bool) -> Value {
+    let loc_json = |loc: &alchitry_build::ResolvedLucidLocation| {
+        json!({
+            "display": loc.display,
+            "module": loc.module,
+            "instancePath": loc.instance_path,
+            "signal": loc.signal,
+            "bitIndex": loc.bit_index,
+            "file": loc.file,
+            "start": loc.start,
+            "end": loc.end,
+            "confidence": loc.confidence,
+        })
+    };
+    let mut obj = json!({
+        "index": path.index,
+        "checkType": path.check_type.label(),
+        "slackNs": path.slack_ns,
+        "requirementNs": path.requirement_ns,
+        "launchClock": path.launch_clock,
+        "captureClock": path.capture_clock,
+        "clockSkewNs": path.clock_skew_ns,
+        "clockUncertaintyNs": path.clock_uncertainty_ns,
+        "dataPathDelayNs": path.data_path_delay_ns,
+        "logicDelayNs": path.logic_delay_ns,
+        "routeDelayNs": path.route_delay_ns,
+        "logicPercent": path.logic_percent(),
+        "routePercent": path.route_percent(),
+        "logicLevels": path.logic_levels,
+        "maxFanout": path.max_fanout,
+        "source": path.source,
+        "destination": path.destination,
+        "sourceLucid": path.source_lucid.as_ref().map(loc_json),
+        "destinationLucid": path.destination_lucid.as_ref().map(loc_json),
+        "diagnoses": path.diagnoses.iter().map(|d| json!({
+            "kind": d.kind,
+            "badge": d.badge,
+            "message": d.message,
+            "suggestion": d.suggestion,
+        })).collect::<Vec<_>>(),
+    });
+    if include_hops && let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "hops".to_owned(),
+            Value::Array(
+                path.hops
+                    .iter()
+                    .map(|hop| {
+                        json!({
+                            "kind": hop.kind.label(),
+                            "cellType": hop.cell_type,
+                            "resource": hop.resource,
+                            "location": hop.location,
+                            "fanout": hop.fanout,
+                            "incrDelayNs": hop.incr_delay_ns,
+                            "cumulativeNs": hop.cumulative_ns,
+                            "lucid": hop.lucid.as_ref().map(loc_json),
+                        })
+                    })
+                    .collect(),
+            ),
+        );
+    }
+    obj
 }
 
 pub fn utilization_to_json(utilization: &alchitry_build::UtilizationSummary) -> Value {

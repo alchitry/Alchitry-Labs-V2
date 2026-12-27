@@ -5,6 +5,7 @@ mod tools_tab;
 use std::{collections::BTreeMap, path::PathBuf};
 
 use alchitry_boards::{Board, FpgaFamily};
+use alchitry_build::BuildTimingStrategy;
 use alchitry_project::default_board_bitstream_xdc;
 
 use gpui_kit::{
@@ -24,8 +25,8 @@ use crate::{
     language::highlighter_factory,
     services::{
         settings::{
-            KeymapPreset, ScrollbarStyle, StaleBuildBehavior, ThemeMode, ToolSettings,
-            clean_input_path,
+            FailedTimingLoadBehavior, KeymapPreset, ScrollbarStyle, StaleBuildBehavior, ThemeMode,
+            ToolSettings, clean_input_path,
         },
         toolchain::{
             PackageId, ToolchainAction, ToolchainEvent, ToolchainManager, ToolchainProgress,
@@ -62,6 +63,7 @@ pub(crate) enum SettingsSection {
     Vivado,
     IceCube,
     StaleBuild,
+    Timing,
     UserLibrary,
     Bitstream,
     Telemetry,
@@ -141,6 +143,9 @@ pub(crate) struct SettingsWindow {
     _shortcut_search_subscription: Subscription,
     _shortcut_keystroke_interceptor: Subscription,
     stale_build_behavior: StaleBuildBehavior,
+    pub(super) failed_timing_load_behavior: FailedTimingLoadBehavior,
+    pub(super) always_save_vivado_checkpoint: bool,
+    pub(super) build_timing_strategy: BuildTimingStrategy,
     pub(super) show_fps: bool,
     pub(super) send_analytics: Option<bool>,
     pub(super) send_crash_reports: Option<bool>,
@@ -491,6 +496,9 @@ impl SettingsWindow {
             _shortcut_search_subscription: shortcut_search_subscription,
             _shortcut_keystroke_interceptor: shortcut_keystroke_interceptor,
             stale_build_behavior: settings.stale_build_behavior,
+            failed_timing_load_behavior: settings.failed_timing_load_behavior,
+            always_save_vivado_checkpoint: settings.always_save_vivado_checkpoint,
+            build_timing_strategy: settings.build_timing_strategy,
             show_fps: settings.show_fps,
             send_analytics: settings.send_analytics,
             send_crash_reports: settings.send_crash_reports,
@@ -1044,6 +1052,9 @@ impl SettingsWindow {
             icecube_license: clean_input_path(&self.icecube_license_input.read(cx).value()),
             user_library_path: clean_input_path(&self.user_library_path_input.read(cx).value()),
             stale_build_behavior: self.stale_build_behavior,
+            failed_timing_load_behavior: self.failed_timing_load_behavior,
+            always_save_vivado_checkpoint: self.always_save_vivado_checkpoint,
+            build_timing_strategy: self.build_timing_strategy,
             editor_line_wrap: self.editor_line_wrap,
             build_log_line_wrap: self.build_log_line_wrap,
             editor_scrollbar: self.editor_scrollbar,
@@ -1091,6 +1102,7 @@ impl SettingsWindow {
             SettingsSection::IceCube => "settings-section-icecube",
             SettingsSection::OpenSource => "settings-section-open-source",
             SettingsSection::StaleBuild => "settings-section-stale-build",
+            SettingsSection::Timing => "settings-section-timing",
             SettingsSection::Bitstream => "settings-section-bitstream",
             SettingsSection::UserLibrary => "settings-section-user-library",
             SettingsSection::LineWrap => "settings-section-line-wrap",
@@ -1168,6 +1180,7 @@ impl SettingsWindow {
                     "Build & Library",
                     vec![
                         self.section_tree_item(SettingsSection::StaleBuild, "Stale Bin Files"),
+                        self.section_tree_item(SettingsSection::Timing, "Timing & Closure"),
                         self.section_tree_item(SettingsSection::UserLibrary, "User Library"),
                     ],
                 ),
@@ -1202,6 +1215,7 @@ impl SettingsWindow {
             SettingsSection::Vivado => "Vivado",
             SettingsSection::IceCube => "iCEcube2",
             SettingsSection::StaleBuild => "Rebuild Stale Bin Files",
+            SettingsSection::Timing => "Timing & Closure",
             SettingsSection::UserLibrary => "User Library",
             SettingsSection::Bitstream => "Vivado Bitstream",
             SettingsSection::Telemetry => "Analytics & Crash Reporting",

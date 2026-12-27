@@ -32,12 +32,26 @@ pub struct SignalName {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstanceName {
+    pub lucid_name: String,
+    pub sv_name: String,
+    pub lucid_module: String,
+    pub sv_module: String,
+    #[serde(default)]
+    pub array_dims: usize,
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleName {
     pub lucid_module: String,
     pub lucid_file: String,
     pub sv_module: String,
     pub sv_file: String,
     pub signals: Vec<SignalName>,
+    #[serde(default)]
+    pub instances: Vec<InstanceName>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -25,13 +25,13 @@ pub(crate) fn prepare(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
 ) -> Result<PreparedBuild, BuildError> {
-    prepare_with_jobs(workspace, directory, None)
+    prepare_with_config(workspace, directory, None)
 }
 
-pub(crate) fn prepare_with_jobs(
+pub(crate) fn prepare_with_config(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
-    jobs: Option<usize>,
+    config: Option<&crate::BuildConfig>,
 ) -> Result<PreparedBuild, BuildError> {
     let started_at = SystemTime::now();
     let directory = std::path::absolute(directory.as_ref())?;
@@ -101,17 +101,26 @@ pub(crate) fn prepare_with_jobs(
     }
     source_list.sort();
     xci_files.sort();
+    let vivado_options = match config {
+        Some(cfg) => scripts::VivadoScriptOptions {
+            jobs: Some(cfg.jobs.max(1)),
+            strategy: cfg.timing_strategy,
+            always_save_checkpoint: cfg.always_save_vivado_checkpoint,
+            skip_bitstream: cfg.skip_bitstream,
+        },
+        None => scripts::VivadoScriptOptions::default(),
+    };
     let script = if board.family() == FpgaFamily::Artix7 {
         let script = directory.join("project.tcl");
         fs::write(
             &script,
-            scripts::vivado_script(
+            scripts::vivado_script_with_options(
                 board,
                 &sv_top,
                 &source_directory,
                 &constraint_directory,
                 &xci_files,
-                jobs,
+                vivado_options,
             ),
         )?;
         script

@@ -162,6 +162,97 @@ impl WorkspaceShell {
         )
     }
 
+    fn render_timing_pill(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.shared.session.borrow().is_none() {
+            return None;
+        }
+        let timing = match self.shared.last_build.borrow().as_ref() {
+            Some(crate::workspace::BuildState::Succeeded { timing, .. })
+            | Some(crate::workspace::BuildState::Previous { timing, .. }) => timing.clone(),
+            _ => None,
+        }?;
+        let theme = cx.theme();
+        let hover_bg = theme.muted;
+        let (icon, accent, label, tooltip_text) = match timing.status {
+            alchitry_build::TimingStatus::Failed => {
+                let wns = timing
+                    .wns_ns
+                    .map(|w| format!("{w:+.2} ns"))
+                    .unwrap_or_else(|| "Failed".to_owned());
+                let failing = timing.total_failing_endpoints();
+                let label = if failing > 0 {
+                    format!("WNS {wns} · {failing} failing")
+                } else {
+                    format!("Timing Failed · {wns}")
+                };
+                let tip = format!("{label} · Click to open Timing Analyzer");
+                (IconName::CircleX, theme.danger, label, tip)
+            }
+            alchitry_build::TimingStatus::MetWithWarning => {
+                let metric = timing
+                    .estimated_fmax_mhz()
+                    .map(|f| format!("{f:.1} MHz"))
+                    .or_else(|| timing.wns_ns.map(|w| format!("WNS {w:+.2} ns")))
+                    .unwrap_or_else(|| "Timing".to_owned());
+                let label = format!("{metric} · Marginal");
+                let tip = timing.marginal_warning.clone().unwrap_or_else(|| {
+                    "Marginal timing · Click to open Timing Analyzer".to_owned()
+                });
+                (IconName::TriangleAlert, theme.warning, label, tip)
+            }
+            _ if !timing.constraints_met => {
+                let label = timing
+                    .wns_ns
+                    .map(|w| format!("WNS {w:+.2} ns"))
+                    .unwrap_or_else(|| "Timing Failed".to_owned());
+                let tip = format!("{label} · Click to open Timing Analyzer");
+                (IconName::CircleX, theme.danger, label, tip)
+            }
+            _ => {
+                let label = match (timing.estimated_fmax_mhz(), timing.wns_ns) {
+                    (Some(fmax), Some(wns)) => format!("{fmax:.1} MHz ({wns:+.2} ns)"),
+                    (Some(fmax), None) => format!("{fmax:.1} MHz"),
+                    (None, Some(wns)) => format!("WNS {wns:+.2} ns"),
+                    (None, None) => "Timing Met".to_owned(),
+                };
+                let tip = format!("Timing met: {label} · Click to open Timing Analyzer");
+                (IconName::CircleCheck, theme.success, label, tip)
+            }
+        };
+
+        Some(
+            div()
+                .id("status-bar-timing-pill")
+                .test_support()
+                .aria_label(format!("Timing: {label}"))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(rems(1.75))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(accent.alpha(0.55))
+                .bg(theme.background)
+                .text_color(accent)
+                .cursor_pointer()
+                .hover(move |pill| pill.bg(hover_bg))
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(load) = this.load_status.as_mut() {
+                        load.popover_open = false;
+                    }
+                    this.board_picker_open = false;
+                    this.backend_picker_open = false;
+                    this.open_timing_panel(window, cx);
+                    cx.notify();
+                }))
+                .child(Icon::new(icon).size(rems(0.85)).text_color(accent))
+                .child(div().whitespace_nowrap().child(label)),
+        )
+    }
+
     pub(in crate::workspace) fn render_status_bar(
         &self,
         window: &Window,
@@ -227,6 +318,7 @@ impl WorkspaceShell {
                 });
 
         let diagnostics_pill = self.render_diagnostics_pill(cx);
+        let timing_pill = self.render_timing_pill(cx);
         let load_pill = self
             .load_status
             .as_ref()
@@ -263,6 +355,7 @@ impl WorkspaceShell {
             .text_sm()
             .test_support()
             .children(diagnostics_pill)
+            .children(timing_pill)
             // The status message (e.g. a build summary) can be long or even
             // multi-line; collapse it onto one line and clip it to the bar so
             // it can never wrap or paint out of the fixed-height status bar.

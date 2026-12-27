@@ -5,7 +5,7 @@ use lucid_syntax::ast;
 use num_traits::ToPrimitive;
 
 use crate::{
-    SignalName,
+    InstanceName, SignalName,
     names::{dff_name, instance_port_name, signal_name},
 };
 
@@ -62,6 +62,57 @@ pub(super) fn module_signals(types: &ModuleTypes) -> Vec<SignalName> {
         })
         .collect::<Vec<_>>();
     result.sort_by_key(|signal| (signal.start, signal.end, signal.lucid_name.clone()));
+    result.dedup_by(|left, right| {
+        left.start == right.start && left.end == right.end && left.lucid_name == right.lucid_name
+    });
+    result
+}
+
+pub(super) fn module_instances(
+    module: &ast::Module,
+    module_names: &HashMap<String, String>,
+) -> Vec<InstanceName> {
+    let Some(body) = module.body() else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for inst in body
+        .syntax()
+        .descendants()
+        .filter_map(ast::ModuleInst::cast)
+    {
+        let Some(mod_name_node) = inst.module_name() else {
+            continue;
+        };
+        let lucid_module = mod_name_node.text();
+        if lucid_module.is_empty() {
+            continue;
+        }
+        let Some(inst_name_node) = inst.name() else {
+            continue;
+        };
+        let lucid_name = inst_name_node.text();
+        if lucid_name.is_empty() {
+            continue;
+        }
+        let range = inst_name_node.syntax().text_range();
+        let sv_module = module_names
+            .get(&lucid_module)
+            .cloned()
+            .unwrap_or_else(|| lucid_module.clone());
+        let sv_name = signal_name(std::slice::from_ref(&lucid_name));
+        let array_dims = inst.array_sizes().count();
+        result.push(InstanceName {
+            lucid_name,
+            sv_name,
+            lucid_module,
+            sv_module,
+            array_dims,
+            start: u32::from(range.start()),
+            end: u32::from(range.end()),
+        });
+    }
+    result.sort_by_key(|inst| (inst.start, inst.end, inst.lucid_name.clone()));
     result.dedup_by(|left, right| {
         left.start == right.start && left.end == right.end && left.lucid_name == right.lucid_name
     });

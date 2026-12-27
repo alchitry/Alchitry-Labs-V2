@@ -167,6 +167,7 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
             ),
             sv_file: sv_name.clone(),
             signals: module_signals(facts),
+            instances: module::module_instances(&ast_module, &ctx.module_names),
         });
         result.files.push(SvFile {
             name: sv_name,

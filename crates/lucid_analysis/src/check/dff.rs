@@ -136,24 +136,31 @@ impl CheckContext<'_> {
                 continue;
             }
             match signal_name.as_str() {
-                "clk" | "rst" | "arst" => match actual.width() {
-                    Width::Bits(1) | Width::UnknownBits => {}
-                    Width::Bits(width) if width > 1 => self.emit(
-                        connection.range,
-                        Severity::Warning,
-                        INVALID_DIMENSIONS,
-                        format!("DFF {signal_name} connection will be truncated to one bit"),
-                        Vec::new(),
-                    ),
-                    width if width.is_unknown() => {}
-                    _ => self.emit(
-                        connection.range,
-                        Severity::Error,
-                        INVALID_DIMENSIONS,
-                        format!("DFF {signal_name} connection must be a simple one-bit value"),
-                        Vec::new(),
-                    ),
-                },
+                "clk" | "rst" | "arst" => {
+                    match actual.width() {
+                        Width::Bits(1) | Width::UnknownBits => {}
+                        Width::Bits(width) if width > 1 => self.emit(
+                            connection.range,
+                            Severity::Warning,
+                            INVALID_DIMENSIONS,
+                            format!("DFF {signal_name} connection will be truncated to one bit"),
+                            Vec::new(),
+                        ),
+                        width if width.is_unknown() => {}
+                        _ => self.emit(
+                            connection.range,
+                            Severity::Error,
+                            INVALID_DIMENSIONS,
+                            format!("DFF {signal_name} connection must be a simple one-bit value"),
+                            Vec::new(),
+                        ),
+                    }
+                    if signal_name == "clk"
+                        && let Some(expr) = &connection.value
+                    {
+                        self.check_fabric_clock(expr, connection.range);
+                    }
+                }
                 "d" => {
                     self.check_width_assignment(
                         &dff_width,
@@ -312,6 +319,103 @@ impl CheckContext<'_> {
             Vec::new(),
         );
         crate::value::ExprInfo::poison()
+    }
+
+    fn is_constant_clock_polarity(&self, expr: &ast::Expr) -> bool {
+        let mut current = expr.clone();
+        while let ast::Expr::Group(group) = &current {
+            let Some(inner) = group.expr() else {
+                return false;
+            };
+            current = inner;
+        }
+        match &current {
+            ast::Expr::Literal(_) => true,
+            ast::Expr::Signal(signal) => {
+                let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+                self.scope
+                    .resolve_signal(&names)
+                    .is_some_and(|info| info.constness == crate::value::Constness::Constant)
+            }
+            ast::Expr::Prefix(prefix) => prefix
+                .operand()
+                .is_some_and(|inner| self.is_constant_clock_polarity(&inner)),
+            _ => false,
+        }
+    }
+
+    fn check_fabric_clock(&mut self, expr: &ast::Expr, range: text_size::TextRange) {
+        let mut current = expr.clone();
+        loop {
+            match &current {
+                ast::Expr::Group(group) => {
+                    let Some(inner) = group.expr() else {
+                        return;
+                    };
+                    current = inner;
+                }
+                // Hardware flip-flops natively support local clock polarity inversion
+                // (e.g. Xilinx IS_C_INVERTED / iCE40 SB_DFFN) without fabric routing.
+                ast::Expr::Prefix(prefix)
+                    if matches!(
+                        prefix.op(),
+                        Some(ast::PrefixOp::Invert | ast::PrefixOp::Not)
+                    ) =>
+                {
+                    let Some(inner) = prefix.operand() else {
+                        return;
+                    };
+                    current = inner;
+                }
+                // `clk ^ CONST` / `CONST ^ clk` (e.g. configurable SPI edge polarity)
+                // folds at synthesis time to either the clock or its local inversion.
+                ast::Expr::Bin(bin) if bin.op() == Some(ast::BinOp::BitXor) => {
+                    match (bin.lhs(), bin.rhs()) {
+                        (Some(lhs), Some(rhs)) if self.is_constant_clock_polarity(&rhs) => {
+                            current = lhs;
+                        }
+                        (Some(lhs), Some(rhs)) if self.is_constant_clock_polarity(&lhs) => {
+                            current = rhs;
+                        }
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        let reason = match &current {
+            ast::Expr::Signal(signal) => {
+                let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+                if names.len() >= 2 && names[1] == "q" {
+                    let q_name = format!("{}.q", names[0]);
+                    let is_dff_q = self
+                        .facts
+                        .signals
+                        .iter()
+                        .any(|s| s.kind == super::SignalKind::DffQ && s.name == q_name);
+                    is_dff_q.then(|| format!("flip-flop output '{q_name}'"))
+                } else {
+                    None
+                }
+            }
+            ast::Expr::Bin(_)
+            | ast::Expr::Prefix(_)
+            | ast::Expr::Ternary(_)
+            | ast::Expr::Concat(_)
+            | ast::Expr::Dup(_) => Some("combinational logic".to_owned()),
+            _ => None,
+        };
+        if let Some(reason) = reason {
+            self.emit(
+                range,
+                Severity::Warning,
+                crate::codes::FABRIC_CLOCK,
+                format!(
+                    "DFF clk is driven by {reason} (fabric-generated clock); prefer a clock enable on the primary clock or a dedicated PLL/MMCM for reliable timing closure"
+                ),
+                Vec::new(),
+            );
+        }
     }
 }
 

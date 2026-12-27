@@ -262,3 +262,30 @@ fn multidim_instance_array_checks_2d_params_and_per_instance_constraints() {
         "{failing_constraint:#?}"
     );
 }
+
+#[test]
+fn fabric_clock_warning_fires_for_dff_and_combinational_clocks() {
+    let dff_clk = check(
+        "module top (input clk, output o) {\n    dff div[4] (.clk(clk))\n    dff slow (.clk(div.q[3]))\n    always {\n        div.d = div.q + 1\n        slow.d = ~slow.q\n        o = slow.q\n    }\n}\n",
+    );
+    assert!(
+        dff_clk.iter().any(|d| d.code == "L0601"),
+        "expected L0601 for DFF-driven clock: {dff_clk:#?}"
+    );
+
+    let comb_clk = check(
+        "module top (input clk, input en, output o) {\n    dff gated (.clk(clk & en))\n    always {\n        gated.d = ~gated.q\n        o = gated.q\n    }\n}\n",
+    );
+    assert!(
+        comb_clk.iter().any(|d| d.code == "L0601"),
+        "expected L0601 for combinational clock: {comb_clk:#?}"
+    );
+
+    let clean_clk = check(
+        "module top (input clk, output o) {\n    dff reg (.clk(clk))\n    always {\n        reg.d = ~reg.q\n        o = reg.q\n    }\n}\n",
+    );
+    assert!(
+        !clean_clk.iter().any(|d| d.code == "L0601"),
+        "unexpected L0601 on primary clock: {clean_clk:#?}"
+    );
+}
