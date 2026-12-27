@@ -23,6 +23,10 @@ Incremental semantic analyzer, constant evaluator, elaborator, and IDE intellige
 - `src/elaborate.rs` — Parameterized design hierarchy elaboration.
 - `src/symbols.rs`, `src/completion.rs`, `src/diag.rs`, `src/codes.rs` — Symbols, completions, and diagnostic reporting.
 
+## Language Semantics Notes
+
+- **Shift signedness:** All four shift operators (`<<`, `>>`, `<<<`, `>>>`) follow SystemVerilog (IEEE 1800 §11.8.1) signedness rules and preserve the signedness of their left-hand operand. Logical right shift (`>>`) still zero-fills vacated MSBs, while arithmetic right shift (`>>>`) sign-extends MSBs when the left-hand operand is signed (and zero-fills when unsigned).
+
 ## Workspace Role
 
 Depends on `lucid_syntax` and `alchitry_diagnostics`. Consumed by `lucid_sv` for translation, `alchitry_project` for workspace-level IDE features, and `alchitry_build`/`alchitry_sim` for checked interfaces.

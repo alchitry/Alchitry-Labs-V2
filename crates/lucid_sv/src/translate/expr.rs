@@ -374,14 +374,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     )
                 ) && !elide
                 {
-                    let casted = self.cast_to_lucid_width(expression, &result);
-                    if matches!(op, Some(ast::BinOp::ShiftLeft | ast::BinOp::ShiftRight))
-                        && lhs_signed
-                    {
-                        format!("$unsigned({casted})")
-                    } else {
-                        casted
-                    }
+                    self.cast_to_lucid_width(expression, &result)
                 } else {
                     result
                 }
@@ -749,10 +742,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 _ => false,
             },
             ast::Expr::Bin(binary) => match binary.op() {
-                Some(ast::BinOp::ShiftRightArithmetic | ast::BinOp::ShiftLeftArithmetic) => binary
+                Some(
+                    ast::BinOp::ShiftRight
+                    | ast::BinOp::ShiftLeft
+                    | ast::BinOp::ShiftRightArithmetic
+                    | ast::BinOp::ShiftLeftArithmetic,
+                ) => binary
                     .lhs()
                     .is_some_and(|value| self.expression_signed(&value)),
-                Some(ast::BinOp::ShiftRight | ast::BinOp::ShiftLeft) => false,
                 Some(
                     ast::BinOp::Multiply
                     | ast::BinOp::Divide

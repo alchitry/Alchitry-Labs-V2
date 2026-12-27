@@ -297,11 +297,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
             return ExprInfo::poison();
         };
-        let signed = bits.signed
-            && matches!(
-                operator,
-                ast::BinOp::ShiftLeftArithmetic | ast::BinOp::ShiftRightArithmetic
-            );
+        // Match SystemVerilog (IEEE 1800 §11.8.1): all four shift operators
+        // (`<<`, `>>`, `<<<`, `>>>`) preserve the signedness of the left-hand operand;
+        // logical right shift (`>>`) still zero-fills the MSBs while keeping the type signed.
+        let signed = bits.signed;
         let Some(shift_number) = shift_value else {
             return ExprInfo::new(
                 Value::Bits(BitList::new(vec![Bit::Bx; output_width as usize], signed)),

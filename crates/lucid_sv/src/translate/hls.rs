@@ -3050,12 +3050,8 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                     _ => lw.max(rw),
                 });
                 let signed = match hir_op {
-                    HlsBinOp::Sar => lt.is_signed(),
-                    HlsBinOp::BitAnd
-                    | HlsBinOp::BitOr
-                    | HlsBinOp::BitXor
-                    | HlsBinOp::Shl
-                    | HlsBinOp::Shr => false,
+                    HlsBinOp::Shl | HlsBinOp::Shr | HlsBinOp::Sar => lt.is_signed(),
+                    HlsBinOp::BitAnd | HlsBinOp::BitOr | HlsBinOp::BitXor => false,
                     _ => lt.is_signed() && rt.is_signed(),
                 };
                 ScalarTy::Int {

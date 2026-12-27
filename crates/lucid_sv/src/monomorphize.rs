@@ -1639,7 +1639,12 @@ fn expr_is_signed_simple(expr: &ast::Expr, decl_signed: &HashMap<String, bool>) 
                     && b.rhs()
                         .is_some_and(|e| expr_is_signed_simple(&e, decl_signed))
             }
-            Some(ast::BinOp::ShiftLeftArithmetic | ast::BinOp::ShiftRightArithmetic) => b
+            Some(
+                ast::BinOp::ShiftLeft
+                | ast::BinOp::ShiftRight
+                | ast::BinOp::ShiftLeftArithmetic
+                | ast::BinOp::ShiftRightArithmetic,
+            ) => b
                 .lhs()
                 .is_some_and(|e| expr_is_signed_simple(&e, decl_signed)),
             _ => false,

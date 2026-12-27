@@ -2275,7 +2275,7 @@ module shift_and_scope (
     input sel,
     input a4[4],
     output arith_plus_u[4],
-    signed output log_plus_s[4],
+    signed output log_plus_s[8],
     output scoped_y8[8],
     output scoped_y4[4]
 ) {
@@ -2304,6 +2304,11 @@ module shift_and_scope (
             translated.diagnostics
         );
         assert_sv_clean(&translated.files);
+        assert!(
+            !translated.files[0].text.contains("$unsigned("),
+            "logical shift on signed LHS should match SV without $unsigned wrapper:\n{}",
+            translated.files[0].text
+        );
 
         let tb = r#"
 module tb;
@@ -2314,7 +2319,7 @@ module tb;
     logic sel;
     logic [3:0] a4;
     logic [3:0] arith_plus_u;
-    logic signed [3:0] log_plus_s;
+    logic signed [7:0] log_plus_s;
     logic [7:0] scoped_y8;
     logic [3:0] scoped_y4;
 
@@ -2323,7 +2328,7 @@ module tb;
     initial begin
         // s4 = -8 (4'b1000), amt = 1:
         //   s4 >>> 1 = -4 (4'b1100), + 0 = 4'hc
-        //   s4 >> 1  = +4 (4'b0100), + 0 = 4'h4
+        //   s4 >> 1  = +4 (4'sb0100), + 0 = 8'h04
         // sel = 1, a4 = 4'h0:
         //   ~a4 in Lucid has width 4 (4'hf), zero-extended into 8-bit `sig tmp[8]` -> 8'h0f
         s4 = -4'sd8;
@@ -2333,14 +2338,18 @@ module tb;
         sel = 1'b1;
         a4 = 4'h0;
         #1;
-        $display("RES %01x %01x %02x", arith_plus_u, log_plus_s, scoped_y8);
+        $display("RES1 %01x %02x %02x", arith_plus_u, log_plus_s, scoped_y8);
+        // amt = 0: s4 >> 0 = 4'sb1000 (-8, stays signed per SV), sign-extended + 0 = 8'hf8
+        amt = 2'd0;
+        #1;
+        $display("RES0 %01x %02x", arith_plus_u, log_plus_s);
         $finish;
     end
 endmodule
 "#;
         if let Some(out) = run_iverilog_sim(&translated.files, tb) {
             assert!(
-                out.contains("RES c 4 0f"),
+                out.contains("RES1 c 04 0f") && out.contains("RES0 8 f8"),
                 "unexpected simulation output: {out}\nSV:\n{}",
                 translated.files[0].text
             );

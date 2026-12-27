@@ -2156,7 +2156,13 @@ impl<'a> ModuleLowerer<'a> {
                 let prim = match op {
                     HlsBinOp::Shl => "std_lsh",
                     HlsBinOp::Shr => "std_rsh",
-                    HlsBinOp::Sar => "std_srsh",
+                    HlsBinOp::Sar => {
+                        if lt.is_signed() {
+                            "std_srsh"
+                        } else {
+                            "std_rsh"
+                        }
+                    }
                     _ => unreachable!(),
                 };
                 let cell = self.builder.add_primitive(
