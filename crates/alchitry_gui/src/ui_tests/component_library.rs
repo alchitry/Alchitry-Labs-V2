@@ -461,3 +461,70 @@ fn component_library_tables_horizontally_scroll_long_parameter_and_port_values(
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn component_library_split_resizes_component_tree_pane(cx: &mut TestAppContext) {
+    let (_proj_dir, project_path) = project();
+    let (main_window, shell) = workspace(cx);
+
+    cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            shell.open_component_library(window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let library_window = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("component library dialog should open");
+
+    let initial_width = cx
+        .update_window(library_window, |root_view, window, cx| {
+            window.render_frame(cx);
+            let width = window
+                .find("component-library-tree-pane")
+                .bounds()
+                .size
+                .width;
+
+            let root = root_view
+                .downcast::<Root>()
+                .expect("dialog window root should be Root");
+            let dialog = root
+                .read(cx)
+                .view()
+                .clone()
+                .downcast::<AlchitryDialog>()
+                .expect("dialog root view should be AlchitryDialog");
+            let lib = dialog
+                .read(cx)
+                .content::<ComponentLibraryWindow>()
+                .expect("dialog content should be ComponentLibraryWindow");
+            let split_state = lib.read(cx).split_state().clone();
+            split_state.update(cx, |state, cx| {
+                state.resize_panel(0, px(420.), window, cx);
+            });
+            window.render_frame(cx);
+
+            width
+        })
+        .unwrap();
+
+    let resized_width = cx
+        .update_window(library_window, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find("component-library-tree-pane")
+                .bounds()
+                .size
+                .width
+        })
+        .unwrap();
+
+    assert!(
+        resized_width > initial_width + px(80.),
+        "expected component tree pane width to grow after split resize: initial={initial_width:?}, resized={resized_width:?}"
+    );
+}

@@ -19,6 +19,7 @@ use gpui_kit::{
         ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
         input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
+        resizable::{ResizableState, h_resizable, resizable_panel},
         scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
@@ -33,7 +34,7 @@ use crate::{
     ui::{
         AlchitryDialogOptions, EditorChrome, SmoothEditorScroll, SmoothScrollEditor,
         SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
-        form_error, smooth_vertical_scroll_region,
+        form_error, sash_handle_appearance, smooth_vertical_scroll_region,
     },
     workspace::WorkspaceShell,
 };
@@ -94,6 +95,7 @@ pub(crate) struct ComponentLibraryWindow {
     detail_scroll: SmoothScrollHandle,
     params_table_scroll: SmoothScrollHandle,
     ports_table_scroll: SmoothScrollHandle,
+    split_state: Entity<ResizableState>,
     error: Option<String>,
 }
 
@@ -208,6 +210,7 @@ impl ComponentLibraryWindow {
             detail_scroll: SmoothScrollHandle::default(),
             params_table_scroll: SmoothScrollHandle::default(),
             ports_table_scroll: SmoothScrollHandle::default(),
+            split_state: cx.new(|_| ResizableState::default()),
             error: None,
         }
     }
@@ -225,6 +228,11 @@ impl ComponentLibraryWindow {
     #[cfg(test)]
     pub(crate) fn ports_table_scroll(&self) -> &SmoothScrollHandle {
         &self.ports_table_scroll
+    }
+
+    #[cfg(test)]
+    pub(crate) fn split_state(&self) -> &Entity<ResizableState> {
+        &self.split_state
     }
 
     fn tree_state_mut(&mut self) -> &mut TreeViewState {
@@ -352,7 +360,7 @@ impl ComponentLibraryWindow {
 
         let Some(component) = component else {
             return div()
-                .flex_1()
+                .size_full()
                 .min_w_0()
                 .min_h_0()
                 .p_4()
@@ -480,7 +488,7 @@ impl ComponentLibraryWindow {
         };
 
         div()
-            .flex_1()
+            .size_full()
             .min_w_0()
             .min_h_0()
             .flex()
@@ -1175,13 +1183,14 @@ impl Render for ComponentLibraryWindow {
         };
 
         let left_pane = div()
-            .w(px(290.))
-            .flex_shrink_0()
+            .id("component-library-tree-pane")
+            .test_support()
+            .size_full()
+            .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .border_r_1()
-            .border_color(border_color)
+            .overflow_hidden()
             .child(search_header)
             .child(tree_body);
 
@@ -1193,12 +1202,22 @@ impl Render for ComponentLibraryWindow {
             .flex()
             .flex_col()
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(left_pane)
-                    .child(details),
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                    h_resizable("component-library-split")
+                        .with_state(&self.split_state)
+                        .with_handle_appearance(sash_handle_appearance())
+                        .child(
+                            resizable_panel()
+                                .size(px(290.))
+                                .size_range(px(180.)..Pixels::MAX)
+                                .child(left_pane),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(280.)..Pixels::MAX)
+                                .child(details),
+                        ),
+                ),
             )
             .child(
                 dialog_footer(cx)
