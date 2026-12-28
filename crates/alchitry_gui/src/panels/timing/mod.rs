@@ -182,6 +182,14 @@ pub(crate) struct TimingPanel {
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
     main_scroll: SmoothScrollHandle,
+    header_scroll: SmoothScrollHandle,
+    tab_bar_scroll: SmoothScrollHandle,
+    paths_filter_scroll: SmoothScrollHandle,
+    clocks_table_scroll: SmoothScrollHandle,
+    clock_rel_table_scroll: SmoothScrollHandle,
+    clock_interactions_scroll: SmoothScrollHandle,
+    hops_table_scroll: SmoothScrollHandle,
+    history_table_scroll: SmoothScrollHandle,
     clocks_list_scroll: UniformListScrollHandle,
     clock_rel_list_scroll: UniformListScrollHandle,
     paths_list_scroll: UniformListScrollHandle,
@@ -317,6 +325,14 @@ impl TimingPanel {
             search_input,
             _search_subscription: search_subscription,
             main_scroll: SmoothScrollHandle::default(),
+            header_scroll: SmoothScrollHandle::default(),
+            tab_bar_scroll: SmoothScrollHandle::default(),
+            paths_filter_scroll: SmoothScrollHandle::default(),
+            clocks_table_scroll: SmoothScrollHandle::default(),
+            clock_rel_table_scroll: SmoothScrollHandle::default(),
+            clock_interactions_scroll: SmoothScrollHandle::default(),
+            hops_table_scroll: SmoothScrollHandle::default(),
+            history_table_scroll: SmoothScrollHandle::default(),
             clocks_list_scroll: UniformListScrollHandle::new(),
             clock_rel_list_scroll: UniformListScrollHandle::new(),
             paths_list_scroll: UniformListScrollHandle::new(),
@@ -881,6 +897,8 @@ impl TimingPanel {
                 .gap_1()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -888,10 +906,17 @@ impl TimingPanel {
                         .gap_2()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(div().text_sm().font_semibold().child("Clock Relationships"))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_semibold()
+                                        .whitespace_nowrap()
+                                        .child("Clock Relationships"),
+                                )
                                 .when(hidden_count > 0, |row| {
                                     row.child(
                                         toggle_button(
@@ -914,19 +939,22 @@ impl TimingPanel {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(muted_fg)
                                 .child("Clocks default to Timed; mark unrelated domains Async or use async_fifo"),
                         ),
                 )
-                .child(
+                .child(horizontal_scroll_table(
+                    "timing-clock-rel-table-scroll",
+                    &self.clock_rel_table_scroll,
+                    px(580.),
+                    border,
                     div()
                         .w_full()
                         .min_w_0()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(border)
-                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
                         .child(
                             div()
                                 .w_full()
@@ -942,13 +970,37 @@ impl TimingPanel {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(muted_fg)
-                                .child(div().flex_1().min_w_0().child("Clock Pair"))
-                                .child(div().w(px(110.)).flex_shrink_0().child("Relationship"))
-                                .child(div().w(px(85.)).flex_shrink_0().child("WNS"))
-                                .child(div().w(px(132.)).flex_shrink_0().child("Mode")),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(180.))
+                                        .whitespace_nowrap()
+                                        .child("Clock Pair"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(110.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("Relationship"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(85.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("WNS"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(132.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("Mode"),
+                                ),
                         )
                         .child(table_body),
-                )
+                ))
                 .into_any_element(),
         )
     }
@@ -1054,6 +1106,7 @@ impl TimingPanel {
         self.selected_path_index = Some(path_index);
         self.path_from_scroll.reset_to_origin();
         self.path_to_scroll.reset_to_origin();
+        self.hops_table_scroll.reset_to_origin();
         self.sync_editor_highlight_current(cx);
         cx.notify();
     }
@@ -1355,22 +1408,23 @@ impl TimingPanel {
         let highlight_active = self.highlight_in_editor;
         let has_timing = timing.is_some();
 
-        div()
+        let header_content = div()
+            .flex_none()
+            .min_w_full()
             .flex()
-            .flex_wrap()
+            .flex_row()
             .items_center()
             .justify_between()
-            .gap_2()
+            .gap_3()
             .px_4()
             .py_2()
-            .border_b_1()
-            .border_color(border)
-            .bg(theme.tab_bar)
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .whitespace_nowrap()
                     .child(
                         div()
                             .id("timing-panel-status-badge")
@@ -1397,10 +1451,11 @@ impl TimingPanel {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .gap_1p5()
+                    .whitespace_nowrap()
                     .when(has_timing, |bar| {
                         bar.child(
                             toggle_button(
@@ -1498,8 +1553,15 @@ impl TimingPanel {
                                 }),
                         )
                     }),
-            )
-            .into_any_element()
+            );
+
+        horizontal_toolbar_bar(
+            "timing-header-scroll",
+            &self.header_scroll,
+            theme.tab_bar,
+            border,
+            header_content,
+        )
     }
 
     fn render_tab_bar(
@@ -1560,16 +1622,23 @@ impl TimingPanel {
             },
         );
 
-        div()
+        let tab_bar_content = div()
+            .flex_none()
+            .min_w_full()
             .flex()
+            .flex_row()
             .items_center()
             .px_4()
             .py_1p5()
-            .border_b_1()
-            .border_color(border)
-            .bg(bg)
-            .child(slider)
-            .into_any_element()
+            .child(div().flex_none().child(slider));
+
+        horizontal_toolbar_bar(
+            "timing-tab-bar-scroll",
+            &self.tab_bar_scroll,
+            bg,
+            border,
+            tab_bar_content,
+        )
     }
 
     fn render_marginal_banner(&self, timing: &TimingSummary, cx: &App) -> Option<AnyElement> {
@@ -1579,6 +1648,9 @@ impl TimingPanel {
             div()
                 .id("timing-marginal-warning-banner")
                 .test_support()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_start()
                 .gap_2()
@@ -1589,17 +1661,23 @@ impl TimingPanel {
                 .border_color(theme.warning.alpha(0.6))
                 .bg(theme.warning.alpha(0.12))
                 .child(
-                    Icon::new(IconName::TriangleAlert)
-                        .size(rems(1.0))
-                        .text_color(theme.warning),
+                    div().flex_shrink_0().child(
+                        Icon::new(IconName::TriangleAlert)
+                            .size(rems(1.0))
+                            .text_color(theme.warning),
+                    ),
                 )
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_0p5()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(theme.warning)
@@ -1609,6 +1687,8 @@ impl TimingPanel {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(theme.foreground)
                                 .child(warning.clone()),
@@ -1641,6 +1721,7 @@ impl TimingPanel {
                 .test_support()
                 .flex_1()
                 .min_w(px(140.))
+                .overflow_hidden()
                 .p_3()
                 .rounded_sm()
                 .border_1()
@@ -1650,9 +1731,24 @@ impl TimingPanel {
                 .flex_col()
                 .gap_1()
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
-                .child(div().text_xs().text_color(muted_fg).child(title))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_base()
                         .font_semibold()
                         .font_family(mono.clone())
@@ -1661,6 +1757,11 @@ impl TimingPanel {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_xs()
                         .font_family(mono.clone())
                         .text_color(muted_fg)
@@ -1679,6 +1780,8 @@ impl TimingPanel {
         };
 
         let cards = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_wrap()
             .gap_2()
@@ -1901,14 +2004,16 @@ impl TimingPanel {
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().font_semibold().child("Clock Domains"))
-                .child(
+                .child(horizontal_scroll_table(
+                    "timing-clocks-table-scroll",
+                    &self.clocks_table_scroll,
+                    px(650.),
+                    border,
                     div()
                         .w_full()
                         .min_w_0()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(border)
-                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
                         .child(
                             div()
                                 .w_full()
@@ -1924,15 +2029,51 @@ impl TimingPanel {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(muted_fg)
-                                .child(div().flex_1().min_w_0().child("Clock"))
-                                .child(div().w(px(90.)).flex_shrink_0().child("Target"))
-                                .child(div().w(px(95.)).flex_shrink_0().child("Est. Fmax"))
-                                .child(div().w(px(85.)).flex_shrink_0().child("WNS"))
-                                .child(div().w(px(85.)).flex_shrink_0().child("WHS"))
-                                .child(div().w(px(70.)).flex_shrink_0().child("Failing")),
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(160.))
+                                        .whitespace_nowrap()
+                                        .child("Clock"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(90.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("Target"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(95.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("Est. Fmax"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(85.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("WNS"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(85.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("WHS"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(70.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("Failing"),
+                                ),
                         )
                         .child(clocks_body),
-                )
+                ))
         };
 
         // Top diagnoses across failing paths (cached per build)
@@ -1952,6 +2093,9 @@ impl TimingPanel {
                 .child(div().text_sm().font_semibold().child("Automated Diagnosis"))
                 .children(diag_items.iter().map(|(title, suggestion)| {
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .p_2p5()
                         .rounded_sm()
                         .border_1()
@@ -1962,6 +2106,8 @@ impl TimingPanel {
                         .gap_0p5()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(warning_color)
@@ -1969,6 +2115,8 @@ impl TimingPanel {
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(fg_color)
                                 .child(suggestion.clone()),
@@ -1985,16 +2133,18 @@ impl TimingPanel {
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().font_semibold().child("Clock Interactions"))
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(border)
-                        .overflow_hidden()
-                        .children(timing.clock_interactions.iter().take(12).enumerate().map(
-                            |(i, ci)| {
+                .child(horizontal_scroll_table(
+                    "timing-clock-interactions-scroll",
+                    &self.clock_interactions_scroll,
+                    px(520.),
+                    border,
+                    div().w_full().min_w_0().flex().flex_col().children(
+                        timing
+                            .clock_interactions
+                            .iter()
+                            .take(12)
+                            .enumerate()
+                            .map(|(i, ci)| {
                                 let color = if ci.unsafe_cdc {
                                     danger_color
                                 } else {
@@ -2015,15 +2165,14 @@ impl TimingPanel {
                                     .gap_2()
                                     .px_3()
                                     .py_1()
-                                    .border_t_1()
-                                    .border_color(border.alpha(0.5))
+                                    .when(i > 0, |r| r.border_t_1().border_color(border.alpha(0.5)))
                                     .text_xs()
                                     .font_family(mono.clone())
                                     .child(
                                         div()
                                             .id(("timing-clock-interaction-pair", i))
                                             .flex_1()
-                                            .min_w_0()
+                                            .min_w(px(200.))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
@@ -2048,9 +2197,9 @@ impl TimingPanel {
                                                     .child(ci.inter_clock_constraints.clone()),
                                             ),
                                     )
-                            },
-                        )),
-                )
+                            }),
+                    ),
+                ))
         });
 
         // Check timing warnings
@@ -2071,6 +2220,7 @@ impl TimingPanel {
                     div()
                         .w_full()
                         .min_w_0()
+                        .overflow_hidden()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -2091,6 +2241,7 @@ impl TimingPanel {
                         .child(
                             div()
                                 .flex_shrink_0()
+                                .whitespace_nowrap()
                                 .font_family(mono.clone())
                                 .text_color(warning_color)
                                 .child(warn.count.to_string()),
@@ -2242,51 +2393,66 @@ impl TimingPanel {
         let border = theme.border;
         let muted_fg = theme.muted_foreground;
 
-        let filter_bar = div()
+        let filter_bar_content = div()
+            .flex_none()
+            .min_w_full()
             .flex()
-            .flex_wrap()
+            .flex_row()
             .items_center()
             .gap_2()
             .px_4()
             .py_2()
-            .border_b_1()
-            .border_color(border)
             .child(
                 div()
                     .w(px(200.))
+                    .flex_none()
                     .child(Input::new(&self.search_input).small().cleanable(true)),
             )
-            .child(check_filter_slider)
+            .child(div().flex_none().child(check_filter_slider))
             .child(
-                toggle_button("timing-filter-failing", "Failing Only", self.failing_only)
-                    .small()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.failing_only = !this.failing_only;
-                        this.paths_list_scroll
-                            .scroll_to_item(0, ScrollStrategy::Top);
-                        this.sync_editor_highlight_current(cx);
-                        cx.notify();
-                    })),
+                div().flex_none().child(
+                    toggle_button("timing-filter-failing", "Failing Only", self.failing_only)
+                        .small()
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.failing_only = !this.failing_only;
+                            this.paths_list_scroll
+                                .scroll_to_item(0, ScrollStrategy::Top);
+                            this.sync_editor_highlight_current(cx);
+                            cx.notify();
+                        })),
+                ),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_1p5()
                     .ml_auto()
+                    .whitespace_nowrap()
                     .child(div().text_xs().text_color(muted_fg).child("Sort:"))
                     .child(sort_slider),
             );
+        let filter_bar = horizontal_toolbar_bar(
+            "timing-paths-filter-scroll",
+            &self.paths_filter_scroll,
+            theme.background,
+            border,
+            filter_bar_content,
+        );
 
         let row_count = filtered_indices.len();
         let list_pane = if row_count == 0 {
             div()
                 .id("timing-paths-list-region")
                 .w(px(340.))
+                .max_w(relative(0.42))
+                .min_w(px(180.))
                 .flex_shrink_0()
                 .border_r_1()
                 .border_color(border)
                 .min_h_0()
+                .overflow_hidden()
                 .p_4()
                 .text_xs()
                 .text_color(muted_fg)
@@ -2392,6 +2558,7 @@ impl TimingPanel {
                                             .min_w_0()
                                             .child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .text_xs()
                                                     .font_semibold()
                                                     .font_family(mono.clone())
@@ -2404,6 +2571,9 @@ impl TimingPanel {
                                             )
                                             .child(
                                                 div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
                                                     .text_xs()
                                                     .text_color(muted_fg)
                                                     .whitespace_nowrap()
@@ -2435,6 +2605,8 @@ impl TimingPanel {
             div()
                 .id("timing-paths-list-region")
                 .w(px(340.))
+                .max_w(relative(0.42))
+                .min_w(px(180.))
                 .flex_shrink_0()
                 .border_r_1()
                 .border_color(border)
@@ -2544,22 +2716,29 @@ impl TimingPanel {
             ),
         };
         let delay_bar = div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap_1()
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap_x_3()
+                    .gap_y_0p5()
                     .text_xs()
                     .text_color(muted_fg)
-                    .child(split_label)
-                    .child(format!(
+                    .child(div().min_w_0().child(split_label))
+                    .child(div().min_w_0().child(format!(
                         "Data Path: {} · Req: {}",
                         fmt_ns(path.data_path_delay_ns),
                         fmt_ns(path.requirement_ns)
-                    )),
+                    ))),
             )
             .child(
                 div()
@@ -2618,6 +2797,8 @@ impl TimingPanel {
 
         let diagnoses = (!path.diagnoses.is_empty()).then(|| {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1p5()
@@ -2626,6 +2807,9 @@ impl TimingPanel {
                         d.kind == TimingDiagnosisKind::CrossClockDomain && cdc_clock_pair.is_some();
                     let async_pair = show_async_fix.then(|| cdc_clock_pair.clone()).flatten();
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .p_2p5()
                         .rounded_sm()
                         .border_1()
@@ -2636,12 +2820,16 @@ impl TimingPanel {
                         .gap_1()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .justify_between()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .min_w_0()
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(theme.warning)
@@ -2656,33 +2844,39 @@ impl TimingPanel {
                                         ))
                                     };
                                     row.child(
-                                        Button::new(btn_id)
-                                            .xsmall()
-                                            .outline()
-                                            .label(format!("Mark {clk_a} ↔ {clk_b} Async"))
-                                            .tooltip(
-                                                "Add `clock_group async` for these two clocks in your project ACF file",
-                                            )
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.toggle_clock_pair_async(
-                                                    clk_a.clone(),
-                                                    clk_b.clone(),
-                                                    true,
-                                                    window,
-                                                    cx,
-                                                );
-                                            })),
+                                        div().flex_shrink_0().child(
+                                            Button::new(btn_id)
+                                                .xsmall()
+                                                .outline()
+                                                .label(format!("Mark {clk_a} ↔ {clk_b} Async"))
+                                                .tooltip(
+                                                    "Add `clock_group async` for these two clocks in your project ACF file",
+                                                )
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.toggle_clock_pair_async(
+                                                        clk_a.clone(),
+                                                        clk_b.clone(),
+                                                        true,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                })),
+                                        ),
                                     )
                                 }),
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(theme.foreground)
                                 .child(d.message.clone()),
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(muted_fg)
                                 .child(format!("Suggestion: {}", d.suggestion)),
@@ -2693,17 +2887,23 @@ impl TimingPanel {
         let untimed_quickfix = untimed_target.map(|(port_name, direction)| {
             let port_for_click = port_name.clone();
             div()
+                .w_full()
+                .min_w_0()
+                .overflow_hidden()
                 .p_2()
                 .rounded_sm()
                 .border_1()
                 .border_color(border)
                 .bg(muted)
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
                 .gap_2()
                 .child(
                     div()
+                        .flex_1()
+                        .min_w(px(180.))
                         .text_xs()
                         .text_color(muted_fg)
                         .child(format!(
@@ -2711,23 +2911,29 @@ impl TimingPanel {
                         )),
                 )
                 .child(
-                    Button::new("timing-quickfix-mark-untimed")
-                        .xsmall()
-                        .outline()
-                        .label(format!("Mark `{port_name}` Untimed"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.mark_port_untimed(port_for_click.clone(), direction, window, cx);
-                        })),
+                    div().flex_shrink_0().child(
+                        Button::new("timing-quickfix-mark-untimed")
+                            .xsmall()
+                            .outline()
+                            .label(format!("Mark `{port_name}` Untimed"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.mark_port_untimed(port_for_click.clone(), direction, window, cx);
+                            })),
+                    ),
                 )
         });
 
         let hops_table = if path.hops.is_empty() {
             div()
+                .w_full()
+                .min_w_0()
                 .text_xs()
                 .text_color(muted_fg)
                 .child("No per-hop delay breakdown available for this path.")
         } else {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -2737,16 +2943,23 @@ impl TimingPanel {
                         .font_semibold()
                         .child(format!("Data Path Breakdown ({} hops)", path.hops.len())),
                 )
-                .child(
+                .child(horizontal_scroll_table(
+                    "timing-hops-table-scroll",
+                    &self.hops_table_scroll,
+                    px(520.),
+                    border,
                     div()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(border)
-                        .overflow_hidden()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
+                                .gap_2()
                                 .px_2()
                                 .py_1()
                                 .bg(muted)
@@ -2755,11 +2968,41 @@ impl TimingPanel {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(muted_fg)
-                                .child(div().w(px(32.)).flex_shrink_0().child("#"))
-                                .child(div().w(px(58.)).flex_shrink_0().child("Kind"))
-                                .child(div().flex_1().min_w_0().child("Signal / Cell"))
-                                .child(div().w(px(52.)).flex_shrink_0().child("Fanout"))
-                                .child(div().w(px(72.)).flex_shrink_0().child("Delay")),
+                                .child(
+                                    div()
+                                        .w(px(32.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("#"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(58.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("Kind"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w(px(220.))
+                                        .whitespace_nowrap()
+                                        .child("Signal / Cell"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(52.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("Fanout"),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(72.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .child("Delay"),
+                                ),
                         )
                         .children(path.hops.iter().enumerate().map(|(i, hop)| {
                             let hop_loc = hop.lucid.clone();
@@ -2787,8 +3030,11 @@ impl TimingPanel {
                             let clickable = hop_loc.is_some();
                             let mut row = div()
                                 .id(("timing-hop-row", i))
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
+                                .gap_2()
                                 .px_2()
                                 .py_1()
                                 .border_t_1()
@@ -2812,7 +3058,7 @@ impl TimingPanel {
                             let signal_cell = if let Some(translated) = translated_label {
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(220.))
                                     .flex()
                                     .items_center()
                                     .gap_2()
@@ -2839,7 +3085,7 @@ impl TimingPanel {
                             } else {
                                 div()
                                     .flex_1()
-                                    .min_w_0()
+                                    .min_w(px(220.))
                                     .text_color(name_color)
                                     .overflow_hidden()
                                     .whitespace_nowrap()
@@ -2850,6 +3096,7 @@ impl TimingPanel {
                                 div()
                                     .w(px(32.))
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_color(muted_fg)
                                     .child((i + 1).to_string()),
                             )
@@ -2857,26 +3104,33 @@ impl TimingPanel {
                                 div()
                                     .w(px(58.))
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_color(kind_color)
                                     .child(kind_label),
                             )
                             .child(signal_cell)
                             .child(
-                                div().w(px(52.)).flex_shrink_0().text_color(muted_fg).child(
-                                    hop.fanout
-                                        .map(|f| f.to_string())
-                                        .unwrap_or_else(|| "—".to_owned()),
-                                ),
+                                div()
+                                    .w(px(52.))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_color(muted_fg)
+                                    .child(
+                                        hop.fanout
+                                            .map(|f| f.to_string())
+                                            .unwrap_or_else(|| "—".to_owned()),
+                                    ),
                             )
                             .child(
                                 div()
                                     .w(px(72.))
                                     .flex_shrink_0()
+                                    .whitespace_nowrap()
                                     .text_color(fg)
                                     .child(fmt_ns(hop.incr_delay_ns)),
                             )
                         })),
-                )
+                ))
         };
 
         let from_content = if let Some(translated) = src_translated {
@@ -2970,16 +3224,22 @@ impl TimingPanel {
                 .p_4()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_2()
-                        .min_w_0()
+                        .gap_x_3()
+                        .gap_y_1()
                         .child(
                             div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_sm()
                                 .font_semibold()
-                                .whitespace_nowrap()
                                 .text_color(slack_color(path.slack_ns, theme))
                                 .child(format!(
                                     "Path #{} · {} · Slack {}",
@@ -3148,19 +3408,22 @@ impl TimingPanel {
                         .id(("timing-hotspot-row", i))
                         .w_full()
                         .min_w_0()
+                        .overflow_hidden()
                         .p_3()
                         .rounded_sm()
                         .border_1()
                         .border_color(border)
                         .bg(muted)
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap_3()
+                        .gap_x_3()
+                        .gap_y_2()
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
+                                .min_w(px(160.))
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
@@ -3182,17 +3445,26 @@ impl TimingPanel {
                                         })
                                         .child(display_title),
                                 )
-                                .child(div().text_xs().text_color(muted_fg).child(format!(
-                                    "{} failing / {} total paths · Worst slack: {}",
-                                    hs.failing_paths,
-                                    hs.total_paths,
-                                    fmt_slack(hs.worst_slack_ns)
-                                ))),
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(muted_fg)
+                                        .child(format!(
+                                            "{} failing / {} total paths · Worst slack: {}",
+                                            hs.failing_paths,
+                                            hs.total_paths,
+                                            fmt_slack(hs.worst_slack_ns)
+                                        )),
+                                ),
                         )
                         .child(
                             div()
                                 .flex_shrink_0()
+                                .ml_auto()
                                 .flex()
+                                .flex_wrap()
                                 .items_center()
                                 .gap_2()
                                 .child(
@@ -3269,6 +3541,8 @@ impl TimingPanel {
                 .p_4()
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_wrap()
                         .items_center()
@@ -3282,6 +3556,7 @@ impl TimingPanel {
                         )
                         .child(
                             div()
+                                .min_w_0()
                                 .text_xs()
                                 .text_color(muted_fg)
                                 .child("Click any run to use it as the comparison baseline."),
@@ -3290,20 +3565,24 @@ impl TimingPanel {
                 .when(entries.is_empty(), |col| {
                     col.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .text_xs()
                             .text_color(muted_fg)
                             .child("No recorded build history yet. Run a build to start tracking timing trends."),
                     )
                 })
                 .when(!entries.is_empty(), |col| {
-                    col.child(
+                    col.child(horizontal_scroll_table(
+                        "timing-history-table-scroll",
+                        &self.history_table_scroll,
+                        px(720.),
+                        border,
                         div()
                             .w_full()
                             .min_w_0()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(border)
-                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
                             .child(
                                 div()
                                     .w_full()
@@ -3319,13 +3598,55 @@ impl TimingPanel {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(muted_fg)
-                                    .child(div().w(px(55.)).flex_shrink_0().child("Run"))
-                                    .child(div().w(px(110.)).flex_shrink_0().child("Toolchain"))
-                                    .child(div().w(px(95.)).flex_shrink_0().child("Status"))
-                                    .child(div().w(px(90.)).flex_shrink_0().child("WNS"))
-                                    .child(div().w(px(90.)).flex_shrink_0().child("Δ WNS"))
-                                    .child(div().w(px(90.)).flex_shrink_0().child("Fmax"))
-                                    .child(div().flex_1().min_w_0().child("Strategy")),
+                                    .child(
+                                        div()
+                                            .w(px(55.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child("Run"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(110.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child("Toolchain"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(95.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child("Status"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(90.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child("WNS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(90.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child("Δ WNS"),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(90.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child("Fmax"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(120.))
+                                            .whitespace_nowrap()
+                                            .child("Strategy"),
+                                    ),
                             )
                             .children(entries.iter().enumerate().rev().map(|(idx, entry)| {
                                 let is_baseline = baseline_idx == Some(idx);
@@ -3432,7 +3753,7 @@ impl TimingPanel {
                                     .child(
                                         div()
                                             .flex_1()
-                                            .min_w_0()
+                                            .min_w(px(120.))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
@@ -3440,7 +3761,7 @@ impl TimingPanel {
                                             .child(entry.strategy.clone()),
                                     )
                             })),
-                    )
+                    ))
                 }),
         )
         .flex_1()
@@ -3479,47 +3800,57 @@ impl Render for TimingPanel {
                     let (all_pairs, relevant_pairs) = self.cached_clock_pairs(None);
                     let relationships_section =
                         self.render_clock_relationships(&all_pairs, &relevant_pairs, window, cx);
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .gap_3()
-                        .p_6()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .child("No Timing Report Available"),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(muted_fg)
-                                .child("Build the project to inspect clocks, critical paths, and module hotspots."),
-                        )
-                        .child(
-                            Button::new("timing-empty-build")
-                                .primary()
-                                .small()
-                                .label("Build Project")
-                                .on_click(move |_, window, cx| {
-                                    let shell = shell_build.clone();
-                                    window.defer(cx, move |window, cx| {
-                                        let _ = shell.update(cx, |shell, cx| {
-                                            shell.start_build(window, cx);
-                                        });
-                                    });
-                                }),
-                        )
-                        .when_some(relationships_section, |container, rel| {
-                            container.child(
-                                div().w_full().min_w_0().max_w(px(640.)).pt_4().child(rel),
+                    smooth_vertical_scroll_region(
+                        "timing-empty-scroll-region",
+                        "timing-empty-scroll",
+                        &self.main_scroll,
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap_3()
+                            .p_6()
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("No Timing Report Available"),
                             )
-                        })
-                        .into_any_element()
+                            .child(
+                                div()
+                                    .max_w_full()
+                                    .text_xs()
+                                    .text_color(muted_fg)
+                                    .child("Build the project to inspect clocks, critical paths, and module hotspots."),
+                            )
+                            .child(
+                                Button::new("timing-empty-build")
+                                    .primary()
+                                    .small()
+                                    .label("Build Project")
+                                    .on_click(move |_, window, cx| {
+                                        let shell = shell_build.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            let _ = shell.update(cx, |shell, cx| {
+                                                shell.start_build(window, cx);
+                                            });
+                                        });
+                                    }),
+                            )
+                            .when_some(relationships_section, |container, rel| {
+                                container.child(
+                                    div().w_full().min_w_0().max_w(px(640.)).pt_4().child(rel),
+                                )
+                            }),
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .into_any_element()
                 }
             }
         };
@@ -3532,6 +3863,9 @@ impl Render for TimingPanel {
             .test_support()
             .track_focus(&self.focus_handle)
             .size_full()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(bg)
@@ -3540,6 +3874,9 @@ impl Render for TimingPanel {
             .child(tab_bar)
             .children(self.status_notice.clone().map(|notice| {
                 div()
+                    .w_full()
+                    .min_w_0()
+                    .overflow_hidden()
                     .px_4()
                     .py_1()
                     .bg(muted)
@@ -3551,6 +3888,79 @@ impl Render for TimingPanel {
             }))
             .child(body)
     }
+}
+
+fn horizontal_toolbar_bar(
+    scroll_id: &'static str,
+    scroll_handle: &SmoothScrollHandle,
+    bg: Hsla,
+    border: Hsla,
+    content: impl IntoElement,
+) -> AnyElement {
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .overflow_hidden()
+        .bg(bg)
+        .border_b_1()
+        .border_color(border)
+        .child(
+            div()
+                .id(scroll_id)
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .child(content)
+                .smooth_scroll(scroll_handle)
+                .map_vertical_wheel_to_horizontal(),
+        )
+        .horizontal_scrollbar(scroll_handle.scroll_handle())
+        .into_any_element()
+}
+
+fn horizontal_scroll_table(
+    scroll_id: &'static str,
+    scroll_handle: &SmoothScrollHandle,
+    min_width: Pixels,
+    border: Hsla,
+    content: impl IntoElement,
+) -> Div {
+    div()
+        .relative()
+        .w_full()
+        .min_w_0()
+        .rounded_sm()
+        .border_1()
+        .border_color(border)
+        .overflow_hidden()
+        .child(
+            div()
+                .id(scroll_id)
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_row()
+                .overflow_x_scroll()
+                .restrict_scroll_to_axis()
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(min_width)
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(content),
+                )
+                .smooth_scroll(scroll_handle),
+        )
+        .horizontal_scrollbar(scroll_handle.scroll_handle())
 }
 
 fn fmt_slack(slack: Option<f64>) -> String {
