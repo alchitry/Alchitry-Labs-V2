@@ -1,8 +1,9 @@
 use std::{
+    ffi::OsString,
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, ExitStatus},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use alchitry_boards::{Board, FpgaFamily};
@@ -453,25 +454,259 @@ pub fn regenerate_ip_cores(
     if !other_xci_files.is_empty() || !regenerate_mig {
         let vivado = resolve_vivado_executable(vivado_path)?;
         fs::create_dir_all(&cores_dir)?;
-        ensure_valid_ip_project(board, &cores_dir, &vivado, cancelled, &mut output)?;
-        let script_path = cores_dir.join("regenerate_ip.tcl");
-        fs::write(
-            &script_path,
-            ip_regeneration_script(board, &cores_dir, &other_xci_files),
-        )?;
-
-        let status = run_vivado_script(
-            &vivado,
-            &script_path,
+        let status = if let Some(status) = try_regenerate_in_space_free_staging(
+            board,
             &cores_dir,
-            "Vivado IP regeneration",
+            &other_xci_files,
+            &vivado,
             cancelled,
             &mut output,
-        )?;
+        )? {
+            status
+        } else {
+            ensure_valid_ip_project(board, &cores_dir, &vivado, cancelled, &mut output)?;
+            let script_path = cores_dir.join("regenerate_ip.tcl");
+            fs::write(
+                &script_path,
+                ip_regeneration_script(board, &cores_dir, &other_xci_files),
+            )?;
+
+            run_vivado_script(
+                &vivado,
+                &script_path,
+                &cores_dir,
+                "Vivado IP regeneration",
+                cancelled,
+                &mut output,
+            )?
+        };
         last_status = Some(status);
     }
 
     Ok(last_status.expect("at least one regeneration step runs"))
+}
+
+struct TempStagingDir(PathBuf);
+
+impl TempStagingDir {
+    fn new(root: &Path, label: &str) -> std::io::Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!("alchitry-{label}-{}-{id}", std::process::id()));
+        if path.exists() {
+            fs::remove_dir_all(&path)?;
+        }
+        fs::create_dir_all(&path)?;
+        Ok(Self(path))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempStagingDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn path_has_whitespace(path: &Path) -> bool {
+    path.to_string_lossy().chars().any(char::is_whitespace)
+}
+
+fn space_free_temp_root() -> Option<PathBuf> {
+    let temp = std::env::temp_dir();
+    if !path_has_whitespace(&temp) {
+        return Some(temp);
+    }
+    #[cfg(unix)]
+    {
+        let fallback = PathBuf::from("/tmp");
+        if fallback.is_dir() && !path_has_whitespace(&fallback) {
+            return Some(fallback);
+        }
+    }
+    None
+}
+
+fn strip_cores_prefix(cores_dir: &Path, xci: &Path) -> Option<PathBuf> {
+    if let Ok(rel) = xci.strip_prefix(cores_dir) {
+        return Some(rel.to_path_buf());
+    }
+    let canonical_cores = cores_dir.canonicalize().ok()?;
+    let canonical_xci = xci.canonicalize().ok()?;
+    canonical_xci
+        .strip_prefix(&canonical_cores)
+        .ok()
+        .map(Path::to_path_buf)
+}
+
+/// Vivado's internal `upgrade_ip` implementation splits `.xci` paths on
+/// whitespace, causing `[Vivado 12-818]` / `[Vivado 12-3447]` failures when a
+/// project path contains spaces. When `cores_dir` (or any target `.xci`) has
+/// whitespace, stage the target IP core directories into a space-free temporary
+/// directory, run regeneration there, and sync the updated core directories
+/// back into `cores_dir`.
+fn try_regenerate_in_space_free_staging(
+    board: Board,
+    cores_dir: &Path,
+    xci_files: &[PathBuf],
+    vivado: &Path,
+    cancelled: &AtomicBool,
+    output: &mut impl FnMut(&str),
+) -> Result<Option<ExitStatus>, BuildError> {
+    if !path_has_whitespace(cores_dir) && !xci_files.iter().any(|path| path_has_whitespace(path)) {
+        return Ok(None);
+    }
+    let Some(temp_root) = space_free_temp_root() else {
+        return Ok(None);
+    };
+    let effective_xci = if xci_files.is_empty() {
+        existing_core_xci_files(cores_dir)?
+    } else {
+        xci_files.to_vec()
+    };
+    if effective_xci.is_empty() {
+        return Ok(None);
+    }
+
+    let mut core_dir_names: Vec<OsString> = Vec::new();
+    let mut relative_xci_paths: Vec<PathBuf> = Vec::with_capacity(effective_xci.len());
+    for xci in &effective_xci {
+        let Some(rel) = strip_cores_prefix(cores_dir, xci) else {
+            return Ok(None);
+        };
+        if path_has_whitespace(&rel) {
+            return Ok(None);
+        }
+        let mut components = rel.components();
+        let Some(Component::Normal(dir_name)) = components.next() else {
+            return Ok(None);
+        };
+        if components.next().is_none() {
+            // Loose `.xci` directly in `cores_dir`; fall back to in-place.
+            return Ok(None);
+        }
+        let dir_os = dir_name.to_os_string();
+        if !core_dir_names.contains(&dir_os) {
+            core_dir_names.push(dir_os);
+        }
+        relative_xci_paths.push(rel);
+    }
+
+    let staging = TempStagingDir::new(&temp_root, "ip-regen")?;
+    let stage_cores_dir = staging.path().join("cores");
+    fs::create_dir_all(&stage_cores_dir)?;
+
+    // Copy any loose data files (e.g., `.coe`) directly inside `cores_dir` so
+    // relative references from an IP core continue to resolve during upgrade.
+    for entry in fs::read_dir(cores_dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("tcl"))
+        {
+            continue;
+        }
+        fs::copy(&path, stage_cores_dir.join(entry.file_name()))?;
+    }
+
+    for dir_name in &core_dir_names {
+        let src_dir = cores_dir.join(dir_name);
+        if src_dir.is_dir() {
+            copy_dir_recursive(&src_dir, &stage_cores_dir.join(dir_name))?;
+        }
+    }
+
+    let staged_xci_files: Vec<PathBuf> = relative_xci_paths
+        .iter()
+        .map(|rel| stage_cores_dir.join(rel))
+        .collect();
+    let script_path = stage_cores_dir.join("regenerate_ip.tcl");
+    fs::write(
+        &script_path,
+        ip_regeneration_script(board, &stage_cores_dir, &staged_xci_files),
+    )?;
+
+    let status = run_vivado_script(
+        vivado,
+        &script_path,
+        &stage_cores_dir,
+        "Vivado IP regeneration",
+        cancelled,
+        output,
+    )?;
+
+    for dir_name in &core_dir_names {
+        let staged_core_dir = stage_cores_dir.join(dir_name);
+        if staged_core_dir.is_dir() {
+            replace_dir_with_copy(&staged_core_dir, &cores_dir.join(dir_name))?;
+        }
+    }
+
+    Ok(Some(status))
+}
+
+fn copy_dir_recursive(source: &Path, destination: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(destination)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let path = entry.path();
+        let target = destination.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if file_type.is_file() || path.is_file() {
+            fs::copy(&path, &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn replace_dir_with_copy(source: &Path, destination: &Path) -> std::io::Result<()> {
+    let parent = destination.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "destination directory has no parent",
+        )
+    })?;
+    let name = destination
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "core".to_owned());
+    let backup = parent.join(format!(".{name}_regen_backup"));
+    let backed_up = if destination.exists() {
+        if backup.exists() {
+            fs::remove_dir_all(&backup)?;
+        }
+        fs::rename(destination, &backup)?;
+        true
+    } else {
+        false
+    };
+    match copy_dir_recursive(source, destination) {
+        Ok(()) => {
+            if backed_up && backup.exists() {
+                let _ = fs::remove_dir_all(&backup);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            if destination.exists() {
+                let _ = fs::remove_dir_all(destination);
+            }
+            if backed_up && backup.exists() {
+                let _ = fs::rename(&backup, destination);
+            }
+            Err(error)
+        }
+    }
 }
 
 fn partition_mig_xci_files(
@@ -839,5 +1074,72 @@ mod tests {
         let already_closed = "open_project {$CORE_DIR/a.xpr}\nclose_project\n";
         let rendered_closed = render_initial_ip_script(already_closed, Path::new("/tmp/cores"));
         assert_eq!(rendered_closed.matches("close_project").count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regenerate_ip_cores_stages_into_space_free_dir_when_project_path_has_spaces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("space-regen");
+        let cores = temp.path().join("Pt V2 Testing").join("cores");
+        let clk_dir = cores.join("clk_wiz_0");
+        let untouched_dir = cores.join("other_core");
+        let managed_dir = cores.join("managed_ip_project");
+        fs::create_dir_all(&clk_dir).unwrap();
+        fs::create_dir_all(&untouched_dir).unwrap();
+        fs::create_dir_all(&managed_dir).unwrap();
+
+        let clk_xci = clk_dir.join("clk_wiz_0.xci");
+        fs::write(&clk_xci, "old-xci").unwrap();
+        fs::write(untouched_dir.join("keep.txt"), "untouched").unwrap();
+        fs::write(managed_dir.join("mig.prj"), "mig-config").unwrap();
+
+        let vivado_dir = temp.path().join("vivado_bin");
+        fs::create_dir_all(&vivado_dir).unwrap();
+        let mock_vivado = vivado_dir.join("vivado");
+        let recorded_script = temp.path().join("recorded_script.tcl");
+        fs::write(
+            &mock_vivado,
+            format!(
+                "#!/bin/sh\nset -e\ncwd=\"$(pwd)\"\ncase \"$cwd\" in *\" \"*) echo \"space in cwd: $cwd\" >&2; exit 2;; esac\nscript=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-source\" ]; then shift; script=\"$1\"; fi\n  shift\ndone\ncase \"$script\" in *\" \"*) echo \"space in script: $script\" >&2; exit 3;; esac\ncp \"$script\" \"{}\"\nprintf 'upgraded-xci' > \"$cwd/clk_wiz_0/clk_wiz_0.xci\"\nprintf 'new-stub' > \"$cwd/clk_wiz_0/clk_wiz_0_stub.v\"\n",
+                recorded_script.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_vivado).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_vivado, perms).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let status = regenerate_ip_cores(
+            Board::PtV2T200,
+            &cores,
+            std::slice::from_ref(&clk_xci),
+            Some(&mock_vivado),
+            &cancel,
+            |_| {},
+        )
+        .unwrap();
+        assert!(status.success());
+
+        let script_text = fs::read_to_string(&recorded_script).unwrap();
+        assert!(
+            !script_text.contains("Pt V2 Testing"),
+            "staged Tcl script should not reference spaced path:\n{script_text}"
+        );
+        assert_eq!(fs::read_to_string(&clk_xci).unwrap(), "upgraded-xci");
+        assert_eq!(
+            fs::read_to_string(clk_dir.join("clk_wiz_0_stub.v")).unwrap(),
+            "new-stub"
+        );
+        assert_eq!(
+            fs::read_to_string(untouched_dir.join("keep.txt")).unwrap(),
+            "untouched"
+        );
+        assert_eq!(
+            fs::read_to_string(managed_dir.join("mig.prj")).unwrap(),
+            "mig-config"
+        );
     }
 }
