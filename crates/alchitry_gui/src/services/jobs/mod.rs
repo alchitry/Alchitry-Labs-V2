@@ -107,6 +107,7 @@ pub(crate) enum LoadEvent {
 #[derive(Clone, Debug)]
 pub(crate) enum JobEvent {
     Output(String),
+    Status(String),
     Load(LoadEvent),
     TestReport(alchitry_sim::TestReport),
     BuildReport {

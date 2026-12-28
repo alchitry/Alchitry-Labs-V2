@@ -172,6 +172,11 @@ impl WorkspaceShell {
         let config = self.settings_store.settings().to_build_config();
         self.refresh_project_after_job = true;
         self.focus_output_panel(window, cx);
+        let initial_status = if xci_files.len() > 1 {
+            format!("Regenerating IP cores 1/{}", xci_files.len())
+        } else {
+            "Regenerating IP cores".to_owned()
+        };
         #[cfg(test)]
         let job = if let Some(hook) = self.test_regenerate_ip_hook.clone() {
             hook.borrow_mut()(board, xci_files)
@@ -186,7 +191,7 @@ impl WorkspaceShell {
             xci_files,
             config.vivado_path,
         );
-        self.launch_job(job, "Regenerating IP cores", window, cx);
+        self.launch_job(job, &initial_status, window, cx);
     }
 
     pub(crate) fn request_regenerate_ip_core(

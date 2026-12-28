@@ -611,6 +611,9 @@ impl WorkspaceShell {
                 }
                 self.append_job_output(&output);
             }
+            JobEvent::Status(status) => {
+                *self.shared.status.borrow_mut() = status;
+            }
             JobEvent::Load(load_event) => {
                 if let Some(load) = self.load_status.as_mut() {
                     load.apply_event(load_event);

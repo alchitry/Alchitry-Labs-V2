@@ -28,7 +28,7 @@ pub use freshness::{BitstreamStatus, bitstream_status, is_bitstream_stale};
 pub use ip::{
     create_ip_project_script, generate_mig_core, initialize_template_ip_cores, ip_project_file,
     ip_regeneration_script, mig_core_script, open_ip_catalog, regenerate_ip_cores,
-    render_initial_ip_script,
+    regenerate_ip_cores_with_progress, render_initial_ip_script,
 };
 pub use runner::{BuildReports, board_bin_path, board_bitstream_path, read_build_reports};
 pub use stage::stage_sources;

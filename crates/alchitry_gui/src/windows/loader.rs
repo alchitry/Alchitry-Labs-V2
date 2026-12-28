@@ -878,7 +878,10 @@ impl LoaderWindow {
                 self.active_job = None;
                 self.load_animation_task = None;
             }
-            JobEvent::Output(_) | JobEvent::TestReport(_) | JobEvent::BuildReport { .. } => {}
+            JobEvent::Output(_)
+            | JobEvent::Status(_)
+            | JobEvent::TestReport(_)
+            | JobEvent::BuildReport { .. } => {}
         }
         cx.notify();
     }

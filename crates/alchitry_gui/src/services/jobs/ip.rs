@@ -6,7 +6,7 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_build::{
     BuildError, generate_mig_core, initialize_template_ip_cores, open_ip_catalog,
-    regenerate_ip_cores,
+    regenerate_ip_cores_with_progress,
 };
 use alchitry_project::sync_project_ip_cores;
 
@@ -21,12 +21,19 @@ pub(super) fn run_ip_regeneration(
     cancelled: &AtomicBool,
     events: &async_channel::Sender<JobEvent>,
 ) {
-    let result = regenerate_ip_cores(
+    let result = regenerate_ip_cores_with_progress(
         board,
         cores_dir,
         xci_files,
         vivado_path,
         cancelled,
+        |current, total| {
+            if total > 1 {
+                let _ = events.send_blocking(JobEvent::Status(format!(
+                    "Regenerating IP cores {current}/{total}"
+                )));
+            }
+        },
         |line| {
             let _ = events.send_blocking(JobEvent::Output(line.to_owned()));
         },

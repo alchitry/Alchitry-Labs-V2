@@ -12,6 +12,8 @@ use alchitry_toolchain::process;
 
 use crate::{BuildError, resolve_vivado_executable};
 
+const IP_CORE_START_MARKER: &str = "ALCHITRY_IP_CORE_START:";
+
 pub fn ip_regeneration_script(board: Board, cores_dir: &Path, xci_files: &[PathBuf]) -> String {
     let project_directory = cores_dir.join("managed_ip_project");
     let project_file = project_directory.join("managed_ip_project.xpr");
@@ -36,7 +38,7 @@ pub fn ip_regeneration_script(board: Board, cores_dir: &Path, xci_files: &[PathB
     }
 
     script.push_str(
-        "set ip_cores [list]\nforeach ip [get_ips -quiet -all] {\n    if {[llength $target_xci_files] == 0 || [lsearch -exact $target_xci_files [file normalize [get_property IP_FILE $ip]]] >= 0} {\n        lappend ip_cores $ip\n    }\n}\nforeach ip $ip_cores {\n    if {[get_property IS_LOCKED $ip]} { upgrade_ip $ip }\n    reset_target all $ip\n    generate_target all $ip\n}\nforeach ip $ip_cores {\n    set ip_name [get_property NAME $ip]\n    set run_name [format \"%s_synth_1\" $ip_name]\n    if {[llength [get_runs -quiet $run_name]] == 0} { create_ip_run $ip }\n    reset_run $run_name\n    launch_runs $run_name\n    wait_on_run $run_name\n    if {![string equal [get_property PROGRESS [get_runs $run_name]] \"100%\"]} { error \"Out-of-context synthesis failed for $ip_name\" }\n}\nclose_project\n",
+        "set ip_cores [list]\nforeach ip [get_ips -quiet -all] {\n    if {[llength $target_xci_files] == 0 || [lsearch -exact $target_xci_files [file normalize [get_property IP_FILE $ip]]] >= 0} {\n        lappend ip_cores $ip\n    }\n}\nforeach ip $ip_cores {\n    set ip_name [get_property NAME $ip]\n    puts \"ALCHITRY_IP_CORE_START:$ip_name\"\n    flush stdout\n    if {[get_property IS_LOCKED $ip]} { upgrade_ip $ip }\n    reset_target all $ip\n    generate_target all $ip\n    set run_name [format \"%s_synth_1\" $ip_name]\n    if {[llength [get_runs -quiet $run_name]] == 0} { create_ip_run $ip }\n    reset_run $run_name\n    launch_runs $run_name\n    wait_on_run $run_name\n    if {![string equal [get_property PROGRESS [get_runs $run_name]] \"100%\"]} { error \"Out-of-context synthesis failed for $ip_name\" }\n}\nclose_project\n",
     );
     script
 }
@@ -432,6 +434,42 @@ pub fn regenerate_ip_cores(
     xci_files: &[PathBuf],
     vivado_path: Option<&Path>,
     cancelled: &AtomicBool,
+    output: impl FnMut(&str),
+) -> Result<ExitStatus, BuildError> {
+    regenerate_ip_cores_with_progress(
+        board,
+        cores_dir,
+        xci_files,
+        vivado_path,
+        cancelled,
+        |_, _| {},
+        output,
+    )
+}
+
+fn report_ip_progress(
+    current: usize,
+    total: usize,
+    last_reported: &mut usize,
+    on_progress: &mut impl FnMut(usize, usize),
+) {
+    if total == 0 {
+        return;
+    }
+    let clamped = current.clamp(1, total);
+    if clamped != *last_reported {
+        *last_reported = clamped;
+        on_progress(clamped, total);
+    }
+}
+
+pub fn regenerate_ip_cores_with_progress(
+    board: Board,
+    cores_dir: &Path,
+    xci_files: &[PathBuf],
+    vivado_path: Option<&Path>,
+    cancelled: &AtomicBool,
+    mut on_progress: impl FnMut(usize, usize),
     mut output: impl FnMut(&str),
 ) -> Result<ExitStatus, BuildError> {
     if board.family() != FpgaFamily::Artix7 {
@@ -442,9 +480,22 @@ pub fn regenerate_ip_cores(
 
     let cores_dir = absolute_path(cores_dir)?;
     let (regenerate_mig, other_xci_files) = partition_mig_xci_files(board, &cores_dir, xci_files)?;
+    let total = if xci_files.is_empty() {
+        existing_core_xci_files(&cores_dir)?.len()
+    } else {
+        usize::from(regenerate_mig) + other_xci_files.len()
+    };
+    let mut last_reported = 0usize;
+    let mut completed_before_script = 0usize;
     let mut last_status = None;
 
     if regenerate_mig {
+        report_ip_progress(
+            completed_before_script + 1,
+            total,
+            &mut last_reported,
+            &mut on_progress,
+        );
         last_status = Some(generate_mig_core(
             board,
             &cores_dir,
@@ -452,22 +503,47 @@ pub fn regenerate_ip_cores(
             cancelled,
             &mut output,
         )?);
+        completed_before_script += 1;
     }
 
     if !other_xci_files.is_empty() || !regenerate_mig {
         let vivado = resolve_vivado_executable(vivado_path)?;
         fs::create_dir_all(&cores_dir)?;
+        report_ip_progress(
+            completed_before_script + 1,
+            total,
+            &mut last_reported,
+            &mut on_progress,
+        );
+        let mut started_in_script = 0usize;
+        let mut filtered_output = |line: &str| {
+            if let Some(core_name) = line.trim().strip_prefix(IP_CORE_START_MARKER) {
+                started_in_script += 1;
+                let current = completed_before_script + started_in_script;
+                report_ip_progress(current, total, &mut last_reported, &mut on_progress);
+                if total > 1 {
+                    output(&format!(
+                        "Regenerating IP core {core_name} ({}/{total})...",
+                        current.clamp(1, total)
+                    ));
+                } else {
+                    output(&format!("Regenerating IP core {core_name}..."));
+                }
+            } else {
+                output(line);
+            }
+        };
         let status = if let Some(status) = try_regenerate_in_space_free_staging(
             board,
             &cores_dir,
             &other_xci_files,
             &vivado,
             cancelled,
-            &mut output,
+            &mut filtered_output,
         )? {
             status
         } else {
-            ensure_valid_ip_project(board, &cores_dir, &vivado, cancelled, &mut output)?;
+            ensure_valid_ip_project(board, &cores_dir, &vivado, cancelled, &mut filtered_output)?;
             let script_path = cores_dir.join("regenerate_ip.tcl");
             fs::write(
                 &script_path,
@@ -480,7 +556,7 @@ pub fn regenerate_ip_cores(
                 &cores_dir,
                 "Vivado IP regeneration",
                 cancelled,
-                &mut output,
+                &mut filtered_output,
             )?
         };
         last_status = Some(status);
@@ -1200,5 +1276,49 @@ mod tests {
             "new-mig"
         );
         assert!(!cores.join(".mig_7series_0_backup").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regenerate_ip_cores_with_progress_reports_each_core_fraction() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("ip-progress");
+        let cores = temp.path().join("cores");
+        let clk_xci = cores.join("clk_wiz_0").join("clk_wiz_0.xci");
+        let fifo_xci = cores.join("fifo_0").join("fifo_0.xci");
+        let mig_xci = cores.join("mig_7series_0").join("mig_7series_0.xci");
+        for path in [&clk_xci, &fifo_xci, &mig_xci] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, "{}").unwrap();
+        }
+        let managed_dir = cores.join("managed_ip_project");
+        fs::create_dir_all(&managed_dir).unwrap();
+        fs::write(managed_dir.join("managed_ip_project.xpr"), "<Project/>").unwrap();
+
+        let mock_vivado = temp.path().join("vivado");
+        fs::write(
+            &mock_vivado,
+            "#!/bin/sh\nset -e\nscript=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-source\" ]; then shift; script=\"$1\"; fi\n  shift\ndone\nif [ \"$(basename \"$script\")\" = \"regenerate_ip.tcl\" ]; then\n  echo \"# puts \\\"ALCHITRY_IP_CORE_START:$ip_name\\\"\"\n  echo \"ALCHITRY_IP_CORE_START:clk_wiz_0\"\n  echo \"ALCHITRY_IP_CORE_START:fifo_0\"\nfi\n",
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_vivado).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_vivado, perms).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let status = super::regenerate_ip_cores_with_progress(
+            Board::PtV2T200,
+            &cores,
+            &[mig_xci, clk_xci, fifo_xci],
+            Some(&mock_vivado),
+            &cancel,
+            |current, total| progress.push((current, total)),
+            |_| {},
+        )
+        .unwrap();
+        assert!(status.success());
+        assert_eq!(progress, vec![(1, 3), (2, 3), (3, 3)]);
     }
 }
