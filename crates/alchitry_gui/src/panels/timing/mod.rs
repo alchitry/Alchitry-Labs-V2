@@ -634,11 +634,19 @@ impl TimingPanel {
                         },
                     )
                 };
+                let full_pair = format!("{} ↔ {}", pair.clock_a, pair.clock_b);
+                let display_pair =
+                    condense_path_pair_with_sep(&pair.clock_a, &pair.clock_b, " ↔ ", 64);
+                let pair_tooltip = (display_pair != full_pair || full_pair.chars().count() > 36)
+                    .then_some(full_pair);
                 div()
                     .id(("timing-clock-rel-row", i))
                     .test_support()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .items_center()
+                    .gap_2()
                     .px_3()
                     .py_1p5()
                     .border_t_1()
@@ -646,36 +654,54 @@ impl TimingPanel {
                     .text_xs()
                     .child(
                         div()
+                            .id(("timing-clock-rel-pair", i))
                             .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
                             .font_family(mono.clone())
                             .text_color(fg)
-                            .child(format!("{} ↔ {}", pair.clock_a, pair.clock_b)),
+                            .when_some(pair_tooltip, |el, tip| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
+                            })
+                            .child(display_pair),
                     )
                     .child(
-                        div().w(px(110.)).child(
-                            div()
-                                .id(SharedString::from(format!("timing-clock-rel-badge-{i}")))
-                                .test_support()
-                                .aria_label(pair.state.label())
-                                .flex()
-                                .items_center()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(badge_color.alpha(0.14))
-                                .text_color(badge_color)
-                                .font_medium()
-                                .child(pair.state.label()),
-                        ),
+                        div()
+                            .w(px(110.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("timing-clock-rel-badge-{i}")))
+                                    .test_support()
+                                    .aria_label(pair.state.label())
+                                    .flex()
+                                    .items_center()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(badge_color.alpha(0.14))
+                                    .text_color(badge_color)
+                                    .font_medium()
+                                    .whitespace_nowrap()
+                                    .child(pair.state.label()),
+                            ),
                     )
                     .child(
                         div()
                             .w(px(85.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
                             .font_family(mono.clone())
                             .text_color(wns_color)
                             .child(fmt_slack(pair.interaction_wns_ns)),
                     )
-                    .child(div().w(px(132.)).child(control))
+                    .child(div().w(px(132.)).flex_shrink_0().child(control))
                     .into_any_element()
             })
             .collect();
@@ -684,14 +710,18 @@ impl TimingPanel {
             div()
                 .id("timing-clock-relationships-section")
                 .test_support()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(div().text_sm().font_semibold().child("Clock Relationships"))
                         .child(
                             div()
@@ -702,14 +732,19 @@ impl TimingPanel {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .rounded_sm()
                         .border_1()
                         .border_color(border)
                         .overflow_hidden()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
+                                .gap_2()
                                 .px_3()
                                 .py_1p5()
                                 .bg(muted)
@@ -718,10 +753,10 @@ impl TimingPanel {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(muted_fg)
-                                .child(div().flex_1().child("Clock Pair"))
-                                .child(div().w(px(110.)).child("Relationship"))
-                                .child(div().w(px(85.)).child("WNS"))
-                                .child(div().w(px(132.)).child("Mode")),
+                                .child(div().flex_1().min_w_0().child("Clock Pair"))
+                                .child(div().w(px(110.)).flex_shrink_0().child("Relationship"))
+                                .child(div().w(px(85.)).flex_shrink_0().child("WNS"))
+                                .child(div().w(px(132.)).flex_shrink_0().child("Mode")),
                         )
                         .children(rows),
                 )
@@ -1526,20 +1561,27 @@ impl TimingPanel {
                 .child("No per-clock timing table reported by toolchain.")
         } else {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().font_semibold().child("Clock Domains"))
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .rounded_sm()
                         .border_1()
                         .border_color(border)
                         .overflow_hidden()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
+                                .gap_2()
                                 .px_3()
                                 .py_1p5()
                                 .bg(muted)
@@ -1548,19 +1590,26 @@ impl TimingPanel {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(muted_fg)
-                                .child(div().flex_1().child("Clock"))
-                                .child(div().w(px(90.)).child("Target"))
-                                .child(div().w(px(95.)).child("Est. Fmax"))
-                                .child(div().w(px(85.)).child("WNS"))
-                                .child(div().w(px(85.)).child("WHS"))
-                                .child(div().w(px(70.)).child("Failing")),
+                                .child(div().flex_1().min_w_0().child("Clock"))
+                                .child(div().w(px(90.)).flex_shrink_0().child("Target"))
+                                .child(div().w(px(95.)).flex_shrink_0().child("Est. Fmax"))
+                                .child(div().w(px(85.)).flex_shrink_0().child("WNS"))
+                                .child(div().w(px(85.)).flex_shrink_0().child("WHS"))
+                                .child(div().w(px(70.)).flex_shrink_0().child("Failing")),
                         )
                         .children(timing.clocks.iter().enumerate().map(|(i, clk)| {
                             let row_color = slack_color(clk.wns_ns, theme);
+                            let display_name = condense_middle(&clk.name, 56);
+                            let name_tooltip = (display_name != clk.name
+                                || clk.name.chars().count() > 36)
+                                .then(|| clk.name.clone());
                             div()
                                 .id(("timing-clock-row", i))
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
+                                .gap_2()
                                 .px_3()
                                 .py_1p5()
                                 .border_t_1()
@@ -1569,42 +1618,71 @@ impl TimingPanel {
                                 .font_family(mono.clone())
                                 .child(
                                     div()
+                                        .id(("timing-clock-name", i))
                                         .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_color(theme.foreground)
-                                        .child(clk.name.clone()),
+                                        .when_some(name_tooltip, |el, tip| {
+                                            el.tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                        })
+                                        .child(display_name),
                                 )
                                 .child(
-                                    div().w(px(90.)).text_color(muted_fg).child(
-                                        clk.target_mhz()
-                                            .map(|m| format!("{m:.1} MHz"))
-                                            .unwrap_or_else(|| "—".to_owned()),
-                                    ),
+                                    div()
+                                        .w(px(90.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_color(muted_fg)
+                                        .child(
+                                            clk.target_mhz()
+                                                .map(|m| format!("{m:.1} MHz"))
+                                                .unwrap_or_else(|| "—".to_owned()),
+                                        ),
                                 )
                                 .child(
-                                    div().w(px(95.)).text_color(theme.foreground).child(
-                                        clk.estimated_fmax_mhz()
-                                            .map(|m| format!("{m:.1} MHz"))
-                                            .unwrap_or_else(|| "—".to_owned()),
-                                    ),
+                                    div()
+                                        .w(px(95.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_color(theme.foreground)
+                                        .child(
+                                            clk.estimated_fmax_mhz()
+                                                .map(|m| format!("{m:.1} MHz"))
+                                                .unwrap_or_else(|| "—".to_owned()),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .w(px(85.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .text_color(row_color)
                                         .child(fmt_slack(clk.wns_ns)),
                                 )
                                 .child(
                                     div()
                                         .w(px(85.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
                                         .text_color(slack_color(clk.whs_ns, theme))
                                         .child(fmt_slack(clk.whs_ns)),
                                 )
                                 .child(
-                                    div().w(px(70.)).text_color(muted_fg).child(
-                                        clk.failing_endpoints
-                                            .map(|f| f.to_string())
-                                            .unwrap_or_else(|| "—".to_owned()),
-                                    ),
+                                    div()
+                                        .w(px(70.))
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .text_color(muted_fg)
+                                        .child(
+                                            clk.failing_endpoints
+                                                .map(|f| f.to_string())
+                                                .unwrap_or_else(|| "—".to_owned()),
+                                        ),
                                 )
                         })),
                 )
@@ -1621,6 +1699,8 @@ impl TimingPanel {
         }
         let diagnoses_section = (!diag_items.is_empty()).then(|| {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1p5()
@@ -1654,47 +1734,85 @@ impl TimingPanel {
         // Clock interactions
         let interactions_section = (!timing.clock_interactions.is_empty()).then(|| {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
                 .child(div().text_sm().font_semibold().child("Clock Interactions"))
-                .child(div().rounded_sm().border_1().border_color(border).children(
-                    timing.clock_interactions.iter().take(12).map(|ci| {
-                        let color = if ci.unsafe_cdc {
-                            theme.danger
-                        } else {
-                            theme.success
-                        };
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .px_3()
-                            .py_1()
-                            .border_t_1()
-                            .border_color(border.alpha(0.5))
-                            .text_xs()
-                            .font_family(mono.clone())
-                            .child(format!("{} → {}", ci.from_clock, ci.to_clock))
-                            .child(
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border)
+                        .overflow_hidden()
+                        .children(timing.clock_interactions.iter().take(12).enumerate().map(
+                            |(i, ci)| {
+                                let color = if ci.unsafe_cdc {
+                                    theme.danger
+                                } else {
+                                    theme.success
+                                };
+                                let full_pair = format!("{} → {}", ci.from_clock, ci.to_clock);
+                                let display_pair =
+                                    condense_path_pair(&ci.from_clock, &ci.to_clock, 64);
+                                let pair_tooltip = (display_pair != full_pair
+                                    || full_pair.chars().count() > 36)
+                                    .then_some(full_pair);
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap_3()
-                                    .child(fmt_slack(ci.wns_ns))
+                                    .justify_between()
+                                    .gap_2()
+                                    .px_3()
+                                    .py_1()
+                                    .border_t_1()
+                                    .border_color(border.alpha(0.5))
+                                    .text_xs()
+                                    .font_family(mono.clone())
                                     .child(
                                         div()
-                                            .text_color(color)
-                                            .child(ci.inter_clock_constraints.clone()),
-                                    ),
-                            )
-                    }),
-                ))
+                                            .id(("timing-clock-interaction-pair", i))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .when_some(pair_tooltip, |el, tip| {
+                                                el.tooltip(move |window, cx| {
+                                                    Tooltip::new(tip.clone()).build(window, cx)
+                                                })
+                                            })
+                                            .child(display_pair),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
+                                            .whitespace_nowrap()
+                                            .child(fmt_slack(ci.wns_ns))
+                                            .child(
+                                                div()
+                                                    .text_color(color)
+                                                    .child(ci.inter_clock_constraints.clone()),
+                                            ),
+                                    )
+                            },
+                        )),
+                )
         });
 
         // Check timing warnings
         let warnings_section = (!timing.check_warnings.is_empty()).then(|| {
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -1706,9 +1824,12 @@ impl TimingPanel {
                 )
                 .children(timing.check_warnings.iter().map(|warn| {
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .px_3()
                         .py_1p5()
                         .rounded_sm()
@@ -1716,9 +1837,15 @@ impl TimingPanel {
                         .border_color(theme.warning.alpha(0.4))
                         .bg(theme.warning.alpha(0.06))
                         .text_xs()
-                        .child(format!("{}: {}", warn.kind, warn.summary))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(format!("{}: {}", warn.kind, warn.summary)),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
                                 .font_family(mono.clone())
                                 .text_color(theme.warning)
                                 .child(warn.count.to_string()),
@@ -1735,6 +1862,8 @@ impl TimingPanel {
             "timing-overview-scroll",
             &self.main_scroll,
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_4()
@@ -1748,6 +1877,7 @@ impl TimingPanel {
                 .children(warnings_section),
         )
         .flex_1()
+        .min_w_0()
         .min_h_0()
         .into_any_element()
     }
@@ -2657,6 +2787,8 @@ impl TimingPanel {
             "timing-hotspots-scroll",
             &self.main_scroll,
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -2679,8 +2811,15 @@ impl TimingPanel {
                     let s_color = slack_color(hs.worst_slack_ns, theme);
                     let module_query = hs.instance_path.clone();
                     let lucid_file = hs.file.clone();
+                    let full_title = format!("{} ({})", hs.instance_path, hs.module_name);
+                    let display_title = condense_middle(&full_title, 64);
+                    let title_tooltip = (display_title != full_title
+                        || full_title.chars().count() > 36)
+                        .then_some(full_title);
                     div()
                         .id(("timing-hotspot-row", i))
+                        .w_full()
+                        .min_w_0()
                         .p_3()
                         .rounded_sm()
                         .border_1()
@@ -2692,18 +2831,28 @@ impl TimingPanel {
                         .gap_3()
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap_0p5()
                                 .child(
                                     div()
+                                        .id(("timing-hotspot-title", i))
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
                                         .text_xs()
                                         .font_semibold()
                                         .font_family(mono.clone())
-                                        .child(format!(
-                                            "{} ({})",
-                                            hs.instance_path, hs.module_name
-                                        )),
+                                        .when_some(title_tooltip, |el, tip| {
+                                            el.tooltip(move |window, cx| {
+                                                Tooltip::new(tip.clone()).build(window, cx)
+                                            })
+                                        })
+                                        .child(display_title),
                                 )
                                 .child(div().text_xs().text_color(muted_fg).child(format!(
                                     "{} failing / {} total paths · Worst slack: {}",
@@ -2714,11 +2863,13 @@ impl TimingPanel {
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
                                 .gap_2()
                                 .child(
                                     div()
+                                        .whitespace_nowrap()
                                         .text_xs()
                                         .font_semibold()
                                         .font_family(mono.clone())
@@ -2756,6 +2907,7 @@ impl TimingPanel {
                 })),
         )
         .flex_1()
+        .min_w_0()
         .min_h_0()
         .into_any_element()
     }
@@ -2777,6 +2929,8 @@ impl TimingPanel {
             "timing-history-scroll",
             &self.main_scroll,
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -2784,8 +2938,10 @@ impl TimingPanel {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
                         .items_center()
                         .justify_between()
+                        .gap_2()
                         .child(
                             div()
                                 .text_sm()
@@ -2810,14 +2966,19 @@ impl TimingPanel {
                 .when(!entries.is_empty(), |col| {
                     col.child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .rounded_sm()
                             .border_1()
                             .border_color(border)
                             .overflow_hidden()
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
+                                    .gap_2()
                                     .px_3()
                                     .py_1p5()
                                     .bg(muted)
@@ -2826,13 +2987,13 @@ impl TimingPanel {
                                     .text_xs()
                                     .font_semibold()
                                     .text_color(muted_fg)
-                                    .child(div().w(px(55.)).child("Run"))
-                                    .child(div().w(px(110.)).child("Toolchain"))
-                                    .child(div().w(px(95.)).child("Status"))
-                                    .child(div().w(px(90.)).child("WNS"))
-                                    .child(div().w(px(90.)).child("Δ WNS"))
-                                    .child(div().w(px(90.)).child("Fmax"))
-                                    .child(div().flex_1().child("Strategy")),
+                                    .child(div().w(px(55.)).flex_shrink_0().child("Run"))
+                                    .child(div().w(px(110.)).flex_shrink_0().child("Toolchain"))
+                                    .child(div().w(px(95.)).flex_shrink_0().child("Status"))
+                                    .child(div().w(px(90.)).flex_shrink_0().child("WNS"))
+                                    .child(div().w(px(90.)).flex_shrink_0().child("Δ WNS"))
+                                    .child(div().w(px(90.)).flex_shrink_0().child("Fmax"))
+                                    .child(div().flex_1().min_w_0().child("Strategy")),
                             )
                             .children(entries.iter().enumerate().rev().map(|(idx, entry)| {
                                 let is_baseline = baseline_idx == Some(idx);
@@ -2853,8 +3014,11 @@ impl TimingPanel {
                                 };
                                 div()
                                     .id(("timing-history-row", idx))
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
+                                    .gap_2()
                                     .px_3()
                                     .py_1p5()
                                     .border_t_1()
@@ -2872,47 +3036,74 @@ impl TimingPanel {
                                     }))
                                     .text_xs()
                                     .font_family(mono.clone())
-                                    .child(div().w(px(55.)).child(if is_baseline {
-                                        format!("#{} *", idx + 1)
-                                    } else {
-                                        format!("#{}", idx + 1)
-                                    }))
+                                    .child(
+                                        div()
+                                            .w(px(55.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child(if is_baseline {
+                                                format!("#{} *", idx + 1)
+                                            } else {
+                                                format!("#{}", idx + 1)
+                                            }),
+                                    )
                                     .child(
                                         div()
                                             .w(px(110.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .text_color(muted_fg)
                                             .child(entry.toolchain.label()),
                                     )
                                     .child(
                                         div()
                                             .w(px(95.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .text_color(status_color)
                                             .child(entry.status.label()),
                                     )
                                     .child(
                                         div()
                                             .w(px(90.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
                                             .text_color(slack_color(entry.wns_ns, theme))
                                             .child(fmt_slack(entry.wns_ns)),
                                     )
-                                    .child(div().w(px(90.)).text_color(delta_color).child(
-                                        if is_baseline {
-                                            "baseline".to_owned()
-                                        } else {
-                                            delta_wns
-                                                .map(|d| format!("{d:+.3} ns"))
-                                                .unwrap_or_else(|| "—".to_owned())
-                                        },
-                                    ))
-                                    .child(div().w(px(90.)).child(
-                                        entry
-                                            .fmax_mhz
-                                            .map(|f| format!("{f:.1} MHz"))
-                                            .unwrap_or_else(|| "—".to_owned()),
-                                    ))
+                                    .child(
+                                        div()
+                                            .w(px(90.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .text_color(delta_color)
+                                            .child(if is_baseline {
+                                                "baseline".to_owned()
+                                            } else {
+                                                delta_wns
+                                                    .map(|d| format!("{d:+.3} ns"))
+                                                    .unwrap_or_else(|| "—".to_owned())
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(90.))
+                                            .flex_shrink_0()
+                                            .whitespace_nowrap()
+                                            .child(
+                                                entry
+                                                    .fmax_mhz
+                                                    .map(|f| format!("{f:.1} MHz"))
+                                                    .unwrap_or_else(|| "—".to_owned()),
+                                            ),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
                                             .text_color(muted_fg)
                                             .child(entry.strategy.clone()),
                                     )
@@ -2921,6 +3112,7 @@ impl TimingPanel {
                 }),
         )
         .flex_1()
+        .min_w_0()
         .min_h_0()
         .into_any_element()
     }
@@ -2958,6 +3150,7 @@ impl Render for TimingPanel {
                         self.render_clock_relationships(&clock_pairs, window, cx);
                     div()
                         .flex_1()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .items_center()
@@ -2991,7 +3184,9 @@ impl Render for TimingPanel {
                                 }),
                         )
                         .when_some(relationships_section, |container, rel| {
-                            container.child(div().w_full().max_w(px(640.)).pt_4().child(rel))
+                            container.child(
+                                div().w_full().min_w_0().max_w(px(640.)).pt_4().child(rel),
+                            )
                         })
                         .into_any_element()
                 }
@@ -3089,19 +3284,17 @@ fn condense_middle(text: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
-/// Formats `src → dst` within `max_total_chars`, sharing unused budget from a
+/// Formats `src<sep>dst` within `max_total_chars`, sharing unused budget from a
 /// short endpoint with the longer endpoint before condensing either middle.
-fn condense_path_pair(src: &str, dst: &str, max_total_chars: usize) -> String {
-    const SEP: &str = " → ";
-    const SEP_CHARS: usize = 3;
-
+fn condense_path_pair_with_sep(src: &str, dst: &str, sep: &str, max_total_chars: usize) -> String {
+    let sep_chars = sep.chars().count();
     let src_len = src.chars().count();
     let dst_len = dst.chars().count();
-    if src_len + SEP_CHARS + dst_len <= max_total_chars {
-        return format!("{src}{SEP}{dst}");
+    if src_len + sep_chars + dst_len <= max_total_chars {
+        return format!("{src}{sep}{dst}");
     }
 
-    let budget = max_total_chars.saturating_sub(SEP_CHARS);
+    let budget = max_total_chars.saturating_sub(sep_chars);
     let half = budget / 2;
     let other_half = budget - half;
 
@@ -3114,10 +3307,16 @@ fn condense_path_pair(src: &str, dst: &str, max_total_chars: usize) -> String {
     };
 
     format!(
-        "{}{SEP}{}",
+        "{}{sep}{}",
         condense_middle(src, src_budget),
         condense_middle(dst, dst_budget),
     )
+}
+
+/// Formats `src → dst` within `max_total_chars`, sharing unused budget from a
+/// short endpoint with the longer endpoint before condensing either middle.
+fn condense_path_pair(src: &str, dst: &str, max_total_chars: usize) -> String {
+    condense_path_pair_with_sep(src, dst, " → ", max_total_chars)
 }
 
 #[cfg(test)]
