@@ -1,14 +1,19 @@
+use std::path::Path;
+
 use alchitry_project::NewFileKind;
 use gpui_kit::{
     base::{Disableable, StyledExt},
     component::{
+        ActiveTheme,
         button::{Button, ButtonVariants},
         input::{InputEvent, InputState},
     },
     *,
 };
 
-use crate::ui::{ValidatedInput, dialog_footer, section_description};
+use crate::ui::{
+    MultiSliderOption, ValidatedInput, dialog_footer, multi_slider, section_description,
+};
 
 use crate::workspace::WorkspaceShell;
 
@@ -19,10 +24,29 @@ const DIALOG_WIDTH: Pixels = px(480.);
 const ERROR_LINE_HEIGHT: Rems = rems(1.25);
 const ERROR_LINES: f32 = 2.;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum LucidFileTemplate {
+    #[default]
+    Module,
+    HlsModule,
+    HlsPipeline,
+}
+
+impl LucidFileTemplate {
+    fn render(self, module_name: &str) -> String {
+        match self {
+            Self::Module => format!("module {module_name} () {{\n}}\n"),
+            Self::HlsModule => format!("hls module {module_name} () {{\n}}\n"),
+            Self::HlsPipeline => format!("hls pipeline {module_name} () {{\n}}\n"),
+        }
+    }
+}
+
 pub(crate) struct NewFileDialog {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
     kind: NewFileKind,
+    lucid_template: LucidFileTemplate,
     title: Option<String>,
     contents: Option<String>,
     name_input: Entity<InputState>,
@@ -98,6 +122,7 @@ impl NewFileDialog {
             shell,
             main_window,
             kind,
+            lucid_template: LucidFileTemplate::default(),
             title: defaults.title,
             contents: defaults.contents,
             name_input,
@@ -125,19 +150,26 @@ impl NewFileDialog {
 
     fn create(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name_input.read(cx).value().to_string();
+        let lucid_template = (self.kind == NewFileKind::Lucid && self.contents.is_none())
+            .then_some(self.lucid_template);
         let result = self.main_window.update(cx, |_, main_window, cx| {
             self.shell.update(cx, |shell, cx| {
-                if let Some(contents) = self.contents.as_deref() {
-                    shell.create_named_project_file_with_contents(
-                        self.kind,
-                        &name,
-                        Some(contents),
-                        main_window,
-                        cx,
-                    )
-                } else {
-                    shell.create_named_project_file(self.kind, &name, main_window, cx)
-                }
+                let template_contents = lucid_template.and_then(|template| {
+                    let validated = shell.validate_new_file_name(self.kind, &name).ok()?;
+                    let module_name = Path::new(&validated)
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .unwrap_or("new_module");
+                    Some(template.render(module_name))
+                });
+                let contents = self.contents.as_deref().or(template_contents.as_deref());
+                shell.create_named_project_file_with_contents(
+                    self.kind,
+                    &name,
+                    contents,
+                    main_window,
+                    cx,
+                )
             })
         });
         match result {
@@ -151,7 +183,7 @@ impl NewFileDialog {
 }
 
 impl Render for NewFileDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let (default_title, extension) = match self.kind {
             NewFileKind::Lucid => ("New Lucid source", ".luc"),
             NewFileKind::SystemVerilog => ("New SystemVerilog source", ".sv"),
@@ -164,6 +196,59 @@ impl Render for NewFileDialog {
         };
         let title = self.title.as_deref().unwrap_or(default_title);
         let has_error = self.error.is_some();
+        let template_selector =
+            (self.kind == NewFileKind::Lucid && self.contents.is_none()).then(|| {
+                let dialog = cx.weak_entity();
+                let options = vec![
+                    MultiSliderOption {
+                        value: LucidFileTemplate::Module,
+                        label: "Module".into(),
+                        tooltip: Some("Standard RTL Lucid module".into()),
+                        id: ElementId::Name("new-lucid-template-module".into()),
+                    },
+                    MultiSliderOption {
+                        value: LucidFileTemplate::HlsModule,
+                        label: "HLS Module".into(),
+                        tooltip: Some("High-level synthesis module (hls module)".into()),
+                        id: ElementId::Name("new-lucid-template-hls-module".into()),
+                    },
+                    MultiSliderOption {
+                        value: LucidFileTemplate::HlsPipeline,
+                        label: "HLS Pipeline".into(),
+                        tooltip: Some(
+                            "Streaming high-level synthesis pipeline (hls pipeline)".into(),
+                        ),
+                        id: ElementId::Name("new-lucid-template-hls-pipeline".into()),
+                    },
+                ];
+                let slider = multi_slider(
+                    "new-lucid-template-selector",
+                    options,
+                    self.lucid_template,
+                    window,
+                    cx,
+                    move |template, _window, cx| {
+                        let _ = dialog.update(cx, |this, cx| {
+                            if this.lucid_template != template {
+                                this.lucid_template = template;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Template"),
+                    )
+                    .child(div().flex().items_center().child(slider))
+            });
         let name_field = ValidatedInput::new("new-file-name-input", &self.name_input)
             .error(self.error.clone())
             .error_id("new-file-error")
@@ -180,6 +265,7 @@ impl Render for NewFileDialog {
                 format!("The file will be created in its project folder with {extension}."),
                 cx,
             ))
+            .children(template_selector)
             .child(name_field);
         div()
             .size_full()

@@ -357,6 +357,83 @@ fn module_testbench_creation_uses_the_module_name_and_generated_template(cx: &mu
 }
 
 #[gpui_kit::test]
+fn new_lucid_file_dialog_supports_module_hls_module_and_hls_pipeline_templates(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, path) = project();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path.clone(), window, cx);
+        });
+    })
+    .unwrap();
+
+    for (button_id, file_name, expected_contents) in [
+        (
+            "new-lucid-template-hls-module",
+            "my_hls_mod",
+            "hls module my_hls_mod () {\n}\n",
+        ),
+        (
+            "new-lucid-template-hls-pipeline",
+            "my_hls_pipe",
+            "hls pipeline my_hls_pipe () {\n}\n",
+        ),
+    ] {
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.create_new_file(NewFileKind::Lucid, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let dialog = cx
+            .update(|cx| shell.read(cx).dialog_window)
+            .expect("new lucid file dialog should open");
+        cx.update_window(dialog, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("new-lucid-template-selector").is_some());
+            window.click(button_id, cx);
+            window.render_frame(cx);
+            window.click("new-file-name-input", cx);
+            window.press(&mod_key("a"), cx);
+            window.input(file_name, cx);
+            window.click("create-project-file", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        let created_path = path
+            .parent()
+            .unwrap()
+            .join(format!("source/{file_name}.luc"));
+        assert_eq!(
+            fs::read_to_string(&created_path).unwrap(),
+            expected_contents
+        );
+    }
+
+    // Non-Lucid file dialogs should not show the Lucid template selector.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.create_new_file(NewFileKind::SystemVerilog, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let sv_dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("new sv file dialog should open");
+    cx.update_window(sv_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-lucid-template-selector").is_none());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     let (_directory, path) = project();
     // Register a Lucid file whose module name differs from its file name.
