@@ -212,6 +212,7 @@ impl WorkspaceShell {
                     format!("Started build ({board_name}, {toolchain})"),
                 );
                 shell.focus_output_panel(window, cx);
+                *shell.shared.timing_highlight.borrow_mut() = None;
                 *shell.shared.last_build.borrow_mut() = Some(BuildState::Running);
                 shell.pending_load_after_build = load_after;
                 #[cfg(test)]
@@ -518,7 +519,11 @@ impl WorkspaceShell {
         if let Some(board) = board
             && let Some(meta) = read_build_timing_meta(&build_dir, board)
         {
-            if !meta.constraints_met || meta.status == alchitry_build::TimingStatus::Failed {
+            let meta_failed = meta.status == alchitry_build::TimingStatus::Failed
+                || meta.wns_ns.is_some_and(|v| v < 0.0)
+                || meta.whs_ns.is_some_and(|v| v < 0.0)
+                || meta.failing_endpoints.is_some_and(|n| n > 0);
+            if meta_failed {
                 let mut parts = Vec::new();
                 if let Some(wns) = meta.wns_ns {
                     parts.push(format!("WNS {wns:+.3} ns"));

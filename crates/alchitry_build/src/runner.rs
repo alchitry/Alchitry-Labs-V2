@@ -52,7 +52,10 @@ fn read_build_reports_with_name_map(
     let nextpnr_path = directory.join("alchitry_nextpnr.json");
     if let Ok(text) = fs::read_to_string(&nextpnr_path) {
         let (mut timing, utilization) = parse_nextpnr_report(&text);
-        if !timing.clocks.is_empty() || !utilization.resources.is_empty() {
+        if !timing.clocks.is_empty()
+            || !timing.paths.is_empty()
+            || !utilization.resources.is_empty()
+        {
             timing.toolchain = if board.family() == FpgaFamily::Artix7 {
                 TimingToolchain::NextpnrXilinx
             } else {

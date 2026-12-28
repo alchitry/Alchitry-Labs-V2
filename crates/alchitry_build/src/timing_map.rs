@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lucid_sv::{InstanceName, ModuleName, NameMap, SignalName};
 
@@ -18,12 +18,7 @@ impl<'a> NameMapResolver<'a> {
             modules_by_sv.insert(module.sv_module.as_str(), module);
             modules_by_sv.insert(module.lucid_module.as_str(), module);
         }
-        let top_sv_module = top_sv_module.or_else(|| {
-            name_map
-                .modules
-                .first()
-                .map(|module| module.sv_module.as_str())
-        });
+        let top_sv_module = top_sv_module.or_else(|| infer_top_sv_module(name_map));
         Self {
             modules_by_sv,
             top_sv_module,
@@ -64,11 +59,22 @@ impl<'a> NameMapResolver<'a> {
                 if let Some(bracket) = bracket {
                     pending_indices.push(bracket);
                 }
-                // If the next segment is the actual instance name, consume it together;
-                // otherwise try matching `for_inst` directly.
+                // Accumulate nested generate-loop dimensions (`forLoop_idx_0_m[1]/forLoop_idx_1_m[3]`)
+                // and defer to the following instance segment (including SV-escaped names like `L_reg`).
                 if idx + 1 < segments.len() {
-                    let next_base = strip_brackets(&segments[idx + 1]).0;
-                    if next_base == for_inst {
+                    let next_seg = &segments[idx + 1];
+                    if parse_forloop_segment(next_seg)
+                        .is_some_and(|(next_for, _)| next_for == for_inst)
+                    {
+                        idx += 1;
+                        continue;
+                    }
+                    let next_base = strip_brackets(next_seg).0;
+                    let next_matches_inst = next_base == for_inst
+                        || find_instance(current_module, for_inst).is_some_and(|inst| {
+                            inst.sv_name == next_base || inst.lucid_name == next_base
+                        });
+                    if next_matches_inst {
                         idx += 1;
                         continue;
                     }
@@ -159,7 +165,7 @@ impl<'a> NameMapResolver<'a> {
         // We walked into at least one Lucid submodule instance, even if the leaf cell was a synthesized LUT/carry.
         if !instance_path.is_empty() {
             let (file, start, end) = if !current_module.lucid_file.is_empty() {
-                (Some(current_module.lucid_file.clone()), Some(0), Some(0))
+                (Some(current_module.lucid_file.clone()), None, None)
             } else if let Some((inst, parent)) = last_inst {
                 (
                     Some(parent.lucid_file.clone()),
@@ -202,6 +208,31 @@ impl<'a> NameMapResolver<'a> {
 
         None
     }
+}
+
+fn infer_top_sv_module(name_map: &NameMap) -> Option<&str> {
+    let mut instantiated = HashSet::new();
+    for module in &name_map.modules {
+        for inst in &module.instances {
+            instantiated.insert(inst.sv_module.as_str());
+            instantiated.insert(inst.lucid_module.as_str());
+        }
+    }
+    let roots: Vec<&ModuleName> = name_map
+        .modules
+        .iter()
+        .filter(|m| {
+            !instantiated.contains(m.sv_module.as_str())
+                && !instantiated.contains(m.lucid_module.as_str())
+        })
+        .collect();
+    roots
+        .iter()
+        .copied()
+        .find(|m| matches!(m.lucid_module.as_str(), "alchitry_top" | "top"))
+        .or_else(|| roots.first().copied())
+        .or_else(|| name_map.modules.first())
+        .map(|m| m.sv_module.as_str())
 }
 
 pub fn apply_name_map_to_timing(
@@ -362,26 +393,29 @@ fn tokenize_netlist_path(raw: &str) -> Vec<String> {
     if let Some((before, _)) = s.split_once(" (") {
         s = before.trim();
     }
-    // Strip Yosys cell suffix such as `$abc$...`, `$_DFF_P_.Q`, `$sdff...`
-    // while keeping hierarchical dots before it.
     let mut segments = Vec::new();
     for slash_part in s.split('/') {
         let part = slash_part.trim().trim_start_matches('\\');
-        if part.is_empty() || is_pin_suffix(part) {
+        if part.is_empty() || (!segments.is_empty() && is_pin_suffix(part)) {
+            continue;
+        }
+        if part.starts_with('$') {
+            segments.push(part.to_owned());
             continue;
         }
         // Split dot-separated hierarchy (nextpnr / Synplify / Vivado generate blocks),
-        // dropping trailing pin tokens like `.Q`, `.D`, `.C`, `.I0`, `.O`.
+        // dropping trailing primitive pin tokens like `.Q`, `.D`, `.C`, `.I0`, `.O`
+        // only when preceded by at least one cell/hierarchy token.
         let mut dot_parts: Vec<&str> = part.split('.').collect();
-        while dot_parts
-            .last()
-            .is_some_and(|last| last.is_empty() || is_pin_suffix(last))
-        {
+        while dot_parts.last().is_some_and(|last| {
+            last.is_empty()
+                || ((dot_parts.len() > 1 || !segments.is_empty()) && is_pin_suffix(last))
+        }) {
             dot_parts.pop();
         }
         for dp in dot_parts {
             let cleaned = dp.trim().trim_start_matches('\\');
-            if !cleaned.is_empty() && !cleaned.starts_with('$') {
+            if !cleaned.is_empty() {
                 segments.push(cleaned.to_owned());
             }
         }
@@ -427,8 +461,6 @@ fn is_pin_suffix(token: &str) -> bool {
             | "O[1]"
             | "O[2]"
             | "O[3]"
-            | "in"
-            | "out"
     )
 }
 
@@ -446,6 +478,9 @@ fn match_signal_in_module<'a>(
     module: &'a ModuleName,
     segment: &str,
 ) -> Option<(&'a SignalName, Option<String>)> {
+    if segment.starts_with('$') {
+        return fuzzy_match_signal(module, segment);
+    }
     // Strip any `$...` Yosys suffix first (e.g. `D_cnt_q[0]$_DFF_P_` -> `D_cnt_q[0]`).
     let before_dollar = segment.split('$').next().unwrap_or(segment);
     let (raw_base, raw_bracket) = strip_brackets(before_dollar);
@@ -752,5 +787,155 @@ mod tests {
         assert_eq!(summary.module_hotspots[0].worst_slack_ns, Some(-1.2));
         assert_eq!(summary.module_hotspots[1].instance_path, "alchitry_top");
         assert_eq!(summary.module_hotspots[1].failing_paths, 1);
+    }
+
+    #[test]
+    fn resolves_non_first_root_multidim_arrays_escaped_names_yosys_abc_and_in_out_ports() {
+        // Put leaf submodules BEFORE `alchitry_top` (as alphabetical sorting does in lucid_sv).
+        let map = NameMap {
+            modules: vec![
+                ModuleName {
+                    lucid_module: "adder_leaf".to_owned(),
+                    lucid_file: "source/adder_leaf.luc".to_owned(),
+                    sv_module: "adder_leaf".to_owned(),
+                    sv_file: "adder_leaf.sv".to_owned(),
+                    signals: vec![SignalName {
+                        lucid_name: "res.q".to_owned(),
+                        sv_name: "D_res_q".to_owned(),
+                        kind: "DffQ".to_owned(),
+                        start: 45,
+                        end: 48,
+                    }],
+                    instances: Vec::new(),
+                },
+                ModuleName {
+                    lucid_module: "edge_detector".to_owned(),
+                    lucid_file: "source/edge_detector.luc".to_owned(),
+                    sv_module: "edge_detector".to_owned(),
+                    sv_file: "edge_detector.sv".to_owned(),
+                    signals: vec![
+                        SignalName {
+                            lucid_name: "in".to_owned(),
+                            sv_name: "in".to_owned(),
+                            kind: "Input".to_owned(),
+                            start: 12,
+                            end: 14,
+                        },
+                        SignalName {
+                            lucid_name: "out".to_owned(),
+                            sv_name: "out".to_owned(),
+                            kind: "Output".to_owned(),
+                            start: 20,
+                            end: 23,
+                        },
+                    ],
+                    instances: Vec::new(),
+                },
+                ModuleName {
+                    lucid_module: "alchitry_top".to_owned(),
+                    lucid_file: "source/alchitry_top.luc".to_owned(),
+                    sv_module: "alchitry_top".to_owned(),
+                    sv_file: "alchitry_top.sv".to_owned(),
+                    signals: vec![
+                        SignalName {
+                            lucid_name: "cnt.q".to_owned(),
+                            sv_name: "D_cnt_q".to_owned(),
+                            kind: "DffQ".to_owned(),
+                            start: 50,
+                            end: 55,
+                        },
+                        SignalName {
+                            lucid_name: "out".to_owned(),
+                            sv_name: "out".to_owned(),
+                            kind: "Output".to_owned(),
+                            start: 60,
+                            end: 63,
+                        },
+                    ],
+                    instances: vec![
+                        InstanceName {
+                            lucid_name: "grid".to_owned(),
+                            sv_name: "grid".to_owned(),
+                            lucid_module: "adder_leaf".to_owned(),
+                            sv_module: "adder_leaf".to_owned(),
+                            array_dims: 2,
+                            start: 80,
+                            end: 84,
+                        },
+                        InstanceName {
+                            lucid_name: "reg".to_owned(),
+                            sv_name: "L_reg".to_owned(),
+                            lucid_module: "adder_leaf".to_owned(),
+                            sv_module: "adder_leaf".to_owned(),
+                            array_dims: 1,
+                            start: 90,
+                            end: 93,
+                        },
+                        InstanceName {
+                            lucid_name: "edge_det".to_owned(),
+                            sv_name: "edge_det".to_owned(),
+                            lucid_module: "edge_detector".to_owned(),
+                            sv_module: "edge_detector".to_owned(),
+                            array_dims: 0,
+                            start: 100,
+                            end: 108,
+                        },
+                    ],
+                },
+            ],
+        };
+
+        // `top_sv_module = None` (as used by `read_build_reports`) must infer `alchitry_top`, not `adder_leaf`.
+        let resolver = NameMapResolver::new(&map, None);
+
+        // 2D arrayed instance
+        let multidim = resolver
+            .resolve("forLoop_idx_0_grid[1]/forLoop_idx_1_grid[3]/grid/D_res_q_reg[7]/D")
+            .expect("should resolve 2D arrayed instance");
+        assert_eq!(multidim.display, "grid[1][3].res.q[7]");
+        assert_eq!(multidim.file.as_deref(), Some("source/adder_leaf.luc"));
+
+        // SV-escaped reserved-word arrayed instance (`reg` -> `L_reg`)
+        let escaped = resolver
+            .resolve("forLoop_idx_0_reg[2].L_reg/D_res_q_reg[0]/Q")
+            .expect("should resolve SV-escaped arrayed instance");
+        assert_eq!(escaped.display, "reg[2].res.q[0]");
+        assert_eq!(escaped.confidence, ResolvedEndpointConfidence::Exact);
+
+        // Yosys `$abc$...` net names both at top level and inside submodules
+        let yosys_top = resolver
+            .resolve("$abc$123$D_cnt_q[4]")
+            .expect("should fuzzy-resolve top-level Yosys $abc net");
+        assert_eq!(yosys_top.display, "cnt.q[4]");
+
+        let yosys_sub = resolver
+            .resolve("forLoop_idx_0_reg[1].L_reg/$abc$456$D_res_q[2]")
+            .expect("should fuzzy-resolve submodule Yosys $abc net");
+        assert_eq!(yosys_sub.display, "reg[1].res.q[2]");
+
+        // Ports named `in` and `out` must not be stripped as primitive pin suffixes
+        let edge_out = resolver
+            .resolve("edge_det/out")
+            .expect("should resolve `out` signal inside submodule");
+        assert_eq!(edge_out.display, "edge_det.out");
+        assert_eq!(edge_out.confidence, ResolvedEndpointConfidence::Exact);
+
+        let edge_in = resolver
+            .resolve("edge_det.in")
+            .expect("should resolve `in` signal inside dot-separated submodule");
+        assert_eq!(edge_in.display, "edge_det.in");
+
+        let top_out = resolver
+            .resolve("out")
+            .expect("should resolve top-level `out` port");
+        assert_eq!(top_out.display, "out");
+
+        // Unresolved synthesized cell inside submodule should have `start: None, end: None`
+        let mod_only = resolver
+            .resolve("edge_det/synth_carry_chain_0/CO")
+            .expect("should resolve to ModuleOnly");
+        assert_eq!(mod_only.confidence, ResolvedEndpointConfidence::ModuleOnly);
+        assert_eq!(mod_only.start, None);
+        assert_eq!(mod_only.end, None);
     }
 }

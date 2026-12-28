@@ -37,7 +37,10 @@ impl TimingEditorHighlight {
                 let Some(file) = loc.file.as_deref().filter(|f| !f.is_empty()) else {
                     return;
                 };
-                let offset = loc.start.unwrap_or(0) as usize;
+                let Some(start) = loc.start else {
+                    return;
+                };
+                let offset = start as usize;
                 if !entries.iter().any(|e: &TimingHighlightEntry| {
                     e.lucid_file == file && e.offset == offset && e.is_endpoint == is_endpoint
                 }) {

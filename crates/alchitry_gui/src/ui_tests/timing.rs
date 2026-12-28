@@ -368,3 +368,185 @@ fn settings_persists_timing_preferences_and_vivado_dcp_toggle(cx: &mut TestAppCo
         BuildTimingStrategy::HighEffort
     );
 }
+
+#[gpui_kit::test]
+fn editor_highlights_track_filtered_selection_ignore_unlocated_hops_and_clear_on_close(
+    cx: &mut TestAppContext,
+) {
+    let (_proj_dir, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    let mut timing = TimingSummary {
+        status: TimingStatus::Failed,
+        constraints_met: false,
+        toolchain: TimingToolchain::Vivado,
+        report_stage: TimingReportStage::PostRoute,
+        wns_ns: Some(-1.0),
+        paths: vec![
+            TimingPath {
+                index: 1,
+                check_type: TimingCheckType::Setup,
+                slack_ns: Some(-1.0),
+                source: "D_a_q_reg/C".to_owned(),
+                destination: "D_a_q_reg/D".to_owned(),
+                source_lucid: Some(ResolvedLucidLocation {
+                    display: "a.q".to_owned(),
+                    module: Some("alchitry_top".to_owned()),
+                    file: Some("source/alchitry_top.luc".to_owned()),
+                    start: Some(12),
+                    end: Some(15),
+                    confidence: ResolvedEndpointConfidence::Exact,
+                    ..Default::default()
+                }),
+                hops: vec![TimingHop {
+                    kind: TimingHopKind::Logic,
+                    resource: "alu/synth_carry".to_owned(),
+                    lucid: Some(ResolvedLucidLocation {
+                        display: "alu".to_owned(),
+                        module: Some("alu_core".to_owned()),
+                        file: Some("source/alu_core.luc".to_owned()),
+                        start: None,
+                        end: None,
+                        confidence: ResolvedEndpointConfidence::ModuleOnly,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            TimingPath {
+                index: 2,
+                check_type: TimingCheckType::Hold,
+                slack_ns: Some(-0.2),
+                source: "D_b_q_reg/C".to_owned(),
+                destination: "D_b_q_reg/D".to_owned(),
+                source_lucid: Some(ResolvedLucidLocation {
+                    display: "b.q".to_owned(),
+                    module: Some("alchitry_top".to_owned()),
+                    file: Some("source/alchitry_top.luc".to_owned()),
+                    start: Some(44),
+                    end: Some(47),
+                    confidence: ResolvedEndpointConfidence::Exact,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    timing.finalize();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
+                timing: Some(timing),
+                utilization: None,
+            });
+            shell.open_timing_panel(window, cx);
+        });
+        window.render_frame(cx);
+        window.click("timing-tab-paths", cx);
+        window.render_frame(cx);
+        window.click("timing-highlight-toggle", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // ModuleOnly hop with `start: None` must NOT add a bogus offset-0 line highlight.
+    let initial = cx
+        .update(|cx| shell.read(cx).shared.timing_highlight.borrow().clone())
+        .expect("expected initial highlight");
+    assert_eq!(initial.path_index, 1);
+    assert_eq!(initial.entries.len(), 1);
+    assert_eq!(initial.entries[0].offset, 12);
+
+    // Filtering to Hold paths must update the editor highlight to Path #2 (the visible path).
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.click("timing-filter-hold", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let after_filter = cx
+        .update(|cx| shell.read(cx).shared.timing_highlight.borrow().clone())
+        .expect("expected highlight after filter");
+    assert_eq!(after_filter.path_index, 2);
+
+    // Closing TimingPanel must clear `shared.timing_highlight` so stale line bands disappear.
+    let panel_entity_id = cx.update(|cx| shell.read(cx).timing_panels[0].entity_id());
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.close_timing_panel(panel_entity_id, window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert!(
+        cx.update(|cx| shell.read(cx).shared.timing_highlight.borrow().is_none()),
+        "closing TimingPanel must clear shared.timing_highlight"
+    );
+}
+
+#[gpui_kit::test]
+fn unconstrained_combinational_build_does_not_trigger_failed_timing_load_dialog(
+    cx: &mut TestAppContext,
+) {
+    let (_proj_dir, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+    let load_count = Rc::new(RefCell::new(0usize));
+    let load_count_hook = load_count.clone();
+
+    let (window_handle, shell) = workspace(cx);
+    let mut unconstrained = TimingSummary {
+        status: TimingStatus::Unknown,
+        constraints_met: false,
+        toolchain: TimingToolchain::NextpnrXilinx,
+        report_stage: TimingReportStage::PostRoute,
+        paths: vec![TimingPath {
+            index: 1,
+            source: "btn.O".to_owned(),
+            destination: "led.I".to_owned(),
+            data_path_delay_ns: Some(2.1),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    unconstrained.finalize();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.test_load_hook = Some(Rc::new(RefCell::new(move |_| {
+                *load_count_hook.borrow_mut() += 1;
+                let (tx, job) = JobHandle::for_test();
+                let _ = tx.try_send(JobEvent::Finished {
+                    message: "Loaded".to_owned(),
+                    success: true,
+                });
+                job
+            })));
+            open_project_for_ui_test(shell, project_path, window, cx);
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
+                timing: Some(unconstrained),
+                utilization: None,
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("load-ram", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    assert_eq!(
+        cx.update(|cx| shell.read(cx).dialog_window),
+        None,
+        "unconstrained combinational build must not open FailedTimingDialog"
+    );
+    assert_eq!(*load_count.borrow(), 1);
+}

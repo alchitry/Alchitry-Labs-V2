@@ -41,8 +41,14 @@ pub fn read_build_timing_meta(
     build_dir: impl AsRef<Path>,
     board: Board,
 ) -> Option<BuildTimingMeta> {
-    let text = fs::read_to_string(build_meta_path(build_dir, board)).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let build_dir = build_dir.as_ref();
+    let bitstream_path = board_bitstream_path(build_dir, board);
+    let bitstream_meta = fs::metadata(&bitstream_path).ok()?;
+    if !bitstream_meta.is_file() {
+        return None;
+    }
+    let bitstream_mtime = bitstream_meta.modified().ok()?;
+    let value = read_matching_build_meta(build_dir, board, bitstream_meta.len(), bitstream_mtime)?;
     let status_str = value.get("timing_status")?.as_str()?;
     let status = match status_str {
         "met" => crate::TimingStatus::Met,
@@ -129,12 +135,12 @@ pub(crate) fn write_build_meta_with_timing(
     }
 }
 
-fn read_matching_build_start(
+fn read_matching_build_meta(
     build_dir: &Path,
     board: Board,
     bitstream_len: u64,
     bitstream_mtime: SystemTime,
-) -> Option<SystemTime> {
+) -> Option<serde_json::Value> {
     let bitstream_since_epoch = bitstream_mtime.duration_since(UNIX_EPOCH).ok()?;
     let text = fs::read_to_string(build_meta_path(build_dir, board)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -147,6 +153,16 @@ fn read_matching_build_start(
     {
         return None;
     }
+    Some(value)
+}
+
+fn read_matching_build_start(
+    build_dir: &Path,
+    board: Board,
+    bitstream_len: u64,
+    bitstream_mtime: SystemTime,
+) -> Option<SystemTime> {
+    let value = read_matching_build_meta(build_dir, board, bitstream_len, bitstream_mtime)?;
     let started_secs = value.get("started_secs")?.as_u64()?;
     let started_nanos = u32::try_from(value.get("started_nanos")?.as_u64()?).ok()?;
     UNIX_EPOCH.checked_add(Duration::new(started_secs, started_nanos))
@@ -667,5 +683,37 @@ mod tests {
         // Modifying a file in core.files marks stale.
         set_mtime(&extra_file, newer_time);
         assert!(is_ip_core_stale(&core, ref_time));
+    }
+
+    #[test]
+    fn read_build_timing_meta_rejects_metadata_when_bitstream_is_replaced() {
+        use super::{read_build_timing_meta, write_build_meta_with_timing};
+        use crate::{TimingStatus, TimingSummary};
+
+        let dir = TestDir::new();
+        let build_dir = dir.0.join("build");
+        let bin = write_bin(&build_dir, Board::Au, time_at(1_700_000_200));
+        let failed = TimingSummary {
+            status: TimingStatus::Failed,
+            constraints_met: false,
+            wns_ns: Some(-1.2),
+            failing_endpoints: Some(3),
+            ..TimingSummary::default()
+        };
+        write_build_meta_with_timing(
+            &build_dir,
+            Board::Au,
+            &bin,
+            time_at(1_700_000_100),
+            Some(&failed),
+        );
+        let meta = read_build_timing_meta(&build_dir, Board::Au).expect("matching meta");
+        assert_eq!(meta.status, TimingStatus::Failed);
+        assert!(!meta.constraints_met);
+
+        // Replacing the bitstream externally invalidates the recorded timing metadata.
+        fs::write(&bin, b"externally rebuilt passing bitstream").unwrap();
+        set_mtime(&bin, time_at(1_700_000_300));
+        assert_eq!(read_build_timing_meta(&build_dir, Board::Au), None);
     }
 }

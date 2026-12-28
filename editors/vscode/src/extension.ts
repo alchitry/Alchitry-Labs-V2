@@ -352,7 +352,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     }) => {
         if (result.success) {
             const t = result.timing;
-            if (t && !t.constraintsMet) {
+            const timingFailed = Boolean(
+                t && (t.status === 'failed' || (!t.constraintsMet && t.status !== 'unknown'))
+            );
+            if (timingFailed && t) {
                 const wns = t.wnsNs !== undefined ? ` (WNS ${t.wnsNs.toFixed(2)} ns)` : '';
                 buildStatus.text = `$(warning) Timing failed${wns}`;
             } else if (t && t.status === 'met_with_warning') {
@@ -391,7 +394,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
                 if (t.checkpointPath) {
                     buildOutput.appendLine(`  Vivado checkpoint: ${t.checkpointPath}`);
                 }
-                if (!t.constraintsMet) {
+                if (timingFailed) {
                     const wnsStr = t.wnsNs !== undefined ? ` (WNS ${t.wnsNs.toFixed(3)} ns)` : '';
                     void vscode.window.showWarningMessage(
                         `Alchitry build failed timing${wnsStr}. See Alchitry Build output for critical paths.`

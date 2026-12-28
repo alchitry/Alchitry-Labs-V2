@@ -321,69 +321,63 @@ impl CheckContext<'_> {
         crate::value::ExprInfo::poison()
     }
 
-    fn is_constant_clock_polarity(&self, expr: &ast::Expr) -> bool {
-        let mut current = expr.clone();
-        while let ast::Expr::Group(group) = &current {
-            let Some(inner) = group.expr() else {
-                return false;
-            };
-            current = inner;
-        }
-        match &current {
-            ast::Expr::Literal(_) => true,
-            ast::Expr::Signal(signal) => {
-                let names: Vec<_> = signal.names().map(|name| name.text()).collect();
-                self.scope
-                    .resolve_signal(&names)
-                    .is_some_and(|info| info.constness == crate::value::Constness::Constant)
-            }
-            ast::Expr::Prefix(prefix) => prefix
-                .operand()
-                .is_some_and(|inner| self.is_constant_clock_polarity(&inner)),
-            _ => false,
-        }
+    fn is_compile_time_constant(&self, expr: &ast::Expr) -> bool {
+        let mut ignored = Vec::new();
+        let mut evaluator = crate::eval::Evaluator::new(&self.scope, &mut ignored);
+        evaluator.evaluate(expr).constness.is_known()
     }
 
-    fn check_fabric_clock(&mut self, expr: &ast::Expr, range: text_size::TextRange) {
-        let mut current = expr.clone();
-        loop {
-            match &current {
-                ast::Expr::Group(group) => {
-                    let Some(inner) = group.expr() else {
-                        return;
-                    };
-                    current = inner;
-                }
-                // Hardware flip-flops natively support local clock polarity inversion
-                // (e.g. Xilinx IS_C_INVERTED / iCE40 SB_DFFN) without fabric routing.
-                ast::Expr::Prefix(prefix)
-                    if matches!(
-                        prefix.op(),
-                        Some(ast::PrefixOp::Invert | ast::PrefixOp::Not)
-                    ) =>
-                {
-                    let Some(inner) = prefix.operand() else {
-                        return;
-                    };
-                    current = inner;
-                }
-                // `clk ^ CONST` / `CONST ^ clk` (e.g. configurable SPI edge polarity)
-                // folds at synthesis time to either the clock or its local inversion.
-                ast::Expr::Bin(bin) if bin.op() == Some(ast::BinOp::BitXor) => {
-                    match (bin.lhs(), bin.rhs()) {
-                        (Some(lhs), Some(rhs)) if self.is_constant_clock_polarity(&rhs) => {
-                            current = lhs;
-                        }
-                        (Some(lhs), Some(rhs)) if self.is_constant_clock_polarity(&lhs) => {
-                            current = rhs;
-                        }
-                        _ => break,
-                    }
-                }
-                _ => break,
-            }
+    fn fabric_clock_reason(&self, expr: &ast::Expr) -> Option<String> {
+        if self.is_compile_time_constant(expr) {
+            return None;
         }
-        let reason = match &current {
+        match expr {
+            ast::Expr::Group(group) => group
+                .expr()
+                .and_then(|inner| self.fabric_clock_reason(&inner)),
+            // Hardware flip-flops natively support local clock polarity inversion
+            // (e.g. Xilinx IS_C_INVERTED / iCE40 SB_DFFN) without fabric routing.
+            ast::Expr::Prefix(prefix)
+                if matches!(
+                    prefix.op(),
+                    Some(ast::PrefixOp::Invert | ast::PrefixOp::Not)
+                ) =>
+            {
+                prefix
+                    .operand()
+                    .and_then(|inner| self.fabric_clock_reason(&inner))
+            }
+            // `clk ^ CONST` / `CONST ^ clk` (e.g. configurable SPI edge polarity)
+            // folds at synthesis/elaboration time to either the clock or its local inversion.
+            ast::Expr::Bin(bin) if bin.op() == Some(ast::BinOp::BitXor) => {
+                match (bin.lhs(), bin.rhs()) {
+                    (Some(lhs), Some(rhs)) if self.is_compile_time_constant(&rhs) => {
+                        self.fabric_clock_reason(&lhs)
+                    }
+                    (Some(lhs), Some(rhs)) if self.is_compile_time_constant(&lhs) => {
+                        self.fabric_clock_reason(&rhs)
+                    }
+                    _ => Some("combinational logic".to_owned()),
+                }
+            }
+            // `CONST_COND ? ~clk : clk` folds at elaboration time without a fabric clock mux.
+            ast::Expr::Ternary(ternary) => {
+                if ternary
+                    .condition()
+                    .is_some_and(|cond| self.is_compile_time_constant(&cond))
+                {
+                    ternary
+                        .then_expr()
+                        .and_then(|then_expr| self.fabric_clock_reason(&then_expr))
+                        .or_else(|| {
+                            ternary
+                                .else_expr()
+                                .and_then(|else_expr| self.fabric_clock_reason(&else_expr))
+                        })
+                } else {
+                    Some("combinational logic".to_owned())
+                }
+            }
             ast::Expr::Signal(signal) => {
                 let names: Vec<_> = signal.names().map(|name| name.text()).collect();
                 if names.len() >= 2 && names[1] == "q" {
@@ -398,14 +392,15 @@ impl CheckContext<'_> {
                     None
                 }
             }
-            ast::Expr::Bin(_)
-            | ast::Expr::Prefix(_)
-            | ast::Expr::Ternary(_)
-            | ast::Expr::Concat(_)
-            | ast::Expr::Dup(_) => Some("combinational logic".to_owned()),
+            ast::Expr::Bin(_) | ast::Expr::Prefix(_) | ast::Expr::Concat(_) | ast::Expr::Dup(_) => {
+                Some("combinational logic".to_owned())
+            }
             _ => None,
-        };
-        if let Some(reason) = reason {
+        }
+    }
+
+    fn check_fabric_clock(&mut self, expr: &ast::Expr, range: text_size::TextRange) {
+        if let Some(reason) = self.fabric_clock_reason(expr) {
             self.emit(
                 range,
                 Severity::Warning,

@@ -148,13 +148,19 @@ pub(super) fn vivado_script_with_options(
              }}\n\
              return \"\"\n\
          }}\n\
+         proc _alchitry_is_finite_num {{val}} {{\n\
+             if {{$val eq \"\" || ![string is double -strict $val]}} {{ return 0 }}\n\
+             set lower [string tolower $val]\n\
+             if {{$lower eq \"inf\" || $lower eq \"-inf\" || $lower eq \"+inf\" || $lower eq \"nan\"}} {{ return 0 }}\n\
+             return 1\n\
+         }}\n\
          proc _alchitry_json_num {{val}} {{\n\
-             if {{$val eq \"\"}} {{ return \"null\" }}\n\
+             if {{![_alchitry_is_finite_num $val]}} {{ return \"null\" }}\n\
              return $val\n\
          }}\n\
          proc _alchitry_timing_failed {{rpt_path wns whs}} {{\n\
-             if {{$wns ne \"\" && $wns < 0}} {{ return 1 }}\n\
-             if {{$whs ne \"\" && $whs < 0}} {{ return 1 }}\n\
+             if {{[_alchitry_is_finite_num $wns] && $wns < 0}} {{ return 1 }}\n\
+             if {{[_alchitry_is_finite_num $whs] && $whs < 0}} {{ return 1 }}\n\
              if {{[file exists $rpt_path]}} {{\n\
                  set fh [open $rpt_path r]\n\
                  set txt [read $fh]\n\
@@ -689,5 +695,11 @@ mod tests {
             2
         );
         assert!(!high_effort_tcl.contains("write_bitstream"));
+
+        // Non-finite Vivado SLACK values such as `inf` on unconstrained paths must be serialized as `null`.
+        assert!(
+            default_tcl.contains("string is double -strict") && default_tcl.contains("inf"),
+            "TCL JSON helper must guard against non-finite Vivado SLACK values (`inf`)"
+        );
     }
 }

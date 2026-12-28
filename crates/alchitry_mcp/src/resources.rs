@@ -348,6 +348,21 @@ pub fn timing_to_json_filtered(
     module_filter: Option<&str>,
 ) -> Value {
     let module_needle = module_filter.map(|m| m.to_ascii_lowercase());
+    let loc_matches = |loc: &alchitry_build::ResolvedLucidLocation, needle: &str| {
+        loc.display.to_ascii_lowercase().contains(needle)
+            || loc
+                .module
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains(needle))
+            || loc
+                .file
+                .as_deref()
+                .is_some_and(|f| f.to_ascii_lowercase().contains(needle))
+            || loc
+                .instance_path
+                .iter()
+                .any(|inst| inst.to_ascii_lowercase().contains(needle))
+    };
     let paths: Vec<Value> = timing
         .paths
         .iter()
@@ -363,6 +378,19 @@ pub fn timing_to_json_filtered(
                     .contains(needle)
                 || path.source.to_ascii_lowercase().contains(needle)
                 || path.destination.to_ascii_lowercase().contains(needle)
+                || path
+                    .source_lucid
+                    .as_ref()
+                    .is_some_and(|loc| loc_matches(loc, needle))
+                || path
+                    .destination_lucid
+                    .as_ref()
+                    .is_some_and(|loc| loc_matches(loc, needle))
+                || path
+                    .hops
+                    .iter()
+                    .filter_map(|hop| hop.lucid.as_ref())
+                    .any(|loc| loc_matches(loc, needle))
         })
         .take(max_paths)
         .map(|path| timing_path_to_json(path, include_hops))

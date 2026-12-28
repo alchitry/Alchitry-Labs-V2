@@ -604,4 +604,94 @@ fn get_timing_report_returns_structured_timing_summary_and_filters_paths() {
     assert_eq!(sc["timing"]["status"], "met_with_warning");
     assert_eq!(sc["timing"]["constraintsMet"], true);
     assert!(sc["timing"]["marginalWarning"].is_string());
+
+    // Now test name_map demangling when a leaf module precedes `top` in `name_map.json`
+    // and `module` filter queries by Lucid module name (`top` and `alu_core`).
+    let build_src_dir = build_dir.join("source");
+    fs::create_dir_all(&build_src_dir).unwrap();
+    fs::write(
+        build_src_dir.join("name_map.json"),
+        serde_json::to_string(&json!({
+            "modules": [
+                {
+                    "lucid_module": "alu_core",
+                    "lucid_file": "source/alu_core.luc",
+                    "sv_module": "alu_core",
+                    "sv_file": "alu_core.sv",
+                    "signals": [
+                        {"lucid_name": "acc.q", "sv_name": "D_acc_q", "kind": "DffQ", "start": 10, "end": 15}
+                    ],
+                    "instances": []
+                },
+                {
+                    "lucid_module": "top",
+                    "lucid_file": "source/top.luc",
+                    "sv_module": "top",
+                    "sv_file": "top.sv",
+                    "signals": [
+                        {"lucid_name": "cnt.q", "sv_name": "D_cnt_q", "kind": "DffQ", "start": 20, "end": 25}
+                    ],
+                    "instances": [
+                        {"lucid_name": "u0", "sv_name": "u0", "lucid_module": "alu_core", "sv_module": "alu_core", "array_dims": 0, "start": 40, "end": 42}
+                    ]
+                }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        build_dir.join("timing_summary_routed.rpt"),
+        "\
+WNS(ns): -0.50 TNS(ns): -0.80 WHS(ns): 0.05 THS(ns): 0.0
+
+Slack (VIOLATED) : -0.500ns (required time - arrival time)
+  Source: D_cnt_q_reg[0]/C
+  Destination: D_cnt_q_reg[7]/D
+  Path Type: Setup (Max at Slow Process Corner)
+  Data Path Delay: 10.500ns (logic 4.000ns (38.1%) route 6.500ns (61.9%))
+
+Slack (VIOLATED) : -0.300ns (required time - arrival time)
+  Source: u0/D_acc_q_reg[0]/C
+  Destination: u0/D_acc_q_reg[3]/D
+  Path Type: Setup (Max at Slow Process Corner)
+  Data Path Delay: 10.300ns (logic 3.500ns (34.0%) route 6.800ns (66.0%))
+",
+    )
+    .unwrap();
+    let _ = fs::remove_file(build_dir.join("alchitry_timing_meta.json"));
+
+    let by_top = call_tool(
+        &mut server,
+        3,
+        "get_timing_report",
+        json!({ "module": "top" }),
+    );
+    assert_eq!(by_top["isError"], false, "{by_top}");
+    let top_paths = by_top["structuredContent"]["timing"]["paths"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        top_paths.len(),
+        1,
+        "expected top module path: {top_paths:?}"
+    );
+    assert_eq!(top_paths[0]["sourceLucid"]["display"], "cnt.q[0]");
+
+    let by_submod = call_tool(
+        &mut server,
+        4,
+        "get_timing_report",
+        json!({ "module": "alu_core" }),
+    );
+    assert_eq!(by_submod["isError"], false, "{by_submod}");
+    let sub_paths = by_submod["structuredContent"]["timing"]["paths"]
+        .as_array()
+        .unwrap();
+    assert_eq!(
+        sub_paths.len(),
+        1,
+        "expected alu_core module path when instance is named u0: {sub_paths:?}"
+    );
+    assert_eq!(sub_paths[0]["sourceLucid"]["display"], "u0.acc.q[0]");
 }

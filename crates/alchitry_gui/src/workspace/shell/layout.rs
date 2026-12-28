@@ -103,10 +103,17 @@ impl WorkspaceShell {
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.timing_panels
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+        if self.timing_panels.is_empty() {
+            *self.shared.timing_highlight.borrow_mut() = None;
+        }
     }
 
     pub(super) fn reconcile_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let had_timing_highlight = self.shared.timing_highlight.borrow().is_some();
         self.prune_closed_editor_panels(cx);
+        if had_timing_highlight && self.shared.timing_highlight.borrow().is_none() {
+            self.notify_panels(cx);
+        }
         let active_valid = (*self.shared.active_file.borrow()).is_some_and(|active| {
             self.editor_panels
                 .iter()

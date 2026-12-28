@@ -200,13 +200,19 @@ impl WorkspaceShell {
                 });
                 (IconName::TriangleAlert, theme.warning, label, tip)
             }
-            _ if !timing.constraints_met => {
+            _ if timing.is_failed() => {
                 let label = timing
                     .wns_ns
                     .map(|w| format!("WNS {w:+.2} ns"))
                     .unwrap_or_else(|| "Timing Failed".to_owned());
                 let tip = format!("{label} · Click to open Timing Analyzer");
                 (IconName::CircleX, theme.danger, label, tip)
+            }
+            alchitry_build::TimingStatus::Unknown if !timing.constraints_met => {
+                let label = "Unconstrained".to_owned();
+                let tip = "No clock timing constraints reported · Click to open Timing Analyzer"
+                    .to_owned();
+                (IconName::Info, theme.muted_foreground, label, tip)
             }
             _ => {
                 let label = match (timing.estimated_fmax_mhz(), timing.wns_ns) {

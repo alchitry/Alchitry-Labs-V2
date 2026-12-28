@@ -1230,13 +1230,13 @@ impl Render for EditorTabPanel {
             .documents
             .borrow()
             .get(self.file)
-            .map(|doc| doc.path.to_string_lossy().replace('\\', "/"));
-        let project_root_norm = self.shared.session.borrow().as_ref().and_then(|s| {
-            s.info
-                .path
-                .parent()
-                .map(|p| p.to_string_lossy().replace('\\', "/"))
-        });
+            .map(|doc| doc.path.clone());
+        let project_root = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.info.path.parent().map(std::path::Path::to_path_buf));
         let editor_view = EditorChrome::new(&self.editor, &self.smooth_scroll, editor_view)
             .editor_style(Rc::new(code_editor_style))
             .on_scrollability(Rc::new(move |scrollable, window, cx| {
@@ -1255,17 +1255,17 @@ impl Render for EditorTabPanel {
                 if let Some(highlight) = timing_highlight.borrow().as_ref()
                     && let Some(doc_path) = current_doc_path.as_deref()
                 {
-                    let rel_doc = project_root_norm
+                    let doc_norm = doc_path.to_string_lossy().replace('\\', "/");
+                    let rel_doc = project_root
                         .as_deref()
-                        .and_then(|root| doc_path.strip_prefix(root))
-                        .map(|s| s.trim_start_matches('/'))
-                        .unwrap_or(doc_path);
+                        .and_then(|root| doc_path.strip_prefix(root).ok())
+                        .map(|p| p.to_string_lossy().replace('\\', "/"));
                     let theme = cx.theme();
                     for entry in &highlight.entries {
                         let target = entry.lucid_file.replace('\\', "/");
-                        if doc_path == target
-                            || rel_doc == target
-                            || doc_path.ends_with(&format!("/{target}"))
+                        if doc_norm == target
+                            || rel_doc.as_deref() == Some(target.as_str())
+                            || doc_norm.ends_with(&format!("/{target}"))
                         {
                             let offset = entry.offset.min(text.len());
                             let row = text.offset_to_position(offset).line as usize;

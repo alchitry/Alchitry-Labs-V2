@@ -273,9 +273,15 @@ fn remove_stale_vivado_reports(directory: &Path) -> Result<(), std::io::Error> {
                 .unwrap_or_default();
             if name == "timing_summary_routed.rpt"
                 || name.ends_with("_timing_summary_routed.rpt")
+                || name.ends_with("_timing.rpt")
                 || name.ends_with(".srr")
                 || name == "utilization_routed.rpt"
                 || name == "placer.log"
+                || name == "timing_failing_paths.rpt"
+                || name == "clock_interaction_routed.rpt"
+                || name == "high_fanout_routed.rpt"
+                || name == crate::VIVADO_TIMING_META_FILE
+                || name == "routed.dcp"
             {
                 fs::remove_file(path)?;
             }
@@ -618,7 +624,13 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         let stale = [
             temp.path().join("timing_summary_routed.rpt"),
+            temp.path().join("timing_failing_paths.rpt"),
+            temp.path().join("clock_interaction_routed.rpt"),
+            temp.path().join("high_fanout_routed.rpt"),
+            temp.path().join("alchitry_timing_meta.json"),
+            temp.path().join("routed.dcp"),
             nested.join("top_timing_summary_routed.rpt"),
+            nested.join("top_timing.rpt"),
             nested.join("top.srr"),
             nested.join("utilization_routed.rpt"),
             nested.join("placer.log"),

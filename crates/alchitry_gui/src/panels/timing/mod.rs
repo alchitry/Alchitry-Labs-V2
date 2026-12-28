@@ -64,6 +64,13 @@ pub(crate) enum PathSort {
     RoutePct,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedTimingHistoryKey {
+    dir: std::path::PathBuf,
+    mtime: Option<std::time::SystemTime>,
+    len: Option<u64>,
+}
+
 pub(crate) struct TimingPanel {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) shared: SharedWorkspace,
@@ -79,6 +86,7 @@ pub(crate) struct TimingPanel {
     highlight_in_editor: bool,
     selected_path_index: Option<usize>,
     baseline_history_index: Option<usize>,
+    cached_history: Option<(CachedTimingHistoryKey, Vec<TimingHistoryEntry>)>,
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
     main_scroll: SmoothScrollHandle,
@@ -125,10 +133,12 @@ impl Panel for TimingPanel {
             TimingStatus::MetWithWarning => theme.warning,
             TimingStatus::Met => theme.success,
             TimingStatus::Unknown => {
-                if timing.constraints_met {
+                if timing.is_failed() {
+                    theme.danger
+                } else if timing.constraints_met {
                     theme.success
                 } else {
-                    theme.danger
+                    theme.muted_foreground
                 }
             }
         });
@@ -177,8 +187,10 @@ impl TimingPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter paths…"));
-        let search_subscription = cx.subscribe(&search_input, |_, _, event: &InputEvent, cx| {
+        let search_subscription = cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
+                let timing = this.current_timing();
+                this.sync_editor_highlight(timing.as_ref(), cx);
                 cx.notify();
             }
         });
@@ -197,6 +209,7 @@ impl TimingPanel {
             highlight_in_editor: false,
             selected_path_index: None,
             baseline_history_index: None,
+            cached_history: None,
             search_input,
             _search_subscription: search_subscription,
             main_scroll: SmoothScrollHandle::default(),
@@ -231,10 +244,35 @@ impl TimingPanel {
         })
     }
 
-    fn history_entries(&self) -> Vec<TimingHistoryEntry> {
-        self.build_directory()
-            .map(|dir| read_timing_history(&dir))
-            .unwrap_or_default()
+    fn refresh_history_entries(&mut self) -> &[TimingHistoryEntry] {
+        let Some(dir) = self.build_directory() else {
+            self.cached_history = None;
+            return &[];
+        };
+        let meta = std::fs::metadata(dir.join("timing_history.json")).ok();
+        let key = CachedTimingHistoryKey {
+            dir: dir.clone(),
+            mtime: meta.as_ref().and_then(|m| m.modified().ok()),
+            len: meta.as_ref().map(std::fs::Metadata::len),
+        };
+        let needs_reload = self
+            .cached_history
+            .as_ref()
+            .is_none_or(|(cached_key, _)| cached_key != &key);
+        if needs_reload {
+            let entries = read_timing_history(&dir);
+            if self
+                .baseline_history_index
+                .is_some_and(|idx| idx >= entries.len())
+            {
+                self.baseline_history_index = None;
+            }
+            self.cached_history = Some((key, entries));
+        }
+        self.cached_history
+            .as_ref()
+            .map(|(_, entries)| entries.as_slice())
+            .unwrap_or(&[])
     }
 
     fn sync_editor_highlight(&self, timing: Option<&TimingSummary>, cx: &mut Context<Self>) {
@@ -245,10 +283,13 @@ impl TimingPanel {
             }
             return;
         }
-        let selected = timing.and_then(|t| self.resolve_selected_path(t));
+        let selected = timing.and_then(|t| self.resolve_selected_path(t, cx));
         let next = selected.map(TimingEditorHighlight::from_path);
-        *self.shared.timing_highlight.borrow_mut() = next;
-        self.notify_shell(cx);
+        let changed = *self.shared.timing_highlight.borrow() != next;
+        if changed {
+            *self.shared.timing_highlight.borrow_mut() = next;
+            self.notify_shell(cx);
+        }
     }
 
     fn notify_shell(&self, cx: &mut Context<Self>) {
@@ -263,6 +304,21 @@ impl TimingPanel {
 
     fn filtered_paths<'a>(&self, timing: &'a TimingSummary, query: &str) -> Vec<&'a TimingPath> {
         let query = query.trim().to_ascii_lowercase();
+        let loc_matches = |loc: &ResolvedLucidLocation, q: &str| {
+            loc.display.to_ascii_lowercase().contains(q)
+                || loc
+                    .module
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains(q))
+                || loc
+                    .file
+                    .as_deref()
+                    .is_some_and(|f| f.to_ascii_lowercase().contains(q))
+                || loc
+                    .instance_path
+                    .iter()
+                    .any(|seg| seg.to_ascii_lowercase().contains(q))
+        };
         let mut paths: Vec<&TimingPath> = timing
             .paths
             .iter()
@@ -281,23 +337,24 @@ impl TimingPanel {
                     }
                 }
                 if !query.is_empty() {
-                    let haystack = [
-                        p.display_source(),
-                        p.display_destination(),
-                        p.source.as_str(),
-                        p.destination.as_str(),
-                        p.source_lucid
-                            .as_ref()
-                            .and_then(|l| l.file.as_deref())
-                            .unwrap_or(""),
-                        p.destination_lucid
-                            .as_ref()
-                            .and_then(|l| l.file.as_deref())
-                            .unwrap_or(""),
-                    ]
-                    .join(" ")
-                    .to_ascii_lowercase();
-                    if !haystack.contains(&query) {
+                    let matches_endpoint_or_hop =
+                        p.display_source().to_ascii_lowercase().contains(&query)
+                            || p.display_destination()
+                                .to_ascii_lowercase()
+                                .contains(&query)
+                            || p.source.to_ascii_lowercase().contains(&query)
+                            || p.destination.to_ascii_lowercase().contains(&query)
+                            || p.source_lucid
+                                .as_ref()
+                                .is_some_and(|l| loc_matches(l, &query))
+                            || p.destination_lucid
+                                .as_ref()
+                                .is_some_and(|l| loc_matches(l, &query))
+                            || p.hops.iter().any(|h| {
+                                h.resource.to_ascii_lowercase().contains(&query)
+                                    || h.lucid.as_ref().is_some_and(|l| loc_matches(l, &query))
+                            });
+                    if !matches_endpoint_or_hop {
                         return false;
                     }
                 }
@@ -326,13 +383,16 @@ impl TimingPanel {
         paths
     }
 
-    fn resolve_selected_path<'a>(&self, timing: &'a TimingSummary) -> Option<&'a TimingPath> {
-        if let Some(idx) = self.selected_path_index
-            && let Some(path) = timing.paths.iter().find(|p| p.index == idx)
-        {
-            return Some(path);
-        }
-        timing.paths.first()
+    fn resolve_selected_path<'a>(
+        &self,
+        timing: &'a TimingSummary,
+        cx: &App,
+    ) -> Option<&'a TimingPath> {
+        let query = self.search_input.read(cx).value().to_string();
+        let paths = self.filtered_paths(timing, &query);
+        self.selected_path_index
+            .and_then(|idx| paths.iter().copied().find(|p| p.index == idx))
+            .or_else(|| paths.first().copied())
     }
 
     fn find_file_id_for_lucid_path(&self, lucid_file: &str) -> Option<FileId> {
@@ -465,10 +525,12 @@ impl TimingPanel {
                 TimingStatus::MetWithWarning => ("Marginal Timing", theme.warning),
                 TimingStatus::Met => ("Timing Met", theme.success),
                 TimingStatus::Unknown => {
-                    if t.constraints_met {
+                    if t.is_failed() {
+                        ("Timing Failed", theme.danger)
+                    } else if t.constraints_met {
                         ("Timing Met", theme.success)
                     } else {
-                        ("Timing Failed", theme.danger)
+                        ("Unconstrained", muted_fg)
                     }
                 }
             },
@@ -664,7 +726,12 @@ impl TimingPanel {
             .into_any_element()
     }
 
-    fn render_tab_bar(&self, timing: Option<&TimingSummary>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tab_bar(
+        &self,
+        timing: Option<&TimingSummary>,
+        history_count: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
         let active_bg = theme.accent;
@@ -675,7 +742,6 @@ impl TimingPanel {
 
         let path_count = timing.map_or(0, |t| t.paths.len());
         let hotspot_count = timing.map_or(0, |t| t.module_hotspots.len());
-        let history_count = self.history_entries().len();
 
         let tabs = [
             (
@@ -871,9 +937,20 @@ impl TimingPanel {
                     .map(|f| format!("{f:.1} MHz"))
                     .unwrap_or_else(|| "—".to_owned()),
                 timing
-                    .clocks
-                    .first()
-                    .and_then(|c| c.target_mhz())
+                    .period_ns
+                    .filter(|p| *p > 0.0)
+                    .map(|p| 1000.0 / p)
+                    .or_else(|| {
+                        timing
+                            .clocks
+                            .iter()
+                            .min_by(|a, b| {
+                                a.wns_ns
+                                    .unwrap_or(f64::INFINITY)
+                                    .total_cmp(&b.wns_ns.unwrap_or(f64::INFINITY))
+                            })
+                            .and_then(|c| c.target_mhz())
+                    })
                     .map(|t| format!("Target: {t:.1} MHz"))
                     .unwrap_or_else(|| "Target: —".to_owned()),
                 theme.foreground,
@@ -1137,6 +1214,7 @@ impl TimingPanel {
         let chip = |id: &'static str, label: &'static str, active: bool| {
             div()
                 .id(id)
+                .test_support()
                 .px_2()
                 .py_0p5()
                 .rounded_sm()
@@ -1172,6 +1250,8 @@ impl TimingPanel {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.check_filter = CheckFilter::All;
+                    let current = this.current_timing();
+                    this.sync_editor_highlight(current.as_ref(), cx);
                     cx.notify();
                 })),
             )
@@ -1183,6 +1263,8 @@ impl TimingPanel {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.check_filter = CheckFilter::Setup;
+                    let current = this.current_timing();
+                    this.sync_editor_highlight(current.as_ref(), cx);
                     cx.notify();
                 })),
             )
@@ -1194,6 +1276,8 @@ impl TimingPanel {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.check_filter = CheckFilter::Hold;
+                    let current = this.current_timing();
+                    this.sync_editor_highlight(current.as_ref(), cx);
                     cx.notify();
                 })),
             )
@@ -1205,6 +1289,8 @@ impl TimingPanel {
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.check_filter = CheckFilter::PulseWidth;
+                    let current = this.current_timing();
+                    this.sync_editor_highlight(current.as_ref(), cx);
                     cx.notify();
                 })),
             )
@@ -1212,6 +1298,8 @@ impl TimingPanel {
                 chip("timing-filter-failing", "Failing Only", self.failing_only).on_click(
                     cx.listener(|this, _, _, cx| {
                         this.failing_only = !this.failing_only;
+                        let current = this.current_timing();
+                        this.sync_editor_highlight(current.as_ref(), cx);
                         cx.notify();
                     }),
                 ),
@@ -1239,6 +1327,8 @@ impl TimingPanel {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sort_by = PathSort::Slack;
+                            let current = this.current_timing();
+                            this.sync_editor_highlight(current.as_ref(), cx);
                             cx.notify();
                         })),
                     )
@@ -1250,6 +1340,8 @@ impl TimingPanel {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sort_by = PathSort::Delay;
+                            let current = this.current_timing();
+                            this.sync_editor_highlight(current.as_ref(), cx);
                             cx.notify();
                         })),
                     )
@@ -1261,6 +1353,8 @@ impl TimingPanel {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sort_by = PathSort::Levels;
+                            let current = this.current_timing();
+                            this.sync_editor_highlight(current.as_ref(), cx);
                             cx.notify();
                         })),
                     )
@@ -1272,6 +1366,8 @@ impl TimingPanel {
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.sort_by = PathSort::RoutePct;
+                            let current = this.current_timing();
+                            this.sync_editor_highlight(current.as_ref(), cx);
                             cx.notify();
                         })),
                     ),
@@ -1412,8 +1508,34 @@ impl TimingPanel {
         let dst_text = path_dest(path, self.show_raw_names).to_owned();
 
         // Waterfall delay bar
-        let logic_pct = path.logic_percent().unwrap_or(50.0).clamp(0.0, 100.0);
-        let route_pct = path.route_percent().unwrap_or(50.0).clamp(0.0, 100.0);
+        let ratio_split = match (path.logic_percent(), path.route_percent()) {
+            (Some(l), Some(r)) => {
+                let l_clamped = l.clamp(0.0, 100.0);
+                let r_clamped = r.clamp(0.0, (100.0 - l_clamped).max(0.0));
+                Some((l_clamped, r_clamped))
+            }
+            (Some(l), None) => {
+                let l_clamped = l.clamp(0.0, 100.0);
+                Some((l_clamped, (100.0 - l_clamped).max(0.0)))
+            }
+            (None, Some(r)) => {
+                let r_clamped = r.clamp(0.0, 100.0);
+                Some(((100.0 - r_clamped).max(0.0), r_clamped))
+            }
+            (None, None) => None,
+        };
+        let split_label = match ratio_split {
+            Some((logic_pct, route_pct)) => format!(
+                "Logic: {} ({logic_pct:.0}%) · Route: {} ({route_pct:.0}%)",
+                fmt_ns(path.logic_delay_ns),
+                fmt_ns(path.route_delay_ns),
+            ),
+            None => format!(
+                "Logic: {} · Route: {}",
+                fmt_ns(path.logic_delay_ns),
+                fmt_ns(path.route_delay_ns),
+            ),
+        };
         let delay_bar = div()
             .flex()
             .flex_col()
@@ -1425,11 +1547,7 @@ impl TimingPanel {
                     .justify_between()
                     .text_xs()
                     .text_color(muted_fg)
-                    .child(format!(
-                        "Logic: {} ({logic_pct:.0}%) · Route: {} ({route_pct:.0}%)",
-                        fmt_ns(path.logic_delay_ns),
-                        fmt_ns(path.route_delay_ns),
-                    ))
+                    .child(split_label)
                     .child(format!(
                         "Data Path: {} · Req: {}",
                         fmt_ns(path.data_path_delay_ns),
@@ -1444,18 +1562,20 @@ impl TimingPanel {
                     .overflow_hidden()
                     .bg(muted)
                     .flex()
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative((logic_pct / 100.0) as f32))
-                            .bg(theme.primary),
-                    )
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative((route_pct / 100.0) as f32))
-                            .bg(theme.warning),
-                    ),
+                    .when_some(ratio_split, |bar, (logic_pct, route_pct)| {
+                        bar.child(
+                            div()
+                                .h_full()
+                                .w(relative((logic_pct / 100.0) as f32))
+                                .bg(theme.primary),
+                        )
+                        .child(
+                            div()
+                                .h_full()
+                                .w(relative((route_pct / 100.0) as f32))
+                                .bg(theme.warning),
+                        )
+                    }),
             );
 
         let diagnoses = (!path.diagnoses.is_empty()).then(|| {
@@ -1812,6 +1932,8 @@ impl TimingPanel {
                                                 input.set_value(module_query.clone(), window, cx);
                                             });
                                             this.active_tab = TimingTab::Paths;
+                                            let current = this.current_timing();
+                                            this.sync_editor_highlight(current.as_ref(), cx);
                                             cx.notify();
                                         })),
                                 )
@@ -1834,20 +1956,16 @@ impl TimingPanel {
         .into_any_element()
     }
 
-    fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history(&self, entries: &[TimingHistoryEntry], cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted;
         let muted_fg = theme.muted_foreground;
         let mono = theme.mono_font_family.clone();
-        let entries = self.history_entries();
-        let baseline_idx = self.baseline_history_index.or_else(|| {
-            if entries.len() >= 2 {
-                Some(entries.len() - 2)
-            } else {
-                None
-            }
-        });
+        let baseline_idx = self
+            .baseline_history_index
+            .filter(|&idx| idx < entries.len())
+            .or_else(|| (entries.len() >= 2).then(|| entries.len() - 2));
         let baseline = baseline_idx.and_then(|idx| entries.get(idx));
 
         smooth_vertical_scroll_region(
@@ -2012,17 +2130,22 @@ impl Render for TimingPanel {
         let muted_fg = cx.theme().muted_foreground;
         let border = cx.theme().border;
         let timing = self.current_timing();
+        if self.highlight_in_editor {
+            self.sync_editor_highlight(timing.as_ref(), cx);
+        }
+        let history_entries = self.refresh_history_entries().to_vec();
+        let history_count = history_entries.len();
 
         let body = match timing.as_ref() {
             Some(summary) => match self.active_tab {
                 TimingTab::Overview => self.render_overview(summary, cx),
                 TimingTab::Paths => self.render_paths(summary, cx),
                 TimingTab::Hotspots => self.render_hotspots(summary, cx),
-                TimingTab::History => self.render_history(cx),
+                TimingTab::History => self.render_history(&history_entries, cx),
             },
             None => {
                 if self.active_tab == TimingTab::History {
-                    self.render_history(cx)
+                    self.render_history(&history_entries, cx)
                 } else {
                     let shell_build = self.shell.clone();
                     div()
@@ -2065,7 +2188,7 @@ impl Render for TimingPanel {
         };
 
         let header = self.render_header(timing.as_ref(), cx);
-        let tab_bar = self.render_tab_bar(timing.as_ref(), cx);
+        let tab_bar = self.render_tab_bar(timing.as_ref(), history_count, cx);
 
         div()
             .id("timing-analyzer-panel")

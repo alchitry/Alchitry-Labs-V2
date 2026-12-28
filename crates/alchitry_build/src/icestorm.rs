@@ -182,6 +182,7 @@ fn remove_stale_icecube_reports(directory: &Path) -> Result<(), std::io::Error> 
                 .unwrap_or_default();
             if name == "timing_summary_routed.rpt"
                 || name.ends_with("_timing_summary_routed.rpt")
+                || name.ends_with("_timing.rpt")
                 || name.ends_with(".srr")
                 || name == "utilization_routed.rpt"
                 || name == "placer.log"
@@ -484,6 +485,7 @@ create_clock -period 10 [get_ports unclosed
         let stale = [
             temp.path().join("timing_summary_routed.rpt"),
             nested.join("top_timing_summary_routed.rpt"),
+            nested.join("alchitry_top_timing.rpt"),
             nested.join("top.srr"),
             nested.join("utilization_routed.rpt"),
             nested.join("placer.log"),

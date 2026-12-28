@@ -16,7 +16,7 @@ pub(crate) fn build_completed_status(timing: Option<&TimingSummary>) -> &'static
     match timing.map(|timing| timing.status) {
         Some(TimingStatus::Failed) => BUILD_COMPLETED_TIMING_FAILED,
         Some(TimingStatus::MetWithWarning) => BUILD_COMPLETED_MARGINAL_TIMING,
-        _ if timing.is_some_and(|timing| !timing.constraints_met) => BUILD_COMPLETED_TIMING_FAILED,
+        _ if timing.is_some_and(TimingSummary::is_failed) => BUILD_COMPLETED_TIMING_FAILED,
         _ => BUILD_COMPLETED_SUCCESSFULLY,
     }
 }

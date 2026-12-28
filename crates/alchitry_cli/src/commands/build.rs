@@ -219,7 +219,7 @@ pub(crate) fn run_build(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     }
     let mut timing_failed = false;
     if let Some(timing) = result.timing {
-        timing_failed = !timing.constraints_met;
+        timing_failed = timing.is_failed();
         print_timing_summary(&timing, 5, false);
     }
     if parsed.fail_on_timing && timing_failed {
@@ -256,7 +256,7 @@ pub(crate) fn run_timing(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     } else {
         print_timing_summary(&timing, parsed.max_paths, parsed.failing_only);
     }
-    Ok(i32::from(!timing.constraints_met))
+    Ok(i32::from(timing.is_failed()))
 }
 
 fn print_timing_summary(timing: &TimingSummary, max_paths: usize, failing_only: bool) {

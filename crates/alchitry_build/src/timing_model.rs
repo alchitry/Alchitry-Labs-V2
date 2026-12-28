@@ -452,8 +452,28 @@ impl TimingSummary {
         self.status == TimingStatus::MetWithWarning || self.marginal_warning.is_some()
     }
 
+    pub fn has_timing_violation(&self) -> bool {
+        self.wns_ns.is_some_and(|v| v < 0.0)
+            || self.tns_ns.is_some_and(|v| v < 0.0)
+            || self
+                .setup
+                .as_ref()
+                .is_some_and(TimingCheckMetrics::has_failure)
+            || self
+                .hold
+                .as_ref()
+                .is_some_and(TimingCheckMetrics::has_failure)
+            || self
+                .pulse_width
+                .as_ref()
+                .is_some_and(TimingCheckMetrics::has_failure)
+            || self.failing_endpoints.is_some_and(|c| c > 0)
+            || self.clocks.iter().any(|c| !c.constraints_met)
+            || self.paths.iter().any(TimingPath::is_failing)
+    }
+
     pub fn is_failed(&self) -> bool {
-        self.status == TimingStatus::Failed || !self.constraints_met
+        self.status == TimingStatus::Failed || self.has_timing_violation()
     }
 
     pub fn whs_ns(&self) -> Option<f64> {
@@ -503,12 +523,7 @@ impl TimingSummary {
             if self.status == TimingStatus::Unknown {
                 self.status = TimingStatus::Met;
             }
-        } else if self.wns_ns.is_some()
-            || self.whs_ns().is_some()
-            || self.wpws_ns().is_some()
-            || !self.clocks.is_empty()
-            || !self.paths.is_empty()
-        {
+        } else if self.status == TimingStatus::Failed || self.has_timing_violation() {
             self.status = TimingStatus::Failed;
         } else {
             self.status = TimingStatus::Unknown;
