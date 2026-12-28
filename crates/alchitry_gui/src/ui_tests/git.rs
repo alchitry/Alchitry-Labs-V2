@@ -40,6 +40,15 @@ fn configure_test_git_identity(repo_dir: &Path) {
             .unwrap()
             .success()
     );
+    assert!(
+        binary
+            .command()
+            .current_dir(repo_dir)
+            .args(["config", "core.autocrlf", "false"])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 fn empty_stores(dir: &TestDirectory, use_host_env: bool) -> Stores {

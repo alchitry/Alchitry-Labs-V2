@@ -1145,6 +1145,15 @@ mod tests {
                 .unwrap()
                 .success()
         );
+        assert!(
+            binary
+                .command()
+                .current_dir(&temp.0)
+                .args(["config", "core.autocrlf", "false"])
+                .status()
+                .unwrap()
+                .success()
+        );
 
         let top = temp.0.join("top.luc");
         fs::write(&top, "module top () {\n}\n").unwrap();
@@ -1302,6 +1311,15 @@ mod tests {
                 .command()
                 .current_dir(&temp.0)
                 .args(["config", "user.email", "test@alchitry.com"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            binary
+                .command()
+                .current_dir(&temp.0)
+                .args(["config", "core.autocrlf", "false"])
                 .status()
                 .unwrap()
                 .success()

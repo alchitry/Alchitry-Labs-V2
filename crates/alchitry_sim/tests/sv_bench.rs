@@ -4,6 +4,7 @@ use alchitry_library::ComponentLibrary;
 use alchitry_project::Workspace;
 use alchitry_sim::{
     SimOptions, Simulator, TestStatus, Trace, detect_sv_bench_top, run_sv_bench, stage,
+    stage_with_benches,
 };
 use alchitry_toolchain::{CxxStatus, Tool, Toolchain};
 
@@ -79,8 +80,13 @@ fn assert_sv_bench_passes_with_fst(simulator: Simulator, dir_name: &str) {
 
     let (mut workspace, project_dir) = load_io_v2_demo();
     let out = temp_dir(dir_name);
-    let staged = stage(&mut workspace, out.join("staged")).unwrap();
     let bench = project_dir.join("tests/counter_tb.sv");
+    let staged = stage_with_benches(
+        &mut workspace,
+        out.join("staged"),
+        std::slice::from_ref(&bench),
+    )
+    .unwrap();
 
     let opts = SimOptions {
         out_dir: out.join("run"),

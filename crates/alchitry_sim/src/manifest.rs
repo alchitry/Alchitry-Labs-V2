@@ -147,33 +147,7 @@ impl ManifestBuilder {
         simulator: Simulator,
         tests: Vec<TestRef>,
     ) -> Result<&SimTarget, SimError> {
-        let overrides = params
-            .iter()
-            .map(|(name, value)| {
-                let number = value
-                    .as_i64()
-                    .map(i128::from)
-                    .or_else(|| value.as_u64().map(i128::from));
-                let Some(number) = number else {
-                    return Err(SimError::InvalidTarget(vec![format!(
-                        "parameter '{name}' must be an integer"
-                    )]));
-                };
-                let integer = num_bigint::BigInt::from(number);
-                let signed = number < 0;
-                let bit_width = if (signed && number >= i32::MIN as i128)
-                    || (!signed && number <= u32::MAX as i128)
-                {
-                    32
-                } else {
-                    64
-                };
-                Ok((
-                    name.clone(),
-                    Value::Bits(BitList::from_bigint(&integer, bit_width, signed)),
-                ))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let overrides = parse_target_param_overrides(params)?;
         let sim_interface = workspace
             .sim_target(module, &overrides)
             .map_err(SimError::InvalidTarget)?;
@@ -253,6 +227,38 @@ impl ManifestBuilder {
         fs::write(path, json)?;
         Ok(())
     }
+}
+
+pub(crate) fn parse_target_param_overrides(
+    params: &BTreeMap<String, serde_json::Value>,
+) -> Result<Vec<(String, Value)>, SimError> {
+    params
+        .iter()
+        .map(|(name, value)| {
+            let number = value
+                .as_i64()
+                .map(i128::from)
+                .or_else(|| value.as_u64().map(i128::from));
+            let Some(number) = number else {
+                return Err(SimError::InvalidTarget(vec![format!(
+                    "parameter '{name}' must be an integer"
+                )]));
+            };
+            let integer = num_bigint::BigInt::from(number);
+            let signed = number < 0;
+            let bit_width = if (signed && number >= i32::MIN as i128)
+                || (!signed && number <= u32::MAX as i128)
+            {
+                32
+            } else {
+                64
+            };
+            Ok((
+                name.clone(),
+                Value::Bits(BitList::from_bigint(&integer, bit_width, signed)),
+            ))
+        })
+        .collect()
 }
 
 fn layout_for_width(width: &Width, structs: &[StructType]) -> Result<(Layout, u32), SimError> {

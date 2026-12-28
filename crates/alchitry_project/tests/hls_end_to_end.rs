@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use alchitry_boards::Board;
 use alchitry_diagnostics::Severity;
 use alchitry_project::{FileRole, Workspace};
+use alchitry_toolchain::{Profile, Tool, Toolchain};
 use lucid_sv::{TargetFamily, TranslateOptions};
 
 struct TempDir(PathBuf);
@@ -27,6 +28,38 @@ fn tempdir() -> std::io::Result<TempDir> {
     let path = std::env::temp_dir().join(format!("alchitry_hls_e2e_{}_{}", std::process::id(), id));
     std::fs::create_dir_all(&path)?;
     Ok(TempDir(path))
+}
+
+fn tool_command(tool: Tool, required_profile: Profile, fallback_bin: &str) -> Option<Command> {
+    if let Ok(toolchain) = Toolchain::locate() {
+        if toolchain.has(required_profile) {
+            return Some(toolchain.command(tool));
+        }
+        let host_supports_profile =
+            alchitry_toolchain::supported_profiles(toolchain.platform.platform)
+                .is_ok_and(|profiles| profiles.contains(&required_profile));
+        if host_supports_profile && std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() {
+            panic!(
+                "installed toolchain is missing the `{required_profile}` profile required for `{fallback_bin}`"
+            );
+        }
+        return None;
+    } else if std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() {
+        panic!("required toolchain is missing (ALCHITRY_REQUIRE_TOOLCHAIN is set)");
+    }
+    let check_arg = if matches!(tool, Tool::Verilator) {
+        "--version"
+    } else {
+        "-V"
+    };
+    if Command::new(fallback_bin)
+        .arg(check_arg)
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(Command::new(fallback_bin));
+    }
+    None
 }
 
 fn write_translation(dir: &Path, files: &[lucid_sv::SvFile]) -> Vec<PathBuf> {
@@ -52,8 +85,13 @@ fn assert_no_errors(ws: &mut Workspace) {
 }
 
 fn run_iverilog(dir: &Path, sv_files: &[PathBuf], tb_path: &Path) -> String {
+    let Some(mut cmd) = tool_command(Tool::Iverilog, Profile::Sim, "iverilog") else {
+        return String::new();
+    };
+    let Some(mut vvp) = tool_command(Tool::Vvp, Profile::Sim, "vvp") else {
+        return String::new();
+    };
     let sim_bin = dir.join("sim.vvp");
-    let mut cmd = Command::new("iverilog");
     cmd.arg("-g2012").arg("-o").arg(&sim_bin);
     for f in sv_files {
         cmd.arg(f);
@@ -66,10 +104,7 @@ fn run_iverilog(dir: &Path, sv_files: &[PathBuf], tb_path: &Path) -> String {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let run = Command::new("vvp")
-        .arg(&sim_bin)
-        .output()
-        .expect("spawn vvp");
+    let run = vvp.arg(&sim_bin).output().expect("spawn vvp");
     let stdout = String::from_utf8_lossy(&run.stdout).to_string();
     let stderr = String::from_utf8_lossy(&run.stderr).to_string();
     assert!(
@@ -88,7 +123,9 @@ fn run_iverilog(dir: &Path, sv_files: &[PathBuf], tb_path: &Path) -> String {
 }
 
 fn run_verilator_lint(sv_files: &[PathBuf], top: &str) {
-    let mut cmd = Command::new("verilator");
+    let Some(mut cmd) = tool_command(Tool::Verilator, Profile::Sim, "verilator") else {
+        return;
+    };
     cmd.arg("--lint-only")
         .arg("--sv")
         .arg("--top-module")
@@ -111,12 +148,21 @@ fn run_verilator_lint(sv_files: &[PathBuf], top: &str) {
 }
 
 fn run_yosys_synth(sv_files: &[PathBuf], top: &str, synth_cmd: &str) {
+    let profile = if synth_cmd.contains("xilinx") {
+        Profile::Artix7
+    } else {
+        Profile::Ice40
+    };
+    let Some(mut cmd) = tool_command(Tool::Yosys, profile, "yosys") else {
+        return;
+    };
     let mut script = String::new();
     for f in sv_files {
-        script.push_str(&format!("read_verilog -sv {}; ", f.display()));
+        let path = f.to_string_lossy().replace('\\', "/");
+        script.push_str(&format!("read_verilog -sv \"{path}\"; "));
     }
     script.push_str(&format!("{synth_cmd} -top {top}; stat"));
-    let out = Command::new("yosys")
+    let out = cmd
         .arg("-q")
         .arg("-p")
         .arg(&script)

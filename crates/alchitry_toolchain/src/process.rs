@@ -484,6 +484,8 @@ mod tests {
     #[test]
     fn cancellation_terminates_a_windows_job_tree() {
         use std::{
+            os::windows::process::CommandExt as _,
+            process::Stdio,
             sync::{Arc, atomic::Ordering},
             time::{Duration, Instant},
         };
@@ -491,10 +493,9 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let signal = cancelled.clone();
         let mut command = Command::new("cmd");
-        command.args([
-            "/C",
-            "start \"\" /B cmd /C \"ping -n 20 127.0.0.1 >NUL\" & echo ready & ping -n 30 127.0.0.1 >NUL",
-        ]);
+        command.stdin(Stdio::null()).arg("/C").raw_arg(
+            "start /B cmd /C ping -n 20 127.0.0.1 >NUL & echo ready & ping -n 30 127.0.0.1 >NUL",
+        );
         let started = Instant::now();
         let result = run(&mut command, &cancelled, &mut |line| {
             if line.trim() == "ready" {

@@ -740,3 +740,77 @@ fn embedded_python_package_passes_python_unit_tests() {
         String::from_utf8_lossy(&output.stderr),
     );
 }
+
+#[test]
+fn python_tests_override_params_on_monomorphized_top_module() {
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    let out = temp_dir("mono top override");
+    let mut workspace = Workspace::new();
+    workspace
+        .upsert_file(
+            "mono_top.luc",
+            r#"module mono_top #(
+    MODE = 0 : MODE == 0 || MODE == 1,
+    VAL = 7 : VAL >= 0
+) (
+    input clk,
+    output out[8]
+) {
+    const OUT_VAL = MODE == 1 ? VAL : 8d0
+    always {
+        out = OUT_VAL
+    }
+}
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+    workspace.set_top(Some("mono_top".to_owned()));
+
+    let staged = stage(&mut workspace, out.join("staged")).unwrap();
+    // Initial staging emits the single default specialization under `mono_top.sv`
+    // with no dispatch wrapper because `mono_top` is the sole root.
+    assert!(
+        staged
+            .translation
+            .files
+            .iter()
+            .any(|f| f.name == "mono_top.sv")
+    );
+
+    let test_file = out.join("test_mono_top.py");
+    fs::write(
+        &test_file,
+        r#"import cocotb
+from cocotb.triggers import Timer
+import alchitry
+
+@alchitry.target("mono_top", MODE=1, VAL=42)
+@cocotb.test()
+async def honors_param_override_on_monomorphized_top(dut):
+    await Timer(1, unit="ns")
+    assert int(dut.out.value) == 42, f"expected 42, got {int(dut.out.value)}"
+"#,
+    )
+    .unwrap();
+
+    let options = SimOptions {
+        out_dir: out.join("run"),
+        trace: Trace::None,
+        ..SimOptions::default()
+    };
+    let reports = run_python_tests(&staged, &[test_file], &toolchain, &options, &mut workspace);
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0].status,
+        TestStatus::Passed,
+        "{:?}\n{}\n{}",
+        reports[0].message,
+        reports[0].traceback.as_deref().unwrap_or(""),
+        reports[0].output
+    );
+
+    let _ = fs::remove_dir_all(out);
+}

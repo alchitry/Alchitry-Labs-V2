@@ -7,7 +7,7 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_diagnostics::Severity;
 use alchitry_project::{Language, SOURCE_DIR, Workspace};
-use lucid_sv::{TranslateOptions, Translation};
+use lucid_sv::{ExternalLucidInstance, TranslateOptions, Translation};
 
 use crate::SimError;
 
@@ -28,6 +28,15 @@ pub fn stage_with_benches(
     workspace: &mut Workspace,
     out: impl Into<PathBuf>,
     system_verilog_benches: &[PathBuf],
+) -> Result<StagedDesign, SimError> {
+    stage_with_benches_and_instances(workspace, out, system_verilog_benches, &[])
+}
+
+pub(crate) fn stage_with_benches_and_instances(
+    workspace: &mut Workspace,
+    out: impl Into<PathBuf>,
+    system_verilog_benches: &[PathBuf],
+    external_instances: &[ExternalLucidInstance],
 ) -> Result<StagedDesign, SimError> {
     let inouts = workspace
         .top_inout_ports()
@@ -64,6 +73,7 @@ pub fn stage_with_benches(
     let translation = workspace.translate_with_extra_sv(
         &TranslateOptions {
             simulation: true,
+            external_instances: external_instances.to_vec(),
             ..Default::default()
         },
         &extra_sv,

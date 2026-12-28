@@ -47,7 +47,7 @@ pub use run::{
     SimulationEvent, SimulationRequest, run_project_tests, run_project_tests_with_cancel,
 };
 pub use simulator::{SimOptions, parse_simulator, require, resolve_simulator};
-pub use stage::{StagedDesign, stage};
+pub use stage::{StagedDesign, stage, stage_with_benches};
 pub use sv_bench::{detect_sv_bench_top, run_sv_bench, run_sv_bench_with_cancel};
 
 pub(crate) fn hash_include_headers(hash: &mut sha2::Sha256, includes: &[std::path::PathBuf]) {

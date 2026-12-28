@@ -1195,10 +1195,10 @@ impl TimingPanel {
                         || text_matches(&p.source)
                         || text_matches(&p.destination)
                         || text_matches(&path_hotspot_key(p))
-                        || p.source_lucid.as_ref().is_some_and(&loc_matches)
-                        || p.destination_lucid.as_ref().is_some_and(&loc_matches)
+                        || p.source_lucid.as_ref().is_some_and(loc_matches)
+                        || p.destination_lucid.as_ref().is_some_and(loc_matches)
                         || p.hops.iter().any(|h| {
-                            text_matches(&h.resource) || h.lucid.as_ref().is_some_and(&loc_matches)
+                            text_matches(&h.resource) || h.lucid.as_ref().is_some_and(loc_matches)
                         });
                     if !matches_endpoint_or_hop {
                         return None;

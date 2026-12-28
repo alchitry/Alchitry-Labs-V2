@@ -415,6 +415,7 @@ dependencies = [
  "alchitry_constraints",
  "alchitry_diagnostics",
  "alchitry_library",
+ "alchitry_toolchain",
  "lucid_analysis",
  "lucid_sv",
  "lucid_syntax",

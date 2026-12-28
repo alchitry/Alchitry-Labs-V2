@@ -12,12 +12,15 @@ use alchitry_toolchain::{
     Profile, Tool, Toolchain,
     process::{OutputStream, ProcessError, run_split},
 };
+use lucid_sv::ExternalLucidInstance;
 use serde::Deserialize;
 
 use crate::{
     ManifestBuilder, PortShape, SimError, SimOptions, Simulator, StagedDesign, TestKind, TestRef,
     TestReport, TestStatus, Trace,
+    manifest::parse_target_param_overrides,
     simulator::{parse_simulator, require, resolve_simulator},
+    stage::stage_with_benches_and_instances,
 };
 
 #[derive(Clone, Debug)]
@@ -179,19 +182,6 @@ pub fn run_python_tests_with_cancel(
     }
 
     let default_top = workspace.top().map(str::to_owned);
-    let mut builder = match ManifestBuilder::new(staged, toolchain, &options.out_dir) {
-        Ok(builder) => builder.with_trace(options.trace),
-        Err(error) => {
-            let message = error.to_string();
-            for test in filtered {
-                let report =
-                    errored_report(&test.file, &test.name, message.clone(), None, String::new());
-                on_event(&PyDriverEvent::TestResult(report.clone()));
-                reports.push(report);
-            }
-            return reports;
-        }
-    };
 
     // Group tests by (file, target_module, params_json, simulator) preserving order.
     #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -247,6 +237,96 @@ pub fn run_python_tests_with_cancel(
             name: test.name,
         });
     }
+
+    if group_order.is_empty() {
+        return reports;
+    }
+
+    // Ensure every targeted Lucid module (including monomorphized modules like
+    // `counter` or `edge_detector`, monomorphized `top` modules tested with
+    // parameter overrides, and modules pruned as unreachable from `top`) has
+    // its requested concrete specialization and dispatch wrapper present in
+    // the staged SV sources.
+    let mut needs_restage = false;
+    let mut target_instances = BTreeMap::<(String, String), ExternalLucidInstance>::new();
+    for key in &group_order {
+        let Some(group) = groups.get(key) else {
+            continue;
+        };
+        let Ok(overrides) = parse_target_param_overrides(&group.params) else {
+            continue;
+        };
+        let Ok(sim_interface) = workspace.sim_target(&group.module, &overrides) else {
+            continue;
+        };
+        let expected_file = format!("{}.sv", sim_interface.sv_module);
+        let has_exact_file = staged
+            .translation
+            .files
+            .iter()
+            .any(|f| f.name == expected_file);
+        let is_monomorphized = staged
+            .translation
+            .name_map
+            .modules
+            .iter()
+            .any(|m| m.lucid_module == group.module && m.sv_module != sim_interface.sv_module);
+        if !has_exact_file || is_monomorphized || !overrides.is_empty() {
+            needs_restage = true;
+        }
+        target_instances
+            .entry((group.module.clone(), key.params_json.clone()))
+            .or_insert_with(|| ExternalLucidInstance {
+                module: group.module.clone(),
+                params: overrides,
+            });
+    }
+    let target_instances: Vec<ExternalLucidInstance> = target_instances.into_values().collect();
+
+    let mut report_all_errored =
+        |message: String, group_order: Vec<GroupKey>, mut groups: BTreeMap<GroupKey, Group>| {
+            for key in group_order {
+                if let Some(group) = groups.remove(&key) {
+                    for test in group.tests {
+                        let report = errored_report(
+                            &test.file,
+                            &test.name,
+                            message.clone(),
+                            None,
+                            String::new(),
+                        );
+                        on_event(&PyDriverEvent::TestResult(report.clone()));
+                        reports.push(report);
+                    }
+                }
+            }
+        };
+
+    let restaged = if needs_restage && !target_instances.is_empty() {
+        match stage_with_benches_and_instances(
+            workspace,
+            options.out_dir.join("staged_python"),
+            &[],
+            &target_instances,
+        ) {
+            Ok(design) => Some(design),
+            Err(error) => {
+                report_all_errored(error.to_string(), group_order, groups);
+                return reports;
+            }
+        }
+    } else {
+        None
+    };
+    let effective_staged = restaged.as_ref().unwrap_or(staged);
+
+    let mut builder = match ManifestBuilder::new(effective_staged, toolchain, &options.out_dir) {
+        Ok(builder) => builder.with_trace(options.trace),
+        Err(error) => {
+            report_all_errored(error.to_string(), group_order, groups);
+            return reports;
+        }
+    };
 
     for key in group_order {
         let Some(group) = groups.remove(&key) else {

@@ -3,6 +3,7 @@ use std::{fs, path::PathBuf, process::Command};
 use alchitry_boards::Board;
 use alchitry_diagnostics::Severity;
 use alchitry_project::{FileRole, Workspace};
+use alchitry_toolchain::{Profile, Tool, Toolchain};
 use text_size::TextSize;
 
 struct TempDir(PathBuf);
@@ -28,6 +29,33 @@ impl Drop for TempDir {
     }
 }
 
+fn tool_command(tool: Tool, required_profile: Profile, fallback_bin: &str) -> Option<Command> {
+    if let Ok(toolchain) = Toolchain::locate() {
+        if toolchain.has(required_profile) {
+            return Some(toolchain.command(tool));
+        }
+        let host_supports_profile =
+            alchitry_toolchain::supported_profiles(toolchain.platform.platform)
+                .is_ok_and(|profiles| profiles.contains(&required_profile));
+        if host_supports_profile && std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() {
+            panic!(
+                "installed toolchain is missing the `{required_profile}` profile required for `{fallback_bin}`"
+            );
+        }
+        return None;
+    } else if std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() {
+        panic!("required toolchain is missing (ALCHITRY_REQUIRE_TOOLCHAIN is set)");
+    }
+    if Command::new(fallback_bin)
+        .arg("-V")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(Command::new(fallback_bin));
+    }
+    None
+}
+
 fn assert_no_errors(ws: &mut Workspace) {
     let errors: Vec<_> = ws
         .diagnostics()
@@ -38,6 +66,12 @@ fn assert_no_errors(ws: &mut Workspace) {
 }
 
 fn simulate_sv(files: &[lucid_sv::SvFile], tb_sv: &str, tag: &str) {
+    let Some(mut iverilog) = tool_command(Tool::Iverilog, Profile::Sim, "iverilog") else {
+        return;
+    };
+    let Some(mut vvp) = tool_command(Tool::Vvp, Profile::Sim, "vvp") else {
+        return;
+    };
     let dir = TempDir::new(tag);
     let mut sv_paths = Vec::new();
     for file in files {
@@ -49,7 +83,6 @@ fn simulate_sv(files: &[lucid_sv::SvFile], tb_sv: &str, tag: &str) {
     fs::write(&tb_path, tb_sv).unwrap();
     let sim_out = dir.0.join("sim.out");
 
-    let mut iverilog = Command::new("iverilog");
     iverilog.arg("-g2012").arg("-o").arg(&sim_out);
     for p in &sv_paths {
         iverilog.arg(p);
@@ -62,10 +95,7 @@ fn simulate_sv(files: &[lucid_sv::SvFile], tb_sv: &str, tag: &str) {
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    let run = Command::new("vvp")
-        .arg(&sim_out)
-        .output()
-        .expect("vvp must be available");
+    let run = vvp.arg(&sim_out).output().expect("vvp must be available");
     let stdout = String::from_utf8_lossy(&run.stdout);
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(
@@ -75,19 +105,26 @@ fn simulate_sv(files: &[lucid_sv::SvFile], tb_sv: &str, tag: &str) {
 }
 
 fn yosys_synth_check(files: &[lucid_sv::SvFile], top: &str, board: Board, tag: &str) {
+    let (profile, synth_cmd) = match board.family() {
+        alchitry_boards::FpgaFamily::Ice40 => (Profile::Ice40, format!("synth_ice40 -top {top}")),
+        alchitry_boards::FpgaFamily::Artix7 => (
+            Profile::Artix7,
+            format!("synth_xilinx -family xc7 -top {top}"),
+        ),
+    };
+    let Some(mut yosys) = tool_command(Tool::Yosys, profile, "yosys") else {
+        return;
+    };
     let dir = TempDir::new(tag);
     let mut read_cmds = Vec::new();
     for file in files {
         let path = dir.0.join(&file.name);
         fs::write(&path, &file.text).unwrap();
-        read_cmds.push(format!("read_verilog -sv {}", path.display()));
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        read_cmds.push(format!("read_verilog -sv \"{normalized}\""));
     }
-    let synth_cmd = match board.family() {
-        alchitry_boards::FpgaFamily::Ice40 => format!("synth_ice40 -top {top}"),
-        alchitry_boards::FpgaFamily::Artix7 => format!("synth_xilinx -family xc7 -top {top}"),
-    };
     let script = format!("{}; {synth_cmd}", read_cmds.join("; "));
-    let out = Command::new("yosys")
+    let out = yosys
         .arg("-q")
         .arg("-p")
         .arg(&script)

@@ -860,7 +860,7 @@ impl EditorTabPanel {
             let line_end = clamp_boundary(rope.line_end_offset(row));
             let end = entry
                 .end
-                .map(&clamp_boundary)
+                .map(clamp_boundary)
                 .filter(|&e| e > start)
                 .unwrap_or_else(|| {
                     if start >= line_end {

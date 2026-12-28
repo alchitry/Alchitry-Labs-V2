@@ -223,12 +223,35 @@ module tb;
     end
 endmodule
 "#,
-        vcd_path.display()
+        vcd_path.to_string_lossy().replace('\\', "/")
     );
     fs::write(&tb_path, tb_code).unwrap();
 
+    let (mut iverilog, mut vvp) = match alchitry_toolchain::Toolchain::locate() {
+        Ok(tc) if tc.has(alchitry_toolchain::Profile::Sim) => (
+            tc.command(alchitry_toolchain::Tool::Iverilog),
+            tc.command(alchitry_toolchain::Tool::Vvp),
+        ),
+        Ok(_) if std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() => {
+            panic!("installed toolchain is missing the `sim` profile");
+        }
+        Err(error) if std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() => {
+            panic!("required toolchain is missing: {}", error.hint);
+        }
+        _ => {
+            if !Command::new("iverilog")
+                .arg("-V")
+                .output()
+                .is_ok_and(|o| o.status.success())
+            {
+                let _ = fs::remove_dir_all(&temp_dir);
+                return;
+            }
+            (Command::new("iverilog"), Command::new("vvp"))
+        }
+    };
+
     let sim_out = temp_dir.join("sim.out");
-    let mut iverilog = Command::new("iverilog");
     iverilog.arg("-g2012").arg("-o").arg(&sim_out);
     for sv in &sv_files {
         iverilog.arg(sv);
@@ -241,10 +264,7 @@ endmodule
         String::from_utf8_lossy(&compile.stderr)
     );
 
-    let run = Command::new("vvp")
-        .arg(&sim_out)
-        .output()
-        .expect("vvp must be installed");
+    let run = vvp.arg(&sim_out).output().expect("vvp must be installed");
     assert!(
         run.status.success(),
         "vvp failed:\n{}\n{}",

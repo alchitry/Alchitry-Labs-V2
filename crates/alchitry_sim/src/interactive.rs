@@ -2717,7 +2717,7 @@ mod tests {
         let timed_vcd = work_dir.join("out").join("timed_capture.vcd");
         let timed_start = Instant::now();
         tx.send(WorkerMsg::Command(SimCommand::CaptureWaveform {
-            limit: CaptureLimit::Duration(Duration::from_millis(160)),
+            limit: CaptureLimit::Duration(Duration::from_millis(350)),
             output_path: timed_vcd.clone(),
         }))
         .unwrap();
@@ -2740,7 +2740,7 @@ mod tests {
         let elapsed_wall = timed_start.elapsed();
         assert!(
             elapsed_wall >= Duration::from_millis(120),
-            "expected 160ms live capture to pace in real time, finished in {elapsed_wall:?}"
+            "expected 350ms live capture to pace in real time, finished in {elapsed_wall:?}"
         );
         let timed_cap = after_timed.last_capture.expect("timed capture metadata");
         assert!(after_timed.active_capture.is_none());

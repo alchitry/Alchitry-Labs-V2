@@ -414,7 +414,8 @@ fn managed_git_binary(root: &Path, platform: Option<Platform>) -> PathBuf {
 }
 
 fn configure_managed_env(command: &mut Command, root: &Path, platform: Option<Platform>) {
-    if platform == Some(Platform::WindowsX64) || cfg!(windows) {
+    let is_windows = platform.map_or(cfg!(windows), |p| p == Platform::WindowsX64);
+    if is_windows {
         let flavor = if root.join("ucrt64").is_dir() {
             "ucrt64"
         } else {
@@ -446,9 +447,10 @@ fn configure_managed_env(command: &mut Command, root: &Path, platform: Option<Pl
     if std::env::var_os("GIT_CONFIG_SYSTEM").is_none() && system_config.is_file() {
         command.env("GIT_CONFIG_SYSTEM", system_config);
     }
-    if matches!(platform, Some(Platform::LinuxX64 | Platform::LinuxArm64))
-        || cfg!(target_os = "linux")
-    {
+    let is_linux = platform.map_or(cfg!(target_os = "linux"), |p| {
+        matches!(p, Platform::LinuxX64 | Platform::LinuxArm64)
+    });
+    if is_linux {
         command.env("PREFIX", root);
         let cacert = root.join("ssl").join("cacert.pem");
         if std::env::var_os("GIT_SSL_CAINFO").is_none() && cacert.is_file() {
