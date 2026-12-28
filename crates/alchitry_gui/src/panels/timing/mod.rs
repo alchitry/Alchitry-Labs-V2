@@ -696,7 +696,6 @@ impl TimingPanel {
                     },
                 ],
                 is_async,
-                px(124.),
                 window,
                 cx,
                 move |make_async, window, cx| {
@@ -779,7 +778,14 @@ impl TimingPanel {
                     .text_color(wns_color)
                     .child(fmt_slack(pair.interaction_wns_ns)),
             )
-            .child(div().w(px(132.)).flex_shrink_0().child(control))
+            .child(
+                div()
+                    .w(px(132.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(control),
+            )
             .into_any_element()
     }
 
@@ -1557,7 +1563,6 @@ impl TimingPanel {
             "timing-tabs-slider",
             options,
             self.active_tab,
-            px(460.),
             window,
             cx,
             move |tab, _window, cx| {
@@ -2188,7 +2193,6 @@ impl TimingPanel {
                 },
             ],
             self.check_filter,
-            px(304.),
             window,
             cx,
             move |filter, _window, cx| {
@@ -2234,7 +2238,6 @@ impl TimingPanel {
                 },
             ],
             self.sort_by,
-            px(256.),
             window,
             cx,
             move |sort, _window, cx| {

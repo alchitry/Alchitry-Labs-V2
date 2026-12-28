@@ -1917,7 +1917,6 @@ fn radix_selector(
             format!("{id_prefix}-radix-slider"),
             options,
             active_radix,
-            px(124.),
             window,
             cx,
             on_select,

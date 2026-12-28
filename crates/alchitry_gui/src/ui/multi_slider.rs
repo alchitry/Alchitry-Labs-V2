@@ -1,7 +1,7 @@
 //! Alchitry `MultiSlider`: a rounded segmented selector with a spring-animated,
 //! skewed parallelogram highlight (ported from Alchitry Labs V2's `MultiSlider.kt`).
 
-use std::time::Duration;
+use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui_base::{Spring, motion::spring};
 use gpui_kit::{
@@ -14,9 +14,13 @@ use gpui_kit::{
 const SLIDER_HEIGHT_PX: f32 = 30.0;
 const CORNER_RADIUS_PX: f32 = 8.0;
 const SKEW_PX: f32 = 8.0;
+const OPTION_PAD_X_PX: f32 = 14.0;
+const OPTION_MIN_W_PX: f32 = 38.0;
 const COMPACT_SLIDER_HEIGHT_PX: f32 = 24.0;
 const COMPACT_CORNER_RADIUS_PX: f32 = 6.0;
 const COMPACT_SKEW_PX: f32 = 6.0;
+const COMPACT_OPTION_PAD_X_PX: f32 = 10.0;
+const COMPACT_OPTION_MIN_W_PX: f32 = 28.0;
 const SLIDE_DURATION: Duration = Duration::from_millis(220);
 
 pub(crate) struct MultiSliderOption<T> {
@@ -42,29 +46,49 @@ fn pill_x_bounds(y: f32, width: f32, height: f32, radius: f32) -> (f32, f32) {
     (inset, (width - inset).max(inset))
 }
 
+/// Interpolates the highlight horizontal span `(x0, x1)` for a fractional `animated_index`
+/// across variable-width option slots, smoothly shrinking/growing the highlight as it moves.
+pub(crate) fn interpolate_slot_span(
+    slots: &[(f32, f32)],
+    animated_index: f32,
+) -> Option<(f32, f32)> {
+    if slots.is_empty() {
+        return None;
+    }
+    if slots.len() == 1 {
+        return Some(slots[0]);
+    }
+    let max_idx = (slots.len() - 1) as f32;
+    let idx = animated_index.clamp(0.0, max_idx);
+    let lo = (idx.floor() as usize).min(slots.len() - 1);
+    let hi = (lo + 1).min(slots.len() - 1);
+    let frac = idx - lo as f32;
+    let x0 = slots[lo].0 + (slots[hi].0 - slots[lo].0) * frac;
+    let x1 = slots[lo].1 + (slots[hi].1 - slots[lo].1) * frac;
+    Some((x0, x1))
+}
+
 /// Computes the polygon vertices (in local coordinates `[0..width, 0..height]`)
-/// of the sliding skewed indicator intersected cleanly with the rounded pill container.
+/// of a skewed indicator covering `[x0..x1]` intersected cleanly with the rounded pill container.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn compute_skew_indicator_points(
+pub(crate) fn compute_skew_indicator_points_for_span(
     width: f32,
     height: f32,
-    count: usize,
-    animated_index: f32,
+    x0: f32,
+    x1: f32,
     left_offset: f32,
     right_offset: f32,
     skew: f32,
     radius: f32,
 ) -> Vec<(f32, f32)> {
-    if width <= 0.0 || height <= 0.0 || count == 0 {
+    if width <= 0.0 || height <= 0.0 || x1 <= x0 {
         return Vec::new();
     }
-    let section_w = width / count as f32;
     let half_skew = skew * 0.5;
-    let x0 = animated_index * section_w;
     let tl_x = x0 + half_skew + left_offset;
     let bl_x = x0 - half_skew + left_offset;
-    let tr_x = x0 + section_w + half_skew + right_offset;
-    let br_x = x0 + section_w - half_skew + right_offset;
+    let tr_x = x1 + half_skew + right_offset;
+    let br_x = x1 - half_skew + right_offset;
 
     let r = radius.min(height * 0.5).min(width * 0.5).max(0.0);
     const ARC_STEPS: usize = 12;
@@ -101,9 +125,43 @@ pub(crate) fn compute_skew_indicator_points(
     polygon
 }
 
+/// Computes the polygon vertices for equal-width slots (used as a fallback when
+/// measured slot bounds are unavailable and by geometry unit tests).
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_skew_indicator_points(
+    width: f32,
+    height: f32,
+    count: usize,
+    animated_index: f32,
+    left_offset: f32,
+    right_offset: f32,
+    skew: f32,
+    radius: f32,
+) -> Vec<(f32, f32)> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let section_w = width / count as f32;
+    let x0 = animated_index * section_w;
+    compute_skew_indicator_points_for_span(
+        width,
+        height,
+        x0,
+        x0 + section_w,
+        left_offset,
+        right_offset,
+        skew,
+        radius,
+    )
+}
+
 struct SkewIndicator {
     id: ElementId,
     count: usize,
+    /// Window-coordinate `(left_x, right_x)` of each option child, populated during
+    /// `prepaint` by the sibling option row's `on_children_prepainted` callback.
+    measured_slots: Rc<RefCell<Vec<(f32, f32)>>>,
     animated_index: f32,
     left_offset: f32,
     right_offset: f32,
@@ -168,42 +226,65 @@ impl Element for SkewIndicator {
         let origin_x = f32::from(bounds.origin.x);
         let origin_y = f32::from(bounds.origin.y);
 
-        let paint_skew_slot =
-            |index: f32, left_offset: f32, right_offset: f32, color: Hsla, window: &mut Window| {
-                let pts = compute_skew_indicator_points(
-                    width,
-                    height,
-                    self.count,
-                    index,
-                    left_offset,
-                    right_offset,
-                    self.skew,
-                    self.corner_radius,
-                );
-                if pts.len() < 3 {
-                    return;
-                }
-                let mut builder = PathBuilder::fill();
-                builder.move_to(point(px(origin_x + pts[0].0), px(origin_y + pts[0].1)));
-                for &(x, y) in &pts[1..] {
-                    builder.line_to(point(px(origin_x + x), px(origin_y + y)));
-                }
-                builder.close();
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
-            };
+        let local_slots: Vec<(f32, f32)> = {
+            let borrowed = self.measured_slots.borrow();
+            if borrowed.len() == self.count && self.count > 0 {
+                borrowed
+                    .iter()
+                    .map(|&(l, r)| (l - origin_x, r - origin_x))
+                    .collect()
+            } else {
+                let count = self.count.max(1);
+                let section_w = width / count as f32;
+                (0..count)
+                    .map(|i| (i as f32 * section_w, (i + 1) as f32 * section_w))
+                    .collect()
+            }
+        };
+
+        let paint_skew_span = |x0: f32,
+                               x1: f32,
+                               left_offset: f32,
+                               right_offset: f32,
+                               color: Hsla,
+                               window: &mut Window| {
+            let pts = compute_skew_indicator_points_for_span(
+                width,
+                height,
+                x0,
+                x1,
+                left_offset,
+                right_offset,
+                self.skew,
+                self.corner_radius,
+            );
+            if pts.len() < 3 {
+                return;
+            }
+            let mut builder = PathBuilder::fill();
+            builder.move_to(point(px(origin_x + pts[0].0), px(origin_y + pts[0].1)));
+            for &(x, y) in &pts[1..] {
+                builder.line_to(point(px(origin_x + x), px(origin_y + y)));
+            }
+            builder.close();
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
+            }
+        };
 
         // Paint hovered slot highlight first so the sliding accent indicator glides over it cleanly.
-        if let Some(hovered) = self.hovered_index {
+        if let Some(hovered) = self.hovered_index
+            && let Some(&(hx0, hx1)) = local_slots.get(hovered)
+        {
             let left_offset = if hovered == 0 { -self.skew * 0.5 } else { 0.0 };
             let right_offset = if hovered + 1 == self.count {
                 self.skew * 0.5
             } else {
                 0.0
             };
-            paint_skew_slot(
-                hovered as f32,
+            paint_skew_span(
+                hx0,
+                hx1,
                 left_offset,
                 right_offset,
                 self.hover_color,
@@ -211,22 +292,25 @@ impl Element for SkewIndicator {
             );
         }
 
-        paint_skew_slot(
-            self.animated_index,
-            self.left_offset,
-            self.right_offset,
-            self.color,
-            window,
-        );
+        if let Some((x0, x1)) = interpolate_slot_span(&local_slots, self.animated_index) {
+            paint_skew_span(
+                x0,
+                x1,
+                self.left_offset,
+                self.right_offset,
+                self.color,
+                window,
+            );
+        }
     }
 }
 
-/// Renders a rounded segmented slider with an animated skewed parallelogram highlight.
+/// Renders a rounded segmented slider with variable-width options and an animated
+/// skewed parallelogram highlight that smoothly adjusts its width as it slides.
 pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
     id: impl Into<ElementId>,
     options: Vec<MultiSliderOption<T>>,
     selected: T,
-    width: Pixels,
     window: &mut Window,
     cx: &mut App,
     on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
@@ -235,10 +319,11 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
         id.into(),
         options,
         selected,
-        width,
         SLIDER_HEIGHT_PX,
         CORNER_RADIUS_PX,
         SKEW_PX,
+        OPTION_PAD_X_PX,
+        OPTION_MIN_W_PX,
         false,
         window,
         cx,
@@ -251,7 +336,6 @@ pub(crate) fn multi_slider_compact<T: Copy + PartialEq + 'static>(
     id: impl Into<ElementId>,
     options: Vec<MultiSliderOption<T>>,
     selected: T,
-    width: Pixels,
     window: &mut Window,
     cx: &mut App,
     on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
@@ -260,10 +344,11 @@ pub(crate) fn multi_slider_compact<T: Copy + PartialEq + 'static>(
         id.into(),
         options,
         selected,
-        width,
         COMPACT_SLIDER_HEIGHT_PX,
         COMPACT_CORNER_RADIUS_PX,
         COMPACT_SKEW_PX,
+        COMPACT_OPTION_PAD_X_PX,
+        COMPACT_OPTION_MIN_W_PX,
         true,
         window,
         cx,
@@ -276,10 +361,11 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
     id: ElementId,
     options: Vec<MultiSliderOption<T>>,
     selected: T,
-    width: Pixels,
     height_px: f32,
     corner_radius_px: f32,
     skew_px: f32,
+    option_pad_x_px: f32,
+    option_min_w_px: f32,
     compact_text: bool,
     window: &mut Window,
     cx: &mut App,
@@ -325,6 +411,10 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
     let hovered_state = window.use_keyed_state((id.clone(), "hovered"), cx, |_, _| None::<usize>);
     let hovered_index = (*hovered_state.read(cx)).filter(|&idx| idx < count);
 
+    let measured_slots: Rc<RefCell<Vec<(f32, f32)>>> =
+        Rc::new(RefCell::new(Vec::with_capacity(count)));
+    let slots_for_record = measured_slots.clone();
+
     let theme = cx.theme();
     let track_bg = theme.muted;
     let highlight = theme.button_primary;
@@ -343,7 +433,10 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
         .id(id)
         .test_support()
         .aria_label(indicator_aria)
-        .w(width)
+        .flex()
+        .flex_row()
+        .items_center()
+        .flex_shrink_0()
         .h(px(height_px))
         .rounded(px(corner_radius_px))
         .bg(track_bg)
@@ -352,6 +445,7 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
         .child(div().absolute().inset_0().child(SkewIndicator {
             id: indicator_id.into(),
             count,
+            measured_slots,
             animated_index,
             left_offset,
             right_offset,
@@ -364,10 +458,19 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
         .child(
             div()
                 .relative()
-                .size_full()
+                .h_full()
                 .flex()
                 .flex_row()
                 .items_center()
+                .on_children_prepainted(move |children, _, _| {
+                    let mut slots = slots_for_record.borrow_mut();
+                    slots.clear();
+                    slots.extend(children.iter().map(|bounds| {
+                        let left = f32::from(bounds.origin.x);
+                        let right = left + f32::from(bounds.size.width);
+                        (left, right)
+                    }));
+                })
                 .children(options.into_iter().enumerate().map(|(index, option)| {
                     let is_selected = index == selected_index;
                     let value = option.value;
@@ -377,8 +480,10 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
                     div()
                         .id(option.id)
                         .test_support()
-                        .flex_1()
+                        .flex_shrink_0()
                         .h_full()
+                        .px(px(option_pad_x_px))
+                        .min_w(px(option_min_w_px))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -419,7 +524,7 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
 
 #[cfg(test)]
 mod tests {
-    use super::compute_skew_indicator_points;
+    use super::{compute_skew_indicator_points, interpolate_slot_span};
 
     #[test]
     fn first_option_rounds_left_corners_and_slants_right_edge() {
@@ -485,5 +590,20 @@ mod tests {
         assert!((mid_right - 120.0).abs() < 0.01, "mid_right={mid_right}");
         assert!((top_left - 84.0).abs() < 0.01);
         assert!((bot_left - 76.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn interpolate_slot_span_grows_and_shrinks_smoothly_across_variable_widths() {
+        let slots = [(0.0, 36.0), (36.0, 96.0), (96.0, 146.0), (146.0, 246.0)];
+        assert_eq!(interpolate_slot_span(&slots, 0.0), Some((0.0, 36.0)));
+        // Halfway between slot 0 (width 36) and slot 1 (width 60) -> width 48.
+        let (l, r) = interpolate_slot_span(&slots, 0.5).unwrap();
+        assert!((l - 18.0).abs() < 0.01 && (r - 66.0).abs() < 0.01);
+        assert!(((r - l) - 48.0).abs() < 0.01);
+        // Halfway between slot 1 (width 60) and slot 2 (width 50) -> width 55.
+        let (l, r) = interpolate_slot_span(&slots, 1.5).unwrap();
+        assert!((l - 66.0).abs() < 0.01 && (r - 121.0).abs() < 0.01);
+        assert!(((r - l) - 55.0).abs() < 0.01);
+        assert_eq!(interpolate_slot_span(&slots, 3.0), Some((146.0, 246.0)));
     }
 }
