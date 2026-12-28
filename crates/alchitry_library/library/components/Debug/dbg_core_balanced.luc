@@ -156,7 +156,7 @@ module dbg_core_balanced #(
             heartbeat_cnt.d = heartbeat_cnt.q + 1
             if (&heartbeat_cnt.q) {
                 hb_flush_pending.d = 1
-            } else if (mem.fifo_avail == 0 && !mem.raw_entry_valid) {
+            } else if (mem.fifo_avail == 0 && !mem.raw_entry_valid && !rle.out_valid) {
                 hb_flush_pending.d = 0
             }
         }

@@ -72,7 +72,7 @@ module dbg_mem_ctrl #(
     const ADDR_BITS = $clog2(RAM_DEPTH)
     const WORDS_PER_ENTRY = (RAM_WIDTH + 31) / 32
     const PADDED_WIDTH = WORDS_PER_ENTRY * 32
-    const SUB_BITS = WORDS_PER_ENTRY == 1 ? 1 : $clog2(WORDS_PER_ENTRY + 1)
+    const SUB_BITS = $clog2(WORDS_PER_ENTRY + 2)
 
     simple_dual_port_ram ram (#WIDTH(RAM_WIDTH), #ENTRIES(RAM_DEPTH), .wclk(clk), .rclk(clk))
 
@@ -80,6 +80,7 @@ module dbg_mem_ctrl #(
         dff state[3](#INIT(DbgDefs.STATE_IDLE))
         dff wptr[ADDR_BITS + 1](#INIT(0))
         dff rptr[ADDR_BITS + 1](#INIT(0))
+        dff fifo_used_r[ADDR_BITS + 1](#INIT(0))
         dff drain_rem[ADDR_BITS + 1](#INIT(0))
         dff post_rem[16](#INIT(0))
 
@@ -88,7 +89,9 @@ module dbg_mem_ctrl #(
         dff overflow_wait(#INIT(0))
         dff force_pending(#INIT(0))
 
-        dff sample_cnt[64](#INIT(0))
+        dff sample_cnt_lo_r[32](#INIT(0))
+        dff sample_cnt_hi_r[32](#INIT(0))
+        dff sample_lo_all1(#INIT(0))
         dff trig_pos[32](#INIT(0))
         dff dropped_cnt[32](#INIT(0))
 
@@ -97,17 +100,24 @@ module dbg_mem_ctrl #(
         dff has_entry(#INIT(0))
         dff sub_rem[SUB_BITS](#INIT(0))
         dff read_shift[PADDED_WIDTH](#INIT(0))
+
+        // Registered fifo_avail output (breaks multi-adder path into coalescer/gearbox/reg_bank)
+        dff fifo_avail_r[16](#INIT(0))
     }
 
-    sig fifo_used[ADDR_BITS + 1]
     sig avail_entries[ADDR_BITS + 1]
     sig next_wptr[ADDR_BITS + 1]
     sig next_wrapped
     sig padded_rdata[PADDED_WIDTH]
     sig can_write_stream
+    sig scaled_avail[24]
     sig total_words_32[24]
     sig eff_post_words[16]
     sig entry_consumed
+    sig sample_inc
+    sig stream_wr_inc
+    sig stream_rd_inc
+    sig entering_done
 
     always {
         ram.waddr = wptr.q[ADDR_BITS - 1:0]
@@ -116,8 +126,11 @@ module dbg_mem_ctrl #(
         ram.raddr = rptr.q[ADDR_BITS - 1:0]
         can_write_stream = 0
         entry_consumed = 0
+        sample_inc = 0
+        stream_wr_inc = 0
+        stream_rd_inc = 0
+        entering_done = 0
 
-        fifo_used = wptr.q - rptr.q
         next_wptr = wptr.q + 1
         next_wrapped = wrapped_reg.q | (wptr.q[ADDR_BITS - 1:0] == RAM_DEPTH - 1)
 
@@ -131,11 +144,20 @@ module dbg_mem_ctrl #(
         padded_rdata = 0
         padded_rdata[RAM_WIDTH - 1:0] = ram.read_data
 
+        // Registered available entry count (zero subtractor latency)
+        avail_entries = 0
+        if (state.q == DbgDefs.STATE_DONE) {
+            avail_entries = drain_rem.q
+        } else if (state.q == DbgDefs.STATE_STREAMING) {
+            avail_entries = fifo_used_r.q
+        }
+
         // Capture / FIFO write FSM
         if (stop_pulse) {
             state.d = DbgDefs.STATE_IDLE
             wptr.d = 0
             rptr.d = 0
+            fifo_used_r.d = 0
             drain_rem.d = 0
             post_rem.d = 0
             wrapped_reg.d = 0
@@ -149,13 +171,16 @@ module dbg_mem_ctrl #(
             state.d = stream_mode ? DbgDefs.STATE_STREAMING : DbgDefs.STATE_ARMED
             wptr.d = 0
             rptr.d = 0
+            fifo_used_r.d = 0
             drain_rem.d = 0
             post_rem.d = 0
             wrapped_reg.d = 0
             overflow_reg.d = 0
             overflow_wait.d = 0
             force_pending.d = 0
-            sample_cnt.d = 0
+            sample_cnt_lo_r.d = 0
+            sample_cnt_hi_r.d = 0
+            sample_lo_all1.d = 0
             trig_pos.d = 0
             dropped_cnt.d = 0
             ram_rd_pending.d = 0
@@ -172,13 +197,14 @@ module dbg_mem_ctrl #(
                         ram.write_enable = 1
                         wptr.d = next_wptr
                         wrapped_reg.d = next_wrapped
-                        sample_cnt.d = sample_cnt.q + 1
+                        sample_inc = 1
 
                         if (trigger_fire || force_pending.q || force_pulse) {
                             force_pending.d = 0
-                            trig_pos.d = sample_cnt.q[31:0]
+                            trig_pos.d = sample_cnt_lo_r.q
                             if (eff_post_words == 0) {
                                 state.d = DbgDefs.STATE_DONE
+                                entering_done = 1
                                 rptr.d = next_wrapped ? c{1b0, next_wptr[ADDR_BITS - 1:0]} : 0
                                 drain_rem.d = next_wrapped ? RAM_DEPTH : c{1b0, next_wptr[ADDR_BITS - 1:0]}
                             } else {
@@ -193,10 +219,11 @@ module dbg_mem_ctrl #(
                         ram.write_enable = 1
                         wptr.d = next_wptr
                         wrapped_reg.d = next_wrapped
-                        sample_cnt.d = sample_cnt.q + 1
+                        sample_inc = 1
 
                         if (post_rem.q <= 1) {
                             state.d = DbgDefs.STATE_DONE
+                            entering_done = 1
                             rptr.d = next_wrapped ? c{1b0, next_wptr[ADDR_BITS - 1:0]} : 0
                             drain_rem.d = next_wrapped ? RAM_DEPTH : c{1b0, next_wptr[ADDR_BITS - 1:0]}
                         } else {
@@ -205,16 +232,17 @@ module dbg_mem_ctrl #(
                     }
 
                 DbgDefs.STATE_STREAMING:
-                    if (overflow_wait.q && fifo_used <= (RAM_DEPTH - HYSTERESIS)) {
+                    if (overflow_wait.q && fifo_used_r.q <= (RAM_DEPTH - HYSTERESIS)) {
                         overflow_wait.d = 0
                     }
 
-                    can_write_stream = !overflow_wait.q && (fifo_used < RAM_DEPTH)
+                    can_write_stream = !overflow_wait.q && (fifo_used_r.q < RAM_DEPTH)
                     if (wr_valid) {
                         if (can_write_stream) {
                             ram.write_enable = 1
                             wptr.d = next_wptr
-                            sample_cnt.d = sample_cnt.q + 1
+                            sample_inc = 1
+                            stream_wr_inc = 1
                         } else {
                             overflow_reg.d = 1
                             overflow_wait.d = 1
@@ -225,12 +253,12 @@ module dbg_mem_ctrl #(
                     }
             }
 
-            // Readout prefetch & 32-bit word serialization (active in DONE and STREAMING)
-            avail_entries = 0
-            if (state.q == DbgDefs.STATE_DONE) {
-                avail_entries = drain_rem.q
-            } else if (state.q == DbgDefs.STATE_STREAMING) {
-                avail_entries = fifo_used
+            if (sample_inc) {
+                sample_cnt_lo_r.d = sample_cnt_lo_r.q + 1
+                sample_lo_all1.d = (sample_cnt_lo_r.q == 32hFFFFFFFE)
+                if (sample_lo_all1.q) {
+                    sample_cnt_hi_r.d = sample_cnt_hi_r.q + 1
+                }
             }
 
             // Consume current entry or 32-bit sub-word when accepted downstream
@@ -268,35 +296,50 @@ module dbg_mem_ctrl #(
                 rptr.d = rptr.q + 1
                 if (state.q == DbgDefs.STATE_DONE) {
                     drain_rem.d = drain_rem.q - 1
+                } else if (state.q == DbgDefs.STATE_STREAMING) {
+                    stream_rd_inc = 1
                 }
                 ram_rd_pending.d = 1
             }
+
+            if (stream_wr_inc && !stream_rd_inc) {
+                fifo_used_r.d = fifo_used_r.q + 1
+            } else if (!stream_wr_inc && stream_rd_inc) {
+                fifo_used_r.d = fifo_used_r.q - 1
+            }
         }
 
-        // Compute available 32-bit readout words (clamped to 16 bits)
-        avail_entries = 0
-        if (state.q == DbgDefs.STATE_DONE) {
-            avail_entries = drain_rem.q
-        } else if (state.q == DbgDefs.STATE_STREAMING) {
-            avail_entries = fifo_used
+        // Compute available 32-bit readout words without inferring a DSP multiplier and register output
+        scaled_avail = (((WORDS_PER_ENTRY & 1) != 0) ? $resize(avail_entries, 24) : 24d0)
+                     + (((WORDS_PER_ENTRY & 2) != 0) ? ($resize(avail_entries, 24) << 1) : 24d0)
+                     + (((WORDS_PER_ENTRY & 4) != 0) ? ($resize(avail_entries, 24) << 2) : 24d0)
+                     + (((WORDS_PER_ENTRY & 8) != 0) ? ($resize(avail_entries, 24) << 3) : 24d0)
+        total_words_32 = scaled_avail + (has_entry.q ? $resize(sub_rem.q, 24) : 24d0) + (ram_rd_pending.q ? $resize(WORDS_PER_ENTRY, 24) : 24d0)
+        if (stop_pulse || arm_pulse) {
+            fifo_avail_r.d = 16d0
+        } else if (entering_done) {
+            // Ensure fifo_avail is immediately non-zero on cycle 0 of STATE_DONE so flush never glitches
+            fifo_avail_r.d = 16d1
+        } else {
+            fifo_avail_r.d = (total_words_32 > 24hFFFF) ? 16hFFFF : total_words_32[15:0]
         }
-        total_words_32 = (avail_entries * WORDS_PER_ENTRY) + (has_entry.q ? sub_rem.q : 0) + (ram_rd_pending.q ? WORDS_PER_ENTRY : 0)
-        fifo_avail = (total_words_32 > 24hFFFF) ? 16hFFFF : total_words_32[15:0]
+
+        fifo_avail = fifo_avail_r.q
 
         raw_entry_valid = has_entry.q
         raw_entry_data = read_shift.q[RAM_WIDTH - 1:0]
 
         stream_out.valid = has_entry.q
         stream_out.data = read_shift.q[31:0]
-        stream_out.avail = fifo_avail
+        stream_out.avail = fifo_avail_r.q
         stream_out.flags = c{overflow_reg.q, state.q}
 
         fsm_state = state.q
         wrapped = wrapped_reg.q
         overflow_seen = overflow_reg.q
         wptr_out = $resize(wptr.q[ADDR_BITS - 1:0], 16)
-        sample_cnt_lo = sample_cnt.q[31:0]
-        sample_cnt_hi = sample_cnt.q[63:32]
+        sample_cnt_lo = sample_cnt_lo_r.q
+        sample_cnt_hi = sample_cnt_hi_r.q
         trig_pos_lo = trig_pos.q
         dropped_total = dropped_cnt.q
     }

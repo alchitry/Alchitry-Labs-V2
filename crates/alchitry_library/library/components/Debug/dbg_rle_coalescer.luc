@@ -69,6 +69,7 @@ module dbg_rle_coalescer #(
         dff pending_data[PADDED_DATA_W](#INIT(0))
         dff words_rem[REM_BITS](#INIT(0))
         dff emit_data_after_long(#INIT(0))
+        dff stream_avail_r[16](#INIT(0))
     }
 
     sig is_marker
@@ -90,11 +91,12 @@ module dbg_rle_coalescer #(
         padded_in[DATA_WIDTH - 1:0] = entry_data[DATA_WIDTH - 1:0]
 
         in_flight = $resize(avail_hint, 17) + ((state.q != State.IDLE || run_accum.q > 0) ? 17d1 : 17d0)
+        stream_avail_r.d = clear ? 16d0 : ((in_flight > 17h0FFFF) ? 16hFFFF : in_flight[15:0])
 
         entry_ready = 0
         stream_out.valid = 0
         stream_out.data = 32h0
-        stream_out.avail = (in_flight > 17h0FFFF) ? 16hFFFF : in_flight[15:0]
+        stream_out.avail = stream_avail_r.q
         stream_out.flags = flags_in
 
         if (clear) {

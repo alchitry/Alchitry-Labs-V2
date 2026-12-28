@@ -45,56 +45,80 @@ module dbg_packer_pow2 #(
     output word_trig
 ) {
     const LOG2_W = $clog2(WIDTH)
+    const NUM_K = LOG2_W + 1
 
     .clk(clk), .rst(rst) {
         dff buf[WIDTH](#INIT(0))
         dff sub_idx[LOG2_W](#INIT(0))
         dff trig_accum(#INIT(0))
+        dff k_oh_r[NUM_K](#INIT(0))
+        dff last_sub_r[LOG2_W](#INIT(0))
+        dff lane_en_r[WIDTH](#INIT(0))
+        dff out_valid(#INIT(0))
+        dff out_data[WIDTH](#INIT(0))
+        dff out_trig(#INIT(0))
     }
 
     sig eff_log2_k[4]
     sig samples_per_word[LOG2_W + 1]
+    sig last_sub_val[LOG2_W + 1]
     sig is_last_sub
+    sig next_sub[LOG2_W]
+    sig k_en_vec[WIDTH][NUM_K]
+    sig k_val_vec[WIDTH][NUM_K]
     sig next_buf[WIDTH]
-    sig lane_mask[LOG2_W + 1]
 
     always {
         eff_log2_k = (log2_k > LOG2_W) ? LOG2_W : log2_k
         samples_per_word = $resize(1, LOG2_W + 1) << (LOG2_W - eff_log2_k)
-        is_last_sub = (sub_idx.q == (samples_per_word - 1))
-        lane_mask = ($resize(1, LOG2_W + 1) << eff_log2_k) - 1
-
-        // Each bit i only ever muxes sample_data[i & ((1 << eff_log2_k) - 1)]
-        // when its lane index (i >> eff_log2_k) matches sub_idx.q.
-        repeat (i, WIDTH) {
-            if ((i >> eff_log2_k) == sub_idx.q) {
-                next_buf[i] = sample_data[i & lane_mask]
-            } else {
-                next_buf[i] = buf.q[i]
-            }
+        last_sub_val = samples_per_word - 1
+        last_sub_r.d = last_sub_val[LOG2_W - 1:0]
+        repeat (k, NUM_K) {
+            k_oh_r.d[k] = (eff_log2_k == k)
         }
 
-        word_valid = 0
-        word_data = next_buf
-        word_trig = 0
+        is_last_sub = (sub_idx.q == last_sub_r.q)
+
+        // Compute next sub-sample index and pre-register the per-bit lane enable mask 1 cycle ahead
+        if (clear || (sample_valid && is_last_sub)) {
+            next_sub = 0
+        } else if (sample_valid) {
+            next_sub = sub_idx.q + 1
+        } else {
+            next_sub = sub_idx.q
+        }
+
+        repeat (i, WIDTH) {
+            repeat (k, NUM_K) {
+                k_en_vec[i][k] = k_oh_r.q[k] & ((i >> k) == next_sub)
+                k_val_vec[i][k] = k_oh_r.q[k] & sample_data[i & ((32d1 << k) - 1)]
+            }
+            lane_en_r.d[i] = |k_en_vec[i]
+            next_buf[i] = lane_en_r.q[i] ? (|k_val_vec[i]) : buf.q[i]
+        }
+
+        sub_idx.d = next_sub
+        out_valid.d = 0
+        out_trig.d = 0
 
         if (clear) {
             buf.d = 0
-            sub_idx.d = 0
             trig_accum.d = 0
         } else if (sample_valid) {
             if (is_last_sub) {
-                word_valid = 1
-                word_data = next_buf
-                word_trig = trig_accum.q | sample_trig
+                out_valid.d = 1
+                out_data.d = next_buf
+                out_trig.d = trig_accum.q | sample_trig
                 buf.d = 0
-                sub_idx.d = 0
                 trig_accum.d = 0
             } else {
                 buf.d = next_buf
-                sub_idx.d = sub_idx.q + 1
                 trig_accum.d = trig_accum.q | sample_trig
             }
         }
+
+        word_valid = out_valid.q
+        word_data = out_data.q
+        word_trig = out_trig.q
     }
 }

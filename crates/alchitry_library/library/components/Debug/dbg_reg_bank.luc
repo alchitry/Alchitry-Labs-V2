@@ -79,6 +79,9 @@ module dbg_reg_bank #(
         dff ctrl_stream_mode(#INIT(0))
         dff ctrl_rle_enable(#INIT(0))
         dff ctrl_raw_bypass(#INIT(0))
+        dff arm_pulse_r(#INIT(0))
+        dff force_pulse_r(#INIT(0))
+        dff stop_pulse_r(#INIT(0))
 
         dff reg_pack_cfg[32](#INIT(0))
         dff reg_trig_cfg[32](#INIT(0))
@@ -89,9 +92,9 @@ module dbg_reg_bank #(
     }
 
     always {
-        arm_pulse = 0
-        force_pulse = 0
-        stop_pulse = 0
+        arm_pulse_r.d = 0
+        force_pulse_r.d = 0
+        stop_pulse_r.d = 0
 
         resp_valid.d = 0
 
@@ -99,9 +102,9 @@ module dbg_reg_bank #(
             if (req.write) {
                 case (req.addr) {
                     DbgDefs.REG_CTRL:
-                        arm_pulse = req.wdata[0]
-                        force_pulse = req.wdata[1]
-                        stop_pulse = req.wdata[2]
+                        arm_pulse_r.d = req.wdata[0]
+                        force_pulse_r.d = req.wdata[1]
+                        stop_pulse_r.d = req.wdata[2]
                         ctrl_stream_mode.d = req.wdata[3]
                         ctrl_rle_enable.d = req.wdata[4]
                         ctrl_raw_bypass.d = req.wdata[5]
@@ -162,9 +165,12 @@ module dbg_reg_bank #(
         resp.valid = resp_valid.q
         resp.rdata = resp_data.q
 
-        stream_mode = (req.valid && req.write && req.addr == DbgDefs.REG_CTRL) ? req.wdata[3] : ctrl_stream_mode.q
-        rle_enable = (req.valid && req.write && req.addr == DbgDefs.REG_CTRL) ? req.wdata[4] : ctrl_rle_enable.q
-        raw_bypass = (req.valid && req.write && req.addr == DbgDefs.REG_CTRL) ? req.wdata[5] : ctrl_raw_bypass.q
+        arm_pulse = arm_pulse_r.q
+        force_pulse = force_pulse_r.q
+        stop_pulse = stop_pulse_r.q
+        stream_mode = ctrl_stream_mode.q
+        rle_enable = ctrl_rle_enable.q
+        raw_bypass = ctrl_raw_bypass.q
 
         k_active = reg_pack_cfg.q[11:0]
         log2_k_pow2 = reg_pack_cfg.q[15:12]

@@ -63,11 +63,19 @@ module dbg_trigger_adv #(
         dff holdoff_cnt[16](#INIT(0))
         dff seq_stage2(#INIT(0))
         dff fired(#INIT(0))
+
+        // Pipeline stage between wide per-bit matchers and combine/holdoff FSM
+        dff s1_armed(#INIT(0))
+        dff s1_sample_ce(#INIT(0))
+        dff s1_qual_match(#INIT(0))
+        dff s1_term0_match(#INIT(0))
+        dff s1_term1_match(#INIT(0))
     }
 
     .clk(clk) {
         dff data_reg[WIDTH]
         dff data_prev[WIDTH]
+        dff s1_data[WIDTH]
     }
 
     sig qual_rules[WIDTH][3]
@@ -77,6 +85,7 @@ module dbg_trigger_adv #(
     sig term0_match
     sig term1_match
     sig combined_match
+    sig s1_ce_qual
 
     always {
         cfg_shift_out = cfg.q[0]
@@ -84,8 +93,8 @@ module dbg_trigger_adv #(
             cfg.d = c{cfg_shift_in, cfg.q[TOTAL_CFG_BITS - 1:1]}
         }
 
+        // Stage 1: Capture sample and evaluate wide per-bit rule trees
         data_reg.d = data_in
-        data_out = data_reg.q
 
         if (sample_ce_in) {
             data_prev.d = data_reg.q
@@ -95,12 +104,6 @@ module dbg_trigger_adv #(
             prev_valid.d = 0
         } else if (sample_ce_in) {
             prev_valid.d = 1
-        }
-
-        if (!armed) {
-            holdoff_cnt.d = 0
-            seq_stage2.d = 0
-            fired.d = 0
         }
 
         qual_rules = $build(cfg.q[TERM_BITS - 1:0], WIDTH)
@@ -141,26 +144,42 @@ module dbg_trigger_adv #(
             )
         }
 
-        sample_ce_out = sample_ce_in & qual_match
+        s1_data.d = data_reg.q
+        s1_armed.d = armed
+        s1_sample_ce.d = sample_ce_in
+        s1_qual_match.d = qual_match
+        s1_term0_match.d = term0_match
+        s1_term1_match.d = term1_match
+
+        // Stage 2: Fast combine_mode, sequential arm, and 16-bit holdoff evaluation
+        data_out = s1_data.q
+        s1_ce_qual = s1_sample_ce.q & s1_qual_match.q
+        sample_ce_out = s1_ce_qual
+
+        if (!s1_armed.q) {
+            holdoff_cnt.d = 0
+            seq_stage2.d = 0
+            fired.d = 0
+        }
 
         combined_match = 0
         case (combine_mode[1:0]) {
-            2d0: combined_match = term0_match
-            2d1: combined_match = term0_match & term1_match
-            2d2: combined_match = term0_match | term1_match
+            2d0: combined_match = s1_term0_match.q
+            2d1: combined_match = s1_term0_match.q & s1_term1_match.q
+            2d2: combined_match = s1_term0_match.q | s1_term1_match.q
             2d3:
                 if (seq_stage2.q) {
-                    combined_match = term1_match
+                    combined_match = s1_term1_match.q
                 } else {
                     combined_match = 0
-                    if (armed && !fired.q && sample_ce_out && term0_match) {
+                    if (s1_armed.q && !fired.q && s1_ce_qual && s1_term0_match.q) {
                         seq_stage2.d = 1
                     }
                 }
         }
 
         triggered = 0
-        if (armed && !fired.q && sample_ce_out && combined_match) {
+        if (s1_armed.q && !fired.q && s1_ce_qual && combined_match) {
             if (holdoff_cnt.q >= holdoff) {
                 triggered = 1
                 fired.d = 1

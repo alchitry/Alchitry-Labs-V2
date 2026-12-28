@@ -67,6 +67,7 @@ module dbg_compactor #(
         dff out_valid_reg(#INIT(0))
         dff out_data_reg[OUT_WIDTH](#INIT(0))
         dff out_trig_reg(#INIT(0))
+        dff k_mask_r[OUT_WIDTH](#INIT(0))
     }
 
     sig half1[HALF1_LOOPS + 1][IN_WIDTH]
@@ -81,6 +82,10 @@ module dbg_compactor #(
             } else {
                 sel_cfg.d = cfg_shift_in
             }
+        }
+
+        repeat (i, OUT_WIDTH) {
+            k_mask_r.d[i] = (i < k_active)
         }
 
         // First pipeline half: stages 0 .. MID_STAGE - 1
@@ -102,7 +107,9 @@ module dbg_compactor #(
         }
 
         // Second pipeline half: stages MID_STAGE .. STAGES - 1
-        half2[0] = mid_data.q
+        repeat (k, REM_STAGES + 1) {
+            half2[k] = mid_data.q
+        }
         repeat (r, REM_STAGES) {
             repeat (i, IN_WIDTH) {
                 if (i + (32d1 << (MID_STAGE + r)) < IN_WIDTH) {
@@ -115,9 +122,9 @@ module dbg_compactor #(
             }
         }
 
-        // Mask off inactive upper bits (i >= k_active) for deterministic RLE & packing
+        // Mask off inactive upper bits (i >= k_active) via pre-registered mask
         repeat (i, OUT_WIDTH) {
-            masked_out[i] = (i < k_active) ? half2[REM_STAGES][i] : 1b0
+            masked_out[i] = half2[REM_STAGES][i] & k_mask_r.q[i]
         }
 
         if (clear) {

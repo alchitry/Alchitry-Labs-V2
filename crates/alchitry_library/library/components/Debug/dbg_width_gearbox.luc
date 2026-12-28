@@ -51,52 +51,48 @@ module dbg_width_gearbox #(
     .clk(clk), .rst(rst) {
         dff buf[BUF_BITS](#INIT(0))
         dff fill[9](#INIT(0))
+        dff stream_avail_r[16](#INIT(0))
     }
 
-    sig next_buf[BUF_BITS]
-    sig next_fill[9]
     sig can_accept
     sig will_emit
     sig extra_words[17]
     sig total_avail[17]
+    sig shifted_in[BUF_BITS]
 
     always {
-        can_accept = (fill.q <= 9d32)
+        // Accepting only when fill < 32 makes accept and emit mutually exclusive,
+        // letting in_data shift directly by registered fill.q[4:0] (5-bit shifter)
+        // with zero combinational path from stream_ready or flush into the barrel shifter.
+        can_accept = (fill.q < 9d32)
         in_ready = !clear && can_accept
 
         will_emit = (fill.q >= 9d32) || (flush && !in_valid && fill.q > 0)
         extra_words = (fill.q > 9d32) ? 17d2 : ((fill.q > 9d0) ? 17d1 : 17d0)
         total_avail = $resize(avail_hint, 17) + extra_words
+        stream_avail_r.d = clear ? 16d0 : ((total_avail > 17h0FFFF) ? 16hFFFF : total_avail[15:0])
 
         stream_out.valid = !clear && will_emit
         stream_out.data = buf.q[31:0]
-        stream_out.avail = (total_avail > 17h0FFFF) ? 16hFFFF : total_avail[15:0]
+        stream_out.avail = stream_avail_r.q
         stream_out.flags = flags_in
 
-        next_buf = buf.q
-        next_fill = fill.q
+        shifted_in = $resize(in_data, BUF_BITS) << fill.q[4:0]
 
         if (clear) {
             buf.d = 0
             fill.d = 0
-        } else {
-            if (will_emit && stream_ready) {
-                if (fill.q >= 9d32) {
-                    next_buf = buf.q >> 32
-                    next_fill = fill.q - 9d32
-                } else {
-                    next_buf = 0
-                    next_fill = 0
-                }
+        } else if (will_emit && stream_ready) {
+            if (fill.q >= 9d32) {
+                buf.d = buf.q >> 32
+                fill.d = fill.q - 9d32
+            } else {
+                buf.d = 0
+                fill.d = 0
             }
-
-            if (in_valid && can_accept) {
-                next_buf = next_buf | ($resize(in_data, BUF_BITS) << next_fill)
-                next_fill = next_fill + $resize(IN_WIDTH, 9)
-            }
-
-            buf.d = next_buf
-            fill.d = next_fill
+        } else if (in_valid && can_accept) {
+            buf.d = buf.q | shifted_in
+            fill.d = fill.q + $resize(IN_WIDTH, 9)
         }
     }
 }

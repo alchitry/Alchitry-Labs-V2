@@ -90,11 +90,19 @@ module dbg_jtag_tap_bridge #(
         dff mf_seq[4](#INIT(0))
     }
 
-    // Capture-clock config byte-to-bit unroller & flags CDC launch registers
+    // Capture-clock config byte-to-bit unroller, reg_req pipeline stage & flags CDC launch registers
     .clk(clk), .rst(rst) {
+        dff req_valid_r(#INIT(0))
+        dff req_write_r(#INIT(0))
+        dff req_addr_r[8](#INIT(0))
+        dff req_wdata_r[32](#INIT(0))
+
         dff cfg_active(#INIT(0))
-        dff cfg_bit_rem[3](#INIT(0))
-        dff cfg_byte_shift[7](#INIT(0))
+        dff cfg_bit_rem[4](#INIT(0))
+        dff cfg_byte_shift[8](#INIT(0))
+
+        dff sk_valid(#INIT(0))
+        dff sk_data[32](#INIT(0))
 
         dff flags_hold[4](#INIT(0))
         dff flags_req(#INIT(0))
@@ -129,48 +137,64 @@ module dbg_jtag_tap_bridge #(
         sync_flags = flags_tck.q
 
         // --- Capture clock domain ---
-        // Command FIFO -> reg_req
+        // Command FIFO -> registered reg_req (isolates async_fifo SRL/RAM32M from core timing)
         cmd_fifo.rget = 0
-        reg_req.valid = 0
-        reg_req.write = cmd_fifo.dout[40]
-        reg_req.addr = cmd_fifo.dout[39:32]
-        reg_req.wdata = cmd_fifo.dout[31:0]
+        req_valid_r.d = 0
         if (!cmd_fifo.empty) {
             cmd_fifo.rget = 1
-            reg_req.valid = 1
+            req_valid_r.d = 1
+            req_write_r.d = cmd_fifo.dout[40]
+            req_addr_r.d = cmd_fifo.dout[39:32]
+            req_wdata_r.d = cmd_fifo.dout[31:0]
         }
+        reg_req.valid = req_valid_r.q
+        reg_req.write = req_write_r.q
+        reg_req.addr = req_addr_r.q
+        reg_req.wdata = req_wdata_r.q
 
         // reg_resp -> Response FIFO
         resp_fifo.din = reg_resp.rdata
         resp_fifo.wput = reg_resp.valid && !resp_fifo.full
 
-        // Config FIFO -> 1-bit LSB-first serial shift strobe
+        // Config FIFO -> registered 1-bit LSB-first serial shift strobe (8 cycles/byte back-to-back)
         cfg_fifo.rget = 0
-        cfg_shift.en = 0
-        cfg_shift.data = 0
+        cfg_shift.en = cfg_active.q
+        cfg_shift.data = cfg_byte_shift.q[0]
         if (cfg_active.q) {
-            cfg_shift.en = 1
-            cfg_shift.data = cfg_byte_shift.q[0]
-            cfg_byte_shift.d = c{1b0, cfg_byte_shift.q[6:1]}
-            if (cfg_bit_rem.q <= 1) {
-                cfg_active.d = 0
-                cfg_bit_rem.d = 0
+            if (cfg_bit_rem.q <= 4d1) {
+                if (!cfg_fifo.empty) {
+                    cfg_fifo.rget = 1
+                    cfg_byte_shift.d = cfg_fifo.dout
+                    cfg_bit_rem.d = 4d8
+                    cfg_active.d = 1
+                } else {
+                    cfg_active.d = 0
+                    cfg_bit_rem.d = 0
+                }
             } else {
-                cfg_bit_rem.d = cfg_bit_rem.q - 1
+                cfg_byte_shift.d = c{1b0, cfg_byte_shift.q[7:1]}
+                cfg_bit_rem.d = cfg_bit_rem.q - 4d1
             }
         } else if (!cfg_fifo.empty) {
             cfg_fifo.rget = 1
-            cfg_shift.en = 1
-            cfg_shift.data = cfg_fifo.dout[0]
-            cfg_byte_shift.d = cfg_fifo.dout[7:1]
-            cfg_bit_rem.d = 3d7
+            cfg_byte_shift.d = cfg_fifo.dout
+            cfg_bit_rem.d = 4d8
             cfg_active.d = 1
         }
 
-        // Core stream_out -> Stream FIFO
-        stream_ready = !stream_fifo.full
-        stream_fifo.din = stream_out.data
-        stream_fifo.wput = stream_out.valid && !stream_fifo.full
+        // Core stream_out -> 1-word registered staging buffer -> Stream FIFO
+        // Cuts both stream_fifo.full -> core and core stream_out -> stream_fifo.wput paths.
+        stream_ready = !sk_valid.q
+        stream_fifo.din = sk_data.q
+        stream_fifo.wput = sk_valid.q && !stream_fifo.full
+        if (sk_valid.q) {
+            if (!stream_fifo.full) {
+                sk_valid.d = 0
+            }
+        } else if (stream_out.valid) {
+            sk_valid.d = 1
+            sk_data.d = stream_out.data
+        }
 
         // --- JTAG TCK domain ---
         cmd_fifo.wput = 0
