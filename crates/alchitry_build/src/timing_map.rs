@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use lucid_sv::{InstanceName, ModuleName, NameMap, SignalName, SignalShape};
 
 use crate::timing_model::{
-    ModuleTimingHotspot, ResolvedEndpointConfidence, ResolvedLucidLocation, TimingPath,
-    TimingSummary,
+    ModuleTimingHotspot, ResolvedEndpointConfidence, ResolvedLucidLocation, TimingCheckType,
+    TimingPath, TimingSummary,
 };
 
 pub struct NameMapResolver<'a> {
@@ -289,9 +289,22 @@ fn path_hotspot_scope(path: &TimingPath) -> (String, String, Option<String>) {
     }
 }
 
+fn include_path_in_hotspots(path: &TimingPath) -> bool {
+    match path.check_type {
+        TimingCheckType::Setup => true,
+        TimingCheckType::Hold
+        | TimingCheckType::Removal
+        | TimingCheckType::PulseWidth
+        | TimingCheckType::Recovery => path.is_failing(),
+    }
+}
+
 pub fn compute_module_hotspots(summary: &TimingSummary) -> Vec<ModuleTimingHotspot> {
     let mut by_key: BTreeMap<String, ModuleTimingHotspot> = BTreeMap::new();
     for path in &summary.paths {
+        if !include_path_in_hotspots(path) {
+            continue;
+        }
         let (instance_path, module_name, file) = path_hotspot_scope(path);
 
         let entry = by_key
@@ -1256,5 +1269,58 @@ mod tests {
         assert_eq!(path.hops[0].display_name(), "proj.pmin.q.x[0]");
         assert_eq!(path.hops[1].translated_name(), None);
         assert_eq!(path.hops[1].display_name(), "proj/synth_lut_42/O");
+    }
+
+    #[test]
+    fn hotspots_ignore_passing_hold_but_include_failing_hold() {
+        let map = sample_name_map();
+        let mut summary = TimingSummary {
+            paths: vec![
+                // `alu`: comfortable passing setup (+1.5 ns) + tight passing hold (+0.03 ns)
+                TimingPath {
+                    check_type: crate::timing_model::TimingCheckType::Setup,
+                    slack_ns: Some(1.5),
+                    source: "alu/D_acc_q_reg[0]/C".to_owned(),
+                    destination: "alu/D_res_q_reg[0]/D".to_owned(),
+                    ..TimingPath::default()
+                },
+                TimingPath {
+                    check_type: crate::timing_model::TimingCheckType::Hold,
+                    slack_ns: Some(0.03),
+                    source: "alu/D_acc_q_reg[1]/C".to_owned(),
+                    destination: "alu/D_res_q_reg[1]/D".to_owned(),
+                    ..TimingPath::default()
+                },
+                // `lanes[0]`: only passing hold -> should not appear in hotspots
+                TimingPath {
+                    check_type: crate::timing_model::TimingCheckType::Hold,
+                    slack_ns: Some(0.05),
+                    source: "forLoop_idx_0_lanes[0].lanes/D_acc_q_reg[0]/C".to_owned(),
+                    destination: "forLoop_idx_0_lanes[0].lanes/D_res_q_reg[0]/D".to_owned(),
+                    ..TimingPath::default()
+                },
+                // `alchitry_top`: failing hold (-0.15 ns) -> must appear in hotspots
+                TimingPath {
+                    check_type: crate::timing_model::TimingCheckType::Hold,
+                    slack_ns: Some(-0.15),
+                    source: "D_cnt_q[0]$_DFF_P_.Q".to_owned(),
+                    destination: "D_cnt_q[1]$_DFF_P_.D".to_owned(),
+                    ..TimingPath::default()
+                },
+            ],
+            ..TimingSummary::default()
+        };
+
+        apply_name_map_to_timing(&mut summary, &map, Some("alchitry_top"));
+        assert_eq!(summary.module_hotspots.len(), 2);
+        assert_eq!(summary.module_hotspots[0].instance_path, "alchitry_top");
+        assert_eq!(summary.module_hotspots[0].failing_paths, 1);
+        assert_eq!(summary.module_hotspots[0].total_paths, 1);
+        assert_eq!(summary.module_hotspots[0].worst_slack_ns, Some(-0.15));
+
+        assert_eq!(summary.module_hotspots[1].instance_path, "alu");
+        assert_eq!(summary.module_hotspots[1].failing_paths, 0);
+        assert_eq!(summary.module_hotspots[1].total_paths, 1);
+        assert_eq!(summary.module_hotspots[1].worst_slack_ns, Some(1.5));
     }
 }

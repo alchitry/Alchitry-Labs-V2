@@ -50,8 +50,8 @@ pub(crate) enum TimingTab {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CheckFilter {
-    #[default]
     All,
+    #[default]
     Setup,
     Hold,
     PulseWidth,
@@ -61,8 +61,8 @@ impl CheckFilter {
     fn matches(self, kind: TimingCheckType) -> bool {
         match self {
             Self::All => true,
-            Self::Setup => kind == TimingCheckType::Setup,
-            Self::Hold => kind == TimingCheckType::Hold,
+            Self::Setup => matches!(kind, TimingCheckType::Setup | TimingCheckType::Recovery),
+            Self::Hold => matches!(kind, TimingCheckType::Hold | TimingCheckType::Removal),
             Self::PulseWidth => kind == TimingCheckType::PulseWidth,
         }
     }
@@ -306,7 +306,7 @@ impl TimingPanel {
             title_hovered: Rc::new(Cell::new(false)),
             tab_group: None,
             active_tab: TimingTab::Overview,
-            check_filter: CheckFilter::All,
+            check_filter: CheckFilter::Setup,
             failing_only: false,
             clock_filter: None,
             sort_by: PathSort::Slack,
@@ -3394,6 +3394,18 @@ impl TimingPanel {
                 .children(timing.module_hotspots.iter().enumerate().map(|(i, hs)| {
                     let s_color = slack_color(hs.worst_slack_ns, theme);
                     let module_query = hs.instance_path.clone();
+                    let hotspot_check_filter = if timing.paths.iter().any(|p| {
+                        p.is_failing()
+                            && !matches!(
+                                p.check_type,
+                                TimingCheckType::Setup | TimingCheckType::Recovery
+                            )
+                            && path_hotspot_key(p) == hs.instance_path
+                    }) {
+                        CheckFilter::All
+                    } else {
+                        CheckFilter::Setup
+                    };
                     let lucid_file = hs.file.clone();
                     let full_title = if hs.instance_path == hs.module_name {
                         hs.instance_path.clone()
@@ -3483,7 +3495,7 @@ impl TimingPanel {
                                         .label("Filter Paths")
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.clock_filter = None;
-                                            this.check_filter = CheckFilter::All;
+                                            this.check_filter = hotspot_check_filter;
                                             this.failing_only = false;
                                             this.selected_path_index = None;
                                             this.search_input.update(cx, |input, cx| {
