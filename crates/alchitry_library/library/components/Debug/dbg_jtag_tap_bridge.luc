@@ -1,0 +1,319 @@
+/**
+    "name": "Debugger JTAG TAP Bridge"
+    "description": "Portable JTAG BSCAN-to-debugger bridge with async_fifo CDC, register R/W, serial config loading, and 64-byte micro-framed streaming."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_jtag_tap_bridge #(
+    STREAM_FIFO_DEPTH = 32 : STREAM_FIFO_DEPTH >= 16 && STREAM_FIFO_DEPTH == $pow(2, $clog2(STREAM_FIFO_DEPTH))
+)(
+    // Capture clock domain
+    input clk,
+    input rst,
+
+    // Raw BSCAN TAP interface (TCK domain)
+    input tck,
+    input tdi,
+    output tdo,
+    input sel,
+    input capture,
+    input shift,
+    input update,
+    input jtag_reset,
+
+    // Core bus (capture clock domain)
+    output reg_req<DbgDefs.reg_req>,
+    input reg_resp<DbgDefs.reg_resp>,
+    output cfg_shift<DbgDefs.cfg_shift>,
+    input stream_out<DbgDefs.stream_out>,
+    output stream_ready
+) {
+    // CDC FIFOs between TCK and capture_clk
+    async_fifo cmd_fifo    (#WIDTH(41), #ENTRIES(4),                 .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
+    async_fifo resp_fifo   (#WIDTH(32), #ENTRIES(4),                 .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
+    async_fifo cfg_fifo    (#WIDTH(8),  #ENTRIES(16),                .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
+    async_fifo stream_fifo (#WIDTH(32), #ENTRIES(STREAM_FIFO_DEPTH), .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
+
+    // Synchronize 4-bit live status flags from clk -> tck
+    .clk(tck) {
+        dff flags_sync0[4](#INIT(0))
+        dff flags_sync1[4](#INIT(0))
+
+        dff bit_idx[3](#INIT(0))
+        dff byte_idx[16](#INIT(0))
+        dff rx_byte[8](#INIT(0))
+        dff tx_byte[8](#INIT(0))
+
+        dff op[2](#INIT(0))
+        dff sub_op(#INIT(0))
+        dff cmd_addr[8](#INIT(0))
+        dff wdata_buf[24](#INIT(0))
+        dff rdata_buf[32](#INIT(0))
+
+        // 64-byte micro-frame state:
+        //   Byte 0      : 0x5A sync
+        //   Bytes 1..60 : 15 x 32-bit word slots
+        //   Bytes 61..62: 15-bit validity mask (LSB-first)
+        //   Byte 63     : {status_flags[3:0], mf_seq[3:0]}
+        dff mf_byte[6](#INIT(0))
+        dff mf_word[32](#INIT(0))
+        dff mf_valid_mask[15](#INIT(0))
+        dff mf_seq[4](#INIT(0))
+    }
+
+    // Capture-clock config byte-to-bit unroller
+    .clk(clk), .rst(rst) {
+        dff cfg_active(#INIT(0))
+        dff cfg_bit_rem[3](#INIT(0))
+        dff cfg_byte_shift[7](#INIT(0))
+    }
+
+    sig sync_flags[4]
+    sig next_rx[8]
+    sig next_mf_byte[6]
+    sig slot_offset[6]
+    sig slot_idx[4]
+    sig slot_sub[2]
+
+    always {
+        flags_sync0.d = stream_out.flags
+        flags_sync1.d = flags_sync0.q
+        sync_flags = flags_sync1.q
+
+        // --- Capture clock domain ---
+        // Command FIFO -> reg_req
+        cmd_fifo.rget = 0
+        reg_req.valid = 0
+        reg_req.write = cmd_fifo.dout[40]
+        reg_req.addr = cmd_fifo.dout[39:32]
+        reg_req.wdata = cmd_fifo.dout[31:0]
+        if (!cmd_fifo.empty) {
+            cmd_fifo.rget = 1
+            reg_req.valid = 1
+        }
+
+        // reg_resp -> Response FIFO
+        resp_fifo.din = reg_resp.rdata
+        resp_fifo.wput = reg_resp.valid && !resp_fifo.full
+
+        // Config FIFO -> 1-bit LSB-first serial shift strobe
+        cfg_fifo.rget = 0
+        cfg_shift.en = 0
+        cfg_shift.data = 0
+        if (cfg_active.q) {
+            cfg_shift.en = 1
+            cfg_shift.data = cfg_byte_shift.q[0]
+            cfg_byte_shift.d = c{1b0, cfg_byte_shift.q[6:1]}
+            if (cfg_bit_rem.q <= 1) {
+                cfg_active.d = 0
+                cfg_bit_rem.d = 0
+            } else {
+                cfg_bit_rem.d = cfg_bit_rem.q - 1
+            }
+        } else if (!cfg_fifo.empty) {
+            cfg_fifo.rget = 1
+            cfg_shift.en = 1
+            cfg_shift.data = cfg_fifo.dout[0]
+            cfg_byte_shift.d = cfg_fifo.dout[7:1]
+            cfg_bit_rem.d = 3d7
+            cfg_active.d = 1
+        }
+
+        // Core stream_out -> Stream FIFO
+        stream_ready = !stream_fifo.full
+        stream_fifo.din = stream_out.data
+        stream_fifo.wput = stream_out.valid && !stream_fifo.full
+
+        // --- JTAG TCK domain ---
+        cmd_fifo.wput = 0
+        cmd_fifo.din = 41b0
+        resp_fifo.rget = 0
+        cfg_fifo.wput = 0
+        cfg_fifo.din = 8b0
+        stream_fifo.rget = 0
+
+        tdo = tx_byte.q[0]
+
+        next_rx = c{tdi, rx_byte.q[7:1]}
+        next_mf_byte = (mf_byte.q == 6d63) ? 6d0 : (mf_byte.q + 1)
+        slot_offset = next_mf_byte - 6d1
+        slot_idx = slot_offset[5:2]
+        slot_sub = slot_offset[1:0]
+
+        if (jtag_reset) {
+            bit_idx.d = 0
+            byte_idx.d = 0
+            op.d = 0
+            sub_op.d = 0
+            mf_byte.d = 0
+            mf_valid_mask.d = 0
+            mf_seq.d = 0
+        } else if (sel) {
+            if (capture) {
+                bit_idx.d = 0
+                byte_idx.d = 0
+                tx_byte.d = c{sync_flags, 4hA}
+                mf_byte.d = 0
+                mf_valid_mask.d = 0
+                mf_seq.d = 0
+            } else if (shift) {
+                rx_byte.d = next_rx
+                tx_byte.d = c{1b0, tx_byte.q[7:1]}
+
+                // In OP_STATUS with sub_op=1 (flush), drain stream_fifo every TCK
+                if (byte_idx.q >= 1 && op.q == DbgDefs.OP_STATUS && sub_op.q && !stream_fifo.empty) {
+                    stream_fifo.rget = 1
+                }
+
+                if (bit_idx.q == 3d7) {
+                    bit_idx.d = 0
+                    if (!(&byte_idx.q)) {
+                        byte_idx.d = byte_idx.q + 1
+                    }
+
+                    if (byte_idx.q == 0) {
+                        op.d = next_rx[7:6]
+                        sub_op.d = next_rx[5]
+
+                        if (next_rx[7:5] == 3b111) {
+                            // Begin STREAM_BURST: Byte 0 of frame 0 is sync byte (no pop yet!)
+                            mf_byte.d = 0
+                            mf_valid_mask.d = 0
+                            mf_seq.d = 0
+                            tx_byte.d = DbgDefs.STREAM_SYNC_BYTE
+                        } else {
+                            tx_byte.d = c{sync_flags, 4hA}
+                        }
+                    } else {
+                        case (op.q) {
+                            DbgDefs.OP_STATUS:
+                                tx_byte.d = c{sync_flags, 4hA}
+
+                            DbgDefs.OP_REG_READ:
+                                // Shift layout (8 bytes):
+                                //   [0]=cmd, [1]=addr, [2]=wait0, [3]=wait1, [4..7]=rdata
+                                if (byte_idx.q == 1) {
+                                    cmd_addr.d = next_rx
+                                    if (!cmd_fifo.full) {
+                                        cmd_fifo.wput = 1
+                                        cmd_fifo.din = c{1b0, next_rx, 32h0}
+                                    }
+                                    tx_byte.d = 8h00
+                                } else if (byte_idx.q == 3) {
+                                    if (!resp_fifo.empty) {
+                                        resp_fifo.rget = 1
+                                        rdata_buf.d = resp_fifo.dout
+                                        tx_byte.d = resp_fifo.dout[7:0]
+                                    } else {
+                                        rdata_buf.d = 32hDEADBEEF
+                                        tx_byte.d = 8hEF
+                                    }
+                                } else if (byte_idx.q == 4) {
+                                    tx_byte.d = rdata_buf.q[15:8]
+                                } else if (byte_idx.q == 5) {
+                                    tx_byte.d = rdata_buf.q[23:16]
+                                } else if (byte_idx.q == 6) {
+                                    tx_byte.d = rdata_buf.q[31:24]
+                                } else {
+                                    tx_byte.d = 8h00
+                                }
+
+                            DbgDefs.OP_REG_WRITE:
+                                // Shift layout (6 bytes):
+                                //   [0]=cmd, [1]=addr, [2..5]=wdata (LE)
+                                if (byte_idx.q == 1) {
+                                    cmd_addr.d = next_rx
+                                } else if (byte_idx.q == 2) {
+                                    wdata_buf.d[7:0] = next_rx
+                                } else if (byte_idx.q == 3) {
+                                    wdata_buf.d[15:8] = next_rx
+                                } else if (byte_idx.q == 4) {
+                                    wdata_buf.d[23:16] = next_rx
+                                } else if (byte_idx.q == 5) {
+                                    if (!cmd_fifo.full) {
+                                        cmd_fifo.wput = 1
+                                        cmd_fifo.din = c{1b1, cmd_addr.q, next_rx, wdata_buf.q}
+                                    }
+                                }
+                                tx_byte.d = 8h00
+
+                            DbgDefs.OP_EXT:
+                                if (!sub_op.q) {
+                                    // CFG_SHIFT: push every payload byte into cfg_fifo
+                                    if (!cfg_fifo.full) {
+                                        cfg_fifo.wput = 1
+                                        cfg_fifo.din = next_rx
+                                    }
+                                    tx_byte.d = 8h00
+                                } else {
+                                    // STREAM_BURST: advance 64-byte lossless micro-frame
+                                    mf_byte.d = next_mf_byte
+
+                                    if (next_mf_byte == 6d0) {
+                                        // End of frame (byte 63 finished): do NOT pop stream_fifo
+                                        mf_seq.d = mf_seq.q + 1
+                                        mf_valid_mask.d = 0
+                                        tx_byte.d = DbgDefs.STREAM_SYNC_BYTE
+                                    } else if (next_mf_byte <= 6d60) {
+                                        // Payload slots 0..14 (bytes 1..60)
+                                        if (slot_sub == 2d0) {
+                                            if (!stream_fifo.empty) {
+                                                stream_fifo.rget = 1
+                                                mf_word.d = stream_fifo.dout
+                                                tx_byte.d = stream_fifo.dout[7:0]
+                                                mf_valid_mask.d = mf_valid_mask.q | (15h0001 << slot_idx)
+                                            } else {
+                                                mf_word.d = 32h0
+                                                tx_byte.d = 8h00
+                                            }
+                                        } else if (slot_sub == 2d1) {
+                                            tx_byte.d = mf_word.q[15:8]
+                                        } else if (slot_sub == 2d2) {
+                                            tx_byte.d = mf_word.q[23:16]
+                                        } else {
+                                            tx_byte.d = mf_word.q[31:24]
+                                        }
+                                    } else if (next_mf_byte == 6d61) {
+                                        tx_byte.d = mf_valid_mask.q[7:0]
+                                    } else if (next_mf_byte == 6d62) {
+                                        tx_byte.d = c{1b0, mf_valid_mask.q[14:8]}
+                                    } else {
+                                        // next_mf_byte == 63
+                                        tx_byte.d = c{sync_flags, mf_seq.q}
+                                    }
+                                }
+                        }
+                    }
+                } else {
+                    bit_idx.d = bit_idx.q + 1
+                }
+            } else if (update) {
+                bit_idx.d = 0
+            }
+        }
+    }
+}

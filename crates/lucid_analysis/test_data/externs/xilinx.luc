@@ -122,10 +122,13 @@ module bscane2 #(JTAG_CHAIN = 1) (
     output capture,
     output drck,
     output reset,
+    output runtest,
     output sel,
     output shift,
     output tck,
     output tdi,
+    output tms,
+    output update,
 ) {}
 
 module fifo_generator_0 (

@@ -1,0 +1,167 @@
+/**
+    "name": "Debugger Register Bank"
+    "description": "Discovery ROM and control/status register bank for Alchitry in-chip hardware debugger cores."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_reg_bank #(
+    PROFILE = DbgDefs.PROFILE_SIMPLE : $width(PROFILE) <= 8,
+    PROBE_WIDTH = 8 : PROBE_WIDTH >= 1 && PROBE_WIDTH <= 4095,
+    CAPTURE_WIDTH = 8 : CAPTURE_WIDTH >= 1 && CAPTURE_WIDTH <= 4095,
+    RAM_WIDTH = 32 : RAM_WIDTH >= 1 && RAM_WIDTH <= 255,
+    RAM_DEPTH = 256 : RAM_DEPTH >= 16 && RAM_DEPTH <= 65535,
+    PAGE_WORDS = 0 : PAGE_WORDS >= 0 && PAGE_WORDS <= 255,
+    SCHEMA_HASH_LO = 32h0 : $width(SCHEMA_HASH_LO) <= 32,
+    SCHEMA_HASH_HI = 32h0 : $width(SCHEMA_HASH_HI) <= 32,
+    CAPS = 32h0 : $width(CAPS) <= 32
+)(
+    input clk,
+    input rst,
+
+    // Register bus
+    input req<DbgDefs.reg_req>,
+    output resp<DbgDefs.reg_resp>,
+
+    // Live status from capture engine
+    input fsm_state[3],
+    input wrapped,
+    input overflow_seen,
+    input fifo_avail[16],
+    input wptr[16],
+    input last_fill[8],
+    input sample_cnt_lo[32],
+    input sample_cnt_hi[32],
+    input trig_pos_lo[32],
+    input dropped_total[32],
+
+    // Decoded control outputs
+    output arm_pulse,
+    output force_pulse,
+    output stop_pulse,
+    output stream_mode,
+    output rle_enable,
+    output raw_bypass,
+    output k_active[12],
+    output log2_k_pow2[4],
+    output post_trigger_words[16],
+    output holdoff_count[16],
+    output decim_div[24],
+    output adv_term_combine[8]
+) {
+    .clk(clk), .rst(rst) {
+        dff resp_valid(#INIT(0))
+        dff resp_data[32](#INIT(0))
+
+        dff ctrl_stream_mode(#INIT(0))
+        dff ctrl_rle_enable(#INIT(0))
+        dff ctrl_raw_bypass(#INIT(0))
+
+        dff reg_pack_cfg[32](#INIT(0))
+        dff reg_trig_cfg[32](#INIT(0))
+        dff reg_decim_cfg[32](#INIT(0))
+    }
+
+    always {
+        arm_pulse = 0
+        force_pulse = 0
+        stop_pulse = 0
+
+        resp_valid.d = 0
+
+        if (req.valid) {
+            if (req.write) {
+                case (req.addr) {
+                    DbgDefs.REG_CTRL:
+                        arm_pulse = req.wdata[0]
+                        force_pulse = req.wdata[1]
+                        stop_pulse = req.wdata[2]
+                        ctrl_stream_mode.d = req.wdata[3]
+                        ctrl_rle_enable.d = req.wdata[4]
+                        ctrl_raw_bypass.d = req.wdata[5]
+                    DbgDefs.REG_PACK_CFG:
+                        reg_pack_cfg.d = req.wdata
+                    DbgDefs.REG_TRIG_CFG:
+                        reg_trig_cfg.d = req.wdata
+                    DbgDefs.REG_DECIM_CFG:
+                        reg_decim_cfg.d = req.wdata
+                }
+            } else {
+                resp_valid.d = 1
+                case (req.addr) {
+                    DbgDefs.REG_MAGIC_VER:
+                        resp_data.d = DbgDefs.MAGIC_VER
+                    DbgDefs.REG_SCHEMA_LO:
+                        resp_data.d = $resize(SCHEMA_HASH_LO, 32)
+                    DbgDefs.REG_SCHEMA_HI:
+                        resp_data.d = $resize(SCHEMA_HASH_HI, 32)
+                    DbgDefs.REG_GEOMETRY:
+                        resp_data.d = c{$resize(PROFILE, 8), $resize(PROBE_WIDTH, 12), $resize(CAPTURE_WIDTH, 12)}
+                    DbgDefs.REG_RAM_INFO:
+                        resp_data.d = c{$resize(RAM_WIDTH, 8), $resize(RAM_DEPTH, 16), $resize(PAGE_WORDS, 8)}
+                    DbgDefs.REG_CAPS:
+                        resp_data.d = $resize(CAPS, 32)
+                    DbgDefs.REG_CTRL:
+                        resp_data.d = c{26b0, ctrl_raw_bypass.q, ctrl_rle_enable.q, ctrl_stream_mode.q, 3b0}
+                    DbgDefs.REG_PACK_CFG:
+                        resp_data.d = reg_pack_cfg.q
+                    DbgDefs.REG_TRIG_CFG:
+                        resp_data.d = reg_trig_cfg.q
+                    DbgDefs.REG_DECIM_CFG:
+                        resp_data.d = reg_decim_cfg.q
+                    DbgDefs.REG_STATUS:
+                        resp_data.d = c{fifo_avail, 11b0, overflow_seen, wrapped, fsm_state}
+                    DbgDefs.REG_WRITE_PTR:
+                        resp_data.d = c{8b0, last_fill, wptr}
+                    DbgDefs.REG_SAMPLE_CNT_LO:
+                        resp_data.d = sample_cnt_lo
+                    DbgDefs.REG_SAMPLE_CNT_HI:
+                        resp_data.d = sample_cnt_hi
+                    DbgDefs.REG_TRIG_POS_LO:
+                        resp_data.d = trig_pos_lo
+                    DbgDefs.REG_DROPPED_TOTAL:
+                        resp_data.d = dropped_total
+                    default:
+                        resp_data.d = 32h0
+                }
+            }
+        }
+
+        resp.valid = resp_valid.q
+        resp.rdata = resp_data.q
+
+        stream_mode = (req.valid && req.write && req.addr == DbgDefs.REG_CTRL) ? req.wdata[3] : ctrl_stream_mode.q
+        rle_enable = (req.valid && req.write && req.addr == DbgDefs.REG_CTRL) ? req.wdata[4] : ctrl_rle_enable.q
+        raw_bypass = (req.valid && req.write && req.addr == DbgDefs.REG_CTRL) ? req.wdata[5] : ctrl_raw_bypass.q
+
+        k_active = reg_pack_cfg.q[11:0]
+        log2_k_pow2 = reg_pack_cfg.q[15:12]
+        post_trigger_words = reg_trig_cfg.q[15:0]
+        holdoff_count = reg_trig_cfg.q[31:16]
+        decim_div = reg_decim_cfg.q[23:0]
+        adv_term_combine = reg_decim_cfg.q[31:24]
+    }
+}

@@ -1,0 +1,103 @@
+/**
+    "name": "Debugger Basic Trigger"
+    "description": "Single-stage per-bit trigger matcher with 3-bit rule encoding (X/0/1/Rise/Fall/Any) and configurable holdoff counter."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_trigger_basic #(
+    WIDTH = 8 : WIDTH >= 1 && WIDTH <= 256
+)(
+    input clk,
+    input rst,
+    input data_in[WIDTH],
+    input armed,            // high while waiting for trigger
+    input sample_ce,        // high on cycles where a sample is evaluated
+    input holdoff[16],      // number of matches to skip before firing (0 = fire on first)
+    input cfg_shift_en,     // serial config shift strobe
+    input cfg_shift_in,     // serial config bit (LSB-first: bit 0 shifted first)
+    output data_out[WIDTH], // registered sample aligned with triggered
+    output triggered        // high on the sample that triggers capture
+) {
+    const CFG_BITS = 3 * WIDTH
+
+    .clk(clk) {
+        .rst(rst) {
+            dff trig_cfg[CFG_BITS](#INIT(0))
+            dff prev_valid(#INIT(0))
+            dff holdoff_cnt[16](#INIT(0))
+        }
+        dff data_reg[WIDTH]
+        dff data_prev[WIDTH]
+    }
+
+    sig rule[WIDTH][3]
+    sig match
+
+    always {
+        if (cfg_shift_en) {
+            trig_cfg.d = c{cfg_shift_in, trig_cfg.q[CFG_BITS - 1:1]}
+        }
+
+        data_reg.d = data_in
+        data_out = data_reg.q
+
+        if (sample_ce) {
+            data_prev.d = data_reg.q
+        }
+
+        if (!armed) {
+            prev_valid.d = 0
+            holdoff_cnt.d = 0
+        } else if (sample_ce) {
+            prev_valid.d = 1
+        }
+
+        rule = $build(trig_cfg.q, WIDTH)
+        match = 1
+
+        repeat (i, WIDTH) {
+            match = match & (
+                (rule[i] == DbgDefs.TRIG_X) ||
+                (rule[i] == DbgDefs.TRIG_LOW  && data_reg.q[i] == 0) ||
+                (rule[i] == DbgDefs.TRIG_HIGH && data_reg.q[i] == 1) ||
+                (rule[i] == DbgDefs.TRIG_RISE && prev_valid.q && data_prev.q[i] == 0 && data_reg.q[i] == 1) ||
+                (rule[i] == DbgDefs.TRIG_FALL && prev_valid.q && data_prev.q[i] == 1 && data_reg.q[i] == 0) ||
+                (rule[i] == DbgDefs.TRIG_ANY  && prev_valid.q && data_prev.q[i] != data_reg.q[i]) ||
+                (rule[i] >= 3d6)
+            )
+        }
+
+        triggered = 0
+        if (armed && sample_ce && match) {
+            if (holdoff_cnt.q >= holdoff) {
+                triggered = 1
+            } else {
+                holdoff_cnt.d = holdoff_cnt.q + 1
+            }
+        }
+    }
+}

@@ -74,6 +74,14 @@ impl XilinxJtag {
         self.jtag.shift_ir(6, &[inst.code()], None)
     }
 
+    pub fn jtag(&self) -> &Jtag {
+        &self.jtag
+    }
+
+    pub fn jtag_mut(&mut self) -> &mut Jtag {
+        &mut self.jtag
+    }
+
     pub fn check_idcode(&mut self, id_code: &str) -> Result<()> {
         self.jtag.ftdi_mut().usb_purge_buffers()?;
         self.set_ir(Instruction::Idcode)?;
