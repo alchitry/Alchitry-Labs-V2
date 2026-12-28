@@ -305,7 +305,16 @@ fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
 }
 
 fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
-    let mut script = format!("read_slang -top {top} -I {SOURCE_DIR}");
+    // Pre-load Yosys's Xilinx 7-series primitive declarations as blackboxes
+    // before `read_slang` so Slang resolves instantiated primitives such as
+    // `BSCANE2`, `BUFG`, `MMCME2_ADV`, etc. `-nowb` strips `(* whitebox *)`
+    // attributes so `synth_xilinx`'s own `read_verilog -lib -specify` pass
+    // cleanly overwrites them with full whitebox/timing definitions.
+    let mut script = String::from(
+        "read_verilog -lib -nowb +/xilinx/cells_sim.v\n\
+         read_verilog -lib -nowb +/xilinx/cells_xtra.v\n",
+    );
+    script.push_str(&format!("read_slang -top {top} -I {SOURCE_DIR}"));
     for input in inputs {
         script.push(' ');
         script.push_str(SOURCE_DIR);
@@ -569,7 +578,16 @@ mod tests {
                 PathBuf::from("module with space.sv"),
             ],
         );
-        assert!(script.contains("read_slang -top hello_top -I source source/top.sv"));
+        let sim_pos = script
+            .find("read_verilog -lib -nowb +/xilinx/cells_sim.v\n")
+            .expect("loads Xilinx cells_sim.v blackboxes");
+        let xtra_pos = script
+            .find("read_verilog -lib -nowb +/xilinx/cells_xtra.v\n")
+            .expect("loads Xilinx cells_xtra.v blackboxes");
+        let slang_pos = script
+            .find("read_slang -top hello_top -I source source/top.sv")
+            .expect("invokes read_slang");
+        assert!(sim_pos < slang_pos && xtra_pos < slang_pos);
         assert!(script.contains("source/module\\ with\\ space.sv"));
         assert!(script.contains("synth_xilinx -top hello_top -flatten -arch xc7"));
         assert!(script.ends_with("write_json alchitry.json\n"));
