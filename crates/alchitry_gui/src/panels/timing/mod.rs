@@ -32,9 +32,9 @@ use gpui_kit::{
 
 use crate::{
     ui::{
-        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button,
-        multi_slider, multi_slider_compact, smooth_vertical_scroll_region, tab_close_button,
-        toggle_button,
+        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, SmoothUniformListExt,
+        SmoothUniformListScrollHandle, fading_tab_close_button, multi_slider, multi_slider_compact,
+        smooth_vertical_scroll_region, tab_close_button, toggle_button,
     },
     workspace::{BuildState, SharedWorkspace, TimingEditorHighlight, WorkspaceShell},
 };
@@ -190,9 +190,9 @@ pub(crate) struct TimingPanel {
     clock_interactions_scroll: SmoothScrollHandle,
     hops_table_scroll: SmoothScrollHandle,
     history_table_scroll: SmoothScrollHandle,
-    clocks_list_scroll: UniformListScrollHandle,
-    clock_rel_list_scroll: UniformListScrollHandle,
-    paths_list_scroll: UniformListScrollHandle,
+    clocks_list_scroll: SmoothUniformListScrollHandle,
+    clock_rel_list_scroll: SmoothUniformListScrollHandle,
+    paths_list_scroll: SmoothUniformListScrollHandle,
     path_detail_scroll: SmoothScrollHandle,
     path_from_scroll: SmoothScrollHandle,
     path_to_scroll: SmoothScrollHandle,
@@ -333,9 +333,9 @@ impl TimingPanel {
             clock_interactions_scroll: SmoothScrollHandle::default(),
             hops_table_scroll: SmoothScrollHandle::default(),
             history_table_scroll: SmoothScrollHandle::default(),
-            clocks_list_scroll: UniformListScrollHandle::new(),
-            clock_rel_list_scroll: UniformListScrollHandle::new(),
-            paths_list_scroll: UniformListScrollHandle::new(),
+            clocks_list_scroll: SmoothUniformListScrollHandle::new(),
+            clock_rel_list_scroll: SmoothUniformListScrollHandle::new(),
+            paths_list_scroll: SmoothUniformListScrollHandle::new(),
             path_detail_scroll: SmoothScrollHandle::default(),
             path_from_scroll: SmoothScrollHandle::default(),
             path_to_scroll: SmoothScrollHandle::default(),
@@ -873,7 +873,7 @@ impl TimingPanel {
                 }),
             )
             .size_full()
-            .track_scroll(&self.clock_rel_list_scroll);
+            .smooth_scroll_uniform_list(&self.clock_rel_list_scroll);
 
             div()
                 .id("timing-clock-rel-list-region")
@@ -882,7 +882,7 @@ impl TimingPanel {
                 .relative()
                 .overflow_hidden()
                 .child(list)
-                .vertical_scrollbar(&self.clock_rel_list_scroll)
+                .vertical_scrollbar(self.clock_rel_list_scroll.scroll_handle())
                 .into_any_element()
         };
 
@@ -1984,7 +1984,7 @@ impl TimingPanel {
                     }),
                 )
                 .size_full()
-                .track_scroll(&self.clocks_list_scroll);
+                .smooth_scroll_uniform_list(&self.clocks_list_scroll);
 
                 div()
                     .id("timing-clocks-list-region")
@@ -1993,7 +1993,7 @@ impl TimingPanel {
                     .relative()
                     .overflow_hidden()
                     .child(list)
-                    .vertical_scrollbar(&self.clocks_list_scroll)
+                    .vertical_scrollbar(self.clocks_list_scroll.scroll_handle())
                     .into_any_element()
             };
 
@@ -2600,7 +2600,7 @@ impl TimingPanel {
             )
             .size_full()
             .pt_2()
-            .track_scroll(&self.paths_list_scroll);
+            .smooth_scroll_uniform_list(&self.paths_list_scroll);
 
             div()
                 .id("timing-paths-list-region")
@@ -2614,7 +2614,7 @@ impl TimingPanel {
                 .relative()
                 .overflow_hidden()
                 .child(list)
-                .vertical_scrollbar(&self.paths_list_scroll)
+                .vertical_scrollbar(self.paths_list_scroll.scroll_handle())
                 .into_any_element()
         };
 

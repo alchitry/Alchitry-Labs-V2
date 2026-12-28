@@ -50,6 +50,6 @@ pub(crate) use multi_slider::{MultiSliderOption, multi_slider, multi_slider_comp
 pub(crate) use panel_toolbar::PanelToolbar;
 pub(crate) use smooth_scroll::{
     SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
-    smooth_vertical_scroll_region,
+    SmoothUniformListExt, SmoothUniformListScrollHandle, smooth_vertical_scroll_region,
 };
 pub(crate) use tree_view::{TreeItem, TreeView, TreeViewState};

@@ -3,8 +3,8 @@ use std::{cell::RefCell, rc::Rc, time::Instant};
 use gpui_kit::{
     AnyElement, App, Bounds, DispatchPhase, Div, Element, ElementId, Entity, GlobalElementId,
     Hitbox, HitboxBehavior, InteractiveElement, IntoElement, LayoutId, ParentElement, Pixels,
-    Point, ScrollDelta, ScrollEvent, ScrollHandle, Stateful, StatefulInteractiveElement, Styled,
-    WeakEntity, Window,
+    Point, ScrollDelta, ScrollEvent, ScrollHandle, ScrollStrategy, Stateful,
+    StatefulInteractiveElement, Styled, UniformList, UniformListScrollHandle, WeakEntity, Window,
     component::{input::EditorState, scroll::ScrollableElement},
     div, point, px,
 };
@@ -273,6 +273,36 @@ impl SmoothScrollHandle {
     pub(crate) fn reset_to_origin(&self) {
         self.stop();
         self.handle.set_offset(point(px(0.), px(0.)));
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SmoothUniformListScrollHandle {
+    handle: UniformListScrollHandle,
+    state: Rc<RefCell<SmoothScrollState>>,
+}
+
+impl Default for SmoothUniformListScrollHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmoothUniformListScrollHandle {
+    pub(crate) fn new() -> Self {
+        Self {
+            handle: UniformListScrollHandle::new(),
+            state: Rc::new(RefCell::new(SmoothScrollState::default())),
+        }
+    }
+
+    pub(crate) fn scroll_handle(&self) -> &UniformListScrollHandle {
+        &self.handle
+    }
+
+    pub(crate) fn scroll_to_item(&self, ix: usize, strategy: ScrollStrategy) {
+        self.state.borrow_mut().stop();
+        self.handle.scroll_to_item(ix, strategy);
     }
 }
 
@@ -621,6 +651,26 @@ impl SmoothScrollExt for gpui_kit::component::VirtualList {
             smooth: handle.state.clone(),
             map_vertical_wheel_to_horizontal: false,
             child: self.into_any_element(),
+        }
+    }
+}
+
+pub(crate) trait SmoothUniformListExt {
+    fn smooth_scroll_uniform_list(self, handle: &SmoothUniformListScrollHandle)
+    -> SmoothScrollArea;
+}
+
+impl SmoothUniformListExt for UniformList {
+    fn smooth_scroll_uniform_list(
+        self,
+        handle: &SmoothUniformListScrollHandle,
+    ) -> SmoothScrollArea {
+        let base_handle = handle.handle.0.borrow().base_handle.clone();
+        SmoothScrollArea {
+            handle: base_handle,
+            smooth: handle.state.clone(),
+            map_vertical_wheel_to_horizontal: false,
+            child: self.track_scroll(&handle.handle).into_any_element(),
         }
     }
 }
