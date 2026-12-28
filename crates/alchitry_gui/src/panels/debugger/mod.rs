@@ -35,8 +35,9 @@ use alchitry_waveform::ValueRadix;
 use gpui_kit::{
     base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonCustomVariant, ButtonVariants},
+        checkbox::Checkbox,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -61,7 +62,7 @@ use crate::{
 
 const RAM_DEPTH_PRESETS: &[u32] = &[256, 512, 1024, 2048, 4096];
 const PRE_TRIGGER_PRESETS: &[u8] = &[0, 25, 50, 75, 90];
-const MAX_HIERARCHY_DEPTH: usize = 4;
+const MAX_HIERARCHY_DEPTH: usize = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DebuggerViewTab {
@@ -76,10 +77,20 @@ enum ActiveTransportChoice {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct ProjectSignalCandidate {
-    path: String,
+struct SignalTreeLeaf {
+    local_name: String,
+    full_path: String,
     kind_label: &'static str,
     width_hint: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+struct SignalTreeNode {
+    node_id: String,
+    instance_label: String,
+    module_name: String,
+    signals: Vec<SignalTreeLeaf>,
+    children: Vec<SignalTreeNode>,
 }
 
 struct ActiveDebuggerConnection {
@@ -118,7 +129,8 @@ pub(crate) struct HardwareDebuggerPanel {
     signal_filter_input: Entity<InputState>,
     signal_filter: String,
     cached_hierarchy_rev: u64,
-    cached_candidates: Vec<ProjectSignalCandidate>,
+    cached_signal_tree: Option<SignalTreeNode>,
+    expanded_tree_nodes: HashSet<String>,
 
     // Live hardware connection state
     devices: Vec<(Board, usize)>,
@@ -306,7 +318,8 @@ impl HardwareDebuggerPanel {
             signal_filter_input,
             signal_filter: String::new(),
             cached_hierarchy_rev: u64::MAX,
-            cached_candidates: Vec::new(),
+            cached_signal_tree: None,
+            expanded_tree_nodes: HashSet::new(),
             devices: Vec::new(),
             selected_device: None,
             selected_transport: ActiveTransportChoice::Jtag,
@@ -349,6 +362,8 @@ impl HardwareDebuggerPanel {
         cx: &mut Context<Self>,
     ) {
         self.cached_hierarchy_rev = u64::MAX;
+        self.cached_signal_tree = None;
+        self.expanded_tree_nodes.clear();
         self.config_feedback = None;
 
         if let Some((alp_path, board)) = self.current_project_info() {
@@ -401,7 +416,7 @@ impl HardwareDebuggerPanel {
         } else {
             self.config = DebugConfig::default();
         }
-        self.refresh_project_signal_candidates();
+        self.refresh_project_signal_tree();
         cx.notify();
     }
 
@@ -519,6 +534,25 @@ impl HardwareDebuggerPanel {
         }
     }
 
+    fn set_probe_signal_selected(&mut self, path: &str, selected: bool, cx: &mut Context<Self>) {
+        if selected {
+            self.add_probe_signal(path.to_owned(), cx);
+        } else if let Some(domain) = self.config.domains.first_mut() {
+            let before = domain.signals.len();
+            domain.signals.retain(|sig| sig.path != path);
+            if domain.signals.len() != before {
+                self.save_debug_config(cx);
+            }
+        }
+    }
+
+    fn toggle_tree_node_expanded(&mut self, node_id: &str, cx: &mut Context<Self>) {
+        if !self.expanded_tree_nodes.remove(node_id) {
+            self.expanded_tree_nodes.insert(node_id.to_owned());
+        }
+        cx.notify();
+    }
+
     fn cycle_probe_config_radix(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(domain) = self.config.domains.first_mut()
             && let Some(sig) = domain.signals.get_mut(index)
@@ -545,28 +579,20 @@ impl HardwareDebuggerPanel {
         });
     }
 
-    fn refresh_project_signal_candidates(&mut self) {
+    fn refresh_project_signal_tree(&mut self) {
         let rev = self.shared.hierarchy_revision.get();
         if self.cached_hierarchy_rev == rev {
             return;
         }
         self.cached_hierarchy_rev = rev;
-        self.cached_candidates.clear();
+        self.cached_signal_tree = None;
 
         let hierarchy = self.shared.hierarchy.borrow();
         let Some(root) = hierarchy.root.as_ref() else {
             return;
         };
         let documents = self.shared.documents.borrow();
-        let mut seen = HashSet::new();
-        collect_hierarchy_signals(
-            root,
-            "",
-            0,
-            &documents,
-            &mut seen,
-            &mut self.cached_candidates,
-        );
+        self.cached_signal_tree = build_signal_tree(root, "", 0, &documents);
     }
 
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -1445,7 +1471,7 @@ impl HardwareDebuggerPanel {
     }
 
     fn render_probe_setup_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        self.refresh_project_signal_candidates();
+        self.refresh_project_signal_tree();
         let theme = cx.theme().clone();
         let project_info = self.current_project_info();
         let board_label = match project_info.as_ref() {
@@ -1473,14 +1499,21 @@ impl HardwareDebuggerPanel {
             selected_signals.iter().map(|s| s.path.clone()).collect();
 
         let filter_lower = self.signal_filter.trim().to_ascii_lowercase();
-        let filtered_candidates: Vec<ProjectSignalCandidate> = self
-            .cached_candidates
-            .iter()
-            .filter(|c| {
-                filter_lower.is_empty() || c.path.to_ascii_lowercase().contains(&filter_lower)
-            })
-            .cloned()
-            .collect();
+        let mut visible_tree_rows = Vec::new();
+        let total_project_signals = self
+            .cached_signal_tree
+            .as_ref()
+            .map_or(0, count_tree_signals);
+        if let Some(root) = self.cached_signal_tree.as_ref() {
+            flatten_visible_signal_tree(
+                root,
+                0,
+                &filter_lower,
+                &self.expanded_tree_nodes,
+                &selected_paths,
+                &mut visible_tree_rows,
+            );
+        }
 
         let profile_btn = |id: &'static str, label: &'static str, choice: DebugProfileChoice| {
             let active = self.config.profile == choice;
@@ -1816,10 +1849,11 @@ impl HardwareDebuggerPanel {
             }
         }
 
+        let has_expanded = !self.expanded_tree_nodes.is_empty() && filter_lower.is_empty();
         let mut browser_card = div()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_1()
             .p_3()
             .rounded_md()
             .border_1()
@@ -1830,11 +1864,30 @@ impl HardwareDebuggerPanel {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .pb_1()
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .child(format!("Project Signals ({})", filtered_candidates.len())),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .child(format!("Project Signals ({total_project_signals})")),
+                            )
+                            .when(has_expanded, |el| {
+                                el.child(
+                                    Button::new("dbg-tree-collapse-all")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Collapse All")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.expanded_tree_nodes.clear();
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -1843,7 +1896,7 @@ impl HardwareDebuggerPanel {
                     ),
             );
 
-        if filtered_candidates.is_empty() {
+        if visible_tree_rows.is_empty() {
             browser_card = browser_card.child(
                 div()
                     .py_2()
@@ -1856,58 +1909,175 @@ impl HardwareDebuggerPanel {
                     }),
             );
         } else {
-            for (idx, candidate) in filtered_candidates.iter().take(200).enumerate() {
-                let already_added = selected_paths.contains(&candidate.path);
-                let path_for_click = candidate.path.clone();
-                browser_card = browser_card.child(
-                    div()
-                        .id(("dbg-candidate", idx))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .rounded_sm()
-                        .border_b_1()
-                        .border_color(theme.border.alpha(0.45))
-                        .child(
+            let hover_bg = theme.muted.alpha(0.35);
+            let mut node_idx = 0usize;
+            let mut sig_idx = 0usize;
+            for row in visible_tree_rows {
+                match row {
+                    VisibleSignalTreeRow::Module {
+                        node_id,
+                        instance_label,
+                        module_name,
+                        depth,
+                        expanded,
+                        signal_count,
+                        child_count,
+                        probed_count,
+                    } => {
+                        let idx = node_idx;
+                        node_idx += 1;
+                        let toggle_id = node_id.clone();
+                        let show_type = instance_label != module_name;
+                        let summary = match (signal_count, child_count) {
+                            (s, 0) => format!("{s} sig"),
+                            (0, c) => format!("{c} inst"),
+                            (s, c) => format!("{s} sig · {c} inst"),
+                        };
+                        browser_card = browser_card.child(
                             div()
+                                .id(("dbg-tree-node", idx))
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .pl(px(depth as f32 * 16.0 + 4.0))
+                                .pr_2()
+                                .py_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(move |el| el.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_tree_node_expanded(&toggle_id, cx);
+                                }))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .min_w_0()
+                                        .child(
+                                            Icon::new(if expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            })
+                                            .xsmall()
+                                            .text_color(theme.muted_foreground),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(theme.foreground)
+                                                .child(instance_label),
+                                        )
+                                        .when(show_type, |el| {
+                                            el.child(
+                                                div()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!(": {module_name}")),
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1p5()
+                                        .flex_shrink_0()
+                                        .when(probed_count > 0, |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded_sm()
+                                                    .bg(theme.primary.alpha(0.16))
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .text_color(theme.primary)
+                                                    .child(format!("{probed_count} probed")),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .child(summary),
+                                        ),
+                                ),
+                        );
+                    }
+                    VisibleSignalTreeRow::Signal {
+                        local_name,
+                        full_path,
+                        kind_label,
+                        width_hint,
+                        depth,
+                        checked,
+                    } => {
+                        let idx = sig_idx;
+                        sig_idx += 1;
+                        let check_path = full_path.clone();
+                        let row_path = full_path;
+                        browser_card = browser_card.child(
+                            div()
+                                .id(("dbg-signal-row", idx))
+                                .test_support()
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .pl(px(depth as f32 * 16.0 + 20.0))
+                                .pr_2()
+                                .py_0p5()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .hover(move |el| el.bg(hover_bg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.set_probe_signal_selected(&row_path, !checked, cx);
+                                }))
                                 .child(
-                                    div()
-                                        .px_1p5()
-                                        .rounded_sm()
-                                        .bg(theme.muted.alpha(0.6))
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child(candidate.kind_label),
+                                    Checkbox::new(("dbg-signal-check", idx))
+                                        .checked(checked)
+                                        .on_click(cx.listener(
+                                            move |this, next_checked: &bool, _, cx| {
+                                                cx.stop_propagation();
+                                                this.set_probe_signal_selected(
+                                                    &check_path,
+                                                    *next_checked,
+                                                    cx,
+                                                );
+                                            },
+                                        )),
                                 )
                                 .child(
                                     div()
                                         .font_family(theme.mono_font_family.clone())
                                         .text_xs()
-                                        .child(candidate.path.clone()),
+                                        .text_color(if checked {
+                                            theme.primary
+                                        } else {
+                                            theme.foreground
+                                        })
+                                        .child(local_name),
                                 )
-                                .children(candidate.width_hint.clone().map(|w| {
+                                .child(
+                                    div()
+                                        .px_1()
+                                        .rounded_sm()
+                                        .bg(theme.muted.alpha(0.55))
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(kind_label),
+                                )
+                                .children(width_hint.map(|w| {
                                     div().text_xs().text_color(theme.muted_foreground).child(w)
                                 })),
-                        )
-                        .child(
-                            Button::new(("dbg-candidate-add", idx))
-                                .xsmall()
-                                .when(already_added, |b| b.ghost().disabled(true).label("Added"))
-                                .when(!already_added, |b| {
-                                    b.outline().label("+ Probe").on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            this.add_probe_signal(path_for_click.clone(), cx);
-                                        },
-                                    ))
-                                }),
-                        ),
-                );
+                        );
+                    }
+                }
             }
         }
 
@@ -1998,17 +2168,39 @@ fn collect_detected_devices(found: HashMap<Option<Board>, usize>) -> Vec<(Board,
     devices
 }
 
-fn collect_hierarchy_signals(
+enum VisibleSignalTreeRow {
+    Module {
+        node_id: String,
+        instance_label: String,
+        module_name: String,
+        depth: usize,
+        expanded: bool,
+        signal_count: usize,
+        child_count: usize,
+        probed_count: usize,
+    },
+    Signal {
+        local_name: String,
+        full_path: String,
+        kind_label: &'static str,
+        width_hint: Option<String>,
+        depth: usize,
+        checked: bool,
+    },
+}
+
+fn build_signal_tree(
     node: &HierarchyNode,
     prefix: &str,
     depth: usize,
     documents: &crate::services::document::DocumentStore,
-    seen: &mut HashSet<String>,
-    out: &mut Vec<ProjectSignalCandidate>,
-) {
+) -> Option<SignalTreeNode> {
     if node.is_cycle || depth > MAX_HIERARCHY_DEPTH {
-        return;
+        return None;
     }
+
+    let mut signals = Vec::new();
+    let mut seen_local = HashSet::new();
     if let Some(def) = node.definition
         && let Some(doc) = documents.get(def.file)
     {
@@ -2018,10 +2210,11 @@ fn collect_hierarchy_signals(
             .find(|item| item.kind == OutlineKind::Module && item.name == node.module_name)
             .or_else(|| outline.iter().find(|item| item.kind == OutlineKind::Module));
         if let Some(module_item) = module_item {
-            collect_outline_signals(&module_item.children, prefix, seen, out);
+            collect_outline_leaves(&module_item.children, prefix, &mut seen_local, &mut signals);
         }
     }
 
+    let mut children = Vec::new();
     for child in &node.children {
         let seg = if child.array_dims.is_empty() {
             child.instance_name.clone()
@@ -2033,15 +2226,37 @@ fn collect_hierarchy_signals(
         } else {
             format!("{prefix}.{seg}")
         };
-        collect_hierarchy_signals(child, &next_prefix, depth + 1, documents, seen, out);
+        if let Some(child_node) = build_signal_tree(child, &next_prefix, depth + 1, documents) {
+            children.push(child_node);
+        }
     }
+
+    if signals.is_empty() && children.is_empty() {
+        return None;
+    }
+
+    let instance_label = if depth == 0 {
+        node.module_name.clone()
+    } else if node.array_dims.is_empty() {
+        node.instance_name.clone()
+    } else {
+        format!("{}[0]", node.instance_name)
+    };
+
+    Some(SignalTreeNode {
+        node_id: prefix.to_owned(),
+        instance_label,
+        module_name: node.module_name.clone(),
+        signals,
+        children,
+    })
 }
 
-fn collect_outline_signals(
+fn collect_outline_leaves(
     items: &[OutlineItem],
     prefix: &str,
     seen: &mut HashSet<String>,
-    out: &mut Vec<ProjectSignalCandidate>,
+    out: &mut Vec<SignalTreeLeaf>,
 ) {
     for item in items {
         let (kind_label, suffix) = match item.kind {
@@ -2054,17 +2269,107 @@ fn collect_outline_signals(
             OutlineKind::Fsm => ("fsm", ".q"),
             _ => continue,
         };
-        let path = if prefix.is_empty() {
-            format!("{}{suffix}", item.name)
+        let local_name = format!("{}{suffix}", item.name);
+        let full_path = if prefix.is_empty() {
+            local_name.clone()
         } else {
-            format!("{prefix}.{}{suffix}", item.name)
+            format!("{prefix}.{local_name}")
         };
-        if seen.insert(path.clone()) {
-            out.push(ProjectSignalCandidate {
-                path,
+        if seen.insert(full_path.clone()) {
+            out.push(SignalTreeLeaf {
+                local_name,
+                full_path,
                 kind_label,
                 width_hint: item.detail.clone(),
             });
         }
+    }
+}
+
+fn count_tree_signals(node: &SignalTreeNode) -> usize {
+    node.signals.len() + node.children.iter().map(count_tree_signals).sum::<usize>()
+}
+
+fn count_tree_probed(node: &SignalTreeNode, selected: &HashSet<String>) -> usize {
+    let own = node
+        .signals
+        .iter()
+        .filter(|s| selected.contains(&s.full_path))
+        .count();
+    own + node
+        .children
+        .iter()
+        .map(|child| count_tree_probed(child, selected))
+        .sum::<usize>()
+}
+
+fn tree_matches_filter(node: &SignalTreeNode, filter_lower: &str) -> bool {
+    if filter_lower.is_empty() {
+        return true;
+    }
+    node.signals.iter().any(|sig| {
+        sig.full_path.to_ascii_lowercase().contains(filter_lower)
+            || sig.local_name.to_ascii_lowercase().contains(filter_lower)
+    }) || node
+        .children
+        .iter()
+        .any(|child| tree_matches_filter(child, filter_lower))
+}
+
+fn flatten_visible_signal_tree(
+    node: &SignalTreeNode,
+    depth: usize,
+    filter_lower: &str,
+    expanded_nodes: &HashSet<String>,
+    selected_paths: &HashSet<String>,
+    out: &mut Vec<VisibleSignalTreeRow>,
+) {
+    let filtering = !filter_lower.is_empty();
+    if filtering && !tree_matches_filter(node, filter_lower) {
+        return;
+    }
+
+    let expanded = filtering || expanded_nodes.contains(&node.node_id);
+    out.push(VisibleSignalTreeRow::Module {
+        node_id: node.node_id.clone(),
+        instance_label: node.instance_label.clone(),
+        module_name: node.module_name.clone(),
+        depth,
+        expanded,
+        signal_count: node.signals.len(),
+        child_count: node.children.len(),
+        probed_count: count_tree_probed(node, selected_paths),
+    });
+
+    if !expanded {
+        return;
+    }
+
+    for sig in &node.signals {
+        if filtering
+            && !sig.full_path.to_ascii_lowercase().contains(filter_lower)
+            && !sig.local_name.to_ascii_lowercase().contains(filter_lower)
+        {
+            continue;
+        }
+        out.push(VisibleSignalTreeRow::Signal {
+            local_name: sig.local_name.clone(),
+            full_path: sig.full_path.clone(),
+            kind_label: sig.kind_label,
+            width_hint: sig.width_hint.clone(),
+            depth,
+            checked: selected_paths.contains(&sig.full_path),
+        });
+    }
+
+    for child in &node.children {
+        flatten_visible_signal_tree(
+            child,
+            depth + 1,
+            filter_lower,
+            expanded_nodes,
+            selected_paths,
+            out,
+        );
     }
 }

@@ -47,17 +47,35 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
         assert!(tabs.contains(&SavedTab::HardwareDebugger));
 
         // Probe Setup tab is active initially when no manifest exists yet.
-        // Toggle profile to Balanced and add a project signal -> saves debug.json sidecar.
+        // The hierarchical project signal tree starts collapsed so signal checkboxes are hidden until expanded.
         window.click("dbg-prof-balanced", cx);
         window.render_frame(cx);
-        window.click(("dbg-candidate-add", 0usize), cx);
-        window.render_frame(cx);
+        assert!(window.try_find(("dbg-tree-node", 0usize)).is_some());
+        assert!(window.try_find(("dbg-signal-row", 0usize)).is_none());
 
+        // Expanding the top module reveals signal checkboxes on the left; toggling adds/removes probes in debug.json.
+        window.click(("dbg-tree-node", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());
+
+        window.click(("dbg-signal-check", 0usize), cx);
+        window.render_frame(cx);
         let saved_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
         assert!(saved_cfg.enabled);
         assert_eq!(saved_cfg.profile, DebugProfileChoice::Balanced);
         assert_eq!(saved_cfg.domains.len(), 1);
-        assert!(!saved_cfg.domains[0].signals.is_empty());
+        assert_eq!(saved_cfg.domains[0].signals.len(), 1);
+
+        // Unchecking removes the probe cleanly, and checking again re-adds it.
+        window.click(("dbg-signal-check", 0usize), cx);
+        window.render_frame(cx);
+        let unchecked_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
+        assert!(unchecked_cfg.domains[0].signals.is_empty());
+
+        window.click(("dbg-signal-check", 0usize), cx);
+        window.render_frame(cx);
+        let rechecked_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
+        assert_eq!(rechecked_cfg.domains[0].signals.len(), 1);
 
         // Switch to Live Capture tab, attach a simulated Balanced core, verify depth reclamation
         // and waveform handoff into SimulationPanel.
