@@ -2,12 +2,10 @@ package basic
 
 import com.alchitry.labs2.parsers.hdl.types.SelectionContext
 import com.alchitry.labs2.parsers.hdl.types.SignalSelector
-import com.alchitry.labs2.parsers.hdl.values.ArrayValue
-import com.alchitry.labs2.parsers.hdl.values.Bit
-import com.alchitry.labs2.parsers.hdl.values.BitListValue
-import com.alchitry.labs2.parsers.hdl.values.BitValue
+import com.alchitry.labs2.parsers.hdl.values.*
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 class SignalWriteTests {
     @Test
@@ -35,5 +33,15 @@ class SignalWriteTests {
         val newValue = BitListValue("0110", 2, 4, false)
         val newArray = arrayValue.write(listOf(SignalSelector.Bits(1..1, SelectionContext.Constant)), newValue)
         assertEquals(ArrayValue(listOf(baseValue, newValue, baseValue, baseValue)), newArray)
+    }
+
+    @Test
+    fun bitValueUndefinedWriteTest() {
+        val bit = BitValue(Bit.B0, false)
+        assertEquals(UndefinedValue(BitWidth), bit.write(emptyList(), UndefinedValue(BitWidth)))
+        assertEquals(UndefinedValue(BitWidth), bit.write(emptyList(), UndefinedValue(UndefinedSimpleWidth())))
+        assertFailsWith<IllegalArgumentException> {
+            bit.write(emptyList(), UndefinedValue(BitListWidth(4)))
+        }
     }
 }

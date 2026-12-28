@@ -53,8 +53,14 @@ data class BitValue(
         return super.toString()
     }
 
-    override fun write(selection: List<SignalSelector>, newValue: Value): BitValue {
+    override fun write(selection: List<SignalSelector>, newValue: Value): Value {
         require(selection.isEmpty()) { "Attempted to select further than a single bit!" }
+        if (newValue is UndefinedValue) {
+            require(width.isCompatibleWith(newValue.width)) {
+                "Attempted to write an incompatible value to a BitValue!"
+            }
+            return UndefinedValue(width)
+        }
         require(newValue is BitValue) { "Attempted to write a value other than a single bit to a BitValue!" }
         return copy(bit = newValue.bit)
     }

@@ -69,4 +69,35 @@ class BuildingModeTests {
         tester.fullParse(ExprEvalMode.Building)
         assert(tester.notationManager.hasNoIssues) { tester.notationManager.getReport() }
     }
+
+    @Test
+    fun paramExprAssignedToOneBitStructMember() = runBlocking {
+        val tester = ProjectTester(
+            """
+            global BusDef {
+                struct my_bus {
+                    active,
+                    count[8]
+                }
+            }
+
+            module param_struct_bug #(
+                MAX_COUNT ~ 100 : MAX_COUNT > 0
+            )(
+                input clk,
+                output bus<BusDef.my_bus>
+            ) {
+                dff counter[8](.clk(clk))
+
+                always {
+                    counter.d = counter.q + 1
+                    bus.count = counter.q
+                    bus.active = counter.q < MAX_COUNT
+                }
+            }
+            """.trimIndent().toSourceFile()
+        )
+        tester.fullParse(ExprEvalMode.Testing)
+        assert(tester.notationManager.hasNoIssues) { tester.notationManager.getReport() }
+    }
 }
