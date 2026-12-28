@@ -16,6 +16,7 @@ use alchitry_project::DesignHierarchy;
 pub(crate) struct TimingHighlightEntry {
     pub(crate) lucid_file: String,
     pub(crate) offset: usize,
+    pub(crate) end: Option<usize>,
     pub(crate) is_endpoint: bool,
     pub(crate) label: String,
 }
@@ -41,12 +42,14 @@ impl TimingEditorHighlight {
                     return;
                 };
                 let offset = start as usize;
+                let end = loc.end.map(|end| end as usize).filter(|&end| end > offset);
                 if !entries.iter().any(|e: &TimingHighlightEntry| {
                     e.lucid_file == file && e.offset == offset && e.is_endpoint == is_endpoint
                 }) {
                     entries.push(TimingHighlightEntry {
                         lucid_file: file.to_owned(),
                         offset,
+                        end,
                         is_endpoint,
                         label,
                     });

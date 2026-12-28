@@ -23,8 +23,9 @@ use gpui_kit::{
         dock::PanelInfo,
         input::{
             Backspace, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine,
-            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, Escape,
-            GutterDecorationCollection, Indent, IndentInline, Outdent, OutdentInline,
+            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, Escape, GutterDecoration,
+            GutterDecorationCollection, Indent, IndentInline, LineDecoration,
+            LineDecorationCollection, LineDecorationProvider, Outdent, OutdentInline,
             OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Paste,
             RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo, Replace,
             RopeExt as _, Search, TextDecoration, TextDecorationCollection, Undo,
@@ -58,7 +59,7 @@ use crate::{
         horizontal_only_scrollbar_renderer, tab_close_button,
     },
     workspace::{
-        SharedWorkspace, WorkspaceShell,
+        SharedWorkspace, TimingEditorHighlight, WorkspaceShell,
         actions::{
             CreateModuleTestbench, CreateSystemVerilogTestbench, FindReferencesAt, FormatDocument,
             PreviewGeneratedSystemVerilog, RenameSymbol, RenameSymbolAt, ShowCodeActions,
@@ -88,6 +89,20 @@ struct CachedMinimapMarkers {
     markers: Rc<Vec<(usize, Hsla)>>,
 }
 
+struct TimingLineDecorationProvider {
+    rows: Rc<RefCell<BTreeMap<usize, Hsla>>>,
+}
+
+impl LineDecorationProvider for TimingLineDecorationProvider {
+    fn line_decorations(&self, rows: std::ops::Range<usize>, _cx: &App) -> Vec<LineDecoration> {
+        self.rows
+            .borrow()
+            .range(rows)
+            .map(|(&row, &color)| LineDecoration::new(row).with_background(color))
+            .collect()
+    }
+}
+
 pub(crate) struct EditorTabPanel {
     pub(crate) shared: SharedWorkspace,
     pub(crate) file: FileId,
@@ -106,6 +121,13 @@ pub(crate) struct EditorTabPanel {
     git_overview_marks: Vec<OverviewRulerDecoration>,
     git_line_changes: Vec<GitLineChange>,
     last_git_gutter_key: Option<(u64, u64, bool)>,
+    timing_line_decorations: LineDecorationCollection,
+    timing_row_colors: Rc<RefCell<BTreeMap<usize, Hsla>>>,
+    timing_minimap_colors: BTreeMap<usize, Hsla>,
+    timing_range_decorations: RangeDecorationCollection,
+    timing_gutter_decorations: Option<GutterDecorationCollection>,
+    timing_overview_marks: Vec<OverviewRulerDecoration>,
+    last_timing_highlight_key: Option<(Option<TimingEditorHighlight>, u64, bool)>,
     can_scroll: Rc<Cell<bool>>,
     overview_shown: bool,
     line_severities: BTreeMap<usize, Severity>,
@@ -340,11 +362,18 @@ impl EditorTabPanel {
             panel: cx.weak_entity(),
         });
         let can_scroll = Rc::new(Cell::new(false));
+        let timing_row_colors = Rc::new(RefCell::new(BTreeMap::new()));
+        let timing_line_provider: Rc<dyn LineDecorationProvider> =
+            Rc::new(TimingLineDecorationProvider {
+                rows: timing_row_colors.clone(),
+            });
         let (
             overview_decorations,
             diagnostic_text_decorations,
             symbol_highlight_decorations,
             bracket_decorations,
+            timing_line_decorations,
+            timing_range_decorations,
         ) = editor.update(cx, |state, cx| {
             state.set_highlighter_factory(highlighter_factory(), cx);
             state.set_highlighter(language, cx);
@@ -363,6 +392,8 @@ impl EditorTabPanel {
                 state.create_overview_ruler_decorations_collection(Vec::new(), cx),
                 state.create_decorations_collection(Vec::new(), cx),
                 state.create_range_decorations_collection(Vec::new(), cx),
+                state.create_range_decorations_collection(Vec::new(), cx),
+                state.create_line_decorations_collection(timing_line_provider, cx),
                 state.create_range_decorations_collection(Vec::new(), cx),
             )
         });
@@ -435,6 +466,13 @@ impl EditorTabPanel {
             git_overview_marks: Vec::new(),
             git_line_changes: Vec::new(),
             last_git_gutter_key: None,
+            timing_line_decorations,
+            timing_row_colors,
+            timing_minimap_colors: BTreeMap::new(),
+            timing_range_decorations,
+            timing_gutter_decorations: None,
+            timing_overview_marks: Vec::new(),
+            last_timing_highlight_key: None,
             can_scroll,
             overview_shown: false,
             line_severities: BTreeMap::new(),
@@ -698,21 +736,207 @@ impl EditorTabPanel {
     }
 
     pub(crate) fn sync_overview_ruler(&mut self, cx: &mut App) {
-        let has_marks = !self.overview_marks.is_empty() || !self.git_overview_marks.is_empty();
+        let has_marks = !self.overview_marks.is_empty()
+            || !self.git_overview_marks.is_empty()
+            || !self.timing_overview_marks.is_empty();
         if self.shared.editor_scrollbar.get() == ScrollbarStyle::Minimal
             && self.can_scroll.get()
             && has_marks
         {
-            let mut combined =
-                Vec::with_capacity(self.overview_marks.len() + self.git_overview_marks.len());
+            let mut combined = Vec::with_capacity(
+                self.overview_marks.len()
+                    + self.git_overview_marks.len()
+                    + self.timing_overview_marks.len(),
+            );
             combined.extend(self.overview_marks.iter().cloned());
             combined.extend(self.git_overview_marks.iter().cloned());
+            combined.extend(self.timing_overview_marks.iter().cloned());
             self.overview_decorations.set(combined, cx);
             self.overview_shown = true;
         } else {
             self.overview_decorations.clear(cx);
             self.overview_shown = false;
         }
+    }
+
+    pub(crate) fn update_timing_highlights(&mut self, cx: &mut App) {
+        let doc_info = {
+            let documents = self.shared.documents.borrow();
+            documents
+                .get(self.file)
+                .map(|doc| (doc.path.clone(), doc.revision))
+        };
+        let Some((doc_path, doc_revision)) = doc_info else {
+            return;
+        };
+        let highlight = self.shared.timing_highlight.borrow().clone();
+        let is_dark = cx.theme().is_dark();
+        let key = (highlight.clone(), doc_revision, is_dark);
+        if self.last_timing_highlight_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.last_timing_highlight_key = Some(key);
+
+        let clear = |this: &mut Self, cx: &mut App| {
+            let had_rows = !this.timing_row_colors.borrow().is_empty();
+            if had_rows {
+                this.timing_row_colors.borrow_mut().clear();
+            }
+            this.timing_line_decorations.clear(cx);
+            this.timing_range_decorations.clear(cx);
+            if let Some(collection) = this.timing_gutter_decorations.take() {
+                collection.dispose(cx);
+            }
+            if !this.timing_minimap_colors.is_empty() {
+                this.timing_minimap_colors.clear();
+                this.cached_markers = None;
+            }
+            if !this.timing_overview_marks.is_empty() {
+                this.timing_overview_marks.clear();
+                this.sync_overview_ruler(cx);
+            }
+        };
+
+        let Some(highlight) = highlight else {
+            clear(self, cx);
+            return;
+        };
+
+        let project_root = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.info.path.parent().map(std::path::Path::to_path_buf));
+        let doc_norm = doc_path.to_string_lossy().replace('\\', "/");
+        let rel_doc = project_root
+            .as_deref()
+            .and_then(|root| doc_path.strip_prefix(root).ok())
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
+
+        let matching_entries: Vec<_> = highlight
+            .entries
+            .iter()
+            .filter(|entry| {
+                let target = entry.lucid_file.replace('\\', "/");
+                doc_norm == target
+                    || rel_doc.as_deref() == Some(target.as_str())
+                    || doc_norm.ends_with(&format!("/{target}"))
+            })
+            .collect();
+
+        if matching_entries.is_empty() {
+            clear(self, cx);
+            return;
+        }
+
+        let theme = cx.theme();
+        let (endpoint_base, hop_base) = if highlight.is_failing {
+            (theme.danger, theme.warning)
+        } else {
+            (theme.warning, theme.primary)
+        };
+        let (endpoint_line_alpha, hop_line_alpha) =
+            if is_dark { (0.28, 0.22) } else { (0.20, 0.16) };
+        let (endpoint_span_alpha, hop_span_alpha) =
+            if is_dark { (0.38, 0.30) } else { (0.30, 0.24) };
+
+        let rope = self.editor.read(cx).text().clone();
+        let clamp_boundary = |offset: usize| {
+            let mut o = offset.min(rope.len());
+            while o > 0 && !rope.is_char_boundary(o) {
+                o -= 1;
+            }
+            o
+        };
+
+        let mut row_is_endpoint: BTreeMap<usize, bool> = BTreeMap::new();
+        let mut range_decorations = Vec::new();
+        for entry in matching_entries {
+            let start = clamp_boundary(entry.offset);
+            let row = rope.offset_to_position(start).line as usize;
+            row_is_endpoint
+                .entry(row)
+                .and_modify(|is_ep| *is_ep |= entry.is_endpoint)
+                .or_insert(entry.is_endpoint);
+
+            if let Some(raw_end) = entry.end {
+                let end = clamp_boundary(raw_end);
+                if end > start {
+                    let (base, fill_alpha, frame_alpha) = if entry.is_endpoint {
+                        (endpoint_base, endpoint_span_alpha, 0.92)
+                    } else {
+                        (hop_base, hop_span_alpha, 0.85)
+                    };
+                    range_decorations.push(
+                        RangeDecoration::new(start..end)
+                            .with_style(RangeDecorationStyle::Fill)
+                            .with_color(base.alpha(fill_alpha)),
+                    );
+                    range_decorations.push(
+                        RangeDecoration::new(start..end)
+                            .with_style(RangeDecorationStyle::Frame)
+                            .with_color(base.alpha(frame_alpha)),
+                    );
+                }
+            }
+        }
+
+        let mut row_colors = BTreeMap::new();
+        let mut minimap_colors = BTreeMap::new();
+        let mut gutter_marks = Vec::with_capacity(row_is_endpoint.len());
+        let mut overview_marks = Vec::with_capacity(row_is_endpoint.len());
+
+        for (row, is_endpoint) in row_is_endpoint {
+            let (base, line_alpha) = if is_endpoint {
+                (endpoint_base, endpoint_line_alpha)
+            } else {
+                (hop_base, hop_line_alpha)
+            };
+            row_colors.insert(row, base.alpha(line_alpha));
+            minimap_colors.insert(row, base);
+
+            let line_start = clamp_boundary(rope.line_start_offset(row));
+            let line_end = clamp_boundary(rope.line_end_offset(row));
+            let row_range = if line_end > line_start {
+                line_start..line_end
+            } else if line_start < rope.len() {
+                let mut next = (line_start + 1).min(rope.len());
+                while next < rope.len() && !rope.is_char_boundary(next) {
+                    next += 1;
+                }
+                line_start..next
+            } else {
+                line_start..line_start
+            };
+            gutter_marks.push(GutterDecoration::new(row_range.clone()).with_color(base));
+            overview_marks.push(
+                OverviewRulerDecoration::new(row_range)
+                    .with_lane(OverviewRulerLane::Full)
+                    .with_color(base),
+            );
+        }
+
+        *self.timing_row_colors.borrow_mut() = row_colors;
+        self.timing_line_decorations.set_provider(
+            Rc::new(TimingLineDecorationProvider {
+                rows: self.timing_row_colors.clone(),
+            }),
+            cx,
+        );
+        self.timing_range_decorations.set(range_decorations, cx);
+        if let Some(collection) = &self.timing_gutter_decorations {
+            collection.set(gutter_marks, cx);
+        } else {
+            let collection = self.editor.update(cx, |state, cx| {
+                state.create_gutter_decorations_collection(gutter_marks, cx)
+            });
+            self.timing_gutter_decorations = Some(collection);
+        }
+        self.timing_minimap_colors = minimap_colors;
+        self.cached_markers = None;
+        self.timing_overview_marks = overview_marks;
+        self.sync_overview_ruler(cx);
     }
 
     pub(crate) fn update_git_gutter(&mut self, cx: &mut App) {
@@ -1002,6 +1226,7 @@ impl Render for EditorTabPanel {
         self.render_count.set(self.render_count.get() + 1);
         self.synchronize_view(window, cx);
         self.update_git_gutter(cx);
+        self.update_timing_highlights(cx);
         self.update_bracket_highlights(cx);
         self.refresh_symbol_highlights(cx);
         let scrollbar_style = self.shared.editor_scrollbar.get();
@@ -1077,19 +1302,24 @@ impl Render for EditorTabPanel {
             let markers = match &self.cached_markers {
                 Some(cached) if cached.palette == marker_palette => cached.markers.clone(),
                 _ => {
-                    let built = Rc::new(
-                        self.line_severities
+                    let mut combined: Vec<(usize, Hsla)> = self
+                        .line_severities
+                        .iter()
+                        .map(|(&line, &severity)| {
+                            let color = match severity {
+                                Severity::Error => marker_palette.0,
+                                Severity::Warning => marker_palette.1,
+                                Severity::Info => marker_palette.2,
+                            };
+                            (line, color)
+                        })
+                        .collect();
+                    combined.extend(
+                        self.timing_minimap_colors
                             .iter()
-                            .map(|(&line, &severity)| {
-                                let color = match severity {
-                                    Severity::Error => marker_palette.0,
-                                    Severity::Warning => marker_palette.1,
-                                    Severity::Info => marker_palette.2,
-                                };
-                                (line, color)
-                            })
-                            .collect::<Vec<_>>(),
+                            .map(|(&line, &color)| (line, color)),
                     );
+                    let built = Rc::new(combined);
                     self.cached_markers = Some(CachedMinimapMarkers {
                         palette: marker_palette,
                         markers: built.clone(),
@@ -1224,19 +1454,7 @@ impl Render for EditorTabPanel {
                         )
                 }),
         );
-        let timing_highlight = self.shared.timing_highlight.clone();
-        let current_doc_path = self
-            .shared
-            .documents
-            .borrow()
-            .get(self.file)
-            .map(|doc| doc.path.clone());
-        let project_root = self
-            .shared
-            .session
-            .borrow()
-            .as_ref()
-            .and_then(|s| s.info.path.parent().map(std::path::Path::to_path_buf));
+        let timing_row_colors = self.timing_row_colors.clone();
         let editor_view = EditorChrome::new(&self.editor, &self.smooth_scroll, editor_view)
             .editor_style(Rc::new(code_editor_style))
             .on_scrollability(Rc::new(move |scrollable, window, cx| {
@@ -1249,43 +1467,14 @@ impl Render for EditorTabPanel {
                 });
             }))
             .line_bands(Rc::new(move |cx| {
-                let mut bands = Vec::new();
-                let state = editor_for_bands.read(cx);
-                let text = state.text();
-                if let Some(highlight) = timing_highlight.borrow().as_ref()
-                    && let Some(doc_path) = current_doc_path.as_deref()
-                {
-                    let doc_norm = doc_path.to_string_lossy().replace('\\', "/");
-                    let rel_doc = project_root
-                        .as_deref()
-                        .and_then(|root| doc_path.strip_prefix(root).ok())
-                        .map(|p| p.to_string_lossy().replace('\\', "/"));
-                    let theme = cx.theme();
-                    for entry in &highlight.entries {
-                        let target = entry.lucid_file.replace('\\', "/");
-                        if doc_norm == target
-                            || rel_doc.as_deref() == Some(target.as_str())
-                            || doc_norm.ends_with(&format!("/{target}"))
-                        {
-                            let offset = entry.offset.min(text.len());
-                            let row = text.offset_to_position(offset).line as usize;
-                            let color = if highlight.is_failing {
-                                if entry.is_endpoint {
-                                    theme.danger.alpha(0.24)
-                                } else {
-                                    theme.warning.alpha(0.16)
-                                }
-                            } else if entry.is_endpoint {
-                                theme.warning.alpha(0.20)
-                            } else {
-                                theme.primary.alpha(0.14)
-                            };
-                            bands.push((row, color));
-                        }
-                    }
-                }
+                let mut bands: Vec<(usize, Hsla)> = timing_row_colors
+                    .borrow()
+                    .iter()
+                    .map(|(&row, &color)| (row, color))
+                    .collect();
                 if let Some(color) = cx.theme().highlight_theme.style.editor_active_line {
-                    let row = text.offset_to_position(state.cursor()).line as usize;
+                    let state = editor_for_bands.read(cx);
+                    let row = state.text().offset_to_position(state.cursor()).line as usize;
                     bands.push((row, color));
                 }
                 bands
