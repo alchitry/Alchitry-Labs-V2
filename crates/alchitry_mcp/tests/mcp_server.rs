@@ -126,6 +126,7 @@ fn tools_list_gates_mutating_hardware_tools_by_default() {
         .iter()
         .map(|t| t["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
+    assert!(safe_tools.contains(&"get_docs".to_owned()));
     assert!(safe_tools.contains(&"check_project".to_owned()));
     assert!(safe_tools.contains(&"waveform_query".to_owned()));
     assert!(safe_tools.contains(&"hardware_boards".to_owned()));
@@ -704,4 +705,60 @@ Slack (VIOLATED) : -0.300ns (required time - arrival time)
         "expected alu_core module path when instance is named u0: {sub_paths:?}"
     );
     assert_eq!(sub_paths[0]["sourceLucid"]["display"], "u0.acc.q[0]");
+}
+
+#[test]
+fn get_docs_tool_exposes_lucid_hls_and_catalogs() {
+    let mut server = McpServer::new(McpConfig::default());
+
+    let topics = call_tool(&mut server, 1, "get_docs", json!({}));
+    assert_eq!(topics["isError"], false, "{topics}");
+    assert_eq!(
+        topics["structuredContent"]["topics"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    let hls = call_tool(&mut server, 2, "get_docs", json!({ "topic": "lucid-hls" }));
+    assert_eq!(hls["isError"], false, "{hls}");
+    let hls_text = hls["structuredContent"]["content"].as_str().unwrap();
+    assert!(hls_text.contains("hls module"));
+    assert!(hls_text.contains("hls pipeline"));
+
+    let board = call_tool(
+        &mut server,
+        3,
+        "get_docs",
+        json!({ "topic": "boards", "board": "AuV2-35T" }),
+    );
+    assert_eq!(board["isError"], false, "{board}");
+    assert_eq!(board["structuredContent"]["name"], "Alchitry Au V2 35T");
+
+    let comp = call_tool(
+        &mut server,
+        4,
+        "get_docs",
+        json!({ "topic": "components", "component": "Pulses/edge_detector.luc" }),
+    );
+    assert_eq!(comp["isError"], false, "{comp}");
+    assert!(
+        comp["structuredContent"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("module edge_detector")
+    );
+
+    let templates = call_tool(&mut server, 5, "get_docs", json!({ "topic": "templates" }));
+    assert_eq!(templates["isError"], false, "{templates}");
+    assert!(
+        !templates["structuredContent"]["templates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let invalid = call_tool(&mut server, 6, "get_docs", json!({ "topic": "nope" }));
+    assert_eq!(invalid["isError"], true);
 }

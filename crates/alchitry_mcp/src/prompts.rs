@@ -87,7 +87,7 @@ pub fn get_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value, R
                 format!("Write a {language} testbench for module `{module}`"),
                 format!(
                     "Write a comprehensive {language} testbench for module `{module}`{project_note}.\n\
-                     1. Read `alchitry://docs/lucid-v2` if needed for Alchitry cocotb / Lucid conventions (and `alchitry://docs/lucid-hls` if `{module}` is an `hls module` or `hls pipeline`).\n\
+                     1. Call `get_docs` (or read `alchitry://docs/lucid-v2`) if needed for Alchitry cocotb / Lucid conventions (and `topic: \"lucid-hls\"` / `alchitry://docs/lucid-hls` if `{module}` is an `hls module` or `hls pipeline`).\n\
                      2. Call `get_hierarchy` to inspect `{module}`'s exact ports, widths, and parameters.\n\
                      3. Call `manage_project` with `action: \"scaffold_testbench\"` to generate a starter testbench (or create a registered test file).\n\
                      4. Add meaningful test cases covering reset, nominal operation, and edge cases.\n\
@@ -118,7 +118,7 @@ pub fn get_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value, R
                 "Investigate timing violations{project_note}.\n\
                  1. Call `project_summary` to inspect the latest build's `timing` and `utilization` summaries (or start a build with `build_start` if stale/missing).\n\
                  2. Call `translate_to_sv` with `include_name_map: true` to map SystemVerilog signal/module names from timing reports back to Lucid declarations.\n\
-                 3. Identify long combinational paths, missing pipeline stages, or misconfigured clock constraints in `.acf` (for HLS modules, read `alchitry://docs/lucid-hls` for `#[target_freq]`, `#[clock_margin]`, `#[ii]`, and `#[share]` attributes).\n\
+                 3. Identify long combinational paths, missing pipeline stages, or misconfigured clock constraints in `.acf` (for HLS modules, call `get_docs` with `topic: \"lucid-hls\"` or read `alchitry://docs/lucid-hls` for `#[target_freq]`, `#[clock_margin]`, `#[ii]`, and `#[share]` attributes).\n\
                  4. Propose targeted RTL/HLS pipelining or constraint fixes and verify with `check_project` and `run_sim`."
             ),
         ),
@@ -132,8 +132,8 @@ pub fn get_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value, R
                 format!(
                     "Generate or update ACF constraints{project_note}{board_note}.\n\
                      1. Call `project_summary` and `get_hierarchy` to inspect the top module's ports and active board.\n\
-                     2. Read `alchitry://boards/<board>` to get exact pin names, bank voltages, IO standards, and Io element pin mappings.\n\
-                     3. Check `alchitry://components` for standard board constraint files (e.g., `Constraints/alchitry.acf`, `Constraints/io_v2.acf`).\n\
+                     2. Call `get_docs` with `topic: \"boards\"` and `board` (or read `alchitry://boards/<board>`) to get exact pin names, bank voltages, IO standards, and Io element pin mappings.\n\
+                     3. Call `get_docs` with `topic: \"components\"` (or read `alchitry://components`) for standard board constraint files (e.g., `Constraints/alchitry.acf`, `Constraints/io_v2.acf`).\n\
                      4. Add or edit the `.acf` constraint file and run `check_project` to confirm zero constraint or bank-voltage errors."
                 ),
             )

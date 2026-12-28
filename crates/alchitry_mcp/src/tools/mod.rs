@@ -7,11 +7,13 @@ use serde_json::{Value, json};
 
 use crate::{
     protocol::{ToolAnnotations, ToolDefinition, ToolOutcome},
+    resources,
     state::ServerState,
 };
 
 pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
     let mut tools = vec![
+        resources::get_docs_tool_definition(),
         ToolDefinition {
             name: "project_summary",
             description: "Inspect an Alchitry .alp project: selected board, top module, registered files, IP cores, bitstream freshness, and cached timing/utilization reports.",
@@ -33,7 +35,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "check_project",
-            description: "Run Lucid, SystemVerilog, ACF constraint, and Python testbench analysis and return structured diagnostics with file/line/column locations.",
+            description: "Run Lucid V2, Lucid HLS (`hls module` / `hls pipeline`), SystemVerilog, ACF constraint, and Python testbench analysis and return structured diagnostics with file/line/column locations.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -70,7 +72,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "get_hierarchy",
-            description: "Return the design instantiation hierarchy tree and declared module ports/parameters for an Alchitry project.",
+            description: "Return the design instantiation hierarchy tree and declared module ports/parameters (including synthesized Lucid HLS handshake ports) for an Alchitry project.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -88,7 +90,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "translate_to_sv",
-            description: "Translate Lucid sources in a project to SystemVerilog and optionally return the Lucid-to-SV signal/module name map.",
+            description: "Translate Lucid V2 and Lucid HLS (`hls module` / `hls pipeline`) sources in a project to SystemVerilog and optionally return the Lucid-to-SV signal/module name map.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -693,6 +695,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
 pub fn call_tool(state: &mut ServerState, name: &str, args: Value) -> ToolOutcome {
     let args = if args.is_null() { json!({}) } else { args };
     match name {
+        "get_docs" => resources::call_get_docs_tool(state, args),
         "project_summary" => project::project_summary(state, args),
         "check_project" => project::check_project(state, args),
         "get_hierarchy" => project::get_hierarchy(state, args),

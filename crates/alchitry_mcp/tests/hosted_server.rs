@@ -43,6 +43,16 @@ fn hosted_http_routes_and_jsonrpc_lifecycle() {
     let health_json: Value = serde_json::from_slice(&health.body).unwrap();
     assert_eq!(health_json["status"], "ok");
     assert_eq!(health_json["mcpEndpoint"], "/mcp");
+    assert_eq!(
+        health_json["tools"],
+        json!([
+            "get_docs",
+            "check_code",
+            "format_code",
+            "translate_code",
+            "inspect_code"
+        ])
+    );
 
     let preflight = handle_http_request(&server, "OPTIONS", "/mcp", b"");
     assert_eq!(preflight.status, 204);
@@ -103,6 +113,7 @@ fn hosted_http_routes_and_jsonrpc_lifecycle() {
     assert_eq!(
         tool_names,
         vec![
+            "get_docs",
             "check_code",
             "format_code",
             "translate_code",
@@ -406,4 +417,178 @@ fn hosted_tcp_server_handles_requests_and_payload_limits() {
         raw2.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
         "got: {raw2}"
     );
+}
+
+#[test]
+fn hosted_get_docs_and_inline_hls_work() {
+    let server = HostedMcpServer::default();
+
+    // 1. Omitted topic lists all available topics, including lucid-hls
+    let topics_resp = call_hosted_tool(&server, 1, "get_docs", json!({}));
+    assert_eq!(topics_resp["isError"], false, "{topics_resp}");
+    let topics: Vec<&str> = topics_resp["structuredContent"]["topics"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["topic"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        topics,
+        vec!["lucid-v2", "lucid-hls", "boards", "components", "templates"]
+    );
+
+    // 2. Fetch Lucid HLS docs via get_docs
+    let hls_resp = call_hosted_tool(&server, 2, "get_docs", json!({ "topic": "lucid-hls" }));
+    assert_eq!(hls_resp["isError"], false, "{hls_resp}");
+    let hls_text = hls_resp["structuredContent"]["content"].as_str().unwrap();
+    assert!(hls_text.contains("hls module"));
+    assert!(hls_text.contains("hls pipeline"));
+    assert!(hls_text.contains("#[backpressure]"));
+    assert!(hls_text.contains("float32"));
+
+    // 3. Fetch Lucid V2 docs via get_docs
+    let v2_resp = call_hosted_tool(&server, 3, "get_docs", json!({ "topic": "lucid-v2" }));
+    assert_eq!(v2_resp["isError"], false, "{v2_resp}");
+    assert!(
+        v2_resp["structuredContent"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("alchitry://docs/lucid-hls")
+    );
+
+    // 4. Boards catalog & inferred board detail without topic
+    let boards_resp = call_hosted_tool(&server, 4, "get_docs", json!({ "topic": "boards" }));
+    assert_eq!(boards_resp["isError"], false, "{boards_resp}");
+    assert!(
+        boards_resp["structuredContent"]["boards"]
+            .as_array()
+            .unwrap()
+            .len()
+            >= 8
+    );
+
+    let board_detail = call_hosted_tool(&server, 5, "get_docs", json!({ "board": "AuV2-35T" }));
+    assert_eq!(board_detail["isError"], false, "{board_detail}");
+    assert_eq!(
+        board_detail["structuredContent"]["name"],
+        "Alchitry Au V2 35T"
+    );
+
+    // 5. Components catalog & inferred component source without topic
+    let comps_resp = call_hosted_tool(&server, 6, "get_docs", json!({ "topic": "components" }));
+    assert_eq!(comps_resp["isError"], false, "{comps_resp}");
+    assert!(
+        !comps_resp["structuredContent"]["components"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    let comp_detail = call_hosted_tool(
+        &server,
+        7,
+        "get_docs",
+        json!({ "component": "Pulses/edge_detector.luc" }),
+    );
+    assert_eq!(comp_detail["isError"], false, "{comp_detail}");
+    assert!(
+        comp_detail["structuredContent"]["source"]
+            .as_str()
+            .unwrap()
+            .contains("module edge_detector")
+    );
+
+    // 6. Templates catalog
+    let templates_resp = call_hosted_tool(&server, 8, "get_docs", json!({ "topic": "templates" }));
+    assert_eq!(templates_resp["isError"], false, "{templates_resp}");
+    assert!(
+        !templates_resp["structuredContent"]["templates"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // 7. Error handling for invalid topic, unknown board, unknown component, and ambiguous args
+    let bad_topic = call_hosted_tool(&server, 9, "get_docs", json!({ "topic": "unknown" }));
+    assert_eq!(bad_topic["isError"], true);
+    let bad_board = call_hosted_tool(&server, 10, "get_docs", json!({ "board": "NotABoard" }));
+    assert_eq!(bad_board["isError"], true);
+    let bad_comp = call_hosted_tool(
+        &server,
+        11,
+        "get_docs",
+        json!({ "component": "Missing/comp.luc" }),
+    );
+    assert_eq!(bad_comp["isError"], true);
+    let ambiguous = call_hosted_tool(
+        &server,
+        12,
+        "get_docs",
+        json!({ "board": "AuV2-35T", "component": "Pulses/edge_detector.luc" }),
+    );
+    assert_eq!(ambiguous["isError"], true);
+
+    // 8. Check and translate an inline Lucid HLS pipeline
+    let hls_pipe_luc = "\
+hls pipeline mac_pipe (
+    input a[8],
+    input b[8],
+    output prod[16]
+) {
+    prod = a * b
+}
+";
+    let check_hls = call_hosted_tool(
+        &server,
+        13,
+        "check_code",
+        json!({
+            "files": [{ "name": "mac_pipe.luc", "text": hls_pipe_luc }]
+        }),
+    );
+    assert_eq!(check_hls["isError"], false, "{check_hls}");
+    assert_eq!(check_hls["structuredContent"]["ok"], true, "{check_hls}");
+
+    let translate_hls = call_hosted_tool(
+        &server,
+        14,
+        "translate_code",
+        json!({
+            "files": [{ "name": "mac_pipe.luc", "text": hls_pipe_luc }],
+            "module": "mac_pipe"
+        }),
+    );
+    assert_eq!(translate_hls["isError"], false, "{translate_hls}");
+    let sv_files = translate_hls["structuredContent"]["files"]
+        .as_array()
+        .unwrap();
+    let mac_sv = sv_files
+        .iter()
+        .find(|f| f["name"] == "mac_pipe.sv")
+        .expect("expected mac_pipe.sv in translated output");
+    let sv_text = mac_sv["text"].as_str().unwrap();
+    assert!(sv_text.contains("module mac_pipe"), "{sv_text}");
+    assert!(sv_text.contains("in_valid"), "{sv_text}");
+    assert!(sv_text.contains("out_valid"), "{sv_text}");
+
+    let inspect_hls = call_hosted_tool(
+        &server,
+        15,
+        "inspect_code",
+        json!({
+            "files": [{ "name": "mac_pipe.luc", "text": hls_pipe_luc }],
+            "module": "mac_pipe"
+        }),
+    );
+    assert_eq!(inspect_hls["isError"], false, "{inspect_hls}");
+    let port_names: Vec<&str> = inspect_hls["structuredContent"]["modules"][0]["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert!(port_names.contains(&"clk"), "{port_names:?}");
+    assert!(port_names.contains(&"rst"), "{port_names:?}");
+    assert!(port_names.contains(&"in_valid"), "{port_names:?}");
+    assert!(port_names.contains(&"out_valid"), "{port_names:?}");
 }

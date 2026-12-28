@@ -3,11 +3,15 @@ use alchitry_boards::{
     Toolchain,
 };
 use alchitry_build::{BitstreamStatus, bitstream_status, board_bin_path, read_build_reports};
-use alchitry_library::list_templates;
+use alchitry_library::{ComponentLibrary, list_templates};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    protocol::{ResourceContent, ResourceDefinition, ResourceTemplateDefinition, RpcError},
+    protocol::{
+        ResourceContent, ResourceDefinition, ResourceTemplateDefinition, RpcError, ToolAnnotations,
+        ToolDefinition, ToolOutcome,
+    },
     state::ServerState,
 };
 
@@ -69,6 +73,163 @@ pub fn list_resource_templates() -> Vec<ResourceTemplateDefinition> {
     ]
 }
 
+pub fn get_docs_tool_definition() -> ToolDefinition {
+    ToolDefinition {
+        name: "get_docs",
+        description: "Read Alchitry documentation and reference catalogs: Lucid V2 syntax/ACF/cocotb ('lucid-v2'), Lucid HLS ('lucid-hls': hls module, hls pipeline, pipeline for, mem, fixed-point, float32/float16/bfloat16, scheduling/timing attributes), Alchitry FPGA board pinouts ('boards'), built-in component library ('components'), and project templates ('templates').",
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "topic": {
+                    "type": "string",
+                    "enum": ["lucid-v2", "lucid-hls", "boards", "components", "templates"],
+                    "description": "Documentation topic to retrieve: 'lucid-hls' for Lucid HLS (hls module, hls pipeline, pipeline for, fixed/float types, attributes), 'lucid-v2' for Lucid V2/ACF/cocotb, 'boards' for board pinouts, 'components' for built-in library components, or 'templates' for starter templates. Omit to list all available topics."
+                },
+                "board": {
+                    "type": "string",
+                    "description": "Optional board name (e.g., 'AuV2-35T', 'CuV2', 'Au', 'Cu', 'PtV2-100T') to retrieve full pinout, bank voltages, IO standards, and Io element pin mapping."
+                },
+                "component": {
+                    "type": "string",
+                    "description": "Optional component path or name (e.g., 'Pulses/edge_detector.luc') to retrieve metadata, dependencies, and full source text."
+                }
+            }
+        }),
+        annotations: ToolAnnotations::read_only(),
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetDocsArgs {
+    #[serde(default)]
+    topic: Option<String>,
+    #[serde(default)]
+    board: Option<String>,
+    #[serde(default)]
+    component: Option<String>,
+}
+
+pub fn call_get_docs_tool(state: &ServerState, args: Value) -> ToolOutcome {
+    call_get_docs_with_library(|| state.component_library(&[]), args)
+}
+
+pub fn call_get_docs_tool_stateless(args: Value) -> ToolOutcome {
+    call_get_docs_with_library(|| ComponentLibrary::new(Vec::new()), args)
+}
+
+fn call_get_docs_with_library(
+    load_library: impl FnOnce() -> ComponentLibrary,
+    args: Value,
+) -> ToolOutcome {
+    let args = if args.is_null() { json!({}) } else { args };
+    let args: GetDocsArgs = match serde_json::from_value(args) {
+        Ok(parsed) => parsed,
+        Err(error) => return ToolOutcome::error(format!("invalid arguments: {error}")),
+    };
+
+    let board = args
+        .board
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let component = args
+        .component
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let topic = args
+        .topic
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    if topic.is_none() && board.is_some() && component.is_some() {
+        return ToolOutcome::error(
+            "specify either 'board' or 'component', or set 'topic' explicitly",
+        );
+    }
+
+    let effective_topic = match topic {
+        Some(t) => Some(t),
+        None if board.is_some() => Some("boards"),
+        None if component.is_some() => Some("components"),
+        None => None,
+    };
+
+    match effective_topic {
+        None => ToolOutcome::ok(json!({
+            "topics": [
+                {
+                    "topic": "lucid-v2",
+                    "uri": "alchitry://docs/lucid-v2",
+                    "description": "Lucid V2 syntax, ACF pin/clock constraints, and Alchitry cocotb Python testbenches."
+                },
+                {
+                    "topic": "lucid-hls",
+                    "uri": "alchitry://docs/lucid-hls",
+                    "description": "Lucid High-Level Synthesis (`hls module`, `hls pipeline`, `pipeline for`, `mem`, `fixed<I, F>`, `float32`/`float16`/`bfloat16`, scheduling/timing attributes, synthesized ports, and cocotb testing)."
+                },
+                {
+                    "topic": "boards",
+                    "uri": "alchitry://boards",
+                    "description": "Catalog of all supported Alchitry FPGA boards; pass `board` for full pinout and IO standards."
+                },
+                {
+                    "topic": "components",
+                    "uri": "alchitry://components",
+                    "description": "Catalog of built-in Lucid and constraint components; pass `component` for full source and dependencies."
+                },
+                {
+                    "topic": "templates",
+                    "uri": "alchitry://templates",
+                    "description": "Starter project templates available for creating new Alchitry Labs projects."
+                }
+            ]
+        })),
+        Some("lucid-v2") => ToolOutcome::ok(json!({
+            "topic": "lucid-v2",
+            "uri": "alchitry://docs/lucid-v2",
+            "mimeType": "text/markdown",
+            "content": LUCID_V2_REFERENCE,
+        })),
+        Some("lucid-hls") => ToolOutcome::ok(json!({
+            "topic": "lucid-hls",
+            "uri": "alchitry://docs/lucid-hls",
+            "mimeType": "text/markdown",
+            "content": LUCID_HLS_REFERENCE,
+        })),
+        Some("boards") => {
+            if let Some(board_name) = board {
+                match Board::from_name(board_name) {
+                    Some(parsed) => ToolOutcome::ok(board_detail_json(parsed)),
+                    None => ToolOutcome::error(format!("unknown board '{board_name}'")),
+                }
+            } else {
+                ToolOutcome::ok(boards_catalog_json())
+            }
+        }
+        Some("components") => {
+            let library = load_library();
+            if let Some(comp_path) = component {
+                match component_detail_json(&library, comp_path) {
+                    Ok(payload) => ToolOutcome::ok(payload),
+                    Err(error) => ToolOutcome::error(error),
+                }
+            } else {
+                ToolOutcome::ok(components_catalog_json(&library))
+            }
+        }
+        Some("templates") => match templates_catalog_json() {
+            Ok(payload) => ToolOutcome::ok(payload),
+            Err(error) => ToolOutcome::error(error),
+        },
+        Some(other) => ToolOutcome::error(format!(
+            "unknown docs topic '{other}'; expected one of: lucid-v2, lucid-hls, boards, components, templates"
+        )),
+    }
+}
+
 pub fn read_resource(state: &mut ServerState, uri: &str) -> Result<ResourceContent, RpcError> {
     if uri == "alchitry://boards" {
         let payload = boards_catalog_json();
@@ -82,78 +243,18 @@ pub fn read_resource(state: &mut ServerState, uri: &str) -> Result<ResourceConte
     }
     if uri == "alchitry://components" {
         let library = state.component_library(&[]);
-        let items: Vec<Value> = library
-            .catalog()
-            .into_iter()
-            .map(|entry| {
-                json!({
-                    "path": entry.file,
-                    "name": entry.component.name,
-                    "description": entry.component.description,
-                    "categories": entry.categories,
-                    "supportedBoards": entry.component.supported_boards,
-                    "dependencies": entry.dependencies,
-                    "isUser": entry.is_user(),
-                })
-            })
-            .collect();
-        return Ok(json_resource(uri, json!({ "components": items })));
+        return Ok(json_resource(uri, components_catalog_json(&library)));
     }
     if let Some(component_path) = uri.strip_prefix("alchitry://components/") {
         let decoded = percent_decode(component_path);
         let library = state.component_library(&[]);
-        let catalog = library.catalog();
-        if let Some(entry) = catalog.into_iter().find(|entry| entry.file == decoded) {
-            return Ok(json_resource(
-                uri,
-                json!({
-                    "path": entry.file,
-                    "name": entry.component.name,
-                    "description": entry.component.description,
-                    "categories": entry.categories,
-                    "supportedBoards": entry.component.supported_boards,
-                    "dependencies": entry.dependencies,
-                    "isUser": entry.is_user(),
-                    "source": entry.component.text,
-                }),
-            ));
-        }
-        if let Some(component) = library.find(&decoded) {
-            return Ok(json_resource(
-                uri,
-                json!({
-                    "path": decoded,
-                    "name": component.name,
-                    "description": component.description,
-                    "supportedBoards": component.supported_boards,
-                    "source": component.text,
-                }),
-            ));
-        }
-        return Err(RpcError::invalid_params(format!(
-            "component not found: '{decoded}'"
-        )));
+        let payload =
+            component_detail_json(&library, &decoded).map_err(RpcError::invalid_params)?;
+        return Ok(json_resource(uri, payload));
     }
     if uri == "alchitry://templates" {
-        let templates = list_templates()
-            .map_err(|error| RpcError::internal(format!("failed to list templates: {error}")))?;
-        let items: Vec<Value> = templates
-            .into_iter()
-            .map(|template| {
-                json!({
-                    "id": template.id,
-                    "name": template.name,
-                    "description": template.description,
-                    "compatibleBoards": template
-                        .compatible_boards
-                        .iter()
-                        .map(|board| board.name())
-                        .collect::<Vec<_>>(),
-                    "requiresMig": template.requires_mig,
-                })
-            })
-            .collect();
-        return Ok(json_resource(uri, json!({ "templates": items })));
+        let payload = templates_catalog_json().map_err(RpcError::internal)?;
+        return Ok(json_resource(uri, payload));
     }
     if uri == "alchitry://docs/lucid-v2" {
         return Ok(ResourceContent {
@@ -182,6 +283,73 @@ pub fn read_resource(state: &mut ServerState, uri: &str) -> Result<ResourceConte
     Err(RpcError::invalid_params(format!(
         "unknown resource URI: {uri}"
     )))
+}
+
+fn components_catalog_json(library: &ComponentLibrary) -> Value {
+    let items: Vec<Value> = library
+        .catalog()
+        .into_iter()
+        .map(|entry| {
+            json!({
+                "path": entry.file,
+                "name": entry.component.name,
+                "description": entry.component.description,
+                "categories": entry.categories,
+                "supportedBoards": entry.component.supported_boards,
+                "dependencies": entry.dependencies,
+                "isUser": entry.is_user(),
+            })
+        })
+        .collect();
+    json!({ "components": items })
+}
+
+fn component_detail_json(library: &ComponentLibrary, decoded: &str) -> Result<Value, String> {
+    let catalog = library.catalog();
+    if let Some(entry) = catalog.into_iter().find(|entry| entry.file == decoded) {
+        return Ok(json!({
+            "path": entry.file,
+            "name": entry.component.name,
+            "description": entry.component.description,
+            "categories": entry.categories,
+            "supportedBoards": entry.component.supported_boards,
+            "dependencies": entry.dependencies,
+            "isUser": entry.is_user(),
+            "source": entry.component.text,
+        }));
+    }
+    if let Some(component) = library.find(decoded) {
+        return Ok(json!({
+            "path": decoded,
+            "name": component.name,
+            "description": component.description,
+            "supportedBoards": component.supported_boards,
+            "source": component.text,
+        }));
+    }
+    Err(format!("component not found: '{decoded}'"))
+}
+
+fn templates_catalog_json() -> Result<Value, String> {
+    let templates =
+        list_templates().map_err(|error| format!("failed to list templates: {error}"))?;
+    let items: Vec<Value> = templates
+        .into_iter()
+        .map(|template| {
+            json!({
+                "id": template.id,
+                "name": template.name,
+                "description": template.description,
+                "compatibleBoards": template
+                    .compatible_boards
+                    .iter()
+                    .map(|board| board.name())
+                    .collect::<Vec<_>>(),
+                "requiresMig": template.requires_mig,
+            })
+        })
+        .collect();
+    Ok(json!({ "templates": items }))
 }
 
 fn json_resource(uri: &str, value: Value) -> ResourceContent {
@@ -666,10 +834,10 @@ const LUCID_V2_REFERENCE: &str = r#"# Lucid V2, ACF & Alchitry Testbench Referen
 
 ## Lucid HLS (High-Level Synthesis)
 - Lucid supports vendor-agnostic imperative HLS via `hls module` (call-and-wait: auto `clk`, `rst`, `start`, `done`, `busy`) and `hls pipeline` (streaming: auto `clk`, `rst`, `in_valid`, `out_valid`, plus optional `#[backpressure]` for `in_ready`/`out_ready`), compiling through Calyx to synthesizable SystemVerilog for Alchitry Cu (iCE40) and Au / Pt (Artix-7).
-- Read `alchitry://docs/lucid-hls` for full HLS syntax, `mem` ports, `pipeline for`, `par`, fixed-point (`fixed<I, F>`), floating-point (`float32`, `float16`, `bfloat16`), scheduling/timing attributes, and cocotb testing patterns.
+- Call `get_docs` with `topic: "lucid-hls"` (or read `alchitry://docs/lucid-hls`) for full HLS syntax, `mem` ports, `pipeline for`, `par`, fixed-point (`fixed<I, F>`), floating-point (`float32`, `float16`, `bfloat16`), scheduling/timing attributes, and cocotb testing patterns.
 
 ## ACF (Alchitry Constraints Format)
-- Always check `alchitry://boards/{board}` for valid pin names, banks, and IO standards.
+- Always check `get_docs` with `topic: "boards"` and `board` (or `alchitry://boards/{board}`) for valid pin names, banks, and IO standards.
 - Basic pin & clock syntax:
   ```acf
   STANDARD(LVCMOS33), SIDE(TOP) {

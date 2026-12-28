@@ -42,20 +42,7 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
             .filter_map(|item| match item {
                 ast::Item::Module(module) => {
                     let name = module.name()?.text();
-                    let params = module
-                        .param_list()
-                        .into_iter()
-                        .flat_map(|list| list.params().collect::<Vec<_>>())
-                        .filter_map(|param| {
-                            Some(ModuleParameter {
-                                name: param.name()?.text(),
-                                default: param
-                                    .default()
-                                    .and_then(|default| default.expr())
-                                    .map(|expr| expr.syntax().text().to_string()),
-                            })
-                        })
-                        .collect();
+                    let params = extract_lucid_params(module.param_list());
                     let ports = module
                         .port_list()
                         .into_iter()
@@ -67,33 +54,10 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                                 "inout" => PortDirection::InOut,
                                 _ => return None,
                             };
-                            let dims = port
-                                .width()
-                                .map(|width| {
-                                    width
-                                        .array_sizes()
-                                        .filter_map(|size| {
-                                            let expr = size.expr()?.syntax().text().to_string();
-                                            let expr = expr.trim();
-                                            if expr.is_empty() {
-                                                return None;
-                                            }
-                                            if let Some(count) = decimal_default(expr)
-                                                && let Ok(n) = count.parse::<u128>()
-                                                && n > 0
-                                            {
-                                                Some(format!("[{}:0]", n - 1))
-                                            } else {
-                                                Some(format!("[({expr})-1:0]"))
-                                            }
-                                        })
-                                        .collect()
-                                })
-                                .unwrap_or_default();
                             Some(ModulePort {
                                 name: port.name()?.text(),
                                 direction,
-                                dims,
+                                dims: extract_lucid_port_dims(&port),
                             })
                         })
                         .collect();
@@ -104,7 +68,79 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                         ports,
                     })
                 }
-                ast::Item::Global(_) | ast::Item::HlsModule(_) => None,
+                ast::Item::HlsModule(module) => {
+                    let name = module.name()?.text();
+                    let params = extract_lucid_params(module.param_list());
+                    let raw_ports: Vec<ast::PortDec> = module
+                        .port_list()
+                        .into_iter()
+                        .flat_map(|list| list.ports().collect::<Vec<_>>())
+                        .collect();
+                    let mut declared_names: std::collections::HashSet<String> = raw_ports
+                        .iter()
+                        .filter_map(|p| p.name().map(|n| n.text()))
+                        .collect();
+                    let mut ports = Vec::new();
+                    let mut push_ctrl = |ctrl_name: &str, direction: PortDirection| {
+                        if declared_names.insert(ctrl_name.to_owned()) {
+                            ports.push(ModulePort {
+                                name: ctrl_name.to_owned(),
+                                direction,
+                                dims: Vec::new(),
+                            });
+                        }
+                    };
+                    push_ctrl("clk", PortDirection::Input);
+                    push_ctrl("rst", PortDirection::Input);
+                    if module.is_pipeline() {
+                        push_ctrl("in_valid", PortDirection::Input);
+                        push_ctrl("out_valid", PortDirection::Output);
+                        let has_backpressure = module
+                            .attributes()
+                            .any(|attr| attr.name().is_some_and(|n| n.text() == "backpressure"));
+                        if has_backpressure {
+                            push_ctrl("in_ready", PortDirection::Output);
+                            push_ctrl("out_ready", PortDirection::Input);
+                        }
+                    } else {
+                        push_ctrl("start", PortDirection::Input);
+                        push_ctrl("done", PortDirection::Output);
+                        push_ctrl("busy", PortDirection::Output);
+                    }
+                    for port in raw_ports {
+                        let Some(port_name) = port.name().map(|n| n.text()) else {
+                            continue;
+                        };
+                        if port.is_mem() {
+                            expand_hls_mem_ports(&mut ports, &port_name, &port);
+                            continue;
+                        }
+                        let Some(direction) = port
+                            .direction()
+                            .and_then(|dir| dir.token())
+                            .and_then(|tok| match tok.text() {
+                                "input" => Some(PortDirection::Input),
+                                "output" => Some(PortDirection::Output),
+                                "inout" => Some(PortDirection::InOut),
+                                _ => None,
+                            })
+                        else {
+                            continue;
+                        };
+                        ports.push(ModulePort {
+                            name: port_name,
+                            direction,
+                            dims: extract_lucid_port_dims(&port),
+                        });
+                    }
+                    Some(ModuleDeclaration {
+                        name,
+                        language,
+                        params,
+                        ports,
+                    })
+                }
+                ast::Item::Global(_) => None,
             })
             .collect(),
         Language::SystemVerilog => {
@@ -156,6 +192,159 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
         }
         _ => Vec::new(),
     }
+}
+
+fn extract_lucid_params(param_list: Option<ast::ParamList>) -> Vec<ModuleParameter> {
+    param_list
+        .into_iter()
+        .flat_map(|list| list.params().collect::<Vec<_>>())
+        .filter_map(|param| {
+            Some(ModuleParameter {
+                name: param.name()?.text(),
+                default: param
+                    .default()
+                    .and_then(|default| default.expr())
+                    .map(|expr| expr.syntax().text().to_string()),
+            })
+        })
+        .collect()
+}
+
+fn format_lucid_dim(expr: &str) -> Option<String> {
+    let expr = expr.trim();
+    if expr.is_empty() {
+        return None;
+    }
+    if let Some(count) = decimal_default(expr)
+        && let Ok(n) = count.parse::<u128>()
+    {
+        return (n > 0).then(|| format!("[{}:0]", n - 1));
+    }
+    Some(format!("[({expr})-1:0]"))
+}
+
+fn extract_scalar_type_dim(port: &ast::PortDec) -> Option<String> {
+    if let Some(float_ty) = port.float_type()
+        && let Some(kind) = float_ty.kind()
+    {
+        return Some(format!("[{}:0]", kind.width() - 1));
+    }
+    if let Some(fixed_ty) = port.fixed_type() {
+        let int_str = fixed_ty
+            .int_bits()
+            .map(|e| e.syntax().text().to_string())
+            .unwrap_or_default();
+        let frac_str = fixed_ty
+            .frac_bits()
+            .map(|e| e.syntax().text().to_string())
+            .unwrap_or_default();
+        let int_str = int_str.trim();
+        let frac_str = frac_str.trim();
+        if let (Some(i_dec), Some(f_dec)) = (decimal_default(int_str), decimal_default(frac_str))
+            && let (Ok(i), Ok(f)) = (i_dec.parse::<u128>(), f_dec.parse::<u128>())
+        {
+            return i
+                .checked_add(f)
+                .filter(|&total| total > 0)
+                .map(|total| format!("[{}:0]", total - 1));
+        } else if !int_str.is_empty() && !frac_str.is_empty() {
+            return Some(format!("[({int_str})+({frac_str})-1:0]"));
+        }
+    }
+    None
+}
+
+fn extract_lucid_port_dims(port: &ast::PortDec) -> Vec<String> {
+    let mut dims: Vec<String> = port
+        .width()
+        .map(|width| {
+            width
+                .array_sizes()
+                .filter_map(|size| {
+                    let expr = size.expr()?.syntax().text().to_string();
+                    format_lucid_dim(&expr)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(scalar_dim) = extract_scalar_type_dim(port) {
+        dims.push(scalar_dim);
+    }
+    dims
+}
+
+fn expand_hls_mem_ports(ports: &mut Vec<ModulePort>, base: &str, port: &ast::PortDec) {
+    let raw_sizes: Vec<String> = port
+        .width()
+        .map(|width| {
+            width
+                .array_sizes()
+                .filter_map(|size| {
+                    let expr = size.expr()?.syntax().text().to_string();
+                    let trimmed = expr.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let addr_dims = raw_sizes
+        .first()
+        .map(|depth| {
+            if let Some(count) = decimal_default(depth)
+                && let Ok(entries) = count.parse::<u128>()
+            {
+                let bits = if entries <= 1 {
+                    1
+                } else {
+                    (entries - 1).ilog2() + 1
+                };
+                if bits > 1 {
+                    vec![format!("[{}:0]", bits - 1)]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                vec![format!("[($clog2({depth}))-1:0]")]
+            }
+        })
+        .unwrap_or_default();
+
+    let mut elem_dims: Vec<String> = raw_sizes
+        .get(1..)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|expr| format_lucid_dim(expr))
+        .collect();
+    if let Some(scalar_dim) = extract_scalar_type_dim(port) {
+        elem_dims.push(scalar_dim);
+    }
+
+    ports.push(ModulePort {
+        name: format!("{base}_addr"),
+        direction: PortDirection::Output,
+        dims: addr_dims,
+    });
+    ports.push(ModulePort {
+        name: format!("{base}_rdata"),
+        direction: PortDirection::Input,
+        dims: elem_dims.clone(),
+    });
+    ports.push(ModulePort {
+        name: format!("{base}_wdata"),
+        direction: PortDirection::Output,
+        dims: elem_dims,
+    });
+    ports.push(ModulePort {
+        name: format!("{base}_we"),
+        direction: PortDirection::Output,
+        dims: Vec::new(),
+    });
+    ports.push(ModulePort {
+        name: format!("{base}_ce"),
+        direction: PortDirection::Output,
+        dims: Vec::new(),
+    });
 }
 
 pub fn python_testbench_template(module: &ModuleDeclaration) -> String {
@@ -776,6 +965,139 @@ mod tests {
         assert_eq!(
             sv_bits_decimal(&[true, true, false, true], true).as_deref(),
             Some("-5")
+        );
+    }
+
+    #[test]
+    fn parses_hls_module_and_pipeline_synthesized_ports() {
+        let src = "\
+hls module sum_mem #(N = 8) (
+    mem buf[16][8],
+    signed fixed<8, 8> input gain,
+    output acc[16]
+) {
+    acc = 0
+}
+
+#[backpressure]
+hls pipeline fp_scale (
+    float32 input x,
+    float32 output y
+) {
+    y = x
+}
+";
+        let modules = module_declarations(Language::Lucid, Path::new("hls.luc"), src);
+        assert_eq!(modules.len(), 2);
+
+        assert_eq!(modules[0].name, "sum_mem");
+        assert_eq!(modules[0].params.len(), 1);
+        assert_eq!(modules[0].params[0].name, "N");
+        let m0_ports: Vec<(&str, PortDirection, Vec<&str>)> = modules[0]
+            .ports
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.direction,
+                    p.dims.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            m0_ports,
+            vec![
+                ("clk", PortDirection::Input, vec![]),
+                ("rst", PortDirection::Input, vec![]),
+                ("start", PortDirection::Input, vec![]),
+                ("done", PortDirection::Output, vec![]),
+                ("busy", PortDirection::Output, vec![]),
+                ("buf_addr", PortDirection::Output, vec!["[3:0]"]),
+                ("buf_rdata", PortDirection::Input, vec!["[7:0]"]),
+                ("buf_wdata", PortDirection::Output, vec!["[7:0]"]),
+                ("buf_we", PortDirection::Output, vec![]),
+                ("buf_ce", PortDirection::Output, vec![]),
+                ("gain", PortDirection::Input, vec!["[15:0]"]),
+                ("acc", PortDirection::Output, vec!["[15:0]"]),
+            ]
+        );
+
+        assert_eq!(modules[1].name, "fp_scale");
+        let m1_ports: Vec<(&str, PortDirection, Vec<&str>)> = modules[1]
+            .ports
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.direction,
+                    p.dims.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            m1_ports,
+            vec![
+                ("clk", PortDirection::Input, vec![]),
+                ("rst", PortDirection::Input, vec![]),
+                ("in_valid", PortDirection::Input, vec![]),
+                ("out_valid", PortDirection::Output, vec![]),
+                ("in_ready", PortDirection::Output, vec![]),
+                ("out_ready", PortDirection::Input, vec![]),
+                ("x", PortDirection::Input, vec!["[31:0]"]),
+                ("y", PortDirection::Output, vec!["[31:0]"]),
+            ]
+        );
+
+        let edge_src = "\
+hls module edge_cases #(N = 16, W = 12) (
+    input clk,
+    input rst,
+    mem single[1][8],
+    signed fixed<4, 4> mem param_buf[N],
+    float16 stream input a,
+    bfloat16 stream output b
+) {
+    b = 0.0
+}
+";
+        let edge_modules = module_declarations(Language::Lucid, Path::new("edge.luc"), edge_src);
+        assert_eq!(edge_modules.len(), 1);
+        let edge_ports: Vec<(&str, PortDirection, Vec<&str>)> = edge_modules[0]
+            .ports
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.direction,
+                    p.dims.iter().map(String::as_str).collect(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            edge_ports,
+            vec![
+                ("start", PortDirection::Input, vec![]),
+                ("done", PortDirection::Output, vec![]),
+                ("busy", PortDirection::Output, vec![]),
+                ("clk", PortDirection::Input, vec![]),
+                ("rst", PortDirection::Input, vec![]),
+                ("single_addr", PortDirection::Output, vec![]),
+                ("single_rdata", PortDirection::Input, vec!["[7:0]"]),
+                ("single_wdata", PortDirection::Output, vec!["[7:0]"]),
+                ("single_we", PortDirection::Output, vec![]),
+                ("single_ce", PortDirection::Output, vec![]),
+                (
+                    "param_buf_addr",
+                    PortDirection::Output,
+                    vec!["[($clog2(N))-1:0]"]
+                ),
+                ("param_buf_rdata", PortDirection::Input, vec!["[7:0]"]),
+                ("param_buf_wdata", PortDirection::Output, vec!["[7:0]"]),
+                ("param_buf_we", PortDirection::Output, vec![]),
+                ("param_buf_ce", PortDirection::Output, vec![]),
+                ("a", PortDirection::Input, vec!["[15:0]"]),
+                ("b", PortDirection::Output, vec!["[15:0]"]),
+            ]
         );
     }
 }

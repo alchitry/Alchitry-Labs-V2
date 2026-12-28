@@ -40,7 +40,7 @@ const HOSTED_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HOSTED_INSTRUCTIONS: &str = "\
 Hosted, stateless Alchitry Lucid V2, Lucid HLS (`hls module` / `hls pipeline`), & ACF code-checking MCP server. \
-Read `alchitry://docs/lucid-v2` before writing Lucid V2 or cocotb tests, read `alchitry://docs/lucid-hls` before writing `hls module` or `hls pipeline` code, read `alchitry://boards/{board}` for exact pinouts and IO standards, and read `alchitry://components` to discover built-in Lucid components. \
+Call `get_docs` (with `topic: \"lucid-v2\"`, `\"lucid-hls\"`, `\"boards\"`, `\"components\"`, or `\"templates\"`) or read `alchitry://docs/lucid-v2` / `alchitry://docs/lucid-hls` before writing Lucid V2, Lucid HLS, or cocotb tests, and use `get_docs` (or `alchitry://boards/{board}` / `alchitry://components`) for exact pinouts, IO standards, and built-in Lucid components. \
 Pass inline source files to `check_code`, `format_code`, `translate_code`, and `inspect_code` to validate and refine Lucid V2, Lucid HLS, SystemVerilog, and ACF code without local tools.";
 
 #[derive(Clone, Copy, Debug)]
@@ -266,14 +266,19 @@ impl HostedMcpServer {
 
     fn call_tool(&self, name: &str, args: Value) -> ToolOutcome {
         match name {
+            "get_docs" => self.tool_get_docs(args),
             "check_code" => self.tool_check_code(args),
             "format_code" => self.tool_format_code(args),
             "translate_code" => self.tool_translate_code(args),
             "inspect_code" => self.tool_inspect_code(args),
             other => ToolOutcome::error(format!(
-                "unknown tool '{other}'; available hosted tools: check_code, format_code, translate_code, inspect_code"
+                "unknown tool '{other}'; available hosted tools: get_docs, check_code, format_code, translate_code, inspect_code"
             )),
         }
+    }
+
+    fn tool_get_docs(&self, args: Value) -> ToolOutcome {
+        resources::call_get_docs_tool_stateless(args)
     }
 
     fn tool_check_code(&self, args: Value) -> ToolOutcome {
@@ -751,9 +756,10 @@ fn hosted_tools() -> Vec<ToolDefinition> {
     });
 
     vec![
+        resources::get_docs_tool_definition(),
         ToolDefinition {
             name: "check_code",
-            description: "Statelessly check inline Lucid V2, SystemVerilog, and ACF constraint files and return structured diagnostics (syntax, width, type, driver, and pin/bank/IO-standard checks).",
+            description: "Statelessly check inline Lucid V2 (including Lucid HLS `hls module` and `hls pipeline`), SystemVerilog, and ACF constraint files and return structured diagnostics (syntax, width, type, driver, HLS scheduling, and pin/bank/IO-standard checks).",
             input_schema: json!({
                 "type": "object",
                 "required": ["files"],
@@ -788,7 +794,7 @@ fn hosted_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "format_code",
-            description: "Format an inline Lucid V2 (.luc) or SystemVerilog (.sv) source file using Alchitry Labs' formatter.",
+            description: "Format an inline Lucid V2 / Lucid HLS (.luc) or SystemVerilog (.sv) source file using Alchitry Labs' formatter.",
             input_schema: json!({
                 "type": "object",
                 "required": ["text"],
@@ -808,7 +814,7 @@ fn hosted_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "translate_code",
-            description: "Translate inline Lucid V2 files to SystemVerilog and optionally return the Lucid-to-SV signal/module NameMap.",
+            description: "Translate inline Lucid V2 and Lucid HLS (`hls module` / `hls pipeline`) files to SystemVerilog and optionally return the Lucid-to-SV signal/module NameMap.",
             input_schema: json!({
                 "type": "object",
                 "required": ["files"],
@@ -852,7 +858,7 @@ fn hosted_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "inspect_code",
-            description: "Inspect inline Lucid/SV modules to get the design instantiation hierarchy, module port/parameter declarations, and optional Python (cocotb) or SystemVerilog testbench starter code.",
+            description: "Inspect inline Lucid V2 / Lucid HLS / SV modules to get the design instantiation hierarchy, module port/parameter declarations (including synthesized HLS handshake ports), and optional Python (cocotb) or SystemVerilog testbench starter code.",
             input_schema: json!({
                 "type": "object",
                 "required": ["files"],
@@ -935,8 +941,8 @@ fn get_hosted_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value
                 "Author and validate Lucid V2 code".to_owned(),
                 format!(
                     "Author and verify Lucid V2 HDL{board_note}.\n\
-                     1. Read `alchitry://docs/lucid-v2` to ensure modern Lucid V2 syntax (and `alchitry://docs/lucid-hls` when writing `hls module` or `hls pipeline` blocks).\n\
-                     2. Read `alchitry://components` before instantiating built-in components (e.g. `reset_conditioner`, `edge_detector`, `uart_tx`).\n\
+                     1. Call `get_docs` with `topic: \"lucid-v2\"` (or read `alchitry://docs/lucid-v2`) to ensure modern Lucid V2 syntax (and `topic: \"lucid-hls\"` / `alchitry://docs/lucid-hls` when writing `hls module` or `hls pipeline` blocks).\n\
+                     2. Call `get_docs` with `topic: \"components\"` (or read `alchitry://components`) before instantiating built-in components (e.g. `reset_conditioner`, `edge_detector`, `uart_tx`).\n\
                      3. Call `check_code` with all inline files, `board`, and any used built-in `components`.\n\
                      4. Fix all error diagnostics and warnings, then optionally call `format_code` and `translate_code` to confirm clean SystemVerilog output."
                 ),
@@ -950,8 +956,8 @@ fn get_hosted_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value
                 format!("Generate ACF constraints for {board}"),
                 format!(
                     "Create and validate ACF pin/clock constraints for `{board}`.\n\
-                     1. Read `alchitry://boards/{board}` for valid pin names, banks, VCCO voltages, IO standards, and Io element mappings.\n\
-                     2. Read `alchitry://components` to check existing standard constraint components (such as `Constraints/alchitry.acf` or `Constraints/io_v2.acf`).\n\
+                     1. Call `get_docs` with `topic: \"boards\"` and `board: \"{board}\"` (or read `alchitry://boards/{board}`) for valid pin names, banks, VCCO voltages, IO standards, and Io element mappings.\n\
+                     2. Call `get_docs` with `topic: \"components\"` (or read `alchitry://components`) to check existing standard constraint components (such as `Constraints/alchitry.acf` or `Constraints/io_v2.acf`).\n\
                      3. Call `check_code` with both the top module `.luc` and `.acf` file and `board: \"{board}\"` until zero errors remain."
                 ),
             )
@@ -962,7 +968,7 @@ fn get_hosted_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value
                 format!("Scaffold a {language} testbench"),
                 format!(
                     "Write a thorough {language} testbench for the user's module.\n\
-                     1. Read `alchitry://docs/lucid-v2` for Alchitry cocotb conventions (and `alchitry://docs/lucid-hls` if testing an `hls module` or `hls pipeline`).\n\
+                     1. Call `get_docs` with `topic: \"lucid-v2\"` (or read `alchitry://docs/lucid-v2`) for Alchitry cocotb conventions (and `topic: \"lucid-hls\"` / `alchitry://docs/lucid-hls` if testing an `hls module` or `hls pipeline`).\n\
                      2. Call `check_code` to verify the DUT compiles cleanly.\n\
                      3. Call `inspect_code` with `scaffoldTestbench: \"{language}\"` to obtain accurate port names, parameter defaults, and starter test code.\n\
                      4. Expand the starter testbench with reset, nominal, and edge-case assertions."
@@ -1034,7 +1040,7 @@ pub fn handle_http_request(
                 "status": "ok",
                 "mcpEndpoint": "/mcp",
                 "mode": "hosted-stateless-code-check",
-                "tools": ["check_code", "format_code", "translate_code", "inspect_code"],
+                "tools": ["get_docs", "check_code", "format_code", "translate_code", "inspect_code"],
             }),
         ),
         ("GET", "/mcp") => {
