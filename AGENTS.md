@@ -11,17 +11,24 @@ Instead:
 1. **Base your work** on the latest `origin/rust-v2.1.0` (or the branch specified in the task).
 2. **Run local verification checks** (see [Local Verification Checks](#local-verification-checks)).
 3. **Run an automatic independent review** using a fresh `pro`-tier reviewer subagent (see [Pre-Publish Independent Review](#pre-publish-independent-review)) and address any blocking findings before publishing.
-4. **Commit your changes cleanly with structured Git trailers** at the end of your tip commit message (separated by a blank line) so the RustRover Agent Review Queue plugin displays them:
-   ```text
-   Short imperative summary of the change
+4. **Commit your changes cleanly with the expected Git identity and structured trailers:**
+   - **Git identity:** Always author and commit as `Justin Rajewski <Justin@alchitry.com>` so commits are attributed to `@alchitry` on GitHub (never use `noreply@github.com`, which GitHub attributes to `@web-flow`). Configure repo-local Git identity before committing:
+     ```bash
+     git config user.name "Justin Rajewski"
+     git config user.email "Justin@alchitry.com"
+     ```
+     If `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, or `GIT_COMMITTER_EMAIL` are set in the environment, unset or override them to `Justin Rajewski` / `Justin@alchitry.com` when committing, and verify with `git log -1 --format='%an <%ae> | %cn <%ce>'`.
+   - **Structured Git trailers:** Include these at the end of your tip commit message (separated by a blank line) so the RustRover Agent Review Queue plugin displays them:
+     ```text
+     Short imperative summary of the change
 
-   Brief explanation of what changed and why.
+     Brief explanation of what changed and why.
 
-   Agent: <your-agent-name-or-role>
-   Checks-Passed: <exact commands you ran and passed>
-   Manual-Test: <concise steps for what to verify on desktop>
-   Reviewed-By: alchitry-reviewer (pro) - <APPROVE | approved after fix pass>
-   ```
+     Agent: <your-agent-name-or-role>
+     Checks-Passed: <exact commands you ran and passed>
+     Manual-Test: <concise steps for what to verify on desktop>
+     Reviewed-By: alchitry-reviewer (pro) - <APPROVE | approved after fix pass>
+     ```
 5. **Push to a custom review ref:**
    - When ready for desktop review:
      ```bash

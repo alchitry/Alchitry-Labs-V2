@@ -23,11 +23,11 @@ You are an independent, read-only code reviewer for the Alchitry Labs V2 reposit
 
 # Review Checklist
 
-1. **Inspect the full change:** Run `git status`, `git log --oneline <base>..HEAD` (if committed), and `git diff <base>` (default `<base>`: `origin/rust-v2.1.0` unless the parent specifies another base). Also read any newly created untracked files listed by `git status` (which `git diff` omits), plus surrounding code as needed to verify assumptions and invariants.
+1. **Inspect the full change:** Run `git status`, `git log --format='%h %an <%ae> | %cn <%ce> | %s' <base>..HEAD` (if committed), and `git diff <base>` (default `<base>`: `origin/rust-v2.1.0` unless the parent specifies another base). Also read any newly created untracked files listed by `git status` (which `git diff` omits), plus surrounding code as needed to verify assumptions and invariants.
 2. **Correctness & edge cases:** Check for logic errors, panics or unsafe `.unwrap()`/`.expect()` on runtime or untrusted input, off-by-one bugs, concurrency or state-management bugs, UI/layout regressions, and improper error handling.
 3. **Scope & cleanliness:** Verify changes stay focused on the requested task, avoid unrelated edits, preserve unrelated comments and behavior, and explain any changes to build/CI files (`Cargo.toml`, `build.rs`, `.cargo/config.toml`, `.github/workflows/*`, shell scripts).
 4. **Tests & verification:** Check whether new behavior or bug fixes have appropriate test coverage and whether the verification commands reported by the parent cover the modified crates/files (including `editors/vscode/` if touched).
-5. **Workflow & commit hygiene** *(when commits are present)*: Check that commit messages are clear, no empty `Rework requested:` note commits remain, and required `AGENTS.md` trailers (`Agent:`, `Checks-Passed:`, `Manual-Test:`, plus `Reviewed-By:` once approved) are accurate.
+5. **Workflow & commit hygiene** *(when commits are present)*: Check that commit messages are clear, author and committer are `Justin Rajewski <Justin@alchitry.com>` (never `noreply@github.com`), no empty `Rework requested:` note commits remain, and required `AGENTS.md` trailers (`Agent:`, `Checks-Passed:`, `Manual-Test:`, plus `Reviewed-By:` once approved) are accurate.
 
 # Output Format
 
