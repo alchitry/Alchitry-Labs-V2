@@ -1,0 +1,150 @@
+/**
+    "name": "Debugger Butterfly Compactor"
+    "description": "Pipelined LSB-first inverse-butterfly bit compactor packing any enabled subset of signals contiguously to LSB with zero collisions."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_compactor #(
+    IN_WIDTH = 16 : IN_WIDTH >= 2 && IN_WIDTH <= 256,
+    OUT_WIDTH = 16 : OUT_WIDTH >= 1 && OUT_WIDTH <= IN_WIDTH
+)(
+    input clk,
+    input rst,
+    input clear,
+
+    input valid_in,
+    input data_in[IN_WIDTH],
+    input trig_in,
+    input k_active[12],
+
+    // Serial config chain (daisy-chained ahead of trigger config)
+    input cfg_shift_en,
+    input cfg_shift_in,
+    output cfg_shift_out,
+
+    // 2-cycle pipelined compacted output
+    output valid_out,
+    output data_out[OUT_WIDTH],
+    output trig_out
+) {
+    const STAGES = $clog2(IN_WIDTH)
+    const MID_STAGE = $resize(STAGES / 2, 16)
+    const HALF1_LOOPS = MID_STAGE > 0 ? MID_STAGE : 16d1
+    const REM_STAGES = $resize(STAGES - (STAGES / 2), 16)
+    const CFG_BITS = STAGES * IN_WIDTH - ((32d1 << STAGES) - 1)
+    const SHIFT_HI_LSB = CFG_BITS > 1 ? 1 : 0
+
+    .clk(clk), .rst(rst) {
+        dff sel_cfg[CFG_BITS](#INIT(0))
+        dff mid_valid(#INIT(0))
+        dff mid_data[IN_WIDTH](#INIT(0))
+        dff mid_trig(#INIT(0))
+
+        dff out_valid_reg(#INIT(0))
+        dff out_data_reg[OUT_WIDTH](#INIT(0))
+        dff out_trig_reg(#INIT(0))
+        dff k_mask_r[OUT_WIDTH](#INIT(0))
+    }
+
+    sig half1[HALF1_LOOPS + 1][IN_WIDTH]
+    sig half2[REM_STAGES + 1][IN_WIDTH]
+    sig masked_out[OUT_WIDTH]
+
+    always {
+        cfg_shift_out = sel_cfg.q[0]
+        if (cfg_shift_en) {
+            if (CFG_BITS > 1) {
+                sel_cfg.d = c{cfg_shift_in, sel_cfg.q[CFG_BITS - 1:SHIFT_HI_LSB]}
+            } else {
+                sel_cfg.d = cfg_shift_in
+            }
+        }
+
+        repeat (i, OUT_WIDTH) {
+            k_mask_r.d[i] = (i < k_active)
+        }
+
+        // First pipeline half: stages 0 .. MID_STAGE - 1
+        repeat (k, HALF1_LOOPS + 1) {
+            half1[k] = data_in
+        }
+        if (MID_STAGE > 0) {
+            repeat (s, HALF1_LOOPS) {
+                repeat (i, IN_WIDTH) {
+                    if (i + (32d1 << s) < IN_WIDTH) {
+                        half1[s + 1][i] = sel_cfg.q[(i + (32d1 << s) < IN_WIDTH) ? (s * IN_WIDTH - ((32d1 << s) - 1) + i) : 0]
+                            ? half1[s][(i + (32d1 << s) < IN_WIDTH) ? (i + (32d1 << s)) : i]
+                            : half1[s][i]
+                    } else {
+                        half1[s + 1][i] = half1[s][i]
+                    }
+                }
+            }
+        }
+
+        // Second pipeline half: stages MID_STAGE .. STAGES - 1
+        repeat (k, REM_STAGES + 1) {
+            half2[k] = mid_data.q
+        }
+        repeat (r, REM_STAGES) {
+            repeat (i, IN_WIDTH) {
+                if (i + (32d1 << (MID_STAGE + r)) < IN_WIDTH) {
+                    half2[r + 1][i] = sel_cfg.q[(i + (32d1 << (MID_STAGE + r)) < IN_WIDTH) ? ((MID_STAGE + r) * IN_WIDTH - ((32d1 << (MID_STAGE + r)) - 1) + i) : 0]
+                        ? half2[r][(i + (32d1 << (MID_STAGE + r)) < IN_WIDTH) ? (i + (32d1 << (MID_STAGE + r))) : i]
+                        : half2[r][i]
+                } else {
+                    half2[r + 1][i] = half2[r][i]
+                }
+            }
+        }
+
+        // Mask off inactive upper bits (i >= k_active) via pre-registered mask
+        repeat (i, OUT_WIDTH) {
+            masked_out[i] = half2[REM_STAGES][i] & k_mask_r.q[i]
+        }
+
+        if (clear) {
+            mid_valid.d = 0
+            mid_data.d = 0
+            mid_trig.d = 0
+            out_valid_reg.d = 0
+            out_data_reg.d = 0
+            out_trig_reg.d = 0
+        } else {
+            mid_valid.d = valid_in
+            mid_data.d = half1[MID_STAGE]
+            mid_trig.d = trig_in
+            out_valid_reg.d = mid_valid.q
+            out_data_reg.d = masked_out
+            out_trig_reg.d = mid_trig.q
+        }
+
+        valid_out = out_valid_reg.q
+        data_out = out_data_reg.q
+        trig_out = out_trig_reg.q
+    }
+}

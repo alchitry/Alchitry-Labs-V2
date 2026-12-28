@@ -18,8 +18,6 @@ use std::{
 };
 
 use alchitry_boards::Board;
-#[cfg(not(test))]
-use alchitry_interface::UsbUtil;
 use gpui_base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack, motion::spring};
 use gpui_kit::{
     base::{Disableable, Selectable, StyledExt, TestSupportExt},
@@ -36,13 +34,16 @@ use gpui_kit::{
 };
 use rfd::AsyncFileDialog;
 
+#[cfg(not(test))]
+use crate::ui::spawn_board_scan;
 use crate::{
     services::settings::{load_project_workspace, update_project_workspace},
     ui::{
-        ActiveReorderDrag, BoundsObserver, DragSessionListener, MultiSliderOption,
-        ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, VisibilityTransition,
-        animated_visibility, fading_tab_close_button, multi_slider, tab_close_button,
-        toggle_button, toggle_icon_button, waveform_graph::DragPanInteraction,
+        ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
+        DragSessionListener, MultiSliderOption, ReorderBoundsRegistry, SmoothScrollExt,
+        SmoothScrollHandle, VisibilityTransition, animated_visibility, fading_tab_close_button,
+        multi_slider, tab_close_button, toggle_button, toggle_icon_button,
+        waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -147,8 +148,7 @@ pub(crate) struct RegisterInterfacePanel {
     address_input: Entity<InputState>,
     address_state: NumberFieldState,
     needs_address_sync: bool,
-    devices: Vec<(Board, usize)>,
-    selected_device: Option<(Board, usize)>,
+    board_connection: BoardConnectionState,
     connection: Option<RegisterConnection>,
     next_connection_id: u64,
     pub(crate) rows: Vec<RegisterRowState>,
@@ -311,8 +311,7 @@ impl RegisterInterfacePanel {
             address_input,
             address_state,
             needs_address_sync: false,
-            devices: Vec::new(),
-            selected_device: None,
+            board_connection: BoardConnectionState::default(),
             connection: None,
             next_connection_id: 0,
             rows: Vec::new(),
@@ -371,12 +370,7 @@ impl RegisterInterfacePanel {
         device: Option<(Board, usize)>,
         cx: &mut Context<Self>,
     ) {
-        self.selected_device = device;
-        if let Some(device) = device
-            && !self.devices.contains(&device)
-        {
-            self.devices.push(device);
-        }
+        self.board_connection.set_selected_for_test(device);
         cx.notify();
     }
 
@@ -401,8 +395,7 @@ impl RegisterInterfacePanel {
             if self.test_connect_hook.is_some() {
                 return;
             }
-            self.devices.clear();
-            self.selected_device = None;
+            self.board_connection.clear();
             if self.connection.is_none() && self.paused_for_load.is_none() {
                 self.status = "No Alchitry boards found".to_owned();
             }
@@ -411,51 +404,36 @@ impl RegisterInterfacePanel {
         }
         #[cfg(not(test))]
         {
-            let panel = cx.entity().downgrade();
-            let (sender, receiver) = async_channel::bounded(1);
-            thread::spawn(move || {
-                let _lock = UsbUtil::lock()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
-            });
-            cx.spawn(async move |_, cx| {
-                let Ok(result) = receiver.recv().await else {
+            let generation = self.board_connection.next_refresh_generation();
+            spawn_board_scan(None, cx, move |panel, result, cx| {
+                if !panel.board_connection.is_current_generation(generation) {
                     return;
-                };
-                let _ = panel.update(cx, |panel, cx| {
-                    match result {
-                        Ok(found) => {
-                            let devices = collect_detected_devices(found);
-                            panel.selected_device = panel
-                                .selected_device
-                                .filter(|device| devices.contains(device))
-                                .or_else(|| devices.first().copied());
-                            if panel.connection.is_none() && panel.paused_for_load.is_none() {
-                                panel.status = if devices.is_empty() {
-                                    "No Alchitry boards found".to_owned()
-                                } else {
-                                    format!("{} serial device(s) found", devices.len())
-                                };
-                            }
-                            panel.devices = devices;
-                        }
-                        Err(error) => {
-                            if panel.connection.is_none() && panel.paused_for_load.is_none() {
-                                panel.status = format!("Device scan failed: {error}");
-                            }
+                }
+                match result {
+                    Ok(devices) => {
+                        let count = panel.board_connection.apply_devices(devices);
+                        if panel.connection.is_none() && panel.paused_for_load.is_none() {
+                            panel.status = if count == 0 {
+                                "No Alchitry boards found".to_owned()
+                            } else {
+                                format!("{count} serial device(s) found")
+                            };
                         }
                     }
-                    cx.notify();
-                    panel.notify_tab_group(cx);
-                });
-            })
-            .detach();
+                    Err(error) => {
+                        if panel.connection.is_none() && panel.paused_for_load.is_none() {
+                            panel.status = format!("Device scan failed: {error}");
+                        }
+                    }
+                }
+                cx.notify();
+                panel.notify_tab_group(cx);
+            });
         }
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let Some((board, index)) = self.selected_device else {
+        let Some((board, index)) = self.board_connection.selected() else {
             self.status = "Select a connected board first".to_owned();
             cx.notify();
             return;
@@ -571,7 +549,7 @@ impl RegisterInterfacePanel {
         if let Some(previous) = self.connection.take() {
             previous.stop.store(true, Ordering::Relaxed);
         }
-        let (board, index) = self.selected_device.unwrap_or((Board::Au, 0));
+        let (board, index) = self.board_connection.selected().unwrap_or((Board::Au, 0));
         let baud = self
             .baud_input
             .read(cx)
@@ -691,21 +669,10 @@ impl RegisterInterfacePanel {
             self.notify_tab_group(cx);
             cx.notify();
 
-            let panel = cx.entity().downgrade();
-            let (sender, receiver) = async_channel::bounded(1);
-            thread::spawn(move || {
-                // Brief settle time after FPGA programming before reopening the FTDI UART channel.
-                thread::sleep(Duration::from_millis(150));
-                let _lock = UsbUtil::lock()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
-            });
-            cx.spawn(async move |_, cx| {
-                let Ok(result) = receiver.recv().await else {
-                    return;
-                };
-                let _ = panel.update(cx, |panel, cx| {
+            spawn_board_scan(
+                Some(Duration::from_millis(150)),
+                cx,
+                move |panel, result, cx| {
                     if panel.connection.is_some()
                         || !panel.auto_reconnect_on_load
                         || panel.paused_for_load.is_some()
@@ -713,15 +680,14 @@ impl RegisterInterfacePanel {
                         return;
                     }
                     match result {
-                        Ok(found) => {
-                            let devices = collect_detected_devices(found);
+                        Ok(devices) => {
                             let target = (board, index);
-                            panel.devices = devices.clone();
-                            if devices.contains(&target) {
-                                panel.selected_device = Some(target);
+                            let target_present = devices.contains(&target);
+                            panel.board_connection.apply_devices(devices);
+                            if target_present {
+                                panel.board_connection.select(Some(target));
                                 panel.establish_connection(board, index, baud, "Reconnected", cx);
                             } else {
-                                panel.selected_device = devices.first().copied();
                                 panel.status = format!(
                                     "Reconnect failed: {} · {} is no longer available",
                                     board.name(),
@@ -737,9 +703,8 @@ impl RegisterInterfacePanel {
                             cx.notify();
                         }
                     }
-                });
-            })
-            .detach();
+                },
+            );
         }
     }
 
@@ -1721,19 +1686,6 @@ impl RegisterInterfacePanel {
     }
 }
 
-#[cfg(not(test))]
-fn collect_detected_devices(
-    found: std::collections::HashMap<Option<Board>, usize>,
-) -> Vec<(Board, usize)> {
-    let mut devices = found
-        .into_iter()
-        .filter_map(|(board, count)| board.map(|board| (board, count)))
-        .flat_map(|(board, count)| (0..count).map(move |index| (board, index)))
-        .collect::<Vec<_>>();
-    devices.sort_by_key(|(board, index)| (board.name(), *index));
-    devices
-}
-
 fn project_root_from_shared(shared: &SharedWorkspace) -> Option<PathBuf> {
     shared
         .session
@@ -2660,12 +2612,25 @@ impl Render for RegisterInterfacePanel {
         self.advance_drag_settle(window, cx);
         let theme = cx.theme().clone();
         let connected = self.connection.is_some();
-        let devices = self.devices.clone();
-        let selected = self.selected_device;
         let panel_entity = cx.entity();
-        let device_label = selected
-            .map(|(board, index)| format!("{} · {}", board.name(), index + 1))
-            .unwrap_or_else(|| "No device".to_owned());
+        let connection_controls = BoardConnectionControls::new(
+            panel_entity.clone(),
+            "register-device-selector",
+            "register-connect-toggle",
+            &self.board_connection,
+            connected,
+            |panel, device, _, cx| {
+                panel.board_connection.select(Some(device));
+                cx.notify();
+            },
+            |panel, _, cx| panel.refresh_devices(cx),
+            |panel, _, cx| panel.connect(cx),
+            |panel, _, cx| panel.disconnect(cx),
+        )
+        .labeled()
+        .icon_only_connect()
+        .baud_input(self.baud_input.clone(), px(116.))
+        .render(cx);
 
         let can_add = self.can_add_address();
         let duplicate_address = self.address_state.valid && !can_add;
@@ -2815,80 +2780,7 @@ impl Render for RegisterInterfacePanel {
             .gap_3()
             .px_3()
             .py_2()
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .whitespace_nowrap()
-                            .text_color(theme.muted_foreground)
-                            .child("Device"),
-                    )
-                    .child(
-                        Button::new("register-device-selector")
-                            .label(device_label)
-                            .outline()
-                            .disabled(connected)
-                            .dropdown_menu(move |menu, window, _cx| {
-                                let view = panel_entity.clone();
-                                let menu = devices.iter().copied().fold(menu, |menu, device| {
-                                    let label = format!("{} · {}", device.0.name(), device.1 + 1);
-                                    menu.item(
-                                        PopupMenuItem::new(label)
-                                            .checked(selected == Some(device))
-                                            .on_click(window.listener_for(
-                                                &view,
-                                                move |panel, _, _, cx| {
-                                                    panel.selected_device = Some(device);
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                });
-                                let view = panel_entity.clone();
-                                menu.separator()
-                                    .item(PopupMenuItem::new("Refresh").on_click(
-                                        window.listener_for(&view, |panel, _, _, cx| {
-                                            panel.refresh_devices(cx);
-                                        }),
-                                    ))
-                            }),
-                    ),
-            )
-            .child(labeled_field(
-                "Baud Rate",
-                px(116.),
-                false,
-                Input::new(&self.baud_input).disabled(connected),
-                cx,
-            ))
-            .child(
-                Button::new("register-connect-toggle")
-                    .flex_shrink_0()
-                    .toggled(connected)
-                    .disabled(!connected && selected.is_none())
-                    .icon(Icon::default().path(if connected {
-                        "alchitry/icons/link-off.svg"
-                    } else {
-                        "alchitry/icons/link.svg"
-                    }))
-                    .tooltip(if connected { "Disconnect" } else { "Connect" })
-                    .accessibility_label(if connected { "Disconnect" } else { "Connect" })
-                    .when(connected, |button| {
-                        button
-                            .primary()
-                            .on_click(cx.listener(|panel, _, _, cx| panel.disconnect(cx)))
-                    })
-                    .when(!connected, |button| {
-                        button
-                            .outline()
-                            .on_click(cx.listener(|panel, _, _, cx| panel.connect(cx)))
-                    }),
-            )
+            .child(connection_controls)
             .child(
                 toggle_button(
                     "register-auto-reconnect-toggle",

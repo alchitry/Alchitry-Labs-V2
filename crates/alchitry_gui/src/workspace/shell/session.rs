@@ -307,6 +307,11 @@ impl WorkspaceShell {
                 panel.reload_for_current_project(window, cx);
             });
         }
+        for panel in self.hardware_debuggers.clone() {
+            panel.update(cx, |panel, cx| {
+                panel.reload_for_current_project(window, cx);
+            });
+        }
         #[cfg(not(test))]
         if let Some(events) = analysis_events {
             let shell = cx.entity().downgrade();

@@ -16,29 +16,29 @@ use std::{
 use std::{cell::RefCell, path::PathBuf};
 
 use alchitry_boards::Board;
-#[cfg(not(test))]
-use alchitry_interface::UsbUtil;
 use gpui_kit::{
     base::{
-        Disableable, TestSupportExt,
+        TestSupportExt,
         input::{Escape, Replace, Search},
     },
     component::{
         ActiveTheme, Icon, Sizable,
-        button::{Button, ButtonVariants},
+        button::Button,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{
-            Editor, EditorState, GutterStyle, Input, InputState, RopeExt, default_context_menu,
-        },
-        menu::{DropdownMenu, PopupMenuItem},
+        input::{Editor, EditorState, GutterStyle, InputState, RopeExt, default_context_menu},
     },
     prelude::FluentBuilder as _,
     *,
 };
 
+#[cfg(not(test))]
+use crate::ui::spawn_board_scan;
 use crate::{
     panels::editor::minimal_text_edit,
-    ui::{EditorSearchBar, fading_tab_close_button, tab_close_button, toggle_button},
+    ui::{
+        BoardConnectionControls, BoardConnectionState, EditorSearchBar, fading_tab_close_button,
+        tab_close_button, toggle_button,
+    },
     workspace::WorkspaceShell,
 };
 
@@ -91,12 +91,9 @@ pub(crate) struct SerialTerminalPanel {
     search_bar: Entity<EditorSearchBar>,
     baud_input: Entity<InputState>,
     shell: WeakEntity<WorkspaceShell>,
-    devices: Vec<(Board, usize)>,
-    selected_device: Option<(Board, usize)>,
+    board_connection: BoardConnectionState,
     connection: Option<SerialConnection>,
     next_connection_id: u64,
-    #[cfg(not(test))]
-    refresh_generation: u64,
     log_buffer: SerialLogBuffer,
     display_mode: DisplayMode,
     show_timestamps: bool,
@@ -224,12 +221,9 @@ impl SerialTerminalPanel {
             search_bar,
             baud_input,
             shell,
-            devices: Vec::new(),
-            selected_device: None,
+            board_connection: BoardConnectionState::default(),
             connection: None,
             next_connection_id: 0,
-            #[cfg(not(test))]
-            refresh_generation: 0,
             log_buffer: SerialLogBuffer::default(),
             display_mode: DisplayMode::Ascii,
             show_timestamps: false,
@@ -291,12 +285,7 @@ impl SerialTerminalPanel {
         device: Option<(Board, usize)>,
         cx: &mut Context<Self>,
     ) {
-        self.selected_device = device;
-        if let Some(device) = device
-            && !self.devices.contains(&device)
-        {
-            self.devices.push(device);
-        }
+        self.board_connection.set_selected_for_test(device);
         cx.notify();
     }
 
@@ -323,8 +312,7 @@ impl SerialTerminalPanel {
             if self.test_connect_hook.is_some() {
                 return;
             }
-            self.devices.clear();
-            self.selected_device = None;
+            self.board_connection.clear();
             if self.connection.is_none() && self.paused_for_load.is_none() {
                 self.status = "No Alchitry boards found".to_owned();
             }
@@ -333,56 +321,36 @@ impl SerialTerminalPanel {
         }
         #[cfg(not(test))]
         {
-            self.refresh_generation = self.refresh_generation.wrapping_add(1);
-            let generation = self.refresh_generation;
-            let panel = cx.entity().downgrade();
-            let (sender, receiver) = async_channel::bounded(1);
-            thread::spawn(move || {
-                let _lock = UsbUtil::lock()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
-            });
-            cx.spawn(async move |_, cx| {
-                let Ok(result) = receiver.recv().await else {
+            let generation = self.board_connection.next_refresh_generation();
+            spawn_board_scan(None, cx, move |panel, result, cx| {
+                if !panel.board_connection.is_current_generation(generation) {
                     return;
-                };
-                let _ = panel.update(cx, |panel, cx| {
-                    if panel.refresh_generation != generation {
-                        return;
-                    }
-                    match result {
-                        Ok(found) => {
-                            let devices = collect_detected_devices(found);
-                            panel.selected_device = panel
-                                .selected_device
-                                .filter(|device| devices.contains(device))
-                                .or_else(|| devices.first().copied());
-                            if panel.connection.is_none() && panel.paused_for_load.is_none() {
-                                panel.status = if devices.is_empty() {
-                                    "No Alchitry boards found".to_owned()
-                                } else {
-                                    format!("{} serial device(s) found", devices.len())
-                                };
-                            }
-                            panel.devices = devices;
-                        }
-                        Err(error) => {
-                            if panel.connection.is_none() && panel.paused_for_load.is_none() {
-                                panel.status = format!("Device scan failed: {error}");
-                            }
+                }
+                match result {
+                    Ok(devices) => {
+                        let count = panel.board_connection.apply_devices(devices);
+                        if panel.connection.is_none() && panel.paused_for_load.is_none() {
+                            panel.status = if count == 0 {
+                                "No Alchitry boards found".to_owned()
+                            } else {
+                                format!("{count} serial device(s) found")
+                            };
                         }
                     }
-                    cx.notify();
-                    panel.notify_tab_group(cx);
-                });
-            })
-            .detach();
+                    Err(error) => {
+                        if panel.connection.is_none() && panel.paused_for_load.is_none() {
+                            panel.status = format!("Device scan failed: {error}");
+                        }
+                    }
+                }
+                cx.notify();
+                panel.notify_tab_group(cx);
+            });
         }
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
-        let Some((board, index)) = self.selected_device else {
+        let Some((board, index)) = self.board_connection.selected() else {
             self.status = "Select a connected board first".to_owned();
             cx.notify();
             return;
@@ -508,21 +476,10 @@ impl SerialTerminalPanel {
             self.notify_tab_group(cx);
             cx.notify();
 
-            let panel = cx.entity().downgrade();
-            let (sender, receiver) = async_channel::bounded(1);
-            thread::spawn(move || {
-                // Brief settle time after FPGA programming before reopening the FTDI UART channel.
-                thread::sleep(Duration::from_millis(150));
-                let _lock = UsbUtil::lock()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
-            });
-            cx.spawn(async move |_, cx| {
-                let Ok(result) = receiver.recv().await else {
-                    return;
-                };
-                let _ = panel.update(cx, |panel, cx| {
+            spawn_board_scan(
+                Some(Duration::from_millis(150)),
+                cx,
+                move |panel, result, cx| {
                     if panel.connection.is_some()
                         || !panel.auto_reconnect_on_load
                         || panel.paused_for_load.is_some()
@@ -530,15 +487,14 @@ impl SerialTerminalPanel {
                         return;
                     }
                     match result {
-                        Ok(found) => {
-                            let devices = collect_detected_devices(found);
+                        Ok(devices) => {
                             let target = (board, index);
-                            panel.devices = devices.clone();
-                            if devices.contains(&target) {
-                                panel.selected_device = Some(target);
+                            let target_present = devices.contains(&target);
+                            panel.board_connection.apply_devices(devices);
+                            if target_present {
+                                panel.board_connection.select(Some(target));
                                 panel.establish_connection(board, index, baud, "Reconnected", cx);
                             } else {
-                                panel.selected_device = devices.first().copied();
                                 panel.status = format!(
                                     "Reconnect failed: {} · {} is no longer available",
                                     board.name(),
@@ -554,9 +510,8 @@ impl SerialTerminalPanel {
                             cx.notify();
                         }
                     }
-                });
-            })
-            .detach();
+                },
+            );
         }
     }
 
@@ -839,19 +794,6 @@ impl SerialTerminalPanel {
     }
 }
 
-#[cfg(not(test))]
-fn collect_detected_devices(
-    found: std::collections::HashMap<Option<Board>, usize>,
-) -> Vec<(Board, usize)> {
-    let mut devices = found
-        .into_iter()
-        .filter_map(|(board, count)| board.map(|board| (board, count)))
-        .flat_map(|(board, count)| (0..count).map(move |index| (board, index)))
-        .collect::<Vec<_>>();
-    devices.sort_by_key(|(board, index)| (board.name(), *index));
-    devices
-}
-
 impl Drop for SerialTerminalPanel {
     fn drop(&mut self) {
         if let Some(connection) = self.connection.take() {
@@ -863,13 +805,6 @@ impl Drop for SerialTerminalPanel {
 impl Render for SerialTerminalPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.synchronize_editor(window, cx);
-        let devices = self.devices.clone();
-        let selected = self.selected_device;
-        let panel_entity = cx.entity();
-        let device_label = selected
-            .map(|(board, index)| format!("{} · {}", board.name(), index + 1))
-            .unwrap_or_else(|| "No device".to_owned());
-        let baud_input = &self.baud_input;
         let editor_state = self.editor.clone();
         let connected = self.connection.is_some();
         let status = self.status.clone();
@@ -878,6 +813,24 @@ impl Render for SerialTerminalPanel {
         let local_echo = self.local_echo;
         let auto_scroll = self.auto_scroll;
         let auto_reconnect_on_load = self.auto_reconnect_on_load;
+        let connection_controls = BoardConnectionControls::new(
+            cx.entity(),
+            "serial-device-selector",
+            "serial-connect-toggle",
+            &self.board_connection,
+            connected,
+            |panel, device, _, cx| {
+                panel.board_connection.select(Some(device));
+                cx.notify();
+            },
+            |panel, _, cx| panel.refresh_devices(cx),
+            |panel, _, cx| panel.connect(cx),
+            |panel, _, cx| panel.disconnect(cx),
+        )
+        .baud_input(self.baud_input.clone(), px(116.))
+        .disable_connect_when_none(false)
+        .primary_when_connected(false)
+        .render(cx);
         let theme = cx.theme();
         let border_color = theme.border;
         let muted_fg = theme.muted_foreground;
@@ -935,58 +888,7 @@ impl Render for SerialTerminalPanel {
                     .py_1p5()
                     .border_b_1()
                     .border_color(border_color)
-                    .child(
-                        Button::new("serial-device-selector")
-                            .label(device_label)
-                            .outline()
-                            .disabled(connected)
-                            .dropdown_menu(move |menu, window, _cx| {
-                                let view = panel_entity.clone();
-                                let menu = devices.iter().copied().fold(menu, |menu, device| {
-                                    let label = format!("{} · {}", device.0.name(), device.1 + 1);
-                                    menu.item(
-                                        PopupMenuItem::new(label)
-                                            .checked(selected == Some(device))
-                                            .on_click(window.listener_for(
-                                                &view,
-                                                move |panel, _, _, cx| {
-                                                    panel.selected_device = Some(device);
-                                                    cx.notify();
-                                                },
-                                            )),
-                                    )
-                                });
-                                let view = panel_entity.clone();
-                                menu.separator()
-                                    .item(PopupMenuItem::new("Refresh").on_click(
-                                        window.listener_for(&view, |panel, _, _, cx| {
-                                            panel.refresh_devices(cx);
-                                        }),
-                                    ))
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(116.))
-                            .child(Input::new(baud_input).disabled(connected)),
-                    )
-                    .child(
-                        Button::new("serial-connect-toggle")
-                            .icon(Icon::default().path(if connected {
-                                "alchitry/icons/link-off.svg"
-                            } else {
-                                "alchitry/icons/link.svg"
-                            }))
-                            .label(if connected { "Disconnect" } else { "Connect" })
-                            .when(connected, |button| {
-                                button.on_click(cx.listener(|panel, _, _, cx| panel.disconnect(cx)))
-                            })
-                            .when(!connected, |button| {
-                                button
-                                    .primary()
-                                    .on_click(cx.listener(|panel, _, _, cx| panel.connect(cx)))
-                            }),
-                    )
+                    .child(connection_controls)
                     .child(
                         toggle_button(
                             "serial-auto-reconnect-toggle",

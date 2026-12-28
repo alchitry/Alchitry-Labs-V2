@@ -211,6 +211,7 @@ impl AnalysisController {
         files: impl IntoIterator<Item = FileId>,
         initial_diagnostics: Vec<Diagnostic>,
         initial_top_ports: Option<TopPorts>,
+        initial_hierarchy: DesignHierarchy,
     ) -> Self {
         static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
@@ -218,7 +219,7 @@ impl AnalysisController {
         let (event_sender, events) = async_channel::unbounded();
         let diagnostics = Arc::new(Mutex::new(initial_diagnostics));
         let worker_diagnostics = diagnostics.clone();
-        let hierarchy = Arc::new(Mutex::new(workspace.design_hierarchy()));
+        let hierarchy = Arc::new(Mutex::new(initial_hierarchy));
         let worker_hierarchy = hierarchy.clone();
         let top_ports = Arc::new(Mutex::new(initial_top_ports));
         let worker_top_ports = top_ports.clone();
@@ -253,8 +254,14 @@ impl AnalysisController {
         initial_diagnostics: Vec<Diagnostic>,
         initial_top_ports: Option<TopPorts>,
     ) -> Self {
-        let mut controller =
-            Self::new_deferred(workspace, files, initial_diagnostics, initial_top_ports);
+        let initial_hierarchy = workspace.design_hierarchy();
+        let mut controller = Self::new_deferred(
+            workspace,
+            files,
+            initial_diagnostics,
+            initial_top_ports,
+            initial_hierarchy,
+        );
         controller.start_background_thread();
         controller
     }
@@ -584,7 +591,7 @@ impl WorkerState {
                 sequence: request_sequence,
             } => {
                 let latest_diagnostics = self.workspace.diagnostics();
-                let latest_hierarchy = self.workspace.design_hierarchy();
+                let latest_hierarchy = self.workspace.design_hierarchy_with_resolved_widths();
                 let latest_top_ports = self.workspace.top_ports();
                 if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
@@ -608,7 +615,7 @@ impl WorkerState {
                 python_checker,
             } => {
                 let latest_diagnostics = self.workspace.diagnostics();
-                let latest_hierarchy = self.workspace.design_hierarchy();
+                let latest_hierarchy = self.workspace.design_hierarchy_with_resolved_widths();
                 let latest_top_ports = self.workspace.top_ports();
                 if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
@@ -674,7 +681,7 @@ impl WorkerState {
                     Err(error) => Some(error.to_string()),
                 };
                 let latest_diagnostics = self.workspace.diagnostics();
-                let latest_hierarchy = self.workspace.design_hierarchy();
+                let latest_hierarchy = self.workspace.design_hierarchy_with_resolved_widths();
                 let latest_top_ports = self.workspace.top_ports();
                 if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
@@ -701,7 +708,7 @@ impl WorkerState {
                 self.workspace.remove_file(&path);
                 self.revisions.remove(&file);
                 let latest_diagnostics = self.workspace.diagnostics();
-                let latest_hierarchy = self.workspace.design_hierarchy();
+                let latest_hierarchy = self.workspace.design_hierarchy_with_resolved_widths();
                 let latest_top_ports = self.workspace.top_ports();
                 if let Ok(mut current) = self.top_ports.lock() {
                     *current = latest_top_ports;

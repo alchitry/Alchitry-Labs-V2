@@ -4,6 +4,7 @@
 //! logic so they can be composed freely across panels, dialogs, and windows.
 
 pub(crate) mod animated_visibility;
+pub(crate) mod board_connection;
 pub(crate) mod buttons;
 pub(crate) mod card;
 pub(crate) mod dialog;
@@ -20,6 +21,9 @@ pub(crate) mod tree_view;
 pub(crate) mod waveform_graph;
 
 pub(crate) use animated_visibility::{VisibilityTransition, animated_visibility};
+#[cfg(not(test))]
+pub(crate) use board_connection::spawn_board_scan;
+pub(crate) use board_connection::{BoardConnectionControls, BoardConnectionState};
 #[allow(unused_imports)]
 pub(crate) use buttons::toggle_icon_button;
 pub(crate) use buttons::{

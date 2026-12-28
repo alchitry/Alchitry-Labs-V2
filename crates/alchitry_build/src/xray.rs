@@ -305,7 +305,13 @@ fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
 }
 
 fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
-    let mut script = format!("read_slang -top {top} -I {SOURCE_DIR}");
+    // Pass `--target xilinx` so `read_slang` loads Yosys's Xilinx 7-series
+    // primitive libraries (`+/xilinx/cells_sim.v` and `+/xilinx/cells_xtra.v`)
+    // directly into Slang's blackbox library with their parameter declarations
+    // intact (e.g. `BSCANE2`'s `JTAG_CHAIN`). Pre-loading them via
+    // `read_verilog -lib` imports parameterless RTLIL blackboxes into Slang
+    // and rejects parameterized primitive instantiations.
+    let mut script = format!("read_slang --target xilinx -top {top} -I {SOURCE_DIR}");
     for input in inputs {
         script.push(' ');
         script.push_str(SOURCE_DIR);
@@ -360,11 +366,13 @@ pub(crate) fn sanitize_xdc(text: &str) -> String {
             || trimmed.contains("[current_design")
             || trimmed.starts_with("set_input_delay ")
             || trimmed.starts_with("set_output_delay ")
-            || trimmed.starts_with("set_false_path ")
-            || trimmed.starts_with("set_max_delay ")
+            || trimmed.starts_with("set_false_path")
+            || trimmed.starts_with("set_max_delay")
             || trimmed.starts_with("set_multicycle_path ")
-            || trimmed.starts_with("set_clock_groups ")
+            || trimmed.starts_with("set_clock_groups")
             || trimmed.starts_with("set_property ASYNC_REG ")
+            || trimmed.contains("[get_pins")
+            || trimmed.contains("[get_cells")
         {
             continue;
         }
@@ -567,7 +575,9 @@ mod tests {
                 PathBuf::from("module with space.sv"),
             ],
         );
-        assert!(script.contains("read_slang -top hello_top -I source source/top.sv"));
+        assert!(
+            script.starts_with("read_slang --target xilinx -top hello_top -I source source/top.sv")
+        );
         assert!(script.contains("source/module\\ with\\ space.sv"));
         assert!(script.contains("synth_xilinx -top hello_top -flatten -arch xc7"));
         assert!(script.ends_with("write_json alchitry.json\n"));

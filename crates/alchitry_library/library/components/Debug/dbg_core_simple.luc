@@ -1,0 +1,143 @@
+/**
+    "name": "Debugger Core (Simple)"
+    "description": "Minimal-footprint fixed-width hardware debugger core with per-bit triggering, circular pre/post-trigger capture, decimation, and FIFO streaming."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_core_simple #(
+    PROBE_WIDTH = 8 : PROBE_WIDTH >= 1 && PROBE_WIDTH <= 255,
+    RAM_DEPTH = 256 : RAM_DEPTH >= 16 && RAM_DEPTH <= 32768 && RAM_DEPTH == $pow(2, $clog2(RAM_DEPTH)),
+    SCHEMA_HASH_LO = 32h0 : $width(SCHEMA_HASH_LO) <= 32,
+    SCHEMA_HASH_HI = 32h0 : $width(SCHEMA_HASH_HI) <= 32
+)(
+    input clk,
+    input rst,
+    input data[PROBE_WIDTH],
+
+    // Transport-agnostic core bus
+    input reg_req<DbgDefs.reg_req>,
+    output reg_resp<DbgDefs.reg_resp>,
+    input cfg_shift<DbgDefs.cfg_shift>,
+    output stream_out<DbgDefs.stream_out>,
+    input stream_ready
+) {
+    const SIMPLE_CAPS = DbgDefs.CAP_STREAMING | DbgDefs.CAP_PRETRIGGER
+
+    dbg_reg_bank regs (
+        #PROFILE(DbgDefs.PROFILE_SIMPLE),
+        #PROBE_WIDTH(PROBE_WIDTH),
+        #CAPTURE_WIDTH(PROBE_WIDTH),
+        #RAM_WIDTH(PROBE_WIDTH),
+        #RAM_DEPTH(RAM_DEPTH),
+        #PAGE_WORDS(0),
+        #SCHEMA_HASH_LO(SCHEMA_HASH_LO),
+        #SCHEMA_HASH_HI(SCHEMA_HASH_HI),
+        #CAPS(SIMPLE_CAPS),
+        .clk(clk),
+        .rst(rst)
+    )
+
+    dbg_trigger_basic trig (
+        #WIDTH(PROBE_WIDTH),
+        .clk(clk),
+        .rst(rst)
+    )
+
+    dbg_mem_ctrl mem (
+        #RAM_WIDTH(PROBE_WIDTH),
+        #RAM_DEPTH(RAM_DEPTH),
+        .clk(clk),
+        .rst(rst)
+    )
+
+    .clk(clk), .rst(rst) {
+        dff decim_cnt[24](#INIT(0))
+        dff decim_zero(#INIT(1))
+    }
+
+    sig capturing
+    sig sample_ce
+
+    always {
+        // Register bank connections
+        regs.req = reg_req
+        reg_resp = regs.resp
+
+        regs.fsm_state = mem.fsm_state
+        regs.wrapped = mem.wrapped
+        regs.overflow_seen = mem.overflow_seen
+        regs.fifo_avail = mem.fifo_avail
+        regs.wptr = mem.wptr_out
+        regs.last_fill = 8b0
+        regs.sample_cnt_lo = mem.sample_cnt_lo
+        regs.sample_cnt_hi = mem.sample_cnt_hi
+        regs.trig_pos_lo = mem.trig_pos_lo
+        regs.dropped_total = mem.dropped_total
+
+        // Sample clock divider (decimation) with pre-registered zero flag
+        capturing = (mem.fsm_state == DbgDefs.STATE_ARMED) ||
+                    (mem.fsm_state == DbgDefs.STATE_POST_TRIGGER) ||
+                    (mem.fsm_state == DbgDefs.STATE_STREAMING)
+
+        sample_ce = 0
+        if (regs.clear_pulse || !capturing) {
+            decim_cnt.d = 0
+            decim_zero.d = 1
+        } else {
+            if (decim_zero.q) {
+                sample_ce = 1
+                decim_cnt.d = regs.decim_div
+                decim_zero.d = (regs.decim_div == 24d0)
+            } else {
+                decim_cnt.d = decim_cnt.q - 1
+                decim_zero.d = (decim_cnt.q == 24d1)
+            }
+        }
+
+        // Trigger matcher connections
+        trig.data_in = data
+        trig.armed = (mem.fsm_state == DbgDefs.STATE_ARMED) && !regs.clear_pulse
+        trig.sample_ce = sample_ce
+        trig.holdoff = regs.holdoff_count
+        trig.cfg_shift_en = cfg_shift.en
+        trig.cfg_shift_in = cfg_shift.data
+
+        // Memory controller connections (dbg_mem_ctrl prioritizes stop_pulse/arm_pulse internally)
+        mem.arm_pulse = regs.arm_pulse
+        mem.force_pulse = regs.force_pulse
+        mem.stop_pulse = regs.stop_pulse
+        mem.stream_mode = regs.stream_mode
+        mem.post_trigger_words = regs.post_trigger_words
+        mem.wr_valid = trig.valid_out
+        mem.wr_data = trig.data_out
+        mem.trigger_fire = trig.triggered
+        mem.stream_ready = stream_ready
+        mem.raw_entry_ready = 0
+
+        stream_out = mem.stream_out
+    }
+}

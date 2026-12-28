@@ -36,6 +36,7 @@ actions!(
         OpenComponentLibrary,
         OpenSerialTerminal,
         OpenRegisterInterface,
+        OpenHardwareDebugger,
         OpenPinPlanner,
         OpenTimingAnalyzer,
         FormatDocument,
@@ -126,6 +127,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "view.open_timing_analyzer"
             | "view.open_serial_terminal"
             | "view.open_register_interface"
+            | "view.open_hardware_debugger"
             | "editor.format_document"
             | "editor.rename_symbol"
             | "editor.find_references"
@@ -168,6 +170,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_open_component_library))
             .on_action(cx.listener(Self::on_open_serial_terminal))
             .on_action(cx.listener(Self::on_open_register_interface))
+            .on_action(cx.listener(Self::on_open_hardware_debugger))
             .on_action(cx.listener(Self::on_open_pin_planner))
             .on_action(cx.listener(Self::on_open_timing_analyzer))
             .on_action(cx.listener(Self::on_format_document))
@@ -243,6 +246,7 @@ impl WorkspaceShell {
             }
             "view.open_serial_terminal" => self.open_serial_terminal(window, cx),
             "view.open_register_interface" => self.open_register_interface(window, cx),
+            "view.open_hardware_debugger" => self.open_hardware_debugger(window, cx),
             "editor.format_document" => self.format_active_editor(window, cx),
             "editor.rename_symbol" => self.rename_symbol_in_active_editor(window, cx),
             "editor.find_references" => self.find_references_at_cursor(window, cx),
@@ -487,6 +491,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.open_register_interface(window, cx);
+    }
+
+    fn on_open_hardware_debugger(
+        &mut self,
+        _: &OpenHardwareDebugger,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_hardware_debugger(window, cx);
     }
 
     fn on_open_pin_planner(

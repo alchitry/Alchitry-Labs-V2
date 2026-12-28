@@ -45,7 +45,7 @@ pub(crate) fn prepare_with_config(
     let top_ports = workspace
         .top_ports()
         .ok_or_else(|| BuildError::InvalidTop(top.clone()))?;
-    let translation = staged.translation;
+    let mut translation = staged.translation;
     let sv_top = translation
         .name_map
         .modules
@@ -57,6 +57,37 @@ pub(crate) fn prepare_with_config(
     let constraint_directory = directory.join(CONSTRAINT_DIR);
     reset_directory(&constraint_directory)?;
     let mut source_list = staged.sources;
+
+    if let Some(alp_path) = workspace.project_info().map(|info| info.path.clone()) {
+        match alchitry_project::DebugConfig::try_load_sidecar(&alp_path) {
+            Ok(Some(debug_cfg)) if debug_cfg.enabled => {
+                crate::debug_build::stage_debug_instrumentation_with_library(
+                    &mut translation,
+                    &sv_top,
+                    board,
+                    &debug_cfg,
+                    &directory,
+                    workspace.component_library(),
+                )
+                .map_err(|err| BuildError::Unsupported(vec![err]))?;
+                let mut seen: HashSet<PathBuf> = source_list.iter().cloned().collect();
+                for generated in &translation.files {
+                    let destination = source_directory.join(&generated.name);
+                    fs::write(&destination, &generated.text)?;
+                    if seen.insert(destination.clone()) {
+                        source_list.push(destination);
+                    }
+                }
+            }
+            Ok(_) => {
+                let stale_manifest = directory.join(crate::DEBUG_MANIFEST_FILE);
+                if stale_manifest.is_file() {
+                    let _ = fs::remove_file(stale_manifest);
+                }
+            }
+            Err(err) => return Err(BuildError::Unsupported(vec![err])),
+        }
+    }
 
     let mut xci_files = Vec::new();
     let cores_directory = directory.join(CORES_DIR);

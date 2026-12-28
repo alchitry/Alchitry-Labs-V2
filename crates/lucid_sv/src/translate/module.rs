@@ -74,6 +74,48 @@ fn width_to_signal_shape(
     }
 }
 
+fn width_to_dims(
+    width: &Width,
+    structs: &HashMap<u32, &StructType>,
+    visiting: &mut HashSet<u32>,
+) -> Option<Vec<u32>> {
+    match width {
+        Width::Bits(n) if *n > 0 => Some(vec![*n]),
+        Width::Array(len, elem) if *len > 0 => {
+            let mut inner = width_to_dims(elem, structs, visiting)?;
+            let mut dims = Vec::with_capacity(1 + inner.len());
+            dims.push(*len);
+            dims.append(&mut inner);
+            Some(dims)
+        }
+        Width::Struct(id) => {
+            if !visiting.insert(*id) {
+                return None;
+            }
+            let st = structs.get(id)?;
+            let mut total = 0u32;
+            for member in &st.members {
+                let Some(m_dims) = width_to_dims(&member.width, structs, visiting) else {
+                    visiting.remove(id);
+                    return None;
+                };
+                let Some(m_bits) = m_dims.into_iter().try_fold(1u32, u32::checked_mul) else {
+                    visiting.remove(id);
+                    return None;
+                };
+                let Some(next) = total.checked_add(m_bits) else {
+                    visiting.remove(id);
+                    return None;
+                };
+                total = next;
+            }
+            visiting.remove(id);
+            (total > 0).then_some(vec![total])
+        }
+        _ => None,
+    }
+}
+
 fn has_struct_or_array(shape: &SignalShape) -> bool {
     matches!(
         shape,
@@ -100,6 +142,15 @@ pub(super) fn module_signals(
                     width_to_signal_shape(&declaration.width, structs, &mut visiting)
                 })
                 .filter(has_struct_or_array);
+            visiting.clear();
+            let dims = signal_widths
+                .get(&declaration.name)
+                .and_then(|w| width_to_dims(w, structs, &mut visiting))
+                .or_else(|| {
+                    visiting.clear();
+                    width_to_dims(&declaration.width, structs, &mut visiting)
+                })
+                .unwrap_or_default();
             SignalName {
                 lucid_name: declaration.name.clone(),
                 sv_name: match (declaration.kind, declaration.name.split_once('.')) {
@@ -124,6 +175,7 @@ pub(super) fn module_signals(
                 start: declaration.start,
                 end: declaration.end,
                 shape,
+                dims,
             }
         })
         .collect::<Vec<_>>();

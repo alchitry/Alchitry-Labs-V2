@@ -4,9 +4,10 @@ use super::{
     actions::{
         BuildHighEffort, FindInProject, ImportFiles, LaunchInteractiveSimulation, NewAcfFile,
         NewLucidFile, NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
-        NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenPinPlanner, OpenProject,
-        OpenSettings, OpenTimingAnalyzer, PreviewGeneratedSystemVerilog, QuickOpen,
-        ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy, SwitchToLoader,
+        NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenHardwareDebugger,
+        OpenPinPlanner, OpenProject, OpenSettings, OpenTimingAnalyzer,
+        PreviewGeneratedSystemVerilog, QuickOpen, ReplaceInProject, RunSimulation, SaveFiles,
+        SaveProjectCopy, SwitchToLoader,
     },
     shell::WorkspaceShell,
 };
@@ -322,6 +323,7 @@ impl WorkspaceShell {
                                             )
                                             .menu("Build (High Effort)", Box::new(BuildHighEffort))
                                         })
+                                        .menu("Hardware Debugger", Box::new(OpenHardwareDebugger))
                                         .separator()
                                         .menu("Settings…", Box::new(OpenSettings))
                                         .separator()
@@ -447,6 +449,19 @@ impl WorkspaceShell {
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.open_register_interface(window, cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                toolbar_action_button(
+                                    cx,
+                                    "hardware-debugger",
+                                    Icon::default().path("alchitry/icons/debug.svg"),
+                                    "Hardware Debugger",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_hardware_debugger(window, cx);
                                     },
                                 )),
                             ),

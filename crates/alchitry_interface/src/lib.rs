@@ -1,6 +1,7 @@
 pub mod alchitry_ft;
 pub mod bitstream;
 pub mod board;
+pub mod debugger;
 pub mod error;
 pub mod log;
 pub mod register_interface;

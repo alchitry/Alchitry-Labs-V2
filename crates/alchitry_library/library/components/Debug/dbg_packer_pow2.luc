@@ -1,0 +1,139 @@
+/**
+    "name": "Debugger Power-of-2 Packer"
+    "description": "Zero-barrel-shifter power-of-2 lane-mux packer for the Balanced hardware debugger profile."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_packer_pow2 #(
+    WIDTH = 16 : WIDTH >= 2 && WIDTH <= 256 && WIDTH == $pow(2, $clog2(WIDTH))
+)(
+    input clk,
+    input rst,
+    input clear,
+
+    input sample_valid,
+    input sample_data[WIDTH],
+    input sample_trig,
+    input log2_k[4], // 0 -> 1b, 1 -> 2b, 2 -> 4b, ..., $clog2(WIDTH) -> WIDTH
+
+    output word_valid,
+    output word_data[WIDTH],
+    output word_trig
+) {
+    const LOG2_W = $clog2(WIDTH)
+    const NUM_K = LOG2_W + 1
+
+    .clk(clk), .rst(rst) {
+        dff buf[WIDTH](#INIT(0))
+        dff trig_accum(#INIT(0))
+        dff k_oh_r[NUM_K](#INIT(0))
+        dff init_mask_r[WIDTH](#INIT(0))
+        // Shifting lane-enable window: MSB == 1 indicates final sub-sample (no sub_idx comparator!)
+        dff lane_en_r[WIDTH](#INIT(0))
+        dff lane_initialized(#INIT(0))
+        dff out_valid(#INIT(0))
+        dff out_data[WIDTH](#INIT(0))
+        dff out_trig(#INIT(0))
+    }
+
+    sig eff_log2_k[4]
+    sig k_ge[NUM_K]
+    sig init_mask_comb[WIDTH]
+    sig is_last_sub
+    sig k_shift_vec[WIDTH][NUM_K]
+    sig k_val_vec[WIDTH][NUM_K]
+    sig next_lane_en[WIDTH]
+    sig next_buf[WIDTH]
+
+    always {
+        eff_log2_k = (log2_k > LOG2_W) ? LOG2_W : log2_k
+        repeat (k, NUM_K) {
+            k_oh_r.d[k] = (eff_log2_k == k)
+            k_ge[k] = (eff_log2_k >= k)
+        }
+        init_mask_comb = 0
+        repeat (i, WIDTH) {
+            if (i == 0) {
+                init_mask_comb[i] = 1b1
+            } else {
+                repeat (k, LOG2_W, 1) {
+                    if ((i >= (32d1 << (k - 1))) && (i < (32d1 << k))) {
+                        init_mask_comb[i] = k_ge[k]
+                    }
+                }
+            }
+        }
+        init_mask_r.d = init_mask_comb
+
+        // MSB of lane_en_r is 1 iff this is the last sub-sample of the packed word!
+        is_last_sub = lane_en_r.q[WIDTH - 1]
+
+        // Advance lane_en_r by shifting left by 2^k via 1-hot k_oh_r (2 LUT levels, zero counter/adder)
+        repeat (i, WIDTH) {
+            repeat (k, NUM_K) {
+                if (i >= (32d1 << k)) {
+                    k_shift_vec[i][k] = k_oh_r.q[k] & lane_en_r.q[(i >= (32d1 << k)) ? (i - (32d1 << k)) : 0]
+                } else {
+                    k_shift_vec[i][k] = 1b0
+                }
+                k_val_vec[i][k] = k_oh_r.q[k] & sample_data[i & ((32d1 << k) - 1)]
+            }
+            next_lane_en[i] = |k_shift_vec[i]
+            next_buf[i] = lane_en_r.q[i] ? (|k_val_vec[i]) : buf.q[i]
+        }
+
+        out_valid.d = 0
+        out_trig.d = 0
+
+        if (clear) {
+            buf.d = 0
+            trig_accum.d = 0
+            lane_en_r.d = init_mask_comb
+            lane_initialized.d = 1
+        } else if (!lane_initialized.q) {
+            lane_en_r.d = init_mask_r.q
+            lane_initialized.d = 1
+        } else if (sample_valid) {
+            if (is_last_sub) {
+                out_valid.d = 1
+                out_data.d = next_buf
+                out_trig.d = trig_accum.q | sample_trig
+                buf.d = 0
+                trig_accum.d = 0
+                lane_en_r.d = init_mask_r.q
+            } else {
+                buf.d = next_buf
+                trig_accum.d = trig_accum.q | sample_trig
+                lane_en_r.d = next_lane_en
+            }
+        }
+
+        word_valid = out_valid.q
+        word_data = out_data.q
+        word_trig = out_trig.q
+    }
+}

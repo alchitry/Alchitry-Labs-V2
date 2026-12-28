@@ -1,0 +1,189 @@
+/**
+    "name": "Debugger RLE Readout Coalescer"
+    "description": "Merges consecutive standalone RLE run markers from BRAM into compact 32-bit RLE_LONG transport packets for low-bandwidth idle streaming."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_rle_coalescer #(
+    DATA_WIDTH = 16 : DATA_WIDTH >= 1 && DATA_WIDTH <= 240,
+    TAG_WIDTH = 8 : TAG_WIDTH >= 4 && TAG_WIDTH <= 16
+)(
+    input clk,
+    input rst,
+    input clear,
+    input flush_runs, // flush accumulated RLE_LONG when capture ends or heartbeat fires
+
+    // Raw entry stream from dbg_mem_ctrl
+    input entry_valid,
+    input entry_data[DATA_WIDTH + TAG_WIDTH],
+    output entry_ready,
+
+    // Live metadata pass-through
+    input avail_hint[16],
+    input flags_in[4],
+
+    // 32-bit packetized transport stream:
+    //   Bit 31 = 1 -> RLE_LONG: [30:0] = repeated word count (1..2^31-1)
+    //   Bit 31 = 0 -> DATA:
+    //     if DATA_WIDTH <= 24: single 32b word {1b0, inline_run[6:0], zero_pad, data[DATA_WIDTH-1:0]}
+    //     if DATA_WIDTH >  24: header {1b0, inline_run[6:0], 24b0} followed by ceil(DATA_WIDTH/32) data words
+    output stream_out<DbgDefs.stream_out>,
+    input stream_ready
+) {
+    const RUN_BITS = TAG_WIDTH - 1
+    const INLINE_SINGLE = DATA_WIDTH <= 24 ? 1 : 0
+    const EXTRA_WORDS = INLINE_SINGLE == 1 ? 0 : (DATA_WIDTH + 31) / 32
+    const PADDED_DATA_W = EXTRA_WORDS == 0 ? 32 : EXTRA_WORDS * 32
+    const REM_BITS = EXTRA_WORDS <= 1 ? 2 : $clog2(EXTRA_WORDS + 2)
+
+    enum State { IDLE, EMIT_LONG_THEN_DATA, EMIT_DATA_HDR, EMIT_DATA_WORDS }
+
+    .clk(clk), .rst(rst) {
+        dff state[$width(State)](#INIT(State.IDLE))
+        dff run_accum[31](#INIT(0))
+        dff run_nonzero(#INIT(0))
+        dff pending_run[7](#INIT(0))
+        dff pending_data[PADDED_DATA_W](#INIT(0))
+        dff words_rem[REM_BITS](#INIT(0))
+        dff emit_data_after_long(#INIT(0))
+        dff stream_avail_r[16](#INIT(0))
+    }
+
+    sig is_marker
+    sig tag_val[RUN_BITS]
+    sig tag_ext[31]
+    sig padded_in[PADDED_DATA_W]
+    sig run_7b[7]
+    sig marker_add[TAG_WIDTH]
+    sig in_flight[17]
+
+    always {
+        is_marker = entry_data[DATA_WIDTH + TAG_WIDTH - 1]
+        tag_val = entry_data[DATA_WIDTH + TAG_WIDTH - 2:DATA_WIDTH]
+        tag_ext = $resize(tag_val, 31)
+        marker_add = $resize(tag_val, TAG_WIDTH) + 1
+        run_7b = tag_ext[6:0]
+
+        padded_in = 0
+        padded_in[DATA_WIDTH - 1:0] = entry_data[DATA_WIDTH - 1:0]
+
+        in_flight = $resize(avail_hint, 17) + ((state.q != State.IDLE || run_nonzero.q) ? 17d1 : 17d0)
+        stream_avail_r.d = clear ? 16d0 : ((in_flight > 17h0FFFF) ? 16hFFFF : in_flight[15:0])
+
+        entry_ready = 0
+        stream_out.valid = 0
+        stream_out.data = 32h0
+        stream_out.avail = stream_avail_r.q
+        stream_out.flags = flags_in
+
+        if (clear) {
+            state.d = State.IDLE
+            run_accum.d = 0
+            run_nonzero.d = 0
+            pending_run.d = 0
+            pending_data.d = 0
+            words_rem.d = 0
+            emit_data_after_long.d = 0
+        } else {
+            case (state.q) {
+                State.IDLE:
+                    if (entry_valid) {
+                        if (is_marker) {
+                            // Absorb consecutive standalone run markers immediately
+                            entry_ready = 1
+                            if (run_accum.q[30]) {
+                                // Near saturation (~1B cycles): flush before overflowing 31 bits
+                                state.d = State.EMIT_LONG_THEN_DATA
+                                emit_data_after_long.d = 0
+                            }
+                            run_accum.d = run_accum.q + $resize(marker_add, 31)
+                            run_nonzero.d = 1
+                        } else {
+                            // Data entry arrived: preserve full RUN_BITS inline run even when TAG_WIDTH > 8
+                            entry_ready = 1
+                            pending_data.d = padded_in
+                            if (run_nonzero.q || tag_ext > 31d127) {
+                                run_accum.d = run_accum.q + tag_ext
+                                run_nonzero.d = 1
+                                pending_run.d = 7d0
+                                state.d = State.EMIT_LONG_THEN_DATA
+                                emit_data_after_long.d = 1
+                            } else {
+                                pending_run.d = run_7b
+                                state.d = State.EMIT_DATA_HDR
+                            }
+                        }
+                    } else if (flush_runs && run_nonzero.q) {
+                        state.d = State.EMIT_LONG_THEN_DATA
+                        emit_data_after_long.d = 0
+                    }
+
+                State.EMIT_LONG_THEN_DATA:
+                    stream_out.valid = 1
+                    stream_out.data = c{1b1, run_accum.q}
+                    if (stream_ready) {
+                        run_accum.d = 0
+                        run_nonzero.d = 0
+                        if (emit_data_after_long.q) {
+                            state.d = State.EMIT_DATA_HDR
+                        } else {
+                            state.d = State.IDLE
+                        }
+                    }
+
+                State.EMIT_DATA_HDR:
+                    stream_out.valid = 1
+                    if (INLINE_SINGLE == 1) {
+                        stream_out.data = c{1b0, pending_run.q, pending_data.q[23:0]}
+                        if (stream_ready) {
+                            state.d = State.IDLE
+                        }
+                    } else {
+                        stream_out.data = c{1b0, pending_run.q, 24b0}
+                        if (stream_ready) {
+                            words_rem.d = EXTRA_WORDS
+                            state.d = State.EMIT_DATA_WORDS
+                        }
+                    }
+
+                State.EMIT_DATA_WORDS:
+                    stream_out.valid = 1
+                    stream_out.data = pending_data.q[31:0]
+                    if (stream_ready) {
+                        if (words_rem.q <= 1) {
+                            state.d = State.IDLE
+                        } else {
+                            words_rem.d = words_rem.q - 1
+                            if (PADDED_DATA_W > 32) {
+                                pending_data.d = pending_data.q >> 32
+                            }
+                        }
+                    }
+            }
+        }
+    }
+}

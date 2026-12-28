@@ -652,6 +652,11 @@ impl WorkspaceShell {
                 panel.pause_for_load(cx);
             });
         }
+        for panel in &self.hardware_debuggers {
+            panel.update(cx, |panel, cx| {
+                panel.pause_for_load(cx);
+            });
+        }
     }
 
     fn resume_serial_panels_after_load(&mut self, cx: &mut Context<Self>) {
@@ -661,6 +666,11 @@ impl WorkspaceShell {
             });
         }
         for panel in &self.register_interfaces {
+            panel.update(cx, |panel, cx| {
+                panel.resume_after_load(cx);
+            });
+        }
+        for panel in &self.hardware_debuggers {
             panel.update(cx, |panel, cx| {
                 panel.resume_after_load(cx);
             });
@@ -1073,6 +1083,13 @@ impl WorkspaceShell {
         }
         if terminal && is_load {
             self.resume_serial_panels_after_load(cx);
+        }
+        if terminal && !is_load {
+            for panel in self.hardware_debuggers.clone() {
+                panel.update(cx, |panel, cx| {
+                    panel.on_build_finished(cx);
+                });
+            }
         }
         if !is_load {
             self.notify_panels(cx);

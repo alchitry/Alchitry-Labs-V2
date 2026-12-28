@@ -1,4 +1,5 @@
 mod cdc_constraints;
+mod debug_build;
 mod freshness;
 mod icecube;
 mod icestorm;
@@ -29,6 +30,10 @@ use alchitry_project::Workspace;
 use lucid_sv::Translation;
 use serde::{Deserialize, Serialize};
 
+pub use debug_build::{
+    DEBUG_MANIFEST_FILE, DEBUG_XDC_FILE, StagedDebugArtifacts, load_debug_manifest,
+    stage_debug_instrumentation,
+};
 pub use freshness::{
     BitstreamStatus, BuildTimingMeta, bitstream_status, is_bitstream_stale, read_build_timing_meta,
 };

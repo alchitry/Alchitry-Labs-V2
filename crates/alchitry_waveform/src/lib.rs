@@ -574,6 +574,32 @@ pub struct WaveGroup {
     pub subgroups: Vec<WaveGroup>,
 }
 
+/// Hardware debugger trigger timestamp marker rendered on the waveform timeline.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggerMarker {
+    pub time_ps: u64,
+    pub label: Option<String>,
+}
+
+/// Hardware debugger streaming FIFO overflow interval where capture samples were dropped.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverflowGap {
+    pub start_time_ps: u64,
+    pub end_time_ps: u64,
+    pub dropped_cycles: u32,
+}
+
+/// Signal metadata used when mapping raw hardware debugger samples into a [`LoadedWaveform`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardwareSignalSpec {
+    pub name: String,
+    pub full_path: String,
+    pub lsb: usize,
+    pub width: u32,
+    pub signed: bool,
+    pub default_radix: ValueRadix,
+}
+
 /// Parsed, Lucid-mapped waveform ready for GUI rendering (from simulation traces or hardware captures).
 #[derive(Clone, Debug)]
 pub struct LoadedWaveform {
@@ -581,6 +607,8 @@ pub struct LoadedWaveform {
     pub clock_period_ps: Option<u64>,
     pub clock_rising_edges_ps: Vec<u64>,
     pub groups: Vec<WaveGroup>,
+    pub trigger_marker: Option<TriggerMarker>,
+    pub overflow_gaps: Vec<OverflowGap>,
 }
 
 impl LoadedWaveform {
@@ -599,6 +627,129 @@ impl LoadedWaveform {
             clock_period_ps,
             clock_rising_edges_ps,
             groups,
+            trigger_marker: None,
+            overflow_gaps: Vec::new(),
+        }
+    }
+
+    /// Converts sparse or dense hardware debugger samples (`(cycle_index, bit_words)`)
+    /// directly into a [`LoadedWaveform`] using change-only [`Transition`] lists.
+    pub fn from_hardware_capture(
+        signals: &[HardwareSignalSpec],
+        samples: &[(u64, &[u32])],
+        clock_period_ps: u64,
+        trigger_cycle: Option<u64>,
+        overflow_gaps: Vec<OverflowGap>,
+    ) -> Self {
+        let period = clock_period_ps.max(1);
+        if samples.is_empty() || signals.is_empty() {
+            return Self {
+                duration_ps: period,
+                clock_period_ps: Some(period),
+                clock_rising_edges_ps: Vec::new(),
+                groups: Vec::new(),
+                trigger_marker: None,
+                overflow_gaps,
+            };
+        }
+
+        let is_sorted = samples.windows(2).all(|w| w[0].0 <= w[1].0);
+        let mut sorted_storage: Vec<(u64, &[u32])> = Vec::new();
+        let ordered: &[(u64, &[u32])] = if is_sorted {
+            samples
+        } else {
+            sorted_storage.extend_from_slice(samples);
+            sorted_storage.sort_by_key(|&(c, _)| c);
+            &sorted_storage
+        };
+
+        let first_cycle = ordered.first().map_or(0, |(c, _)| *c);
+        let last_cycle = ordered.last().map_or(first_cycle, |(c, _)| *c);
+        let cycle_span = last_cycle.saturating_sub(first_cycle);
+        let duration_ps = cycle_span
+            .saturating_add(1)
+            .saturating_mul(period)
+            .max(period);
+
+        let mut wave_signals = Vec::with_capacity(signals.len());
+        for spec in signals {
+            let mut transitions: Vec<Transition> = Vec::new();
+            for &(cycle, words) in ordered {
+                let time_ps = cycle.saturating_sub(first_cycle).saturating_mul(period);
+                let value = if spec.width <= 1 {
+                    let bit = words
+                        .get(spec.lsb / 32)
+                        .is_some_and(|w| ((w >> (spec.lsb % 32)) & 1) != 0);
+                    SignalValueKind::Bit(if bit { BitState::One } else { BitState::Zero })
+                } else {
+                    let mut bit_str = String::with_capacity(spec.width as usize);
+                    for bit_i in (0..spec.width as usize).rev() {
+                        let abs_bit = spec.lsb + bit_i;
+                        let bit = words
+                            .get(abs_bit / 32)
+                            .is_some_and(|w| ((w >> (abs_bit % 32)) & 1) != 0);
+                        bit_str.push(if bit { '1' } else { '0' });
+                    }
+                    SignalValueKind::Bits(bit_str)
+                };
+                if let Some(last) = transitions.last_mut()
+                    && last.time_ps == time_ps
+                {
+                    last.value = value;
+                    if transitions.len() >= 2
+                        && transitions[transitions.len() - 2].value
+                            == transitions[transitions.len() - 1].value
+                    {
+                        transitions.pop();
+                    }
+                } else if transitions.last().is_none_or(|prev| prev.value != value) {
+                    transitions.push(Transition { time_ps, value });
+                }
+            }
+            let is_static = transitions.len() <= 1;
+            wave_signals.push(WaveSignal {
+                id: format!("hw_{}_{}", spec.lsb, spec.full_path),
+                name: spec.name.clone(),
+                full_path: spec.full_path.clone(),
+                bits: spec.width.max(1),
+                signed: spec.signed,
+                role: SignalRole::Internal,
+                is_clock: false,
+                is_static,
+                default_radix: spec.default_radix,
+                transitions,
+                children: Vec::new(),
+            });
+        }
+
+        let rising_edges = (0..=cycle_span.min(65_535))
+            .map(|c| c.saturating_mul(period))
+            .collect();
+
+        let trigger_marker = trigger_cycle
+            .filter(|&tc| tc >= first_cycle && tc <= last_cycle)
+            .map(|tc| TriggerMarker {
+                time_ps: tc.saturating_sub(first_cycle).saturating_mul(period),
+                label: Some("Trigger".to_owned()),
+            });
+
+        let group = WaveGroup {
+            id: "hw_debugger".to_owned(),
+            label: "Hardware Probes".to_owned(),
+            default_expanded: true,
+            signals: wave_signals,
+            subgroups: Vec::new(),
+        };
+
+        let mut groups = vec![group];
+        groups.retain(|g| !group_is_empty(g));
+        Self {
+            duration_ps,
+            clock_period_ps: Some(period),
+            clock_rising_edges_ps: rising_edges,
+            groups,
+            trigger_marker,
+            overflow_gaps,
         }
     }
 }
@@ -2032,6 +2183,7 @@ b0011 %
                         start: 0,
                         end: 5,
                         shape: None,
+                        dims: Vec::new(),
                     },
                     SignalName {
                         lucid_name: "ctr.d".to_owned(),
@@ -2040,6 +2192,7 @@ b0011 %
                         start: 6,
                         end: 11,
                         shape: None,
+                        dims: Vec::new(),
                     },
                 ],
                 instances: Vec::new(),
@@ -2972,6 +3125,7 @@ b0101 !
                     start: 0,
                     end: 8,
                     shape: None,
+                    dims: Vec::new(),
                 }],
                 instances: Vec::new(),
                 timing_constraints: Vec::new(),
@@ -3222,5 +3376,115 @@ b0101 !
         );
         let q_neg = parse_value_query("-5", None).unwrap();
         assert_eq!(signed_sig.matching_transitions(&q_neg), vec![10_000]);
+    }
+
+    #[test]
+    fn loaded_waveform_from_hardware_capture_builds_transitions_trigger_and_overflow_gaps() {
+        let specs = vec![
+            HardwareSignalSpec {
+                name: "flag".to_owned(),
+                full_path: "top.flag".to_owned(),
+                lsb: 0,
+                width: 1,
+                signed: false,
+                default_radix: ValueRadix::Binary,
+            },
+            HardwareSignalSpec {
+                name: "ctr".to_owned(),
+                full_path: "top.ctr".to_owned(),
+                lsb: 1,
+                width: 4,
+                signed: false,
+                default_radix: ValueRadix::Hex,
+            },
+        ];
+        // Cycles 100..=103:
+        // 100: flag=0, ctr=0x1
+        // 101: flag=0, ctr=0x2  (flag unchanged -> no duplicate transition)
+        // 102: flag=1, ctr=0x2  (ctr unchanged -> no duplicate transition; trigger here!)
+        // 103: flag=1, ctr=0xF
+        let s0 = [0x02u32];
+        let s1 = [0x04u32];
+        let s2 = [0x05u32];
+        let s3 = [0x1Fu32];
+        let samples: Vec<(u64, &[u32])> = vec![(100, &s0), (101, &s1), (102, &s2), (103, &s3)];
+        let gaps = vec![OverflowGap {
+            start_time_ps: 20_000,
+            end_time_ps: 30_000,
+            dropped_cycles: 7,
+        }];
+
+        let wf = LoadedWaveform::from_hardware_capture(&specs, &samples, 10_000, Some(102), gaps);
+        assert_eq!(wf.duration_ps, 40_000);
+        assert_eq!(wf.clock_period_ps, Some(10_000));
+        assert_eq!(wf.clock_rising_edges_ps, vec![0, 10_000, 20_000, 30_000]);
+        assert_eq!(
+            wf.trigger_marker,
+            Some(TriggerMarker {
+                time_ps: 20_000,
+                label: Some("Trigger".to_owned()),
+            })
+        );
+        assert_eq!(wf.overflow_gaps.len(), 1);
+        assert_eq!(wf.overflow_gaps[0].dropped_cycles, 7);
+
+        let sigs = &wf.groups[0].signals;
+        assert_eq!(sigs.len(), 2);
+        assert_eq!(sigs[0].transitions.len(), 2); // 0 at t=0, 1 at t=20_000
+        assert_eq!(sigs[0].transitions[1].time_ps, 20_000);
+        assert_eq!(
+            sigs[0].transitions[1].value,
+            SignalValueKind::Bit(BitState::One)
+        );
+        assert_eq!(sigs[1].transitions.len(), 3); // 0001, 0010, 1111
+        assert_eq!(
+            sigs[1].transitions[2].value,
+            SignalValueKind::Bits("1111".to_owned())
+        );
+    }
+
+    #[test]
+    fn from_hardware_capture_handles_u64_max_span_out_of_window_trigger_and_unsorted_samples() {
+        let specs = vec![HardwareSignalSpec {
+            name: "sig".to_owned(),
+            full_path: "top.sig".to_owned(),
+            lsb: 0,
+            width: 1,
+            signed: false,
+            default_radix: ValueRadix::Binary,
+        }];
+        let s0 = [0u32];
+        let s1 = [1u32];
+
+        // 1. Empty samples must not fabricate non-empty signal groups with 0 transitions
+        let empty_wf =
+            LoadedWaveform::from_hardware_capture(&specs, &[], 10_000, Some(5), Vec::new());
+        assert!(empty_wf.groups.is_empty());
+        assert_eq!(empty_wf.trigger_marker, None);
+
+        // 2. Full u64::MAX cycle span must not panic with `+ 1` overflow
+        let max_samples: Vec<(u64, &[u32])> = vec![(0, &s0), (u64::MAX, &s1)];
+        let max_wf = LoadedWaveform::from_hardware_capture(&specs, &max_samples, 1, None, vec![]);
+        assert_eq!(max_wf.duration_ps, u64::MAX);
+
+        // 3. Out-of-window trigger_cycle (before first_cycle or after last_cycle) must be None,
+        //    not clamped to time_ps = 0!
+        let win_samples: Vec<(u64, &[u32])> = vec![(100, &s0), (101, &s1)];
+        let before_wf =
+            LoadedWaveform::from_hardware_capture(&specs, &win_samples, 10_000, Some(50), vec![]);
+        assert_eq!(before_wf.trigger_marker, None);
+        let after_wf =
+            LoadedWaveform::from_hardware_capture(&specs, &win_samples, 10_000, Some(200), vec![]);
+        assert_eq!(after_wf.trigger_marker, None);
+
+        // 4. Unsorted and duplicate cycles must produce strictly increasing transition timestamps
+        let unsorted: Vec<(u64, &[u32])> = vec![(20, &s1), (10, &s0), (10, &s1)];
+        let sorted_wf =
+            LoadedWaveform::from_hardware_capture(&specs, &unsorted, 10_000, None, vec![]);
+        let tr = &sorted_wf.groups[0].signals[0].transitions;
+        assert!(
+            tr.windows(2).all(|w| w[0].time_ps < w[1].time_ps),
+            "transitions must have strictly increasing time_ps: {tr:?}"
+        );
     }
 }

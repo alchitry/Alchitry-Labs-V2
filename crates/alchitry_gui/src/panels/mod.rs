@@ -1,4 +1,5 @@
 pub(crate) mod board_simulation;
+pub(crate) mod debugger;
 pub(crate) mod editor;
 pub(crate) mod git;
 pub(crate) mod output;
@@ -14,6 +15,8 @@ pub(crate) mod timing;
 pub(crate) mod welcome;
 
 pub(crate) use board_simulation::BoardSimulationPanel;
+#[allow(unused_imports)]
+pub(crate) use debugger::HardwareDebuggerPanel;
 pub(crate) use editor::{
     DocumentChanged, DocumentFocusLost, EditorTabPanel, code_editor_style, code_gutter_style,
 };

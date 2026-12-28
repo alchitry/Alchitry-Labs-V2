@@ -130,7 +130,7 @@ fn semantic_checking_survives_every_prefix_truncation_of_corpus_files() -> Resul
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library/components");
     let paths = [
         root.join("Conditioning/reset_conditioner.luc"),
-        root.join("Internal/xilinx_probe.luc"),
+        root.join("Debug/dbg_core_simple.luc"),
     ];
     for (file_id, path) in paths.into_iter().enumerate() {
         let text = fs::read_to_string(&path)?;

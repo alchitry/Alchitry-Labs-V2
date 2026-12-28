@@ -1,0 +1,74 @@
+/**
+    "name": "Debugger JTAG Transport (Xilinx)"
+    "description": "Single-BSCANE2 (USER4) JTAG transport adapter for Alchitry hardware debugger cores on Xilinx Artix-7 boards."
+    "supportedBoards": ["Xilinx"]
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_transport_jtag #(
+    JTAG_CHAIN = 4 : JTAG_CHAIN >= 1 && JTAG_CHAIN <= 4,
+    CORE_ID = 0 : CORE_ID >= 0 && CORE_ID <= 15,
+    CFG_FIFO_DEPTH = 64 : CFG_FIFO_DEPTH >= 16 && CFG_FIFO_DEPTH == $pow(2, $clog2(CFG_FIFO_DEPTH)),
+    STREAM_FIFO_DEPTH = 32 : STREAM_FIFO_DEPTH >= 16 && STREAM_FIFO_DEPTH == $pow(2, $clog2(STREAM_FIFO_DEPTH))
+)(
+    input clk,
+    input rst,
+
+    // Transport-agnostic core bus
+    output reg_req<DbgDefs.reg_req>,
+    input reg_resp<DbgDefs.reg_resp>,
+    output cfg_shift<DbgDefs.cfg_shift>,
+    input stream_out<DbgDefs.stream_out>,
+    output stream_ready
+) {
+    bscane2 bscan (#JTAG_CHAIN(JTAG_CHAIN))
+
+    dbg_jtag_tap_bridge bridge (
+        #CORE_ID(CORE_ID),
+        #CFG_FIFO_DEPTH(CFG_FIFO_DEPTH),
+        #STREAM_FIFO_DEPTH(STREAM_FIFO_DEPTH),
+        .clk(clk),
+        .rst(rst)
+    )
+
+    always {
+        bridge.tck = bscan.tck
+        bridge.tdi = bscan.tdi
+        bscan.tdo = bridge.tdo
+        bridge.sel = bscan.sel
+        bridge.capture = bscan.capture
+        bridge.shift = bscan.shift
+        bridge.update = bscan.update
+        bridge.jtag_reset = bscan.reset
+
+        reg_req = bridge.reg_req
+        bridge.reg_resp = reg_resp
+        cfg_shift = bridge.cfg_shift
+        bridge.stream_out = stream_out
+        stream_ready = bridge.stream_ready
+    }
+}

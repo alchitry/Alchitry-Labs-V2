@@ -573,15 +573,22 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 format!("{helper}({value})")
             }
             ("$resize", [value, width]) => {
-                let width = call
-                    .args()
-                    .nth(1)
-                    .and_then(|width| WExpr::from_expr(&width))
-                    .map(|width| {
-                        width.to_sv_with_context(
-                            &self.state.param_map,
-                            self.state.current_global.as_deref(),
-                        )
+                let width_arg = call.args().nth(1);
+                let width = width_arg
+                    .as_ref()
+                    .filter(|_| self.state.monomorphized)
+                    .and_then(|expr| self.expression_info(expr))
+                    .and_then(|info| info.info.value.integer())
+                    .map(|size| size.to_string())
+                    .or_else(|| {
+                        width_arg
+                            .and_then(|width| WExpr::from_expr(&width))
+                            .map(|width| {
+                                width.to_sv_with_context(
+                                    &self.state.param_map,
+                                    self.state.current_global.as_deref(),
+                                )
+                            })
                     })
                     .unwrap_or_else(|| width.clone());
                 sized_cast(&width, value)

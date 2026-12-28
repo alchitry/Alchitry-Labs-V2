@@ -86,9 +86,31 @@ fn all_builtin_component_descriptions_and_names_are_read() {
 #[test]
 fn component_supports_board_filters_by_supported_boards_and_defaults_to_all() {
     let library = ComponentLibrary::default();
-    let xilinx_probe = library.find("Internal/xilinx_probe.luc").unwrap();
-    assert!(xilinx_probe.supports_board(Board::Au));
-    assert!(!xilinx_probe.supports_board(Board::Cu));
+    let bscane2 = library.find("Primitives/bscane2.v").unwrap();
+    assert!(bscane2.supports_board(Board::Au));
+    assert!(!bscane2.supports_board(Board::Cu));
+
+    let dbg_jtag = library.find("Debug/dbg_transport_jtag.luc").unwrap();
+    assert!(dbg_jtag.supports_board(Board::Au));
+    assert!(dbg_jtag.supports_board(Board::PtV2T200));
+    assert!(!dbg_jtag.supports_board(Board::Cu));
+
+    for portable_dbg in [
+        "Debug/dbg_core_simple.luc",
+        "Debug/dbg_core_balanced.luc",
+        "Debug/dbg_core_full.luc",
+        "Debug/dbg_transport_uart.luc",
+        "Debug/dbg_transport_spi.luc",
+        "Debug/dbg_transport_ft.luc",
+    ] {
+        let comp = library
+            .find(portable_dbg)
+            .unwrap_or_else(|| panic!("missing component {portable_dbg}"));
+        assert!(
+            BOARDS.into_iter().all(|board| comp.supports_board(board)),
+            "{portable_dbg} should support all boards"
+        );
+    }
 
     let fifo = library.find("Memory/fifo.luc").unwrap();
     assert!(BOARDS.into_iter().all(|board| fifo.supports_board(board)));
