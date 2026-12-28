@@ -4,14 +4,15 @@ on:
   workflow_dispatch:
     inputs:
       channel:
-        description: Release channel (stable -> Alchitry-Labs-V2, beta -> Alchitry-Labs-V2-Beta)
+        description: Release channel (stable -> Alchitry-Labs-V2, beta -> Alchitry-Labs-V2-Beta, nightly -> Alchitry-Labs-V2-Nightly)
         type: choice
         default: beta
         options:
+          - nightly
           - beta
           - stable
       action:
-        description: "Conveyor target: site (build artifact only), copied-site (GitHub Release + gh-pages), or publish (+ MS Store + AUR)"
+        description: "Conveyor target: site (build artifact only), copied-site (GitHub Release + gh-pages), or publish (+ MS Store + AUR; disallowed for nightly)"
         type: choice
         default: site
         options:
@@ -20,6 +21,11 @@ on:
           - publish
       version:
         description: Optional version override (defaults to workspace.package.version in Cargo.toml)
+        type: string
+        required: false
+        default: ""
+      build_date:
+        description: Optional UTC build date (YYYY-MM-DD) embedded in nightly builds
         type: string
         required: false
         default: ""
@@ -32,6 +38,9 @@ on:
         type: string
         default: site
       version:
+        type: string
+        default: ""
+      build_date:
         type: string
         default: ""
 
@@ -61,6 +70,30 @@ jobs:
     timeout-minutes: 45
     environment: ${{ inputs.channel || 'beta' }}
     steps:
+      - name: Validate release inputs
+        shell: bash
+        env:
+          INPUT_CHANNEL: ${{ inputs.channel || 'beta' }}
+          INPUT_ACTION: ${{ inputs.action || 'site' }}
+        run: |
+          case "$INPUT_CHANNEL" in
+            stable|beta|nightly) ;;
+            *)
+              echo "Error: unsupported release channel '$INPUT_CHANNEL'" >&2
+              exit 1
+              ;;
+          esac
+          case "$INPUT_ACTION" in
+            site|copied-site|publish) ;;
+            *)
+              echo "Error: unsupported release action '$INPUT_ACTION'" >&2
+              exit 1
+              ;;
+          esac
+          if [ "$INPUT_CHANNEL" = "nightly" ] && [ "$INPUT_ACTION" = "publish" ]; then
+            echo "Error: nightly channel only supports 'site' and 'copied-site' (never MS Store or AUR)." >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -77,6 +110,8 @@ jobs:
           ALCHITRY_APTABASE_HOST: ${{ secrets.ALCHITRY_APTABASE_HOST }}
           ALCHITRY_SENTRY_DSN: ${{ secrets.ALCHITRY_SENTRY_DSN }}
           ALCHITRY_RELEASE_CHANNEL: ${{ inputs.channel || 'beta' }}
+          ALCHITRY_APP_VERSION: ${{ inputs.version || '' }}
+          ALCHITRY_BUILD_DATE: ${{ inputs.build_date || '' }}
         run: cargo xtask stage --platform ${{ matrix.platform }}
       - name: Upload staged binaries
         uses: actions/upload-artifact@v7
@@ -144,13 +179,28 @@ jobs:
           INPUT_ACTION: ${{ inputs.action || 'site' }}
           INPUT_VERSION: ${{ inputs.version || '' }}
         run: |
-          if [ "$INPUT_CHANNEL" = "stable" ]; then
-            CONFIG_FILE="stable.conf"
-            LOCAL_CONF="conveyor-local.conf"
-          else
-            CONFIG_FILE="beta.conf"
-            LOCAL_CONF="conveyor-local-beta.conf"
-          fi
+          case "$INPUT_CHANNEL" in
+            stable)
+              CONFIG_FILE="stable.conf"
+              LOCAL_CONF="conveyor-local.conf"
+              ;;
+            beta)
+              CONFIG_FILE="beta.conf"
+              LOCAL_CONF="conveyor-local-beta.conf"
+              ;;
+            nightly)
+              CONFIG_FILE="nightly.conf"
+              LOCAL_CONF="conveyor-local-nightly.conf"
+              if [ "$INPUT_ACTION" = "publish" ]; then
+                echo "Error: nightly channel only supports 'site' and 'copied-site' (never MS Store or AUR)." >&2
+                exit 1
+              fi
+              ;;
+            *)
+              echo "Error: unsupported release channel '$INPUT_CHANNEL'" >&2
+              exit 1
+              ;;
+          esac
 
           if [ -n "$INPUT_VERSION" ]; then
             VERSION="$INPUT_VERSION"
@@ -158,11 +208,18 @@ jobs:
             VERSION="$(python3 packaging/print-version.py)"
           fi
 
-          if [ "$INPUT_ACTION" = "site" ]; then
-            COMMAND="make site"
-          else
-            COMMAND="make copied-site"
-          fi
+          case "$INPUT_ACTION" in
+            site)
+              COMMAND="make site"
+              ;;
+            copied-site|publish)
+              COMMAND="make copied-site"
+              ;;
+            *)
+              echo "Error: unsupported release action '$INPUT_ACTION'" >&2
+              exit 1
+              ;;
+          esac
 
           echo "channel=$INPUT_CHANNEL" >> "$GITHUB_OUTPUT"
           echo "action=$INPUT_ACTION" >> "$GITHUB_OUTPUT"
@@ -176,6 +233,7 @@ jobs:
         id: secrets
         shell: bash
         env:
+          CHANNEL: ${{ steps.config.outputs.channel }}
           LOCAL_CONF: ${{ steps.config.outputs.local_conf }}
           CONVEYOR_SIGNING_KEY: ${{ secrets.CONVEYOR_SIGNING_KEY }}
           CONVEYOR_LOCAL_CONF: ${{ secrets.CONVEYOR_LOCAL_CONF }}
@@ -201,7 +259,7 @@ jobs:
 
           if [ -n "$CONVEYOR_LOCAL_CONF" ]; then
             printf '%s\n' "$CONVEYOR_LOCAL_CONF" > "$LOCAL_CONF"
-            if grep -Eq 'windows\.store|store\s*\{' "$LOCAL_CONF"; then
+            if [ "$CHANNEL" != "nightly" ] && grep -Eq 'windows\.store|store\s*\{' "$LOCAL_CONF"; then
               HAS_MS_STORE=true
             fi
           fi
@@ -230,7 +288,7 @@ jobs:
           EOF
           fi
 
-          if [ -n "$MS_STORE_IDENTITY_NAME" ] && [ -n "$MS_STORE_PUBLISHER" ] && [ -n "$MS_STORE_STORE_ID" ]; then
+          if [ "$CHANNEL" != "nightly" ] && [ -n "$MS_STORE_IDENTITY_NAME" ] && [ -n "$MS_STORE_PUBLISHER" ] && [ -n "$MS_STORE_STORE_ID" ]; then
             HAS_MS_STORE=true
             cat >> conveyor-ci.conf <<'EOF'
           app.windows.store {
@@ -306,7 +364,7 @@ jobs:
           retention-days: 7
 
       - name: Publish to Microsoft Store
-        if: steps.config.outputs.action == 'publish' && steps.secrets.outputs.has_ms_store == 'true'
+        if: steps.config.outputs.action == 'publish' && steps.config.outputs.channel != 'nightly' && steps.secrets.outputs.has_ms_store == 'true'
         shell: bash
         env:
           CONVEYOR_AGREE_TO_LICENSE: "1"
@@ -345,12 +403,12 @@ jobs:
       - name: Clean up temporary secret files
         if: always()
         shell: bash
-        run: rm -f conveyor-ci.conf conveyor-local.conf conveyor-local-beta.conf apple.cer windows.cer
+        run: rm -f conveyor-ci.conf conveyor-local.conf conveyor-local-beta.conf conveyor-local-nightly.conf apple.cer windows.cer
 
   update-aur:
     name: Update AUR (${{ needs.package.outputs.channel }})
     needs: [package]
-    if: inputs.action == 'publish'
+    if: inputs.action == 'publish' && needs.package.outputs.channel != 'nightly'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: ${{ inputs.channel || 'beta' }}

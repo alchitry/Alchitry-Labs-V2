@@ -502,10 +502,12 @@ impl WorkspaceShell {
 }
 
 pub(crate) fn app_window_title(app_name: &str) -> String {
+    let version = alchitry_analytics::app_version(env!("CARGO_PKG_VERSION"));
     format_app_window_title(
         app_name,
-        env!("CARGO_PKG_VERSION"),
+        &version,
         alchitry_analytics::release_channel().as_deref(),
+        alchitry_analytics::build_date().as_deref(),
         cfg!(debug_assertions),
     )
 }
@@ -518,10 +520,16 @@ fn format_app_window_title(
     app_name: &str,
     version: &str,
     channel: Option<&str>,
+    build_date: Option<&str>,
     debug_assertions: bool,
 ) -> String {
+    let clean_date = build_date.map(str::trim).filter(|value| !value.is_empty());
     let suffix = match channel.map(str::trim).filter(|value| !value.is_empty()) {
-        Some(value) if value.eq_ignore_ascii_case("beta") => Some("Beta"),
+        Some(value) if value.eq_ignore_ascii_case("beta") => Some("Beta".to_owned()),
+        Some(value) if value.eq_ignore_ascii_case("nightly") => match clean_date {
+            Some(date) => Some(format!("Nightly ({date})")),
+            None => Some("Nightly".to_owned()),
+        },
         Some(value)
             if matches!(
                 value.to_ascii_lowercase().as_str(),
@@ -530,8 +538,8 @@ fn format_app_window_title(
         {
             None
         }
-        Some(_) => Some("Dev"),
-        None if debug_assertions => Some("Dev"),
+        Some(_) => Some("Dev".to_owned()),
+        None if debug_assertions => Some("Dev".to_owned()),
         None => None,
     };
 
@@ -545,9 +553,16 @@ fn format_app_window_title(
 fn format_main_window_title(
     version: &str,
     channel: Option<&str>,
+    build_date: Option<&str>,
     debug_assertions: bool,
 ) -> String {
-    format_app_window_title("Alchitry Labs", version, channel, debug_assertions)
+    format_app_window_title(
+        "Alchitry Labs",
+        version,
+        channel,
+        build_date,
+        debug_assertions,
+    )
 }
 
 #[cfg(test)]
@@ -555,33 +570,49 @@ mod tests {
     use super::format_main_window_title;
 
     #[test]
-    fn main_window_title_appends_beta_or_dev_suffix() {
+    fn main_window_title_appends_beta_nightly_or_dev_suffix() {
         assert_eq!(
-            format_main_window_title("2.1.0", Some("stable"), false),
+            format_main_window_title("2.1.0", Some("stable"), Some("2026-12-28"), false),
             "Alchitry Labs - 2.1.0"
         );
         assert_eq!(
-            format_main_window_title("2.1.0", Some("beta"), false),
+            format_main_window_title("2.1.0", Some("beta"), Some("2026-12-28"), false),
             "Alchitry Labs - 2.1.0 Beta"
         );
         assert_eq!(
-            format_main_window_title("2.1.0", Some("BETA"), true),
+            format_main_window_title("2.1.0", Some("BETA"), None, true),
             "Alchitry Labs - 2.1.0 Beta"
         );
         assert_eq!(
-            format_main_window_title("2.1.0", Some("dev"), false),
+            format_main_window_title("2.1.0.42", Some("nightly"), Some("2026-12-28"), false),
+            "Alchitry Labs - 2.1.0.42 Nightly (2026-12-28)"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0.42", Some("NIGHTLY"), Some(" 2026-12-28 "), true),
+            "Alchitry Labs - 2.1.0.42 Nightly (2026-12-28)"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0.42", Some("nightly"), None, false),
+            "Alchitry Labs - 2.1.0.42 Nightly"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0.42", Some("nightly"), Some("   "), false),
+            "Alchitry Labs - 2.1.0.42 Nightly"
+        );
+        assert_eq!(
+            format_main_window_title("2.1.0", Some("dev"), None, false),
             "Alchitry Labs - 2.1.0 Dev"
         );
         assert_eq!(
-            format_main_window_title("2.1.0", Some("debug"), false),
+            format_main_window_title("2.1.0", Some("debug"), None, false),
             "Alchitry Labs - 2.1.0 Dev"
         );
         assert_eq!(
-            format_main_window_title("2.1.0", None, true),
+            format_main_window_title("2.1.0", None, None, true),
             "Alchitry Labs - 2.1.0 Dev"
         );
         assert_eq!(
-            format_main_window_title("2.1.0", None, false),
+            format_main_window_title("2.1.0", None, None, false),
             "Alchitry Labs - 2.1.0"
         );
     }

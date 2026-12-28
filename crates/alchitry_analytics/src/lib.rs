@@ -28,6 +28,11 @@ pub const ENV_SENTRY_DSN: &str = "ALCHITRY_SENTRY_DSN";
 /// Optional environment variable specifying the release channel (controls Sentry's
 /// environment and marks Aptabase events as debug traffic for non-release channels like `"dev"`).
 pub const ENV_RELEASE_CHANNEL: &str = "ALCHITRY_RELEASE_CHANNEL";
+/// Optional environment variable overriding the displayed/reported application version
+/// (e.g. `"2.1.0.42"` for nightly builds packaged with Conveyor).
+pub const ENV_APP_VERSION: &str = "ALCHITRY_APP_VERSION";
+/// Optional environment variable recording the UTC build date (e.g. `"2026-12-28"`).
+pub const ENV_BUILD_DATE: &str = "ALCHITRY_BUILD_DATE";
 
 /// Combined configuration for Aptabase analytics and Sentry crash reporting.
 #[derive(Clone, Debug)]
@@ -58,11 +63,24 @@ pub fn release_channel() -> Option<String> {
     runtime_or_compile_env(ENV_RELEASE_CHANNEL, option_env!("ALCHITRY_RELEASE_CHANNEL"))
 }
 
+/// Returns the effective application version, preferring runtime or compile-time
+/// `ALCHITRY_APP_VERSION` when set and non-empty, otherwise falling back to `default`.
+pub fn app_version(default: &str) -> String {
+    runtime_or_compile_env(ENV_APP_VERSION, option_env!("ALCHITRY_APP_VERSION"))
+        .unwrap_or_else(|| default.to_owned())
+}
+
+/// Returns the configured build date (e.g. `"2026-12-28"`) from runtime or
+/// compile-time `ALCHITRY_BUILD_DATE`, if set and non-empty.
+pub fn build_date() -> Option<String> {
+    runtime_or_compile_env(ENV_BUILD_DATE, option_env!("ALCHITRY_BUILD_DATE"))
+}
+
 impl TelemetryConfig {
     /// Builds a configuration by checking runtime environment variables first,
     /// falling back to compile-time environment variables embedded at build time.
     pub fn from_env(app_name: impl Into<String>, app_version: impl Into<String>) -> Self {
-        let channel = release_channel();
+        let channel = release_channel().map(|value| value.to_ascii_lowercase());
         let is_debug = is_debug_channel(channel.as_deref(), cfg!(debug_assertions));
         let environment =
             channel.or_else(|| Some(if is_debug { "debug" } else { "release" }.to_owned()));
@@ -103,13 +121,13 @@ fn is_debug_channel(channel: Option<&str>, debug_assertions: bool) -> bool {
     match channel.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => !matches!(
             value.to_ascii_lowercase().as_str(),
-            "stable" | "beta" | "release" | "production" | "prod"
+            "stable" | "beta" | "nightly" | "release" | "production" | "prod"
         ),
         None => debug_assertions,
     }
 }
 
-fn aptabase_app_version(app_version: &str, environment: Option<&str>) -> String {
+fn channel_qualified_version(app_version: &str, environment: Option<&str>) -> String {
     let Some(env) = environment.map(str::trim).filter(|value| !value.is_empty()) else {
         return app_version.to_owned();
     };
@@ -131,7 +149,8 @@ fn aptabase_app_version(app_version: &str, environment: Option<&str>) -> String 
 fn runtime_or_compile_env(var: &str, compile_time: Option<&'static str>) -> Option<String> {
     std::env::var(var)
         .ok()
-        .filter(|value| !value.trim().is_empty())
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
         .or_else(|| {
             compile_time
                 .map(str::trim)
@@ -179,8 +198,9 @@ impl Drop for TelemetryGuard {
 ///
 /// Hold the returned [`TelemetryGuard`] in `main()` until exit.
 pub fn init(config: TelemetryConfig) -> TelemetryGuard {
-    let release = format!("{}@{}", config.app_name, config.app_version);
-    let aptabase_version = aptabase_app_version(&config.app_version, config.environment.as_deref());
+    let qualified_version =
+        channel_qualified_version(&config.app_version, config.environment.as_deref());
+    let release = format!("{}@{}", config.app_name, qualified_version);
     let crash_guard = crash::init_crash_reporting(CrashConfig {
         dsn: config.sentry_dsn,
         release: Some(release),
@@ -194,7 +214,7 @@ pub fn init(config: TelemetryConfig) -> TelemetryGuard {
             .map(|key| key.trim().to_owned())
             .filter(|key| !key.is_empty())
             .map(|app_key| {
-                let mut aptabase = AptabaseConfig::new(app_key, aptabase_version)
+                let mut aptabase = AptabaseConfig::new(app_key, qualified_version.clone())
                     .with_enabled(config.analytics_enabled)
                     .with_debug(config.is_debug);
                 if let Some(host) = config.aptabase_host {
@@ -331,8 +351,9 @@ mod tests {
     use serde_json::Value;
 
     use super::{
-        ENV_APTABASE_HOST, ENV_APTABASE_KEY, ENV_RELEASE_CHANNEL, ENV_SENTRY_DSN, GLOBAL_TEST_LOCK,
-        Props, TelemetryConfig, aptabase_app_version, flush, init, is_analytics_enabled,
+        ENV_APP_VERSION, ENV_APTABASE_HOST, ENV_APTABASE_KEY, ENV_BUILD_DATE, ENV_RELEASE_CHANNEL,
+        ENV_SENTRY_DSN, GLOBAL_TEST_LOCK, Level, Props, TelemetryConfig, app_version, build_date,
+        capture_message, channel_qualified_version, flush, init, is_analytics_enabled,
         is_configured, is_crash_reporting_enabled, is_debug_channel, new_session,
         runtime_or_compile_env, set_analytics_enabled, set_crash_reporting_enabled, track,
     };
@@ -410,10 +431,49 @@ mod tests {
         (addr, rx, handle)
     }
 
+    fn spawn_sentry_collector() -> (
+        std::net::SocketAddr,
+        mpsc::Receiver<String>,
+        thread::JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut content_length = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = trimmed.split_once(':')
+                    && name.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = value.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+            tx.send(String::from_utf8_lossy(&body).into_owned())
+                .unwrap();
+        });
+        (addr, rx, handle)
+    }
+
     #[test]
     fn release_channel_controls_debug_flag() {
         assert!(!is_debug_channel(Some("stable"), true));
         assert!(!is_debug_channel(Some("beta"), false));
+        assert!(!is_debug_channel(Some("nightly"), false));
+        assert!(!is_debug_channel(Some("NIGHTLY"), true));
         assert!(!is_debug_channel(Some("RELEASE"), true));
         assert!(!is_debug_channel(Some("production"), false));
         assert!(!is_debug_channel(Some("prod"), true));
@@ -428,27 +488,72 @@ mod tests {
     }
 
     #[test]
-    fn aptabase_version_appends_non_stable_environment_suffix() {
-        assert_eq!(aptabase_app_version("2.1.0", Some("beta")), "2.1.0-beta");
-        assert_eq!(aptabase_app_version("2.1.0", Some(" BETA ")), "2.1.0-beta");
+    fn channel_qualified_version_appends_non_stable_environment_suffix() {
         assert_eq!(
-            aptabase_app_version("2.1.0-beta", Some("beta")),
+            channel_qualified_version("2.1.0", Some("beta")),
             "2.1.0-beta"
         );
         assert_eq!(
-            aptabase_app_version("2.1.0-BETA", Some("beta")),
+            channel_qualified_version("2.1.0", Some(" BETA ")),
+            "2.1.0-beta"
+        );
+        assert_eq!(
+            channel_qualified_version("2.1.0.42", Some("nightly")),
+            "2.1.0.42-nightly"
+        );
+        assert_eq!(
+            channel_qualified_version("2.1.0.42-nightly", Some("nightly")),
+            "2.1.0.42-nightly"
+        );
+        assert_eq!(
+            channel_qualified_version("2.1.0-beta", Some("beta")),
+            "2.1.0-beta"
+        );
+        assert_eq!(
+            channel_qualified_version("2.1.0-BETA", Some("beta")),
             "2.1.0-BETA"
         );
-        assert_eq!(aptabase_app_version("2.1.0", Some("dev")), "2.1.0-dev");
-        assert_eq!(aptabase_app_version("2.1.0", Some("debug")), "2.1.0-debug");
-        assert_eq!(aptabase_app_version("2.1.0-dev", Some("dev")), "2.1.0-dev");
-        assert_eq!(aptabase_app_version("2.1.0", Some("stable")), "2.1.0");
-        assert_eq!(aptabase_app_version("2.1.0", Some("release")), "2.1.0");
-        assert_eq!(aptabase_app_version("2.1.0", Some("production")), "2.1.0");
-        assert_eq!(aptabase_app_version("2.1.0", Some("prod")), "2.1.0");
-        assert_eq!(aptabase_app_version("2.1.0", Some("  PROD  ")), "2.1.0");
-        assert_eq!(aptabase_app_version("2.1.0", Some("   ")), "2.1.0");
-        assert_eq!(aptabase_app_version("2.1.0", None), "2.1.0");
+        assert_eq!(channel_qualified_version("2.1.0", Some("dev")), "2.1.0-dev");
+        assert_eq!(
+            channel_qualified_version("2.1.0", Some("debug")),
+            "2.1.0-debug"
+        );
+        assert_eq!(
+            channel_qualified_version("2.1.0-dev", Some("dev")),
+            "2.1.0-dev"
+        );
+        assert_eq!(channel_qualified_version("2.1.0", Some("stable")), "2.1.0");
+        assert_eq!(channel_qualified_version("2.1.0", Some("release")), "2.1.0");
+        assert_eq!(
+            channel_qualified_version("2.1.0", Some("production")),
+            "2.1.0"
+        );
+        assert_eq!(channel_qualified_version("2.1.0", Some("prod")), "2.1.0");
+        assert_eq!(
+            channel_qualified_version("2.1.0", Some("  PROD  ")),
+            "2.1.0"
+        );
+        assert_eq!(channel_qualified_version("2.1.0", Some("   ")), "2.1.0");
+        assert_eq!(channel_qualified_version("2.1.0", None), "2.1.0");
+    }
+
+    #[test]
+    fn app_version_and_build_date_use_env_override_when_non_blank() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let _unset_ver = EnvVarGuard::set(ENV_APP_VERSION, None);
+        let _unset_date = EnvVarGuard::set(ENV_BUILD_DATE, None);
+        assert_eq!(app_version("2.1.0"), "2.1.0");
+        assert_eq!(build_date(), None);
+
+        let _blank_ver = EnvVarGuard::set(ENV_APP_VERSION, Some("   "));
+        let _blank_date = EnvVarGuard::set(ENV_BUILD_DATE, Some("   "));
+        assert_eq!(app_version("2.1.0"), "2.1.0");
+        assert_eq!(build_date(), None);
+
+        let _override_ver = EnvVarGuard::set(ENV_APP_VERSION, Some(" 2.1.0.42 "));
+        let _override_date = EnvVarGuard::set(ENV_BUILD_DATE, Some(" 2026-12-28 "));
+        assert_eq!(app_version("2.1.0"), "2.1.0.42");
+        assert_eq!(build_date().as_deref(), Some("2026-12-28"));
     }
 
     #[test]
@@ -501,6 +606,49 @@ mod tests {
         assert!(cfg.analytics_enabled);
         assert!(cfg.crash_reporting_enabled);
         assert!(!cfg.is_debug);
+    }
+
+    #[test]
+    fn nightly_channel_tags_both_aptabase_and_sentry_with_nightly_version() {
+        let _lock = GLOBAL_TEST_LOCK.lock().unwrap();
+        let (aptabase_addr, aptabase_rx, aptabase_server) = spawn_aptabase_collector(1);
+        let (sentry_addr, sentry_rx, sentry_server) = spawn_sentry_collector();
+
+        let _k = EnvVarGuard::set(ENV_APTABASE_KEY, Some("A-DEV-111111"));
+        let _h = EnvVarGuard::set(ENV_APTABASE_HOST, Some(&format!("http://{aptabase_addr}")));
+        let _d = EnvVarGuard::set(ENV_SENTRY_DSN, Some(&format!("http://pub@{sentry_addr}/1")));
+        let _c = EnvVarGuard::set(ENV_RELEASE_CHANNEL, Some("NIGHTLY"));
+        let _v = EnvVarGuard::set(ENV_APP_VERSION, Some("2.1.0.42"));
+
+        let cfg = TelemetryConfig::from_env("alchitry-labs", app_version("2.1.0"))
+            .with_analytics_enabled(true)
+            .with_crash_reporting_enabled(true);
+
+        assert_eq!(cfg.environment.as_deref(), Some("nightly"));
+        assert!(!cfg.is_debug);
+
+        let guard = init(cfg);
+        track("nightly_boot");
+        capture_message("nightly crash check", Level::Error);
+        flush();
+        drop(guard);
+
+        aptabase_server.join().unwrap();
+        sentry_server.join().unwrap();
+
+        let batch = aptabase_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(batch[0]["systemProps"]["appVersion"], "2.1.0.42-nightly");
+        assert_eq!(batch[0]["systemProps"]["isDebug"], false);
+
+        let sentry_body = sentry_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            sentry_body.contains("\"release\":\"alchitry-labs@2.1.0.42-nightly\""),
+            "unexpected Sentry envelope: {sentry_body}"
+        );
+        assert!(
+            sentry_body.contains("\"environment\":\"nightly\""),
+            "unexpected Sentry envelope: {sentry_body}"
+        );
     }
 
     #[test]

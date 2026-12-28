@@ -1,0 +1,156 @@
+name: Nightly
+
+on:
+  schedule:
+    # Run nightly at 08:00 UTC (midnight PST / 1am PDT) once this branch is default.
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Conveyor target: copied-site (GitHub Release + gh-pages) or site (dry-run artifact)"
+        type: choice
+        default: copied-site
+        options:
+          - copied-site
+          - site
+      force:
+        description: "Build and publish even if no new commits landed since the last nightly release"
+        type: boolean
+        default: false
+      version:
+        description: "Optional MSIX-compatible numeric version override (e.g. 2.1.0.42)"
+        type: string
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare nightly build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: nightly
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      version: ${{ steps.check.outputs.version }}
+      build_date: ${{ steps.check.outputs.build_date }}
+      commit_sha: ${{ steps.check.outputs.commit_sha }}
+      short_sha: ${{ steps.check.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Check for new commits and resolve nightly version
+        id: check
+        shell: bash
+        env:
+          INPUT_ACTION: ${{ inputs.action || 'copied-site' }}
+          INPUT_FORCE: ${{ inputs.force || false }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
+          NIGHTLY_REPO: alchitry/Alchitry-Labs-V2-Nightly
+          CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          COMMIT_SHA="$(git rev-parse HEAD)"
+          SHORT_SHA="$(git rev-parse --short=12 HEAD)"
+          BUILD_DATE="$(date -u +%Y-%m-%d)"
+          echo "commit_sha=$COMMIT_SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+          echo "build_date=$BUILD_DATE" >> "$GITHUB_OUTPUT"
+
+          AUTH_TOKEN="${CONVEYOR_GITHUB_TOKEN:-$GITHUB_TOKEN}"
+          CURL_AUTH_ARGS=()
+          if [ -n "$AUTH_TOKEN" ]; then
+            CURL_AUTH_ARGS=(-H "Authorization: Bearer $AUTH_TOKEN")
+          fi
+          HTTP_CODE="$(curl -sS -o latest-release.json -w '%{http_code}' \
+            -H 'Accept: application/vnd.github+json' \
+            "${CURL_AUTH_ARGS[@]}" \
+            "https://api.github.com/repos/${NIGHTLY_REPO}/releases/latest")"
+
+          LATEST_TAG=""
+          LAST_COMMIT=""
+          if [ "$HTTP_CODE" = "200" ]; then
+            LATEST_TAG="$(python3 -c 'import json; print(json.load(open("latest-release.json")).get("tag_name") or "")')"
+            LAST_COMMIT="$(python3 -c 'import json, re; body = json.load(open("latest-release.json")).get("body") or ""; m = re.search(r"(?m)^Source-Commit:\s*([0-9a-f]{40})\b", body); print(m.group(1) if m else "")')"
+          elif [ "$HTTP_CODE" = "404" ]; then
+            echo "No existing releases found in ${NIGHTLY_REPO} (HTTP 404); treating as first nightly build."
+          else
+            echo "::warning::Failed to query latest release from ${NIGHTLY_REPO} (HTTP ${HTTP_CODE}); continuing without skip optimization."
+          fi
+          rm -f latest-release.json
+
+          if [ "$INPUT_ACTION" = "copied-site" ] && [ "$INPUT_FORCE" != "true" ] && [ -n "$LAST_COMMIT" ] && [ "$LAST_COMMIT" = "$COMMIT_SHA" ]; then
+            echo "::notice::No new commits since nightly ${LATEST_TAG} (${SHORT_SHA}); skipping nightly build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo "version=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          VERSION="$(python3 packaging/nightly-version.py \
+            --run-number "$GITHUB_RUN_NUMBER" \
+            --latest-tag "$LATEST_TAG" \
+            --override "$INPUT_VERSION")"
+
+          echo "should_build=true" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Prepared nightly build: version=$VERSION date=$BUILD_DATE commit=$SHORT_SHA action=$INPUT_ACTION"
+
+  release:
+    name: Build and package nightly (${{ needs.prepare.outputs.version }})
+    needs: [prepare]
+    if: needs.prepare.outputs.should_build == 'true'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    with:
+      channel: nightly
+      action: ${{ inputs.action || 'copied-site' }}
+      version: ${{ needs.prepare.outputs.version }}
+      build_date: ${{ needs.prepare.outputs.build_date }}
+    secrets: inherit
+
+  annotate-release:
+    name: Annotate nightly GitHub release
+    needs: [prepare, release]
+    if: needs.prepare.outputs.should_build == 'true' && (inputs.action || 'copied-site') == 'copied-site'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: nightly
+    steps:
+      - name: Record source commit in nightly release notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN }}
+          NIGHTLY_REPO: alchitry/Alchitry-Labs-V2-Nightly
+          VERSION: ${{ needs.prepare.outputs.version }}
+          BUILD_DATE: ${{ needs.prepare.outputs.build_date }}
+          COMMIT_SHA: ${{ needs.prepare.outputs.commit_sha }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+          SOURCE_REPO: ${{ github.repository }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::warning::CONVEYOR_GITHUB_TOKEN is not set; skipping nightly release note annotation."
+            exit 0
+          fi
+
+          cat > release-notes.md <<EOF
+          Automated nightly build from [${SOURCE_REPO}@${SHORT_SHA}](https://github.com/${SOURCE_REPO}/commit/${COMMIT_SHA}) (${BUILD_DATE} UTC).
+
+          Download installers and automatic updates: https://alchitry.github.io/Alchitry-Labs-V2-Nightly/download.html
+
+          Source-Commit: ${COMMIT_SHA}
+          EOF
+
+          gh release edit "$VERSION" \
+            --repo "$NIGHTLY_REPO" \
+            --title "Alchitry Labs Nightly ${VERSION} (${BUILD_DATE})" \
+            --notes-file release-notes.md
+          rm -f release-notes.md

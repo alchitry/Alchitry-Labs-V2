@@ -271,7 +271,7 @@ impl EmptyEditorPanel {
                                 .border_color(theme.border)
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                                .child(welcome_version_badge()),
                         )
                         .when_some(
                             active_project.and_then(|project| project.board.as_ref()),
@@ -845,11 +845,57 @@ fn shorten_path_with_home(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+fn welcome_version_badge() -> String {
+    let version = alchitry_analytics::app_version(env!("CARGO_PKG_VERSION"));
+    format_welcome_version_badge(
+        &version,
+        alchitry_analytics::release_channel().as_deref(),
+        alchitry_analytics::build_date().as_deref(),
+    )
+}
+
+fn format_welcome_version_badge(
+    version: &str,
+    channel: Option<&str>,
+    build_date: Option<&str>,
+) -> String {
+    let clean_date = build_date.map(str::trim).filter(|value| !value.is_empty());
+    match channel.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(value) if value.eq_ignore_ascii_case("nightly") => match clean_date {
+            Some(date) => format!("v{version} Nightly ({date})"),
+            None => format!("v{version} Nightly"),
+        },
+        Some(value) if value.eq_ignore_ascii_case("beta") => format!("v{version} Beta"),
+        _ => format!("v{version}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::shorten_path_with_home;
+    use super::{format_welcome_version_badge, shorten_path_with_home};
+
+    #[test]
+    fn welcome_version_badge_formats_channel_and_nightly_date() {
+        assert_eq!(
+            format_welcome_version_badge("2.1.0", Some("stable"), Some("2026-12-28")),
+            "v2.1.0"
+        );
+        assert_eq!(
+            format_welcome_version_badge("2.1.0", Some("beta"), Some("2026-12-28")),
+            "v2.1.0 Beta"
+        );
+        assert_eq!(
+            format_welcome_version_badge("2.1.0.42", Some("nightly"), Some("2026-12-28")),
+            "v2.1.0.42 Nightly (2026-12-28)"
+        );
+        assert_eq!(
+            format_welcome_version_badge("2.1.0.42", Some("NIGHTLY"), None),
+            "v2.1.0.42 Nightly"
+        );
+        assert_eq!(format_welcome_version_badge("2.1.0", None, None), "v2.1.0");
+    }
 
     #[test]
     fn shorten_path_replaces_home_and_condenses_deep_paths() {

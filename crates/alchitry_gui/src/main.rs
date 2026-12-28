@@ -10,8 +10,9 @@ mod workspace;
 
 fn main() {
     let saved_settings = services::settings::SettingsStore::load_default();
+    let app_version = alchitry_analytics::app_version(env!("CARGO_PKG_VERSION"));
     let telemetry_config =
-        alchitry_analytics::TelemetryConfig::from_env("alchitry-labs", env!("CARGO_PKG_VERSION"))
+        alchitry_analytics::TelemetryConfig::from_env("alchitry-labs", app_version)
             .with_analytics_enabled(saved_settings.settings().send_analytics.unwrap_or(false))
             .with_crash_reporting_enabled(
                 saved_settings

@@ -8,6 +8,7 @@
 /secrets.properties
 /conveyor-local.conf
 /conveyor-local-beta.conf
+/conveyor-local-nightly.conf
 /conveyor-ci.conf
 
 

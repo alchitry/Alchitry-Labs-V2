@@ -1,6 +1,6 @@
 # Packaging & Release with Hydraulic Conveyor
 
-Alchitry Labs V2.1 packages both the GPUI desktop app (`alchitry-labs`) and the CLI (`alchitry`) using [Hydraulic Conveyor](https://conveyor.hydraulic.dev/), mirroring the `stable` and `beta` distribution channels from the `master` branch.
+Alchitry Labs V2.1 packages both the GPUI desktop app (`alchitry-labs`) and the CLI (`alchitry`) using [Hydraulic Conveyor](https://conveyor.hydraulic.dev/), mirroring the `stable` and `beta` distribution channels from the `master` branch plus a dedicated `nightly` channel for GitHub Releases / GitHub Pages testing.
 
 Unlike the Kotlin/JVM build on `master`, the Rust rewrite compiles native binaries per OS/architecture, so release builds compile on native GitHub Actions runners (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`) and then hand off the staged binaries to Conveyor on a single Linux runner to package, sign, notarize, and publish.
 
@@ -9,31 +9,49 @@ Unlike the Kotlin/JVM build on `master`, the Rust rewrite compiles native binari
 - `conveyor.conf` — Shared base config (metadata, `.alp` file associations, native binary staging inputs, MSVC runtime DLLs for Windows, Linux udev rules + `alchitry` CLI symlink + `libvulkan1` Debian dependency, macOS `Info.plist`). Version is read automatically from `[workspace.package].version` in `Cargo.toml` via `packaging/print-version.py`.
 - `stable.conf` — Stable channel (`Alchitry Labs`, `com.alchitry.labs2`, `github.com/alchitry/Alchitry-Labs-V2`, `icons/icon.svg`, optional `conveyor-local.conf`).
 - `beta.conf` — Beta channel (`Alchitry Labs Beta`, `com.alchitry.labs2.beta`, `github.com/alchitry/Alchitry-Labs-V2-Beta`, `icons/preview_icon.svg`, optional `conveyor-local-beta.conf`).
+- `nightly.conf` — Nightly channel (`Alchitry Labs Nightly`, `com.alchitry.labs2.nightly`, `github.com/alchitry/Alchitry-Labs-V2-Nightly`, `icons/preview_icon.svg`, optional `conveyor-local-nightly.conf`). Publishes only to GitHub Releases + `gh-pages` (never Microsoft Store or AUR).
+- `packaging/nightly-version.py` — Computes and validates monotonically increasing 4-part MSIX-compatible nightly versions (`<Cargo.toml version>.<rev>`, each component `<= 65535`).
 - `install/99-alchitry.rules` — Linux udev rules installed to `/etc/udev/rules.d/99-alchitry.rules`.
 
 ## GitHub Actions Release Workflow
 
 Run **Actions -> Release** (`.github/workflows/release.yml`) with:
 
-- `channel`: `beta` or `stable`
+- `channel`: `nightly`, `beta`, or `stable`
 - `action`:
   - `site`: Build all 4 platforms, run `conveyor make site`, and upload `output/` as a workflow artifact (dry run).
   - `copied-site`: Build all 4 platforms and run `conveyor make copied-site` (creates GitHub Release and updates `gh-pages`).
-  - `publish`: Runs `copied-site`, `ms-store-release` (if MS Store config is present), and `update-aur` (if `AUR_SSH_PRIVATE_KEY` is set).
-- `version`: Optional override (defaults to `Cargo.toml`).
+  - `publish`: Runs `copied-site`, `ms-store-release` (if MS Store config is present), and `update-aur` (if `AUR_SSH_PRIVATE_KEY` is set). Disallowed for `nightly`.
+- `version`: Optional override (defaults to `Cargo.toml`; also embedded via `ALCHITRY_APP_VERSION` into the app UI and telemetry).
+- `build_date`: Optional UTC build date (`YYYY-MM-DD`, embedded via `ALCHITRY_BUILD_DATE` for nightly toolbar/badge display; auto-populated with today's UTC date when building with `ALCHITRY_RELEASE_CHANNEL=nightly`).
 
-### GitHub Secrets (Repository or `stable` / `beta` Environments)
+## Automated Nightly Builds
+
+**Actions -> Nightly** (`.github/workflows/nightly.yml`) runs at `08:00 UTC` daily (once this branch is the repository's default branch) or on demand via `workflow_dispatch`:
+
+1. Checks the latest release on `alchitry/Alchitry-Labs-V2-Nightly` and skips the build if `HEAD` matches the last nightly's `Source-Commit:` (unless `force: true` or `action: site`).
+2. Computes the next monotonically increasing MSIX-compatible version (`<base>.<rev>`) via `packaging/nightly-version.py` and captures a single shared UTC `build_date`.
+3. Invokes `.github/workflows/release.yml` with `channel: nightly`, `action: copied-site` (or `site` for a dry run), `version`, and `build_date`, never touching Microsoft Store or AUR.
+4. Annotates the GitHub Release in `alchitry/Alchitry-Labs-V2-Nightly` with the source commit link and `Source-Commit:` marker.
+
+### One-Time Nightly Setup
+
+1. Create a public GitHub repository `alchitry/Alchitry-Labs-V2-Nightly` and enable GitHub Pages from the `gh-pages` branch (created automatically on the first `copied-site` run).
+2. Ensure `CONVEYOR_GITHUB_TOKEN` has write access to `alchitry/Alchitry-Labs-V2-Nightly` (releases + `gh-pages`).
+3. Create a `nightly` GitHub Environment on `alchitry/Alchitry-Labs-V2` (optional if all signing secrets are at the repo level) and add only your code-signing / notarization secrets (`MAC_CERTIFICATE`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `WINDOWS_CERTIFICATE`, or `CONVEYOR_LOCAL_CONF` without any `app.windows.store` block). Do not add Microsoft Store or AUR secrets to `nightly`.
+
+### GitHub Secrets (Repository or `stable` / `beta` / `nightly` Environments)
 
 | Secret | Required | Purpose |
 |---|---|---|
 | `CONVEYOR_SIGNING_KEY` | Yes | Conveyor root signing key from `defaults.conf` (`app.signing-key`, e.g. `<24 words>/YYYY-MM-DDTHH:MM:SSZ` or encrypted key blob). |
 | `CONVEYOR_PASSPHRASE` | Optional | Passphrase for decrypting an encrypted root signing key or `.p12`/`.pfx` key (passed via `--passphrase=env:CONVEYOR_PASSPHRASE`). |
-| `CONVEYOR_GITHUB_TOKEN` | Required for `beta` (optional for `stable`) | GitHub PAT with `repo` scope to publish releases and `gh-pages` (falls back to `GITHUB_TOKEN` for `stable`). |
-| `CONVEYOR_LOCAL_CONF` | Optional | Raw contents of your existing `conveyor-local.conf` (in `stable` env) or `conveyor-local-beta.conf` (in `beta` env), including `app.windows.store` and any custom signing settings. |
+| `CONVEYOR_GITHUB_TOKEN` | Required for `beta` and `nightly` (optional for `stable`) | GitHub PAT with `repo` scope to publish releases and `gh-pages` (falls back to `GITHUB_TOKEN` for `stable`). |
+| `CONVEYOR_LOCAL_CONF` | Optional | Raw contents of your existing `conveyor-local.conf` (`stable`), `conveyor-local-beta.conf` (`beta`), or `conveyor-local-nightly.conf` (`nightly`). For `nightly`, omit `app.windows.store`. |
 | `MAC_CERTIFICATE`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD` | Optional | Apple Developer ID certificate and notarization credentials (alternative to setting them in `CONVEYOR_LOCAL_CONF`). |
 | `WINDOWS_CERTIFICATE` | Optional | Windows code-signing certificate (alternative to `CONVEYOR_LOCAL_CONF`). |
-| `MS_STORE_IDENTITY_NAME`, `MS_STORE_PUBLISHER`, `MS_STORE_PUBLISHER_DISPLAY_NAME`, `MS_STORE_STORE_ID`, `MS_STORE_CLIENT_ID`, `MS_STORE_CLIENT_SECRET`, `MS_STORE_TENANT_ID` | Optional | Microsoft Store publishing credentials (alternative to `CONVEYOR_LOCAL_CONF`). |
-| `AUR_SSH_PRIVATE_KEY` | Optional | SSH key for pushing `alchitry-labs-bin` / `alchitry-labs-beta-bin` to AUR when `action=publish`. |
+| `MS_STORE_IDENTITY_NAME`, `MS_STORE_PUBLISHER`, `MS_STORE_PUBLISHER_DISPLAY_NAME`, `MS_STORE_STORE_ID`, `MS_STORE_CLIENT_ID`, `MS_STORE_CLIENT_SECRET`, `MS_STORE_TENANT_ID` | Optional (`stable`/`beta` only) | Microsoft Store publishing credentials (alternative to `CONVEYOR_LOCAL_CONF`; ignored for `nightly`). |
+| `AUR_SSH_PRIVATE_KEY` | Optional (`stable`/`beta` only) | SSH key for pushing `alchitry-labs-bin` / `alchitry-labs-beta-bin` to AUR when `action=publish` (never used for `nightly`). |
 | `ALCHITRY_APTABASE_KEY` | Optional | Aptabase app key (`A-US-...`, `A-EU-...`, etc.) embedded at compile time for opt-in usage analytics. |
 | `ALCHITRY_APTABASE_HOST` | Optional | Custom Aptabase host URL override (only needed for self-hosted Aptabase instances). |
 | `ALCHITRY_SENTRY_DSN` | Optional | Sentry DSN embedded at compile time for opt-in crash and error reporting. |
@@ -50,6 +68,7 @@ cargo xtask stage
 cargo xtask conveyor app -- -Kapp.machines=linux.amd64.glibc
 cargo xtask conveyor site
 cargo xtask conveyor copied-site --beta
+cargo xtask conveyor copied-site --nightly -- -Kapp.version=2.1.0.1
 cargo xtask conveyor ms-store-release
 cargo xtask conveyor debian-package
 
@@ -57,11 +76,11 @@ cargo xtask conveyor debian-package
 cargo xtask update-aur
 cargo xtask update-aur --beta
 
-# 4. Full publish sequence (copied-site -> ms-store-release -> update-aur)
+# 4. Full publish sequence (copied-site -> ms-store-release -> update-aur; stable/beta only)
 cargo xtask publish
 cargo xtask publish --beta
 ```
 
 Local secrets follow the same gitignored files as `master`:
-- `secrets.properties`: `conveyorRootKey=YOUR_ROOT_KEY` (or set `CONVEYOR_SIGNING_KEY` env var), plus optional telemetry fallbacks (`ALCHITRY_APTABASE_KEY`, `ALCHITRY_APTABASE_HOST`, `ALCHITRY_SENTRY_DSN`, `ALCHITRY_RELEASE_CHANNEL`) read by `crates/alchitry_analytics/build.rs` when the corresponding env vars are unset
-- `conveyor-local.conf` / `conveyor-local-beta.conf`: `app.site.github.oauth-token`, `app.windows.store`, etc.
+- `secrets.properties`: `conveyorRootKey=YOUR_ROOT_KEY` (or set `CONVEYOR_SIGNING_KEY` env var), plus optional telemetry fallbacks (`ALCHITRY_APTABASE_KEY`, `ALCHITRY_APTABASE_HOST`, `ALCHITRY_SENTRY_DSN`, `ALCHITRY_RELEASE_CHANNEL`, `ALCHITRY_APP_VERSION`, `ALCHITRY_BUILD_DATE`) read by `crates/alchitry_analytics/build.rs` when the corresponding env vars are unset
+- `conveyor-local.conf` / `conveyor-local-beta.conf` / `conveyor-local-nightly.conf`: `app.site.github.oauth-token`, signing settings, and (for `stable`/`beta`) `app.windows.store`.

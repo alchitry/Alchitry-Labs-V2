@@ -305,6 +305,7 @@ fn stage(args: Vec<String>) -> Result<(), Box<dyn Error>> {
 enum Channel {
     Stable,
     Beta,
+    Nightly,
 }
 
 impl Channel {
@@ -312,24 +313,27 @@ impl Channel {
         match self {
             Self::Stable => "stable.conf",
             Self::Beta => "beta.conf",
+            Self::Nightly => "nightly.conf",
         }
     }
 
-    const fn aur_package(self) -> &'static str {
+    const fn aur_package(self) -> Option<&'static str> {
         match self {
-            Self::Stable => "alchitry-labs-bin",
-            Self::Beta => "alchitry-labs-beta-bin",
+            Self::Stable => Some("alchitry-labs-bin"),
+            Self::Beta => Some("alchitry-labs-beta-bin"),
+            Self::Nightly => None,
         }
     }
 
-    fn linux_tarball_url(self, version: &str) -> String {
+    fn linux_tarball_url(self, version: &str) -> Option<String> {
         match self {
-            Self::Stable => format!(
+            Self::Stable => Some(format!(
                 "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/{version}/alchitry-labs-{version}-linux-amd64.tar.gz"
-            ),
-            Self::Beta => format!(
+            )),
+            Self::Beta => Some(format!(
                 "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/{version}/alchitry-labs-beta-{version}-linux-amd64.tar.gz"
-            ),
+            )),
+            Self::Nightly => None,
         }
     }
 }
@@ -343,6 +347,7 @@ fn conveyor(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     while index < args.len() {
         match args[index].as_str() {
             "--beta" => channel = Channel::Beta,
+            "--nightly" => channel = Channel::Nightly,
             "--stable" => channel = Channel::Stable,
             "--conveyor" => {
                 index += 1;
@@ -370,8 +375,14 @@ fn conveyor(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     }
 
     let task = task.ok_or(
-        "usage: cargo xtask conveyor <version|app|site|copied-site|windows-msix|windows-app|ms-store-release|mac-app|debian-package|...> [--beta] [-- <extra-args...>]",
+        "usage: cargo xtask conveyor <version|app|site|copied-site|windows-msix|windows-app|ms-store-release|mac-app|debian-package|...> [--beta|--nightly] [-- <extra-args...>]",
     )?;
+    if channel == Channel::Nightly && task == "ms-store-release" {
+        return Err(
+            "nightly channel cannot publish to the Microsoft Store; use `site` or `copied-site`"
+                .into(),
+        );
+    }
     run_conveyor(
         &workspace_root(),
         &task,
@@ -487,6 +498,9 @@ fn update_aur(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     while index < args.len() {
         match args[index].as_str() {
             "--beta" => channel = Channel::Beta,
+            "--nightly" => {
+                return Err("nightly channel does not publish to AUR".into());
+            }
             "--stable" => channel = Channel::Stable,
             "--version" => {
                 index += 1;
@@ -511,19 +525,24 @@ fn run_update_aur(
     version: &str,
     explicit_aur_dir: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
+    let aur_package = channel
+        .aur_package()
+        .ok_or("nightly channel does not publish to AUR")?;
+    let download_url = channel
+        .linux_tarball_url(version)
+        .ok_or("nightly channel does not publish to AUR")?;
     let aur_dir = match explicit_aur_dir {
         Some(dir) => dir.to_path_buf(),
         None => dirs::home_dir()
             .ok_or("could not determine home directory for ~/AUR")?
             .join("AUR")
-            .join(channel.aur_package()),
+            .join(aur_package),
     };
     let pkgbuild_path = aur_dir.join("PKGBUILD");
     if !pkgbuild_path.is_file() {
         return Err(format!("PKGBUILD not found at {}", pkgbuild_path.display()).into());
     }
 
-    let download_url = channel.linux_tarball_url(version);
     println!("Downloading {download_url} to calculate SHA256...");
     let sha256sum = download_sha256(&download_url)?;
     println!("New SHA256: {sha256sum}");
@@ -638,6 +657,12 @@ fn publish(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     while index < args.len() {
         match args[index].as_str() {
             "--beta" => channel = Channel::Beta,
+            "--nightly" => {
+                return Err(
+                    "nightly channel only publishes to GitHub Pages; use `cargo xtask conveyor copied-site --nightly`"
+                        .into(),
+                );
+            }
             "--stable" => channel = Channel::Stable,
             "--version" => {
                 index += 1;
@@ -935,16 +960,23 @@ mod tests {
     fn channel_urls_configs_and_aur_packages_match_main_branch() {
         assert_eq!(Channel::Stable.config_file(), "stable.conf");
         assert_eq!(Channel::Beta.config_file(), "beta.conf");
-        assert_eq!(Channel::Stable.aur_package(), "alchitry-labs-bin");
-        assert_eq!(Channel::Beta.aur_package(), "alchitry-labs-beta-bin");
+        assert_eq!(Channel::Nightly.config_file(), "nightly.conf");
+        assert_eq!(Channel::Stable.aur_package(), Some("alchitry-labs-bin"));
+        assert_eq!(Channel::Beta.aur_package(), Some("alchitry-labs-beta-bin"));
+        assert_eq!(Channel::Nightly.aur_package(), None);
         assert_eq!(
-            Channel::Stable.linux_tarball_url("2.1.0"),
-            "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/2.1.0/alchitry-labs-2.1.0-linux-amd64.tar.gz"
+            Channel::Stable.linux_tarball_url("2.1.0").as_deref(),
+            Some(
+                "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/2.1.0/alchitry-labs-2.1.0-linux-amd64.tar.gz"
+            )
         );
         assert_eq!(
-            Channel::Beta.linux_tarball_url("2.1.0"),
-            "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/2.1.0/alchitry-labs-beta-2.1.0-linux-amd64.tar.gz"
+            Channel::Beta.linux_tarball_url("2.1.0").as_deref(),
+            Some(
+                "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/2.1.0/alchitry-labs-beta-2.1.0-linux-amd64.tar.gz"
+            )
         );
+        assert_eq!(Channel::Nightly.linux_tarball_url("2.1.0"), None);
     }
 
     #[test]
