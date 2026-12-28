@@ -8,6 +8,7 @@ pub use export::{
     to_xdc_with_bitstream_xdc,
 };
 pub use model::{
-    ConstraintFile, ConstraintFormat, ConstraintSet, Located, NativeBlock, PinAttributes,
-    PinConstraint, PinPull, PortDirection, PortPath, PortType, Selector, TopPort, TopPorts,
+    ClockEdge, ClockGroupConstraint, ClockGroupKind, ConstraintFile, ConstraintFormat,
+    ConstraintSet, IoDelayConstraint, Located, NativeBlock, PinAttributes, PinConstraint, PinPull,
+    PortDirection, PortPath, PortType, Selector, TopPort, TopPorts,
 };

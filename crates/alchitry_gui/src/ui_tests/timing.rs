@@ -569,3 +569,103 @@ fn unconstrained_combinational_build_does_not_trigger_failed_timing_load_dialog(
     );
     assert_eq!(*load_count.borrow(), 1);
 }
+
+#[gpui_kit::test]
+fn timing_panel_toggles_clock_relationships_and_applies_cdc_quick_fix(cx: &mut TestAppContext) {
+    let (_proj_dir, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    let mut summary = TimingSummary {
+        status: TimingStatus::Failed,
+        constraints_met: false,
+        toolchain: TimingToolchain::Vivado,
+        report_stage: TimingReportStage::PostRoute,
+        wns_ns: Some(-3.4),
+        clocks: vec![
+            alchitry_build::ClockTiming {
+                name: "clk_clk".to_owned(),
+                period_ns: Some(10.0),
+                wns_ns: Some(2.0),
+                ..Default::default()
+            },
+            alchitry_build::ClockTiming {
+                name: "clk_ft_clk".to_owned(),
+                period_ns: Some(10.0),
+                wns_ns: Some(-3.4),
+                ..Default::default()
+            },
+        ],
+        paths: vec![TimingPath {
+            index: 1,
+            check_type: TimingCheckType::Setup,
+            slack_ns: Some(-3.4),
+            launch_clock: Some("clk_clk".to_owned()),
+            capture_clock: Some("clk_ft_clk".to_owned()),
+            source: "D_a_q_reg/C".to_owned(),
+            destination: "D_b_q_reg/D".to_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    summary.finalize();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
+                timing: Some(summary),
+                utilization: None,
+            });
+            shell.open_timing_panel(window, cx);
+        });
+        window.render_frame(cx);
+        let badge_before = window
+            .find("timing-clock-rel-badge-0")
+            .label()
+            .expect("clock relationship badge")
+            .to_owned();
+        assert_eq!(badge_before, "Timed");
+
+        // Click Mark Async in Clock Relationships table.
+        window.click("timing-clock-rel-toggle-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let badge_after = window
+            .find("timing-clock-rel-badge-0")
+            .label()
+            .expect("clock relationship badge after toggle")
+            .to_owned();
+        assert_eq!(badge_after, "Asynchronous");
+
+        // Verify the project's writable ACF file now contains `clock_group async`.
+        let has_clock_group = shell.read(cx).shared.documents.borrow().iter().any(|doc| {
+            doc.language == alchitry_project::Language::Acf
+                && !doc.read_only
+                && doc.text.contains("clock_group async")
+        });
+        assert!(has_clock_group, "expected clock_group async written to ACF");
+
+        // Toggle back to Timed.
+        window.click("timing-clock-rel-toggle-0", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let badge_restored = window
+            .find("timing-clock-rel-badge-0")
+            .label()
+            .expect("clock relationship badge after restore")
+            .to_owned();
+        assert_eq!(badge_restored, "Timed");
+    })
+    .unwrap();
+}

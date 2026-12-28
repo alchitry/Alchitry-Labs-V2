@@ -88,15 +88,20 @@ module ft #(
         WRITE
     }
 
+    // Synchronize system reset into the ft_clk domain for the FTDI-side logic and FIFOs
+    reset_conditioner ft_reset_cond(.clk(ft_clk), .in(rst))
+
     .clk(ft_clk) {
-        dff state[$width(State)]
+        .rst(ft_reset_cond.out) {
+            dff state[$width(State)]
+        }
     }
 
     async_fifo write_fifo(
         #WIDTH(BUS_WIDTH+BUS_WIDTH/8),
         #ENTRIES(TX_BUFFER),
         .rclk(ft_clk),
-        .rrst(rst),
+        .rrst(ft_reset_cond.out),
         .wclk(clk),
         .wrst(rst)
     )
@@ -107,7 +112,7 @@ module ft #(
         .rclk(clk),
         .rrst(rst),
         .wclk(ft_clk),
-        .wrst(rst)
+        .wrst(ft_reset_cond.out)
     )
 
     always {

@@ -48,6 +48,7 @@ pub const LATCH_IN_ALWAYS: &str = "L0513";
 pub const READ_BEFORE_WRITE: &str = "L0514";
 pub const PARTIAL_DRIVER: &str = "L0515";
 pub const FABRIC_CLOCK: &str = "L0601";
+pub const INVALID_ATTRIBUTE: &str = "L0602";
 
 pub fn syntax_error_code(message: &str) -> &'static str {
     if message.contains("not supported; use a Python testbench") {

@@ -233,6 +233,13 @@ fn operator_spacing(root: &SyntaxNode) -> Spacing {
                     }
                 }
             }
+            K::ATTRIBUTE => {
+                for token in direct_tokens(&node) {
+                    if token.kind() == K::ARROW {
+                        mark_spacing(&mut spacing, &token, Some(true), Some(true));
+                    }
+                }
+            }
             _ => {}
         }
     }

@@ -90,7 +90,16 @@ pub(super) fn vivado_script_with_options(
         tcl_list(&xdc)
     ));
     for constraint in constraint_files(constraint_directory, &["xdc", "sdc"]) {
-        if constraint != xdc {
+        if constraint == xdc {
+            continue;
+        }
+        if let Some(ref_module) = crate::cdc_constraints::vivado_ref_module_name(&constraint) {
+            script.push_str(&format!(
+                "read_xdc -ref {} {}\n",
+                tcl_text(ref_module),
+                tcl_list(&constraint)
+            ));
+        } else {
             script.push_str(&format!("read_xdc {}\n", tcl_list(&constraint)));
         }
     }

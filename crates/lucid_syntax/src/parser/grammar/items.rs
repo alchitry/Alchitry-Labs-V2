@@ -11,6 +11,7 @@ const ITEM_RECOVERY: TokenSet = TokenSet::new(&[
     SyntaxKind::GLOBAL_KW,
     SyntaxKind::MODULE_KW,
     SyntaxKind::TESTBENCH_KW,
+    SyntaxKind::HASH_BRACKET,
 ]);
 const DECLARATION_START: TokenSet = TokenSet::new(&[
     SyntaxKind::CONST_KW,
@@ -24,7 +25,7 @@ pub fn source(parser: &mut Parser<'_>) {
         let before = parser.position();
         match kind {
             SyntaxKind::GLOBAL_KW => global(parser),
-            SyntaxKind::MODULE_KW => module(parser),
+            SyntaxKind::MODULE_KW | SyntaxKind::HASH_BRACKET => module(parser),
             SyntaxKind::TESTBENCH_KW => unsupported_testbench(parser),
             SyntaxKind::NEWLINE => {
                 parser.bump();
@@ -34,6 +35,102 @@ pub fn source(parser: &mut Parser<'_>) {
         parser.assert_progress(before);
     }
     marker.complete(parser, SyntaxKind::SOURCE_FILE);
+}
+
+pub(crate) fn attributes(parser: &mut Parser<'_>) {
+    while parser.at(SyntaxKind::HASH_BRACKET) {
+        let before = parser.position();
+        attribute(parser);
+        parser.eat_nls();
+        parser.assert_progress(before);
+    }
+}
+
+pub(crate) fn attribute(parser: &mut Parser<'_>) {
+    let marker = parser.start();
+    parser.expect(SyntaxKind::HASH_BRACKET);
+    parser.eat_nls();
+    types::name(parser);
+    parser.eat_nls();
+    if parser.eat(SyntaxKind::L_PAREN) {
+        let mut paren_depth = 1usize;
+        let mut bracket_depth = 0usize;
+        while !parser.at_eof() {
+            match parser.nth(0) {
+                Some(SyntaxKind::L_PAREN) => {
+                    paren_depth += 1;
+                    parser.bump();
+                }
+                Some(SyntaxKind::R_PAREN) => {
+                    paren_depth -= 1;
+                    parser.bump();
+                    if paren_depth == 0 {
+                        break;
+                    }
+                }
+                Some(SyntaxKind::L_BRACKET) => {
+                    bracket_depth += 1;
+                    parser.bump();
+                }
+                Some(SyntaxKind::R_BRACKET) => {
+                    if bracket_depth == 0 {
+                        // Missing closing ')' before ']'
+                        parser.error("expected ')'", parser.current_range());
+                        break;
+                    }
+                    bracket_depth -= 1;
+                    parser.bump();
+                }
+                Some(SyntaxKind::L_BRACE | SyntaxKind::R_BRACE) => {
+                    parser.error("expected ')'", parser.current_range());
+                    break;
+                }
+                Some(_) => {
+                    parser.bump();
+                }
+                None => break,
+            }
+        }
+        parser.eat_nls();
+    }
+    parser.expect_close(
+        SyntaxKind::R_BRACKET,
+        TokenSet::new(&[
+            SyntaxKind::NEWLINE,
+            SyntaxKind::MODULE_KW,
+            SyntaxKind::DFF_KW,
+            SyntaxKind::SIGNED_KW,
+        ]),
+    );
+    marker.complete(parser, SyntaxKind::ATTRIBUTE);
+}
+
+/// Peeks past any leading `#[...]` attributes and newlines to return the next token kind.
+pub(crate) fn peek_after_attributes(parser: &Parser<'_>) -> Option<SyntaxKind> {
+    let mut iter = parser.lookahead().peekable();
+    loop {
+        while matches!(iter.peek(), Some(SyntaxKind::NEWLINE)) {
+            iter.next();
+        }
+        if !matches!(iter.peek(), Some(SyntaxKind::HASH_BRACKET)) {
+            return iter.next();
+        }
+        iter.next(); // consume HASH_BRACKET
+        let mut depth = 1usize;
+        for kind in iter.by_ref() {
+            match kind {
+                SyntaxKind::L_BRACKET | SyntaxKind::HASH_BRACKET => depth += 1,
+                SyntaxKind::R_BRACKET => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                SyntaxKind::L_BRACE | SyntaxKind::R_BRACE => break,
+                _ => {}
+            }
+        }
+    }
 }
 
 pub fn global(parser: &mut Parser<'_>) {
@@ -79,6 +176,7 @@ fn global_stat(parser: &mut Parser<'_>) {
 
 pub fn module(parser: &mut Parser<'_>) {
     let marker = parser.start();
+    attributes(parser);
     parser.expect(SyntaxKind::MODULE_KW);
     parser.eat_nls();
     types::name(parser);

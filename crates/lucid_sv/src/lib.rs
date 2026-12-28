@@ -44,6 +44,47 @@ pub struct InstanceName {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimingEndpoint {
+    /// Sequential register cell(s) derived from a Lucid `dff` (`D_<name>_q`).
+    Register {
+        sv_name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        indices: Vec<u32>,
+    },
+    /// A port of the module (maps to a hierarchical pin when instantiated, or top port if top).
+    Port {
+        sv_name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        indices: Vec<u32>,
+    },
+    /// All sequential cells inside a sub-instance of the module.
+    Instance {
+        sv_name: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        indices: Vec<u32>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ModuleTimingConstraint {
+    AsyncReg {
+        endpoint: TimingEndpoint,
+    },
+    CdcMaxDelay {
+        from: TimingEndpoint,
+        to: TimingEndpoint,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_ps: Option<u64>,
+    },
+    FalsePath {
+        from: TimingEndpoint,
+        to: TimingEndpoint,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleName {
     pub lucid_module: String,
     pub lucid_file: String,
@@ -52,6 +93,8 @@ pub struct ModuleName {
     pub signals: Vec<SignalName>,
     #[serde(default)]
     pub instances: Vec<InstanceName>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub timing_constraints: Vec<ModuleTimingConstraint>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

@@ -1774,6 +1774,7 @@ b0011 %
                     },
                 ],
                 instances: Vec::new(),
+                timing_constraints: Vec::new(),
             }],
         }
     }
@@ -2703,6 +2704,7 @@ b0101 !
                     end: 8,
                 }],
                 instances: Vec::new(),
+                timing_constraints: Vec::new(),
             }],
         };
 

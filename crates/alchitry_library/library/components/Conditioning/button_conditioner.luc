@@ -35,6 +35,7 @@
    delay will be between MIN_DELAY and 2 * MIN_DELAY.
 */
 
+#[false_path(in -> sync)]
 module button_conditioner #(
     CLK_FREQ ~ 100000000 : CLK_FREQ > 0,// clock frequency
     MIN_DELAY = 20 : MIN_DELAY > 0,     // minimum delay in ms
@@ -46,6 +47,7 @@ module button_conditioner #(
 ) {
 
     .clk(clk) {
+        #[async_reg]
         pipeline sync(#DEPTH(NUM_SYNC)) // synchronizing chain
 
         // CLK_FREQ * MIN_DELAY / 1000 = clock cycles for MIN_DELAY milliseconds

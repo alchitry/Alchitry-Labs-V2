@@ -1000,3 +1000,134 @@ fn duplicate_scalar_port_with_index_zero_is_detected_and_single_bit_struct_is_co
     );
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");
 }
+
+#[test]
+fn timing_attributes_validate_delays_directions_untimed_conflicts_and_clock_groups() {
+    let top = TopPorts {
+        ports: vec![
+            top_port("clk", PortDirection::Input, PortType::Bits(1)),
+            top_port("ft_clk", PortDirection::Input, PortType::Bits(1)),
+            top_port("ft_rxf", PortDirection::Input, PortType::Bits(1)),
+            top_port("ft_oe", PortDirection::Output, PortType::Bits(1)),
+            top_port("ft_data", PortDirection::InOut, PortType::Bits(1)),
+            top_port("rst_n", PortDirection::Input, PortType::Bits(1)),
+        ],
+    };
+    let valid = "\
+pin clk CLOCK STANDARD(LVCMOS33) FREQUENCY(100MHz)
+pin ft_clk A2 STANDARD(LVCMOS33) FREQUENCY(100MHz)
+pin ft_rxf A3 STANDARD(LVCMOS33) INPUT_DELAY(ft_clk, min=3.3ns, max=7.2ns)
+pin ft_oe A5 STANDARD(LVCMOS33) OUTPUT_DELAY(ft_clk, min=-4.5ns, max=1.5ns)
+pin ft_data A6 STANDARD(LVCMOS33) INPUT_DELAY(ft_clk, min=3.3ns, max=7.2ns) OUTPUT_DELAY(ft_clk, min=-4.5ns, max=1.5ns)
+pin rst_n RESET STANDARD(LVCMOS33) UNTIMED
+clock_group async { clk, ft_clk }
+";
+    let (constraints, diagnostics) = check_acf(&[file(valid, 1)], Some(Board::Au), Some(&top));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(constraints.clock_groups.len(), 1);
+    assert_eq!(
+        constraints.clock_groups[0].kind,
+        alchitry_constraints::ClockGroupKind::Asynchronous
+    );
+    let data_pin = constraints
+        .pins
+        .iter()
+        .find(|p| p.port.to_string() == "ft_data")
+        .unwrap();
+    assert_eq!(
+        data_pin
+            .attributes
+            .input_delay
+            .as_ref()
+            .unwrap()
+            .value
+            .min_ps,
+        Some(3300)
+    );
+    assert_eq!(
+        data_pin
+            .attributes
+            .input_delay
+            .as_ref()
+            .unwrap()
+            .value
+            .max_ps,
+        Some(7200)
+    );
+    assert_eq!(
+        data_pin
+            .attributes
+            .output_delay
+            .as_ref()
+            .unwrap()
+            .value
+            .min_ps,
+        Some(-4500)
+    );
+    assert_eq!(
+        data_pin
+            .attributes
+            .output_delay
+            .as_ref()
+            .unwrap()
+            .value
+            .max_ps,
+        Some(1500)
+    );
+    assert!(
+        constraints
+            .pins
+            .iter()
+            .find(|p| p.port.to_string() == "rst_n")
+            .unwrap()
+            .attributes
+            .untimed
+            .as_ref()
+            .is_some_and(|u| u.value)
+    );
+
+    // Direction mismatch: INPUT_DELAY on output and OUTPUT_DELAY on input -> C0210.
+    let (_, diagnostics) = check_acf(
+        &[file(
+            "pin ft_oe A5 STANDARD(LVCMOS33) INPUT_DELAY(ft_clk, 2ns)\n\
+             pin ft_rxf A3 STANDARD(LVCMOS33) OUTPUT_DELAY(ft_clk, 2ns)\n",
+            1,
+        )],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0210", "C0210"]);
+
+    // UNTIMED combined with INPUT_DELAY -> C0101.
+    let (_, diagnostics) = check_acf(
+        &[file(
+            "pin ft_rxf A3 STANDARD(LVCMOS33) UNTIMED INPUT_DELAY(ft_clk, 2ns)\n",
+            1,
+        )],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0101"]);
+
+    // min > max -> C0101.
+    let (_, diagnostics) = check_acf(
+        &[file(
+            "pin ft_rxf A3 STANDARD(LVCMOS33) INPUT_DELAY(ft_clk, min=5ns, max=2ns)\n",
+            1,
+        )],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0101"]);
+
+    // clock_group with invalid kind or < 2 entries -> C0101.
+    let (_, diagnostics) = check_acf(
+        &[file(
+            "clock_group bogus { clk, ft_clk }\nclock_group async { clk }\n",
+            1,
+        )],
+        Some(Board::Au),
+        Some(&top),
+    );
+    assert_eq!(codes(&diagnostics), vec!["C0101", "C0101"]);
+}

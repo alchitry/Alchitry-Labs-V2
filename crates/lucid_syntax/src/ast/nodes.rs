@@ -5,6 +5,7 @@ use super::{AstNode, support};
 ast_node!(SourceFile, SOURCE_FILE);
 ast_node!(Global, GLOBAL);
 ast_node!(Module, MODULE);
+ast_node!(Attribute, ATTRIBUTE);
 ast_node!(ParamList, PARAM_LIST);
 ast_node!(ParamDec, PARAM_DEC);
 ast_node!(ParamDefault, PARAM_DEFAULT);
@@ -141,7 +142,56 @@ impl Global {
     }
 }
 
+impl Attribute {
+    pub fn name(&self) -> Option<Name> {
+        support::child(self.syntax())
+    }
+
+    pub fn has_args(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::L_PAREN).is_some()
+    }
+
+    /// Raw text inside the outermost `(...)` of an attribute, if present.
+    pub fn args_text(&self) -> Option<String> {
+        let mut inside = false;
+        let mut depth = 0usize;
+        let mut out = String::new();
+        for element in self.syntax().children_with_tokens() {
+            let Some(token) = element.into_token() else {
+                continue;
+            };
+            match token.kind() {
+                SyntaxKind::L_PAREN => {
+                    if inside {
+                        depth += 1;
+                        out.push_str(token.text());
+                    } else {
+                        inside = true;
+                        depth = 1;
+                    }
+                }
+                SyntaxKind::R_PAREN if inside => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(out.trim().to_owned());
+                    }
+                    out.push_str(token.text());
+                }
+                _ if inside => {
+                    out.push_str(token.text());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
 impl Module {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
     pub fn name(&self) -> Option<Name> {
         support::child(self.syntax())
     }
@@ -303,6 +353,10 @@ impl SigDec {
 }
 
 impl DffDec {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
     pub fn is_signed(&self) -> bool {
         support::token(self.syntax(), SyntaxKind::SIGNED_KW).is_some()
     }
@@ -331,6 +385,10 @@ impl EnumDec {
 }
 
 impl ModuleInst {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
     pub fn module_name(&self) -> Option<Name> {
         support::children(self.syntax()).next()
     }

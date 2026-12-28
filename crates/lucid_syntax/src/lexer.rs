@@ -27,8 +27,12 @@ enum RawKind {
     Newline,
     #[token("#(")]
     HashParen,
+    #[token("#[")]
+    HashBracket,
     #[token("#")]
     Hash,
+    #[token("->")]
+    Arrow,
     #[token("c{")]
     COpen,
     #[token("x{")]
@@ -347,7 +351,9 @@ fn map_raw(kind: RawKind) -> SyntaxKind {
         RawKind::Whitespace => SyntaxKind::WHITESPACE,
         RawKind::Newline => SyntaxKind::NEWLINE,
         RawKind::HashParen => SyntaxKind::HASH_PAREN,
+        RawKind::HashBracket => SyntaxKind::HASH_BRACKET,
         RawKind::Hash => SyntaxKind::HASH,
+        RawKind::Arrow => SyntaxKind::ARROW,
         RawKind::COpen => SyntaxKind::C_OPEN,
         RawKind::XOpen => SyntaxKind::X_OPEN,
         RawKind::LParen => SyntaxKind::L_PAREN,

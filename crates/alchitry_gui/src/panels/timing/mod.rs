@@ -1,10 +1,20 @@
-use std::{cell::Cell, path::Path, rc::Rc};
+mod clock_relationships;
+
+use std::{cell::Cell, collections::BTreeSet, path::Path, rc::Rc};
 
 use alchitry_build::{
-    ResolvedLucidLocation, TimingCheckType, TimingHistoryEntry, TimingHopKind, TimingPath,
-    TimingStatus, TimingSummary, TimingToolchain, read_timing_history,
+    ResolvedLucidLocation, TimingCheckType, TimingDiagnosisKind, TimingHistoryEntry, TimingHopKind,
+    TimingPath, TimingStatus, TimingSummary, TimingToolchain, read_timing_history,
 };
 use alchitry_diagnostics::FileId;
+use alchitry_project::{
+    Language,
+    constraints::{ConstraintFile, ConstraintSet, PortDirection, TopPorts, check_acf},
+};
+use clock_relationships::{
+    ClockPairEntry, ClockRelationState, collect_clock_pairs, mark_port_untimed_in_acf,
+    normalize_clock_name, set_clock_pair_async_in_acf, untimed_port_quickfix_target,
+};
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
@@ -231,6 +241,326 @@ impl TimingPanel {
             | Some(BuildState::Previous { timing, .. }) => timing.clone(),
             _ => None,
         }
+    }
+
+    fn live_constraints_and_ports(&self) -> (Option<ConstraintSet>, Option<TopPorts>) {
+        let (board, top_ports) = {
+            let session = self.shared.session.borrow();
+            let Some(session) = session.as_ref() else {
+                return (None, None);
+            };
+            (session.info.board, session.analysis.top_ports())
+        };
+        let files: Vec<ConstraintFile> = {
+            let docs = self.shared.documents.borrow();
+            docs.iter()
+                .filter(|doc| doc.language == Language::Acf)
+                .map(|doc| ConstraintFile {
+                    file: doc.id,
+                    path: doc.path.clone(),
+                    text: doc.text.clone(),
+                    library: doc.read_only,
+                })
+                .collect()
+        };
+        if files.is_empty() {
+            return (None, top_ports);
+        }
+        let (set, _) = check_acf(&files, board, top_ports.as_ref());
+        (Some(set), top_ports)
+    }
+
+    fn toggle_clock_pair_async(
+        &mut self,
+        clk_a: String,
+        clk_b: String,
+        make_async: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shell = self.shell.clone();
+        let panel_entity = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                let target_file = if !make_async {
+                    // When removing async, look for an existing writable ACF file containing a matching clock_group.
+                    let docs = shell.shared.documents.borrow();
+                    docs.iter()
+                        .find(|doc| {
+                            doc.language == Language::Acf
+                                && !doc.read_only
+                                && set_clock_pair_async_in_acf(&doc.text, &clk_a, &clk_b, false)
+                                    != doc.text
+                        })
+                        .map(|doc| doc.id)
+                } else {
+                    None
+                };
+                let Some(file_id) =
+                    target_file.or_else(|| shell.ensure_writable_acf_file(window, cx))
+                else {
+                    let _ = panel_entity.update(cx, |panel, cx| {
+                        panel.status_notice = Some(
+                            "Could not find or create a writable .acf file in this project."
+                                .to_owned(),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                };
+                let existing_text = {
+                    let docs = shell.shared.documents.borrow();
+                    let Some(doc) = docs.get(file_id) else {
+                        return;
+                    };
+                    if doc.read_only {
+                        let _ = panel_entity.update(cx, |panel, cx| {
+                            panel.status_notice =
+                                Some("Cannot edit read-only library constraint file.".to_owned());
+                            cx.notify();
+                        });
+                        return;
+                    }
+                    doc.text.clone()
+                };
+                let new_text =
+                    set_clock_pair_async_in_acf(&existing_text, &clk_a, &clk_b, make_async);
+                if new_text == existing_text {
+                    let _ = panel_entity.update(cx, |panel, cx| {
+                        panel.status_notice = Some(if make_async {
+                            format!("{clk_a} and {clk_b} are already marked asynchronous.")
+                        } else {
+                            format!(
+                                "{clk_a} and {clk_b} are defined in a read-only constraint file."
+                            )
+                        });
+                        cx.notify();
+                    });
+                    return;
+                }
+                let action_msg = if make_async {
+                    format!("Marked {clk_a} ↔ {clk_b} asynchronous in ACF (rebuild to verify)")
+                } else {
+                    format!("Set {clk_a} ↔ {clk_b} back to Timed in ACF (rebuild to verify)")
+                };
+                shell.apply_acf_document_edit(file_id, new_text, action_msg.clone(), window, cx);
+                shell.open_timing_panel(window, cx);
+                let _ = panel_entity.update(cx, |panel, cx| {
+                    panel.status_notice = Some(action_msg);
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    fn mark_port_untimed(
+        &mut self,
+        port_name: String,
+        direction: PortDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let shell = self.shell.clone();
+        let panel_entity = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                // Prefer the writable ACF file that already declares `pin <port_name>`.
+                let matching_writable = {
+                    let docs = shell.shared.documents.borrow();
+                    docs.iter()
+                        .find(|doc| {
+                            doc.language == Language::Acf
+                                && !doc.read_only
+                                && acf_syntax::parse(&doc.text).tree().pins().any(|pin| {
+                                    pin.port().is_some_and(|p| {
+                                        p.segments().first().is_some_and(|s| s.name == port_name)
+                                    })
+                                })
+                        })
+                        .map(|doc| doc.id)
+                };
+                let Some(file_id) =
+                    matching_writable.or_else(|| shell.ensure_writable_acf_file(window, cx))
+                else {
+                    let _ = panel_entity.update(cx, |panel, cx| {
+                        panel.status_notice = Some(
+                            "Could not find or create a writable .acf file in this project."
+                                .to_owned(),
+                        );
+                        cx.notify();
+                    });
+                    return;
+                };
+                let existing_text = {
+                    let docs = shell.shared.documents.borrow();
+                    let Some(doc) = docs.get(file_id) else {
+                        return;
+                    };
+                    if doc.read_only {
+                        return;
+                    }
+                    doc.text.clone()
+                };
+                let new_text = mark_port_untimed_in_acf(&existing_text, &port_name, direction);
+                if new_text == existing_text {
+                    let _ = panel_entity.update(cx, |panel, cx| {
+                        panel.status_notice =
+                            Some(format!("Port `{port_name}` is already marked untimed."));
+                        cx.notify();
+                    });
+                    return;
+                }
+                let action_msg =
+                    format!("Marked port `{port_name}` UNTIMED in ACF (rebuild to verify)");
+                shell.apply_acf_document_edit(file_id, new_text, action_msg.clone(), window, cx);
+                shell.open_timing_panel(window, cx);
+                let _ = panel_entity.update(cx, |panel, cx| {
+                    panel.status_notice = Some(action_msg);
+                    cx.notify();
+                });
+            });
+        });
+    }
+
+    fn render_clock_relationships(
+        &self,
+        pairs: &[ClockPairEntry],
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if pairs.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted;
+        let muted_fg = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+
+        Some(
+            div()
+                .id("timing-clock-relationships-section")
+                .test_support()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_sm().font_semibold().child("Clock Relationships"))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted_fg)
+                                .child("Clocks default to Timed; mark unrelated domains Async or use async_fifo"),
+                        ),
+                )
+                .child(
+                    div()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .px_3()
+                                .py_1p5()
+                                .bg(muted)
+                                .border_b_1()
+                                .border_color(border)
+                                .text_xs()
+                                .font_semibold()
+                                .text_color(muted_fg)
+                                .child(div().flex_1().child("Clock Pair"))
+                                .child(div().w(px(110.)).child("Relationship"))
+                                .child(div().w(px(85.)).child("WNS"))
+                                .child(div().w(px(110.)).child("Action")),
+                        )
+                        .children(pairs.iter().enumerate().map(|(i, pair)| {
+                            let is_async = pair.state == ClockRelationState::Asynchronous;
+                            let is_exclusive = pair.state == ClockRelationState::Exclusive;
+                            let badge_color = match pair.state {
+                                ClockRelationState::Timed if pair.unsafe_cdc => theme.danger,
+                                ClockRelationState::Timed => theme.info,
+                                ClockRelationState::Asynchronous => theme.warning,
+                                ClockRelationState::Exclusive => muted_fg,
+                            };
+                            let clk_a = pair.clock_a.clone();
+                            let clk_b = pair.clock_b.clone();
+                            let make_async = !is_async;
+                            div()
+                                .id(("timing-clock-rel-row", i))
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .px_3()
+                                .py_1p5()
+                                .border_t_1()
+                                .border_color(border.alpha(0.5))
+                                .text_xs()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .font_family(mono.clone())
+                                        .text_color(theme.foreground)
+                                        .child(format!("{} ↔ {}", pair.clock_a, pair.clock_b)),
+                                )
+                                .child(
+                                    div().w(px(110.)).child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "timing-clock-rel-badge-{i}"
+                                            )))
+                                            .test_support()
+                                            .aria_label(pair.state.label())
+                                            .flex()
+                                            .items_center()
+                                            .px_1p5()
+                                            .py_0p5()
+                                            .rounded_sm()
+                                            .bg(badge_color.alpha(0.14))
+                                            .text_color(badge_color)
+                                            .font_medium()
+                                            .child(pair.state.label()),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w(px(85.))
+                                        .font_family(mono.clone())
+                                        .text_color(slack_color(pair.interaction_wns_ns, theme))
+                                        .child(fmt_slack(pair.interaction_wns_ns)),
+                                )
+                                .child(div().w(px(110.)).child(if is_exclusive {
+                                    div()
+                                        .text_color(muted_fg)
+                                        .child("Exclusive in ACF")
+                                        .into_any_element()
+                                } else {
+                                    Button::new(SharedString::from(format!(
+                                        "timing-clock-rel-toggle-{i}"
+                                    )))
+                                        .small()
+                                        .outline()
+                                        .label(if is_async { "Make Timed" } else { "Mark Async" })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.toggle_clock_pair_async(
+                                                clk_a.clone(),
+                                                clk_b.clone(),
+                                                make_async,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .into_any_element()
+                                }))
+                        })),
+                )
+                .into_any_element(),
+        )
     }
 
     fn build_directory(&self) -> Option<std::path::PathBuf> {
@@ -1173,6 +1503,10 @@ impl TimingPanel {
                 }))
         });
 
+        let (constraints, _) = self.live_constraints_and_ports();
+        let clock_pairs = collect_clock_pairs(constraints.as_ref(), Some(timing));
+        let relationships_section = self.render_clock_relationships(&clock_pairs, cx);
+
         smooth_vertical_scroll_region(
             "timing-overview-scroll-region",
             "timing-overview-scroll",
@@ -1185,6 +1519,7 @@ impl TimingPanel {
                 .children(self.render_marginal_banner(timing, cx))
                 .child(cards)
                 .child(clocks_section)
+                .children(relationships_section)
                 .children(diagnoses_section)
                 .children(interactions_section)
                 .children(warnings_section),
@@ -1578,12 +1913,46 @@ impl TimingPanel {
                     }),
             );
 
+        let (live_constraints, live_top_ports) = self.live_constraints_and_ports();
+        let known_acf_clocks: BTreeSet<String> = live_constraints
+            .as_ref()
+            .map(|set| {
+                set.pins
+                    .iter()
+                    .filter(|p| p.attributes.frequency_hz.is_some())
+                    .map(|p| p.port.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cdc_clock_pair = match (path.launch_clock.as_deref(), path.capture_clock.as_deref()) {
+            (Some(launch), Some(capture)) => {
+                let a = normalize_clock_name(launch, &known_acf_clocks);
+                let b = normalize_clock_name(capture, &known_acf_clocks);
+                (!a.is_empty() && !b.is_empty() && a != b).then_some((a, b))
+            }
+            _ => None,
+        };
+        let untimed_target = path
+            .is_failing()
+            .then(|| {
+                untimed_port_quickfix_target(
+                    &path.source,
+                    &path.destination,
+                    live_top_ports.as_ref(),
+                    live_constraints.as_ref(),
+                )
+            })
+            .flatten();
+
         let diagnoses = (!path.diagnoses.is_empty()).then(|| {
             div()
                 .flex()
                 .flex_col()
                 .gap_1p5()
-                .children(path.diagnoses.iter().map(|d| {
+                .children(path.diagnoses.iter().enumerate().map(|(diag_idx, d)| {
+                    let show_async_fix =
+                        d.kind == TimingDiagnosisKind::CrossClockDomain && cdc_clock_pair.is_some();
+                    let async_pair = show_async_fix.then(|| cdc_clock_pair.clone()).flatten();
                     div()
                         .p_2p5()
                         .rounded_sm()
@@ -1592,13 +1961,47 @@ impl TimingPanel {
                         .bg(theme.warning.alpha(0.08))
                         .flex()
                         .flex_col()
-                        .gap_0p5()
+                        .gap_1()
                         .child(
                             div()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(theme.warning)
-                                .child(d.badge.clone()),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(theme.warning)
+                                        .child(d.badge.clone()),
+                                )
+                                .when_some(async_pair, |row, (clk_a, clk_b)| {
+                                    let btn_id = if diag_idx == 0 {
+                                        SharedString::from("timing-quickfix-mark-async")
+                                    } else {
+                                        SharedString::from(format!(
+                                            "timing-quickfix-mark-async-{diag_idx}"
+                                        ))
+                                    };
+                                    row.child(
+                                        Button::new(btn_id)
+                                            .xsmall()
+                                            .outline()
+                                            .label(format!("Mark {clk_a} ↔ {clk_b} Async"))
+                                            .tooltip(
+                                                "Add `clock_group async` for these two clocks in your project ACF file",
+                                            )
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.toggle_clock_pair_async(
+                                                    clk_a.clone(),
+                                                    clk_b.clone(),
+                                                    true,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -1613,6 +2016,37 @@ impl TimingPanel {
                                 .child(format!("Suggestion: {}", d.suggestion)),
                         )
                 }))
+        });
+
+        let untimed_quickfix = untimed_target.map(|(port_name, direction)| {
+            let port_for_click = port_name.clone();
+            div()
+                .p_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(border)
+                .bg(muted)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_fg)
+                        .child(format!(
+                            "External I/O path involves top-level port `{port_name}`. If this pin is asynchronous (button, LED, reset, slow control), mark it untimed."
+                        )),
+                )
+                .child(
+                    Button::new("timing-quickfix-mark-untimed")
+                        .xsmall()
+                        .outline()
+                        .label(format!("Mark `{port_name}` Untimed"))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.mark_port_untimed(port_for_click.clone(), direction, window, cx);
+                        })),
+                )
         });
 
         let hops_table = if path.hops.is_empty() {
@@ -1835,6 +2269,7 @@ impl TimingPanel {
                 )
                 .child(delay_bar)
                 .children(diagnoses)
+                .children(untimed_quickfix)
                 .child(hops_table),
         )
         .flex_1()
@@ -2148,6 +2583,9 @@ impl Render for TimingPanel {
                     self.render_history(&history_entries, cx)
                 } else {
                     let shell_build = self.shell.clone();
+                    let (constraints, _) = self.live_constraints_and_ports();
+                    let clock_pairs = collect_clock_pairs(constraints.as_ref(), None);
+                    let relationships_section = self.render_clock_relationships(&clock_pairs, cx);
                     div()
                         .flex_1()
                         .flex()
@@ -2182,6 +2620,9 @@ impl Render for TimingPanel {
                                     });
                                 }),
                         )
+                        .when_some(relationships_section, |container, rel| {
+                            container.child(div().w_full().max_w(px(640.)).pt_4().child(rel))
+                        })
                         .into_any_element()
                 }
             }

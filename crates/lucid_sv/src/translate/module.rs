@@ -5,7 +5,7 @@ use lucid_syntax::ast;
 use num_traits::ToPrimitive;
 
 use crate::{
-    InstanceName, SignalName,
+    InstanceName, ModuleTimingConstraint, SignalName, TimingEndpoint,
     names::{dff_name, instance_port_name, signal_name},
 };
 
@@ -117,6 +117,98 @@ pub(super) fn module_instances(
         left.start == right.start && left.end == right.end && left.lucid_name == right.lucid_name
     });
     result
+}
+
+pub(super) fn module_timing_constraints(module: &ast::Module) -> Vec<ModuleTimingConstraint> {
+    let mut dffs = HashSet::new();
+    let mut instances = HashSet::new();
+    let mut ports = HashSet::new();
+    let mut constraints = Vec::new();
+
+    if let Some(port_list) = module.port_list() {
+        for port in port_list.ports() {
+            if let Some(name) = port.name() {
+                ports.insert(name.text());
+            }
+        }
+    }
+
+    if let Some(body) = module.body() {
+        for node in body.syntax().descendants() {
+            if let Some(dff) = ast::DffDec::cast(node.clone())
+                && let Some(name) = dff.name()
+            {
+                let lucid_name = name.text();
+                let is_async = dff
+                    .attributes()
+                    .any(|attr| matches!(attr.parse_timing(), Ok(ast::TimingAttribute::AsyncReg)));
+                if is_async {
+                    constraints.push(ModuleTimingConstraint::AsyncReg {
+                        endpoint: TimingEndpoint::Register {
+                            sv_name: dff_name(&lucid_name, "q"),
+                            indices: Vec::new(),
+                        },
+                    });
+                }
+                dffs.insert(lucid_name);
+            } else if let Some(inst) = ast::ModuleInst::cast(node)
+                && let Some(name) = inst.name()
+            {
+                let lucid_name = name.text();
+                let is_async = inst
+                    .attributes()
+                    .any(|attr| matches!(attr.parse_timing(), Ok(ast::TimingAttribute::AsyncReg)));
+                if is_async {
+                    constraints.push(ModuleTimingConstraint::AsyncReg {
+                        endpoint: TimingEndpoint::Instance {
+                            sv_name: signal_name(std::slice::from_ref(&lucid_name)),
+                            indices: Vec::new(),
+                        },
+                    });
+                }
+                instances.insert(lucid_name);
+            }
+        }
+    }
+
+    let resolve = |ep: &ast::AttrEndpoint| -> Option<TimingEndpoint> {
+        if dffs.contains(&ep.name) {
+            Some(TimingEndpoint::Register {
+                sv_name: dff_name(&ep.name, "q"),
+                indices: ep.indices.clone(),
+            })
+        } else if instances.contains(&ep.name) {
+            Some(TimingEndpoint::Instance {
+                sv_name: signal_name(std::slice::from_ref(&ep.name)),
+                indices: ep.indices.clone(),
+            })
+        } else if ports.contains(&ep.name) {
+            Some(TimingEndpoint::Port {
+                sv_name: signal_name(std::slice::from_ref(&ep.name)),
+                indices: ep.indices.clone(),
+            })
+        } else {
+            None
+        }
+    };
+
+    for attr in module.attributes() {
+        match attr.parse_timing() {
+            Ok(ast::TimingAttribute::CdcMaxDelay { from, to, max_ps }) => {
+                if let (Some(from), Some(to)) = (resolve(&from), resolve(&to)) {
+                    constraints.push(ModuleTimingConstraint::CdcMaxDelay { from, to, max_ps });
+                }
+            }
+            Ok(ast::TimingAttribute::FalsePath { from, to }) => {
+                if let (Some(from), Some(to)) = (resolve(&from), resolve(&to)) {
+                    constraints.push(ModuleTimingConstraint::FalsePath { from, to });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    constraints
 }
 
 pub(super) fn instance_port_types<'db>(
@@ -569,9 +661,18 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             .get("INIT")
             .map(|connection| self.connection_value(connection, "INIT", true, SignalMode::Read))
             .unwrap_or_else(|| "'0".to_owned());
-        sections
-            .declarations
-            .push_str(&format!("    {ty} {d}, {q} = {init};\n"));
+        let is_async_reg = dff
+            .attributes()
+            .any(|attr| matches!(attr.parse_timing(), Ok(ast::TimingAttribute::AsyncReg)));
+        if is_async_reg {
+            sections.declarations.push_str(&format!(
+                "    {ty} {d};\n    (* ASYNC_REG = \"TRUE\" *) {ty} {q} = {init};\n"
+            ));
+        } else {
+            sections
+                .declarations
+                .push_str(&format!("    {ty} {d}, {q} = {init};\n"));
+        }
         let Some(clock) = ports
             .get("clk")
             .map(|connection| self.connection_value(connection, "clk", false, SignalMode::Read))

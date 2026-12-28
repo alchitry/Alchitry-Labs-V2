@@ -73,6 +73,17 @@ pub(crate) fn prepare_with_config(
             constraint_directory.join("alchitry.xdc"),
             to_xdc_with_bitstream_xdc(&constraint_set, &top_ports, &bitstream_xdc),
         )?;
+        for (sv_module, ref_xdc) in
+            crate::cdc_constraints::vivado_ref_xdcs(&translation.name_map, &sv_top)
+        {
+            fs::write(
+                constraint_directory.join(format!(
+                    "{}{sv_module}.xdc",
+                    crate::cdc_constraints::VIVADO_REF_XDC_PREFIX
+                )),
+                ref_xdc,
+            )?;
+        }
     } else {
         fs::write(
             constraint_directory.join("alchitry.pcf"),
@@ -82,6 +93,14 @@ pub(crate) fn prepare_with_config(
             constraint_directory.join("alchitry.sdc"),
             to_sdc(&constraint_set, &top_ports),
         )?;
+        let component_sdc =
+            crate::cdc_constraints::icecube_component_sdc(&translation.name_map, &sv_top);
+        if !component_sdc.is_empty() {
+            fs::write(
+                constraint_directory.join("alchitry_components.sdc"),
+                component_sdc,
+            )?;
+        }
     }
     for file in &inputs.constraint_files {
         if let Language::NativeConstraint(format) = file.language {

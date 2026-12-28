@@ -3,32 +3,41 @@
     "description" : "Pin constraints for the Ft V1 element."
 **/
 STANDARD(LVCMOS33), PINOUT(V1) { // standard 3.3V IO standard
-    pin ft_clk B33 FREQUENCY(100MHz);
+    pin ft_clk B33 FREQUENCY(100MHz)
 
-    pin ft_rxf A28;
-    pin ft_txe A27;
+    // FT600 245 Synchronous FIFO inputs (T1 = 3.0ns setup, T2 = 3.5ns hold, +/-0.2ns board skew)
+    INPUT_DELAY(ft_clk, min=3.3ns, max=7.2ns) {
+        pin ft_rxf A28
+        pin ft_txe A27
+    }
 
-    pin ft_data[0] B24;
-    pin ft_data[1] B23;
-    pin ft_data[2] B21;
-    pin ft_data[3] B20;
-    pin ft_data[4] B18;
-    pin ft_data[5] B17;
-    pin ft_data[6] B15;
-    pin ft_data[7] B14;
-    pin ft_data[8] B27;
-    pin ft_data[9] B28;
-    pin ft_data[10] B30;
-    pin ft_data[11] B31;
-    pin ft_data[12] B36;
-    pin ft_data[13] B37;
-    pin ft_data[14] A21;
-    pin ft_data[15] A20;
+    // Bidirectional data & byte-enable bus (FT600 T1/T2 input, T3 = 1.0ns / T4 = 4.8ns output)
+    INPUT_DELAY(ft_clk, min=3.3ns, max=7.2ns), OUTPUT_DELAY(ft_clk, min=-4.5ns, max=1.5ns) {
+        pin ft_data[0] B24
+        pin ft_data[1] B23
+        pin ft_data[2] B21
+        pin ft_data[3] B20
+        pin ft_data[4] B18
+        pin ft_data[5] B17
+        pin ft_data[6] B15
+        pin ft_data[7] B14
+        pin ft_data[8] B27
+        pin ft_data[9] B28
+        pin ft_data[10] B30
+        pin ft_data[11] B31
+        pin ft_data[12] B36
+        pin ft_data[13] B37
+        pin ft_data[14] A21
+        pin ft_data[15] A20
 
-    pin ft_be[0] A18;
-    pin ft_be[1] A17;
+        pin ft_be[0] A18
+        pin ft_be[1] A17
+    }
 
-    pin ft_rd A31;
-    pin ft_wr A30;
-    pin ft_oe B34;
+    // FT600 245 Synchronous FIFO outputs (T3 = 1.0ns setup, T4 = 4.8ns hold, +0.3..0.5ns board delay)
+    OUTPUT_DELAY(ft_clk, min=-4.5ns, max=1.5ns) {
+        pin ft_rd A31
+        pin ft_wr A30
+        pin ft_oe B34
+    }
 }

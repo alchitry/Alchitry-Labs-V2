@@ -49,6 +49,18 @@
    This module uses SPI mode 0, CPOL = 0 and CPHA = 0.
 */
 
+#[cdc_max_delay(data_out_flag -> data_out_valid_sync[0])]
+#[cdc_max_delay(bit_in_ct -> bit_in_ct_is_0_to_1_sync[0])]
+#[cdc_max_delay(bit_in_ct -> bit_in_ct_is_2_to_3_sync[0])]
+#[cdc_max_delay(data_in_buffer -> data_in_shift)]
+#[cdc_max_delay(data_in_full -> data_in_shift)]
+#[false_path(data_out_valid_sync -> data_out_flag)]
+#[false_path(cs -> cs_pipe)]
+#[false_path(cs -> data_out_buffer)]
+#[false_path(cs -> data_out_shift)]
+#[false_path(cs -> bit_out_ct)]
+#[false_path(cs -> data_in_shift)]
+#[false_path(cs -> bit_in_ct)]
 module spi_fast_peripheral #(
     OUTPUT_ON_FALLING ~ 1 : OUTPUT_ON_FALLING == 0 || OUTPUT_ON_FALLING == 1
 )(
@@ -67,15 +79,19 @@ module spi_fast_peripheral #(
 ) {
 
     .clk(clk) {
+        #[async_reg]
         dff cs_pipe[3]
 
         .rst(rst) {
+            #[async_reg]
             dff data_out_valid_sync[4]
 
             dff data_in_buffer[8]
             dff data_in_full
 
+            #[async_reg]
             dff bit_in_ct_is_0_to_1_sync[3]
+            #[async_reg]
             dff bit_in_ct_is_2_to_3_sync[3]
         }
     }

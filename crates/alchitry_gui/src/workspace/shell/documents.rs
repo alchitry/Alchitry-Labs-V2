@@ -115,7 +115,11 @@ impl WorkspaceShell {
             "// Pin and clock constraints\n",
         )
         .ok()?;
+        let previous_build = self.shared.last_build.borrow().clone();
         self.refresh_project_preserving_overlays(window, cx, None);
+        if previous_build.is_some() && self.shared.last_build.borrow().is_none() {
+            *self.shared.last_build.borrow_mut() = previous_build;
+        }
         self.shared
             .documents
             .borrow()

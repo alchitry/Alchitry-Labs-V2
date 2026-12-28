@@ -688,6 +688,7 @@ mod tests {
                             end: 123,
                         },
                     ],
+                    timing_constraints: Vec::new(),
                 },
                 ModuleName {
                     lucid_module: "alu_core".to_owned(),
@@ -711,6 +712,7 @@ mod tests {
                         },
                     ],
                     instances: Vec::new(),
+                    timing_constraints: Vec::new(),
                 },
             ],
         }
@@ -807,6 +809,7 @@ mod tests {
                         end: 48,
                     }],
                     instances: Vec::new(),
+                    timing_constraints: Vec::new(),
                 },
                 ModuleName {
                     lucid_module: "edge_detector".to_owned(),
@@ -830,6 +833,7 @@ mod tests {
                         },
                     ],
                     instances: Vec::new(),
+                    timing_constraints: Vec::new(),
                 },
                 ModuleName {
                     lucid_module: "alchitry_top".to_owned(),
@@ -881,6 +885,7 @@ mod tests {
                             end: 108,
                         },
                     ],
+                    timing_constraints: Vec::new(),
                 },
             ],
         };

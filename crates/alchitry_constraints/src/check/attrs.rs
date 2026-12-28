@@ -5,11 +5,14 @@ use text_size::TextRange;
 
 use super::{
     ATTRIBUTE, BANK_VCCO, Checker, DIFF_TERM, DRIVE, DUPLICATE_ATTRIBUTE, MISSING_STANDARD, PULL,
-    SLEW, STANDARD_DIRECTION,
+    SLEW, STANDARD_DIRECTION, TIMING_DIRECTION,
     pin::{ResolvedPin, current_converter},
     quote_list,
 };
-use crate::model::{ConstraintFile, Located, PinAttributes, PinPull, PortDirection, PortPath};
+use crate::model::{
+    ClockEdge, ConstraintFile, IoDelayConstraint, Located, PinAttributes, PinPull, PortDirection,
+    PortPath,
+};
 
 #[derive(Clone, Debug)]
 pub(super) struct RawAttribute {
@@ -18,6 +21,7 @@ pub(super) struct RawAttribute {
     pub(super) file: FileId,
     pub(super) range: TextRange,
     pub(super) frequency_hz: Option<u64>,
+    pub(super) io_delay: Option<IoDelayConstraint>,
 }
 
 struct AttributeInput {
@@ -103,6 +107,7 @@ impl Checker<'_> {
             value_range,
         } = input;
         let mut frequency_hz = None;
+        let mut io_delay = None;
         match name.as_str() {
             "SIDE" => {
                 let expected = self
@@ -239,6 +244,25 @@ impl Checker<'_> {
                 self.invalid_attr(&name, &value, "Expected TRUE or FALSE.", file, value_range);
                 return None;
             }
+            "UNTIMED" => {
+                if !value.is_empty() && !matches!(value.as_str(), "TRUE" | "FALSE") {
+                    self.invalid_attr(
+                        &name,
+                        &value,
+                        "Use bare UNTIMED or UNTIMED(TRUE) / UNTIMED(FALSE).",
+                        file,
+                        value_range,
+                    );
+                    return None;
+                }
+            }
+            "INPUT_DELAY" | "OUTPUT_DELAY" => match parse_io_delay(&value) {
+                Ok(parsed) => io_delay = Some(parsed),
+                Err(message) => {
+                    self.invalid_attr(&name, &value, message, file, value_range);
+                    return None;
+                }
+            },
             "PULL" | "DRIVE" | "SLEW" | "DIFF_TERM" => {}
             _ => {
                 self.emit(
@@ -257,6 +281,7 @@ impl Checker<'_> {
             file,
             range,
             frequency_hz,
+            io_delay,
         })
     }
 
@@ -533,6 +558,53 @@ impl Checker<'_> {
             }
         }
 
+        if attributes.untimed.as_ref().is_some_and(|u| u.value) {
+            if let Some(delay) = &attributes.input_delay {
+                self.emit(
+                    Severity::Error,
+                    ATTRIBUTE,
+                    "UNTIMED cannot be combined with INPUT_DELAY on the same pin.",
+                    delay.file,
+                    delay.range,
+                );
+                return None;
+            }
+            if let Some(delay) = &attributes.output_delay {
+                self.emit(
+                    Severity::Error,
+                    ATTRIBUTE,
+                    "UNTIMED cannot be combined with OUTPUT_DELAY on the same pin.",
+                    delay.file,
+                    delay.range,
+                );
+                return None;
+            }
+        }
+        if let Some(delay) = &attributes.input_delay
+            && port_direction == Some(PortDirection::Output)
+        {
+            self.emit(
+                Severity::Error,
+                TIMING_DIRECTION,
+                format!("INPUT_DELAY cannot be applied to output port \"{port}\"."),
+                delay.file,
+                delay.range,
+            );
+            return None;
+        }
+        if let Some(delay) = &attributes.output_delay
+            && port_direction == Some(PortDirection::Input)
+        {
+            self.emit(
+                Severity::Error,
+                TIMING_DIRECTION,
+                format!("OUTPUT_DELAY cannot be applied to input port \"{port}\"."),
+                delay.file,
+                delay.range,
+            );
+            return None;
+        }
+
         Some(attributes)
     }
 }
@@ -551,6 +623,121 @@ fn parse_frequency(value: &str) -> Option<u64> {
     };
     let result = (number * scale).round();
     (result.is_finite() && result >= 0.0 && result <= u64::MAX as f64).then_some(result as u64)
+}
+
+fn parse_time_ps(raw: &str) -> Option<i64> {
+    let value = raw.trim();
+    let unit_start = value.find(|character: char| character.is_ascii_alphabetic())?;
+    let number = value[..unit_start].trim().parse::<f64>().ok()?;
+    if !number.is_finite() {
+        return None;
+    }
+    let unit = value[unit_start..].trim().to_ascii_lowercase();
+    let scale = match unit.as_str() {
+        "ps" => 1.0,
+        "ns" => 1_000.0,
+        "us" => 1_000_000.0,
+        _ => return None,
+    };
+    let result = (number * scale).round();
+    (result.is_finite() && result >= i64::MIN as f64 && result <= i64::MAX as f64)
+        .then_some(result as i64)
+}
+
+fn parse_io_delay(value: &str) -> Result<IoDelayConstraint, String> {
+    let parts: Vec<&str> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.len() < 2 {
+        return Err(
+            "Expected <clock>, <delay> or <clock>, min=<delay>, max=<delay> (for example INPUT_DELAY(ft_clk, min=3.3ns, max=7.2ns))."
+                .to_owned(),
+        );
+    }
+    let clock_raw = parts[0].trim();
+    let clock = clock_raw
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(clock_raw)
+        .trim()
+        .to_owned();
+    if clock.is_empty() {
+        return Err("Expected a clock name as the first argument.".to_owned());
+    }
+
+    let mut min_ps: Option<i64> = None;
+    let mut max_ps: Option<i64> = None;
+    let mut edge = ClockEdge::Rising;
+
+    for arg in &parts[1..] {
+        if let Some((key, val)) = arg.split_once('=') {
+            let key = key.trim().to_ascii_lowercase();
+            let val = val.trim();
+            match key.as_str() {
+                "min" => {
+                    let parsed = parse_time_ps(val).ok_or_else(|| {
+                        format!("Invalid min delay \"{val}\". Expected a signed time with unit ps, ns, or us.")
+                    })?;
+                    min_ps = Some(parsed);
+                }
+                "max" => {
+                    let parsed = parse_time_ps(val).ok_or_else(|| {
+                        format!("Invalid max delay \"{val}\". Expected a signed time with unit ps, ns, or us.")
+                    })?;
+                    max_ps = Some(parsed);
+                }
+                "edge" => match val.to_ascii_lowercase().as_str() {
+                    "rise" | "rising" => edge = ClockEdge::Rising,
+                    "fall" | "falling" => edge = ClockEdge::Falling,
+                    _ => {
+                        return Err(format!(
+                            "Invalid edge \"{val}\". Expected \"rise\" or \"fall\"."
+                        ));
+                    }
+                },
+                _ => {
+                    return Err(format!(
+                        "Unknown delay option \"{key}\". Expected min, max, or edge."
+                    ));
+                }
+            }
+        } else if let Some(parsed) = parse_time_ps(arg) {
+            if min_ps.is_none() && max_ps.is_none() {
+                min_ps = Some(parsed);
+                max_ps = Some(parsed);
+            } else {
+                return Err(format!(
+                    "Unexpected positional delay \"{arg}\". Use min=... and max=... for separate bounds."
+                ));
+            }
+        } else {
+            return Err(format!(
+                "Invalid delay argument \"{arg}\". Expected a time value (for example 4ns) or min=... / max=... / edge=rise|fall."
+            ));
+        }
+    }
+
+    if min_ps.is_none() && max_ps.is_none() {
+        return Err("Expected at least one delay bound (min=... and/or max=...).".to_owned());
+    }
+    if let (Some(min), Some(max)) = (min_ps, max_ps)
+        && min > max
+    {
+        return Err(format!(
+            "Minimum delay ({:.3}ns) cannot exceed maximum delay ({:.3}ns).",
+            min as f64 / 1000.0,
+            max as f64 / 1000.0
+        ));
+    }
+
+    Ok(IoDelayConstraint {
+        clock,
+        min_ps,
+        max_ps,
+        edge,
+    })
 }
 
 fn make_attributes(attributes: &[RawAttribute]) -> PinAttributes {
@@ -581,6 +768,15 @@ fn make_attributes(attributes: &[RawAttribute]) -> PinAttributes {
             "FALSE" => Some(locate(attribute, false)),
             _ => None,
         }),
+        untimed: first("UNTIMED").and_then(|attribute| match attribute.value.as_str() {
+            "" | "TRUE" => Some(locate(attribute, true)),
+            "FALSE" => Some(locate(attribute, false)),
+            _ => None,
+        }),
+        input_delay: first("INPUT_DELAY")
+            .and_then(|attribute| attribute.io_delay.clone().map(|v| locate(attribute, v))),
+        output_delay: first("OUTPUT_DELAY")
+            .and_then(|attribute| attribute.io_delay.clone().map(|v| locate(attribute, v))),
     }
 }
 
@@ -598,7 +794,8 @@ fn board_is_ice40(board: Option<Board>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_frequency;
+    use super::{parse_frequency, parse_io_delay, parse_time_ps};
+    use crate::model::{ClockEdge, IoDelayConstraint};
 
     #[test]
     fn parse_frequency_handles_units_decimals_spaces_and_rejects_invalid_strings() {
@@ -615,5 +812,35 @@ mod tests {
         assert_eq!(parse_frequency("-5MHz"), None);
         assert_eq!(parse_frequency("abcMHz"), None);
         assert_eq!(parse_frequency("100THz"), None);
+    }
+
+    #[test]
+    fn parse_time_and_io_delay_handle_signed_units_and_validation() {
+        assert_eq!(parse_time_ps("3.3ns"), Some(3300));
+        assert_eq!(parse_time_ps("-4.5ns"), Some(-4500));
+        assert_eq!(parse_time_ps("250ps"), Some(250));
+        assert_eq!(parse_time_ps("1.5us"), Some(1_500_000));
+        assert_eq!(parse_time_ps("10"), None);
+
+        assert_eq!(
+            parse_io_delay("ft_clk, min=-4.5ns, max=1.5ns"),
+            Ok(IoDelayConstraint {
+                clock: "ft_clk".to_owned(),
+                min_ps: Some(-4500),
+                max_ps: Some(1500),
+                edge: ClockEdge::Rising,
+            })
+        );
+        assert_eq!(
+            parse_io_delay("clk, 4ns, edge=fall"),
+            Ok(IoDelayConstraint {
+                clock: "clk".to_owned(),
+                min_ps: Some(4000),
+                max_ps: Some(4000),
+                edge: ClockEdge::Falling,
+            })
+        );
+        assert!(parse_io_delay("ft_clk, min=5ns, max=2ns").is_err());
+        assert!(parse_io_delay("ft_clk").is_err());
     }
 }

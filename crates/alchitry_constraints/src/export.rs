@@ -1,8 +1,11 @@
-use std::fmt::Write as _;
+use std::{collections::HashMap, fmt::Write as _};
 
 use alchitry_boards::Board;
 
-use crate::{ConstraintSet, PinConstraint, PinPull, PortPath, PortType, Selector, TopPorts};
+use crate::{
+    ClockEdge, ConstraintSet, IoDelayConstraint, PinConstraint, PinPull, PortDirection, PortPath,
+    PortType, Selector, TopPorts,
+};
 
 /// Default Vivado bitstream and configuration XDC snippet injected into `alchitry.xdc`
 /// for a given SPI flash bus width.
@@ -34,7 +37,7 @@ pub fn to_xdc_with_bitstream_xdc(
     bitstream_xdc: &str,
 ) -> String {
     let mut output = String::new();
-    let mut clocks = Vec::new();
+    let mut clock_aliases = HashMap::new();
     for pin in &set.pins {
         let Some(port) = exported_port(pin, top) else {
             continue;
@@ -111,17 +114,11 @@ pub fn to_xdc_with_bitstream_xdc(
                 tcl_value(&port)
             )
             .unwrap();
-            clocks.push(clock_name);
+            register_clock_aliases(&mut clock_aliases, pin, &port, &clock_name);
         }
     }
-    if clocks.len() > 1 {
-        let groups = clocks
-            .iter()
-            .map(|clock| format!("-group [get_clocks {}]", tcl_value(clock)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        writeln!(output, "set_clock_groups -asynchronous {groups}").unwrap();
-    }
+    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases);
+    emit_clock_groups(&mut output, set, &clock_aliases);
     // Bitstream and configuration XDC snippet injected for `[current_design]`.
     if !bitstream_xdc.trim().is_empty() {
         let normalized = bitstream_xdc.replace("\r\n", "\n");
@@ -171,7 +168,7 @@ pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
 
 pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
     let mut output = String::new();
-    let mut clocks = Vec::new();
+    let mut clock_aliases = HashMap::new();
     for pin in &set.pins {
         let (Some(port), Some(frequency)) = (
             exported_port(pin, top),
@@ -192,18 +189,167 @@ pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
             tcl_value(&port)
         )
         .unwrap();
-        clocks.push(clock_name);
+        register_clock_aliases(&mut clock_aliases, pin, &port, &clock_name);
     }
-    if clocks.len() > 1 {
-        let groups = clocks
-            .iter()
-            .map(|clock| format!("-group [get_clocks {}]", tcl_value(clock)))
-            .collect::<Vec<_>>()
-            .join(" ");
-        writeln!(output, "set_clock_groups -asynchronous {groups}").unwrap();
-    }
+    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases);
+    emit_clock_groups(&mut output, set, &clock_aliases);
     append_native(&mut output, set);
     output
+}
+
+fn register_clock_aliases(
+    aliases: &mut HashMap<String, String>,
+    pin: &PinConstraint,
+    exported_port: &str,
+    clock_name: &str,
+) {
+    aliases.insert(pin.port.to_string(), clock_name.to_owned());
+    aliases.insert(exported_port.to_owned(), clock_name.to_owned());
+    aliases.insert(clock_name.to_owned(), clock_name.to_owned());
+    if pin.port.selectors.is_empty() {
+        aliases
+            .entry(pin.port.name.clone())
+            .or_insert_with(|| clock_name.to_owned());
+    }
+}
+
+fn resolve_clock_name<'a>(raw: &'a str, aliases: &'a HashMap<String, String>) -> &'a str {
+    aliases.get(raw).map(String::as_str).unwrap_or(raw)
+}
+
+fn emit_pin_timing_constraints(
+    output: &mut String,
+    set: &ConstraintSet,
+    top: &TopPorts,
+    clock_aliases: &HashMap<String, String>,
+) {
+    for pin in &set.pins {
+        let Some(port) = exported_port(pin, top) else {
+            continue;
+        };
+        let direction = top.get(&pin.port.name).map(|p| p.direction);
+        if pin
+            .attributes
+            .untimed
+            .as_ref()
+            .is_some_and(|untimed| untimed.value)
+        {
+            match direction {
+                Some(PortDirection::Input) => {
+                    writeln!(
+                        output,
+                        "set_false_path -from [get_ports {}]",
+                        tcl_value(&port)
+                    )
+                    .unwrap();
+                }
+                Some(PortDirection::Output) => {
+                    writeln!(
+                        output,
+                        "set_false_path -to [get_ports {}]",
+                        tcl_value(&port)
+                    )
+                    .unwrap();
+                }
+                Some(PortDirection::InOut) | None => {
+                    writeln!(
+                        output,
+                        "set_false_path -from [get_ports {}]",
+                        tcl_value(&port)
+                    )
+                    .unwrap();
+                    writeln!(
+                        output,
+                        "set_false_path -to [get_ports {}]",
+                        tcl_value(&port)
+                    )
+                    .unwrap();
+                }
+            }
+            continue;
+        }
+        if let Some(delay) = &pin.attributes.input_delay {
+            emit_io_delay(
+                output,
+                "set_input_delay",
+                &delay.value,
+                &port,
+                clock_aliases,
+            );
+        }
+        if let Some(delay) = &pin.attributes.output_delay {
+            emit_io_delay(
+                output,
+                "set_output_delay",
+                &delay.value,
+                &port,
+                clock_aliases,
+            );
+        }
+    }
+}
+
+fn emit_io_delay(
+    output: &mut String,
+    command: &str,
+    delay: &IoDelayConstraint,
+    port: &str,
+    clock_aliases: &HashMap<String, String>,
+) {
+    let clock = resolve_clock_name(&delay.clock, clock_aliases);
+    let edge = match delay.edge {
+        ClockEdge::Rising => "",
+        ClockEdge::Falling => " -clock_fall",
+    };
+    if let Some(max_ps) = delay.max_ps {
+        writeln!(
+            output,
+            "{command} -clock [get_clocks {}] -max {:.3}{edge} [get_ports {}]",
+            tcl_value(clock),
+            max_ps as f64 / 1000.0,
+            tcl_value(port)
+        )
+        .unwrap();
+    }
+    if let Some(min_ps) = delay.min_ps {
+        writeln!(
+            output,
+            "{command} -clock [get_clocks {}] -min {:.3}{edge} [get_ports {}]",
+            tcl_value(clock),
+            min_ps as f64 / 1000.0,
+            tcl_value(port)
+        )
+        .unwrap();
+    }
+}
+
+fn emit_clock_groups(
+    output: &mut String,
+    set: &ConstraintSet,
+    clock_aliases: &HashMap<String, String>,
+) {
+    for group_decl in &set.clock_groups {
+        let mut rendered_groups = Vec::new();
+        for group in &group_decl.groups {
+            let clocks = group
+                .iter()
+                .map(|clk| tcl_value(resolve_clock_name(clk, clock_aliases)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !clocks.is_empty() {
+                rendered_groups.push(format!("-group [get_clocks {clocks}]"));
+            }
+        }
+        if rendered_groups.len() >= 2 {
+            writeln!(
+                output,
+                "set_clock_groups {} {}",
+                group_decl.kind.sdc_flag(),
+                rendered_groups.join(" ")
+            )
+            .unwrap();
+        }
+    }
 }
 
 fn unique_clock_name(port: &PortPath, pins: &[PinConstraint]) -> String {
@@ -344,10 +490,12 @@ mod tests {
                     slew: None,
                     frequency_hz: Some(loc(100_000_000)),
                     diff_term: None,
+                    ..PinAttributes::default()
                 },
                 file: FileId(1),
                 range: TextRange::empty(TextSize::from(0)),
             }],
+            clock_groups: Vec::new(),
             native: vec![NativeBlock {
                 text: "set_property PACKAGE_PIN N1 [get_ports rst]".to_owned(),
                 file: FileId(1),
@@ -524,7 +672,9 @@ mod tests {
     }
 
     #[test]
-    fn multiple_clocks_emit_asynchronous_clock_groups_in_xdc_and_sdc() {
+    fn multiple_clocks_do_not_force_async_and_explicit_clock_groups_emit_in_xdc_and_sdc() {
+        use crate::{ClockGroupConstraint, ClockGroupKind};
+
         let make_clk = |name: &str, pin: &str, freq: u64| PinConstraint {
             port: PortPath {
                 name: name.to_owned(),
@@ -541,13 +691,26 @@ mod tests {
             file: FileId(1),
             range: TextRange::empty(TextSize::from(0)),
         };
-        let constraints = ConstraintSet {
+        let mut constraints = ConstraintSet {
             pins: vec![
                 make_clk("clk_a", "N14", 100_000_000),
                 make_clk("clk_b", "T8", 50_000_000),
             ],
+            clock_groups: Vec::new(),
             native: Vec::new(),
         };
+
+        let xdc_timed = to_xdc_with_bitstream_xdc(&constraints, &TopPorts::default(), "");
+        assert!(!xdc_timed.contains("set_clock_groups"), "{xdc_timed}");
+        let sdc_timed = to_sdc(&constraints, &TopPorts::default());
+        assert!(!sdc_timed.contains("set_clock_groups"), "{sdc_timed}");
+
+        constraints.clock_groups.push(ClockGroupConstraint {
+            kind: ClockGroupKind::Asynchronous,
+            groups: vec![vec!["clk_a".to_owned()], vec!["clk_b".to_owned()]],
+            file: FileId(1),
+            range: TextRange::empty(TextSize::from(0)),
+        });
         let expected = "set_clock_groups -asynchronous -group [get_clocks {clk_clk_a}] -group [get_clocks {clk_clk_b}]";
 
         let xdc = to_xdc_with_bitstream_xdc(&constraints, &TopPorts::default(), "");
@@ -555,6 +718,163 @@ mod tests {
 
         let sdc = to_sdc(&constraints, &TopPorts::default());
         assert!(sdc.contains(expected), "{sdc}");
+    }
+
+    #[test]
+    fn xdc_and_sdc_emit_untimed_and_io_delay_constraints() {
+        use crate::{ClockEdge, IoDelayConstraint};
+
+        let top = TopPorts {
+            ports: vec![
+                TopPort {
+                    name: "ft_clk".to_owned(),
+                    direction: PortDirection::Input,
+                    width: PortType::Bits(1),
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                TopPort {
+                    name: "ft_reset".to_owned(),
+                    direction: PortDirection::Output,
+                    width: PortType::Bits(1),
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                TopPort {
+                    name: "rst_n".to_owned(),
+                    direction: PortDirection::Input,
+                    width: PortType::Bits(1),
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                TopPort {
+                    name: "ft_data".to_owned(),
+                    direction: PortDirection::InOut,
+                    width: PortType::Bits(2),
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+            ],
+        };
+        let constraints = ConstraintSet {
+            pins: vec![
+                PinConstraint {
+                    port: PortPath {
+                        name: "ft_clk".to_owned(),
+                        selectors: Vec::new(),
+                    },
+                    resolved_port: Some("ft_clk".to_owned()),
+                    pin: "A41".to_owned(),
+                    fpga_pin: Some("N14".to_owned()),
+                    bank: Some(14),
+                    attributes: PinAttributes {
+                        frequency_hz: Some(loc(100_000_000)),
+                        ..PinAttributes::default()
+                    },
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                PinConstraint {
+                    port: PortPath {
+                        name: "ft_reset".to_owned(),
+                        selectors: Vec::new(),
+                    },
+                    resolved_port: Some("ft_reset".to_owned()),
+                    pin: "A5".to_owned(),
+                    fpga_pin: Some("M1".to_owned()),
+                    bank: Some(14),
+                    attributes: PinAttributes {
+                        untimed: Some(loc(true)),
+                        ..PinAttributes::default()
+                    },
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                PinConstraint {
+                    port: PortPath {
+                        name: "rst_n".to_owned(),
+                        selectors: Vec::new(),
+                    },
+                    resolved_port: Some("rst_n".to_owned()),
+                    pin: "RESET".to_owned(),
+                    fpga_pin: Some("P6".to_owned()),
+                    bank: Some(14),
+                    attributes: PinAttributes {
+                        untimed: Some(loc(true)),
+                        ..PinAttributes::default()
+                    },
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                PinConstraint {
+                    port: PortPath {
+                        name: "ft_data".to_owned(),
+                        selectors: vec![Selector::Index(0)],
+                    },
+                    resolved_port: Some("ft_data[0]".to_owned()),
+                    pin: "A39".to_owned(),
+                    fpga_pin: Some("K1".to_owned()),
+                    bank: Some(14),
+                    attributes: PinAttributes {
+                        input_delay: Some(loc(IoDelayConstraint {
+                            clock: "ft_clk".to_owned(),
+                            min_ps: Some(3300),
+                            max_ps: Some(7200),
+                            edge: ClockEdge::Rising,
+                        })),
+                        output_delay: Some(loc(IoDelayConstraint {
+                            clock: "ft_clk".to_owned(),
+                            min_ps: Some(-4500),
+                            max_ps: Some(1500),
+                            edge: ClockEdge::Rising,
+                        })),
+                        ..PinAttributes::default()
+                    },
+                    file: FileId(1),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+            ],
+            clock_groups: Vec::new(),
+            native: Vec::new(),
+        };
+
+        for exported in [
+            to_xdc_with_bitstream_xdc(&constraints, &top, ""),
+            to_sdc(&constraints, &top),
+        ] {
+            assert!(
+                exported.contains("set_false_path -to [get_ports {ft_reset}]"),
+                "{exported}"
+            );
+            assert!(
+                exported.contains("set_false_path -from [get_ports {rst_n}]"),
+                "{exported}"
+            );
+            assert!(
+                exported.contains(
+                    "set_input_delay -clock [get_clocks {clk_ft_clk}] -max 7.200 [get_ports {ft_data[0]}]"
+                ),
+                "{exported}"
+            );
+            assert!(
+                exported.contains(
+                    "set_input_delay -clock [get_clocks {clk_ft_clk}] -min 3.300 [get_ports {ft_data[0]}]"
+                ),
+                "{exported}"
+            );
+            assert!(
+                exported.contains(
+                    "set_output_delay -clock [get_clocks {clk_ft_clk}] -max 1.500 [get_ports {ft_data[0]}]"
+                ),
+                "{exported}"
+            );
+            assert!(
+                exported.contains(
+                    "set_output_delay -clock [get_clocks {clk_ft_clk}] -min -4.500 [get_ports {ft_data[0]}]"
+                ),
+                "{exported}"
+            );
+        }
     }
 
     #[test]
@@ -585,6 +905,7 @@ mod tests {
                 pin("p_down", Some(PinPull::Down), Some("FAST"), Some(true)),
                 pin("p_keep", Some(PinPull::Keep), Some("SLOW"), Some(false)),
             ],
+            clock_groups: Vec::new(),
             native: Vec::new(),
         };
         let xdc = to_xdc_with_bitstream_xdc(&constraints, &TopPorts::default(), "");
@@ -677,6 +998,7 @@ mod tests {
                     range: TextRange::empty(TextSize::from(0)),
                 },
             ],
+            clock_groups: Vec::new(),
             native: Vec::new(),
         };
         let top = TopPorts::default();
@@ -692,6 +1014,7 @@ mod tests {
         let mut output = String::from("existing_line");
         let native_set = ConstraintSet {
             pins: Vec::new(),
+            clock_groups: Vec::new(),
             native: vec![NativeBlock {
                 text: "native_cmd".to_owned(),
                 file: FileId(1),

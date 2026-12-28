@@ -333,11 +333,14 @@ fn merged_xdc(directory: &Path) -> Result<String, std::io::Error> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("xdc") || extension.eq_ignore_ascii_case("sdc")
-                })
+            crate::cdc_constraints::vivado_ref_module_name(path).is_none()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("xdc")
+                            || extension.eq_ignore_ascii_case("sdc")
+                    })
         })
         .collect::<Vec<_>>();
     paths.sort();
@@ -356,7 +359,17 @@ pub(crate) fn sanitize_xdc(text: &str) -> String {
     let mut output = String::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.contains("[current_design") {
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.contains("[current_design")
+            || trimmed.starts_with("set_input_delay ")
+            || trimmed.starts_with("set_output_delay ")
+            || trimmed.starts_with("set_false_path ")
+            || trimmed.starts_with("set_max_delay ")
+            || trimmed.starts_with("set_multicycle_path ")
+            || trimmed.starts_with("set_clock_groups ")
+            || trimmed.starts_with("set_property ASYNC_REG ")
+        {
             continue;
         }
         let without_name = remove_option(trimmed, "-name");
@@ -668,5 +681,28 @@ mod tests {
             unbrace_single_tokens("set_property -dict { PACKAGE_PIN {M16} } [get_ports {clk}]"),
             "set_property -dict { PACKAGE_PIN M16 } [get_ports clk]"
         );
+    }
+
+    #[test]
+    fn sanitize_xdc_strips_vivado_only_timing_exceptions_and_async_reg() {
+        let input = "\
+set_property PACKAGE_PIN N14 [get_ports {clk}]
+create_clock -period 10.000 -name clk_clk [get_ports {clk}]
+set_input_delay -clock [get_clocks {clk_ft_clk}] -max 7.200 [get_ports {ft_data[0]}]
+set_output_delay -clock [get_clocks {clk_ft_clk}] -min -4.500 [get_ports {ft_data[0]}]
+set_false_path -from [get_ports {rst_n}]
+set_max_delay -datapath_only -from [get_cells {a}] -to [get_cells {b}] 10.0
+set_clock_groups -asynchronous -group [get_clocks {clk_clk}] -group [get_clocks {clk_ft_clk}]
+set_property ASYNC_REG TRUE [get_cells -hier -filter {NAME =~ *D_rsync_q*}]
+";
+        let sanitized = sanitize_xdc(input);
+        assert!(sanitized.contains("PACKAGE_PIN N14"));
+        assert!(sanitized.contains("create_clock -period 10.000"));
+        assert!(!sanitized.contains("set_input_delay"));
+        assert!(!sanitized.contains("set_output_delay"));
+        assert!(!sanitized.contains("set_false_path"));
+        assert!(!sanitized.contains("set_max_delay"));
+        assert!(!sanitized.contains("set_clock_groups"));
+        assert!(!sanitized.contains("ASYNC_REG"));
     }
 }

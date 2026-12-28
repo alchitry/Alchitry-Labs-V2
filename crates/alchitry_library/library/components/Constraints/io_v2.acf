@@ -3,7 +3,7 @@
     "description" : "Pin constraints for the Io V2 element.",
     "supportedBoards" : ["V2"]
 **/
-PINOUT(V2), STANDARD(LVCMOS33), SIDE(TOP) {
+PINOUT(V2), STANDARD(LVCMOS33), SIDE(TOP), UNTIMED {
     pin io_led[0][0] A70
     pin io_led[0][1] A72
     pin io_led[0][2] A76

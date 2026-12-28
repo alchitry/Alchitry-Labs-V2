@@ -5,7 +5,11 @@ use crate::{
     parser::{Parser, TokenSet},
 };
 
-use super::{expr::expr, items::skip_balanced_braces, types};
+use super::{
+    expr::expr,
+    items::{attributes, peek_after_attributes, skip_balanced_braces},
+    types,
+};
 
 const STAT_RECOVERY: TokenSet = TokenSet::new(&[
     SyntaxKind::NEWLINE,
@@ -24,6 +28,7 @@ const STAT_RECOVERY: TokenSet = TokenSet::new(&[
     SyntaxKind::TEST_KW,
     SyntaxKind::FUN_KW,
     SyntaxKind::HASH,
+    SyntaxKind::HASH_BRACKET,
     SyntaxKind::DOT,
     SyntaxKind::TYPE_ID,
     SyntaxKind::CONST_ID,
@@ -39,6 +44,7 @@ const ASSIGN_BLOCK_RECOVERY: TokenSet = TokenSet::new(&[
     SyntaxKind::SPACE_ID,
     SyntaxKind::DOT,
     SyntaxKind::HASH,
+    SyntaxKind::HASH_BRACKET,
 ]);
 const LIST_RECOVERY: TokenSet = TokenSet::new(&[
     SyntaxKind::COMMA,
@@ -88,6 +94,21 @@ fn stat(parser: &mut Parser<'_>) {
         Some(SyntaxKind::STRUCT_KW) => struct_dec(parser),
         Some(SyntaxKind::ALWAYS_KW) => super::always::always_block(parser),
         Some(SyntaxKind::HASH | SyntaxKind::DOT) => assign_block(parser),
+        Some(SyntaxKind::HASH_BRACKET) => match peek_after_attributes(parser) {
+            Some(SyntaxKind::DFF_KW | SyntaxKind::SIGNED_KW) => dff_dec(parser),
+            Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => {
+                module_inst(parser)
+            }
+            _ => {
+                let marker = parser.start();
+                attributes(parser);
+                parser.error(
+                    "attributes are only allowed before modules, dffs, and module instances",
+                    parser.current_range(),
+                );
+                marker.complete(parser, SyntaxKind::ERROR);
+            }
+        },
         Some(SyntaxKind::TEST_KW | SyntaxKind::FUN_KW) => unsupported_test_or_fun(parser),
         Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => {
             module_inst(parser)
@@ -130,6 +151,7 @@ pub(crate) fn sig_dec(parser: &mut Parser<'_>) {
 
 fn dff_dec(parser: &mut Parser<'_>) {
     let marker = parser.start();
+    attributes(parser);
     if parser.eat(SyntaxKind::SIGNED_KW) {
         parser.eat_nls();
     }
@@ -207,6 +229,7 @@ fn struct_member(parser: &mut Parser<'_>) {
 
 fn module_inst(parser: &mut Parser<'_>) {
     let marker = parser.start();
+    attributes(parser);
     types::name(parser);
     parser.eat_nls();
     types::name(parser);
@@ -274,6 +297,21 @@ fn assign_block(parser: &mut Parser<'_>) {
                 module_inst(parser)
             }
             Some(SyntaxKind::HASH | SyntaxKind::DOT) => assign_block(parser),
+            Some(SyntaxKind::HASH_BRACKET) => match peek_after_attributes(parser) {
+                Some(SyntaxKind::DFF_KW | SyntaxKind::SIGNED_KW) => dff_dec(parser),
+                Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => {
+                    module_inst(parser)
+                }
+                _ => {
+                    let err_marker = parser.start();
+                    attributes(parser);
+                    parser.error(
+                        "attributes inside assignment blocks are only allowed before dffs and module instances",
+                        parser.current_range(),
+                    );
+                    err_marker.complete(parser, SyntaxKind::ERROR);
+                }
+            },
             _ => parser.recover_balanced(
                 "unexpected token in assignment block",
                 ASSIGN_BLOCK_RECOVERY,
