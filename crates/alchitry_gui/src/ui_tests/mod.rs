@@ -7,6 +7,7 @@ mod dock_layout;
 mod documents;
 mod editor;
 mod git;
+mod hardware_debugger;
 mod ip_cores;
 mod language_features;
 mod loader;

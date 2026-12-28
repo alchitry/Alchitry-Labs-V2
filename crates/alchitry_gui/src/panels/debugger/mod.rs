@@ -1,25 +1,140 @@
-//! Hardware Debugger dock panel for configuring probes, triggers, live RAM
-//! depth reclamation, and streaming captures on connected Alchitry boards.
+//! Hardware Debugger dock panel for configuring probes (`debug.json`),
+//! triggers, live RAM depth reclamation, and streaming/triggered captures on
+//! connected Alchitry boards.
 
 pub(crate) mod state;
+pub(crate) mod worker;
 
+#[cfg(not(test))]
+use std::collections::HashMap;
+use std::{
+    cell::Cell,
+    collections::HashSet,
+    path::PathBuf,
+    rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+};
+
+use alchitry_boards::{Board, FpgaFamily};
+use alchitry_build::load_debug_manifest;
+#[cfg(not(test))]
+use alchitry_interface::UsbUtil;
+use alchitry_interface::debugger::{
+    CaptureState, CoreStatus, DEFAULT_DEBUG_TCK_HZ, DEFAULT_DEBUG_UART_BAUD, DebugProfile,
+    TriggerRule,
+};
+use alchitry_project::{
+    DebugConfig, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice, DebugTransportChoice,
+    HierarchyNode, OutlineItem, OutlineKind, extract_file_outline,
+};
+use alchitry_waveform::ValueRadix;
 use gpui_kit::{
-    base::{Disableable as _, StyledExt as _},
+    base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
-        ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
-        dock::{BasePanel, Panel, PanelEvent},
+        ActiveTheme, Icon, Sizable,
+        button::{Button, ButtonCustomVariant, ButtonVariants},
+        dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
+        input::{Input, InputEvent, InputState},
+        menu::{DropdownMenu, PopupMenuItem},
+        scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
     *,
 };
 
-use alchitry_interface::debugger::TriggerRule;
 pub(crate) use state::HardwareDebuggerState;
+use worker::{
+    ArmCaptureRequest, DebuggerCommand, DebuggerEvent, DebuggerTransportMode, debugger_worker,
+};
+
+use crate::{
+    ui::{
+        SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button, tab_close_button,
+        toggle_button,
+    },
+    workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
+};
+
+const RAM_DEPTH_PRESETS: &[u32] = &[256, 512, 1024, 2048, 4096];
+const PRE_TRIGGER_PRESETS: &[u8] = &[0, 25, 50, 75, 90];
+const MAX_HIERARCHY_DEPTH: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DebuggerViewTab {
+    LiveCapture,
+    ProbeSetup,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveTransportChoice {
+    Jtag,
+    Uart,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectSignalCandidate {
+    path: String,
+    kind_label: &'static str,
+    width_hint: Option<String>,
+}
+
+struct ActiveDebuggerConnection {
+    board: Board,
+    device_index: usize,
+    transport: ActiveTransportChoice,
+    baud: u32,
+    stop: Arc<AtomicBool>,
+    commands: async_channel::Sender<DebuggerCommand>,
+}
+
+struct PausedForLoad {
+    board: Board,
+    device_index: usize,
+    transport: ActiveTransportChoice,
+    baud: u32,
+}
 
 pub(crate) struct HardwareDebuggerPanel {
-    pub(crate) state: HardwareDebuggerState,
+    pub(crate) shared: SharedWorkspace,
+    shell: WeakEntity<WorkspaceShell>,
+    tab_group: Option<WeakEntity<TabGroup>>,
+    active_in_group: bool,
+    pub(crate) title_hovered: Rc<Cell<bool>>,
     focus_handle: FocusHandle,
+
+    pub(crate) state: HardwareDebuggerState,
+    active_tab: DebuggerViewTab,
+
+    // Probe Setup (`debug.json`) state
+    pub(crate) config: DebugConfig,
+    config_feedback: Option<String>,
+    clock_input: Entity<InputState>,
+    freq_mhz_input: Entity<InputState>,
+    custom_signal_input: Entity<InputState>,
+    signal_filter_input: Entity<InputState>,
+    signal_filter: String,
+    cached_hierarchy_rev: u64,
+    cached_candidates: Vec<ProjectSignalCandidate>,
+
+    // Live hardware connection state
+    devices: Vec<(Board, usize)>,
+    selected_device: Option<(Board, usize)>,
+    selected_transport: ActiveTransportChoice,
+    baud_input: Entity<InputState>,
+    connection: Option<ActiveDebuggerConnection>,
+    paused_for_load: Option<PausedForLoad>,
+    live_status: Option<CoreStatus>,
+    capture_seq: u64,
+
+    // Scroll handles
+    toolbar_scroll: SmoothScrollHandle,
+    body_scroll: SmoothScrollHandle,
+
+    _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<PanelEvent> for HardwareDebuggerPanel {}
@@ -36,60 +151,993 @@ impl BasePanel for HardwareDebuggerPanel {
     }
 
     fn closable(&self, _cx: &App) -> bool {
-        true
+        false
     }
 
     fn zoomable(&self, _cx: &App) -> bool {
         false
     }
+
+    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+        if self.active_in_group != active {
+            self.active_in_group = active;
+            self.notify_tab_group(cx);
+        }
+    }
+
+    fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
+        self.tab_group = Some(group);
+    }
 }
 
 impl Panel for HardwareDebuggerPanel {
-    fn title(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        "Hardware Debugger"
+    fn title(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity_id = cx.entity_id();
+        let close_visible = self.active_in_group || self.title_hovered.get();
+        let shell = self.shell.clone();
+        let connected = self.state.connected_info.is_some();
+        let success_color = cx.theme().success;
+
+        div()
+            .id("hardware-debugger-tab-title")
+            .test_support()
+            .flex()
+            .items_center()
+            .gap(rems(0.45))
+            .when(connected, |el| {
+                el.child(div().size(px(7.)).rounded_full().bg(success_color))
+            })
+            .child(div().child("Hardware Debugger"))
+            .child(fading_tab_close_button(
+                ("hardware-debugger-tab-close-fade", entity_id.as_u64()),
+                close_visible,
+                tab_close_button(("close-hardware-debugger-tab", entity_id.as_u64()), cx).on_click(
+                    cx.listener(move |_, _, window, cx| {
+                        cx.stop_propagation();
+                        let shell = shell.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                shell.close_hardware_debugger(entity_id, window, cx);
+                            });
+                        });
+                    }),
+                ),
+            ))
     }
 
-    fn toolbar_buttons(
-        &mut self,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) -> Option<Vec<Button>> {
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> {
         None
+    }
+
+    fn inner_padding(&self, _: &App) -> bool {
+        false
     }
 }
 
-impl HardwareDebuggerPanel {
-    #[allow(dead_code)]
-    pub(crate) fn new(cx: &mut Context<Self>) -> Self {
-        Self {
-            state: HardwareDebuggerState::default(),
-            focus_handle: cx.focus_handle(),
+impl Drop for HardwareDebuggerPanel {
+    fn drop(&mut self) {
+        if let Some(conn) = self.connection.take() {
+            conn.stop.store(true, Ordering::Relaxed);
         }
     }
 }
 
-fn trigger_rule_badge(rule: TriggerRule) -> &'static str {
-    match rule {
-        TriggerRule::DontCare => "X",
-        TriggerRule::Low => "0",
-        TriggerRule::High => "1",
-        TriggerRule::Rising => "Rise",
-        TriggerRule::Falling => "Fall",
-        TriggerRule::AnyEdge => "Any",
-    }
-}
+impl HardwareDebuggerPanel {
+    pub(crate) fn new(
+        shared: SharedWorkspace,
+        shell: WeakEntity<WorkspaceShell>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let clock_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("clk");
+            state.set_value("clk", window, cx);
+            state
+        });
+        let freq_mhz_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("100");
+            state.set_value("100", window, cx);
+            state
+        });
+        let custom_signal_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Add signal path (e.g. ctr.q, u_uart.rx_data)…")
+        });
+        let signal_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter project signals…"));
+        let baud_input = cx.new(|cx| {
+            let mut state = InputState::new(window, cx).placeholder("1000000");
+            state.set_value(DEFAULT_DEBUG_UART_BAUD.to_string(), window, cx);
+            state
+        });
 
-impl Render for HardwareDebuggerPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+        let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &signal_filter_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.signal_filter = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &custom_signal_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.add_custom_signal_from_input(window, cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &clock_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    this.sync_domain_metadata_from_inputs(cx);
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &freq_mhz_input,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+                    this.sync_domain_metadata_from_inputs(cx);
+                }
+            },
+        ));
+
+        let mut panel = Self {
+            shared,
+            shell,
+            tab_group: None,
+            active_in_group: true,
+            title_hovered: Rc::new(Cell::new(false)),
+            focus_handle: cx.focus_handle(),
+            state: HardwareDebuggerState::default(),
+            active_tab: DebuggerViewTab::ProbeSetup,
+            config: DebugConfig::default(),
+            config_feedback: None,
+            clock_input,
+            freq_mhz_input,
+            custom_signal_input,
+            signal_filter_input,
+            signal_filter: String::new(),
+            cached_hierarchy_rev: u64::MAX,
+            cached_candidates: Vec::new(),
+            devices: Vec::new(),
+            selected_device: None,
+            selected_transport: ActiveTransportChoice::Jtag,
+            baud_input,
+            connection: None,
+            paused_for_load: None,
+            live_status: None,
+            capture_seq: 0,
+            toolbar_scroll: SmoothScrollHandle::default(),
+            body_scroll: SmoothScrollHandle::default(),
+            _subscriptions: subscriptions,
+        };
+        panel.reload_for_current_project(window, cx);
+        panel.refresh_devices(cx);
+        panel
+    }
+
+    pub(crate) fn notify_tab_group(&self, cx: &mut App) {
+        if let Some(group) = &self.tab_group {
+            let _ = group.update(cx, |_, cx| cx.notify());
+        }
+    }
+
+    fn current_project_info(&self) -> Option<(PathBuf, Option<Board>)> {
+        self.shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| (session.info.path.clone(), session.info.board))
+    }
+
+    fn current_build_dir(&self) -> Option<PathBuf> {
+        let (alp_path, _) = self.current_project_info()?;
+        Some(alp_path.parent()?.join("build"))
+    }
+
+    pub(crate) fn reload_for_current_project(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cached_hierarchy_rev = u64::MAX;
+        self.config_feedback = None;
+
+        if let Some((alp_path, board)) = self.current_project_info() {
+            match DebugConfig::try_load_sidecar(&alp_path) {
+                Ok(Some(cfg)) => {
+                    self.config = cfg;
+                }
+                Ok(None) => {
+                    self.config = DebugConfig::default();
+                }
+                Err(err) => {
+                    self.config = DebugConfig::default();
+                    self.config_feedback = Some(err);
+                }
+            }
+
+            // Pick default transport from project config or board family
+            let resolved_transport = board
+                .map(|b| self.config.transport.resolve_for_board(b))
+                .unwrap_or(self.config.transport);
+            self.selected_transport = match resolved_transport {
+                DebugTransportChoice::Auto | DebugTransportChoice::Jtag => {
+                    ActiveTransportChoice::Jtag
+                }
+                _ => ActiveTransportChoice::Uart,
+            };
+
+            let (clk, freq_mhz) = self
+                .config
+                .domains
+                .first()
+                .map(|d| {
+                    let mhz = d.clock_freq_hz.unwrap_or(100_000_000) / 1_000_000;
+                    (d.clock.clone(), mhz.max(1).to_string())
+                })
+                .unwrap_or_else(|| ("clk".to_owned(), "100".to_owned()));
+            self.clock_input.update(cx, |input, cx| {
+                input.set_value(clk, window, cx);
+            });
+            self.freq_mhz_input.update(cx, |input, cx| {
+                input.set_value(freq_mhz, window, cx);
+            });
+
+            self.reload_manifest_from_build_dir();
+            if self.state.manifest.is_some() || self.state.connected_info.is_some() {
+                self.active_tab = DebuggerViewTab::LiveCapture;
+            } else {
+                self.active_tab = DebuggerViewTab::ProbeSetup;
+            }
+        } else {
+            self.config = DebugConfig::default();
+        }
+        self.refresh_project_signal_candidates();
+        cx.notify();
+    }
+
+    pub(crate) fn on_build_finished(&mut self, cx: &mut Context<Self>) {
+        self.reload_manifest_from_build_dir();
+        if self.state.manifest.is_some() && self.config_feedback.is_some() {
+            self.config_feedback = None;
+        }
+        cx.notify();
+    }
+
+    fn reload_manifest_from_build_dir(&mut self) {
+        if let Some(build_dir) = self.current_build_dir()
+            && let Ok(manifest) = load_debug_manifest(&build_dir)
+        {
+            self.state.load_manifest_preview(manifest);
+        }
+    }
+
+    fn ensure_primary_domain(&mut self, cx: &App) -> &mut DebugProbeDomain {
+        if self.config.domains.is_empty() {
+            let clk = self.clock_input.read(cx).value().trim().to_owned();
+            let clock = if clk.is_empty() {
+                "clk".to_owned()
+            } else {
+                clk
+            };
+            let freq_hz = self
+                .freq_mhz_input
+                .read(cx)
+                .value()
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .map(|mhz| mhz.saturating_mul(1_000_000));
+            self.config.domains.push(DebugProbeDomain {
+                clock,
+                reset: None,
+                clock_freq_hz: freq_hz,
+                signals: Vec::new(),
+            });
+        }
+        &mut self.config.domains[0]
+    }
+
+    fn sync_domain_metadata_from_inputs(&mut self, cx: &mut Context<Self>) {
+        let clk = self.clock_input.read(cx).value().trim().to_owned();
+        let clock = if clk.is_empty() {
+            "clk".to_owned()
+        } else {
+            clk
+        };
+        let freq_hz = self
+            .freq_mhz_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|&v| v > 0)
+            .map(|mhz| mhz.saturating_mul(1_000_000));
+        let domain = self.ensure_primary_domain(cx);
+        if domain.clock != clock || domain.clock_freq_hz != freq_hz {
+            domain.clock = clock;
+            domain.clock_freq_hz = freq_hz;
+            self.save_debug_config(cx);
+        }
+    }
+
+    fn save_debug_config(&mut self, cx: &mut Context<Self>) {
+        let Some((alp_path, _)) = self.current_project_info() else {
+            self.config_feedback = Some("Open a project to save debug.json.".to_owned());
+            cx.notify();
+            return;
+        };
+        match self.config.save_sidecar(&alp_path) {
+            Ok(_) => {
+                self.config_feedback =
+                    Some("Saved debug.json — rebuild and load bitstream to apply.".to_owned());
+            }
+            Err(err) => {
+                self.config_feedback = Some(format!("Failed to save debug.json: {err}"));
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_probe_signal(&mut self, path: String, cx: &mut Context<Self>) {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let domain = self.ensure_primary_domain(cx);
+        if domain.signals.iter().any(|s| s.path == trimmed) {
+            return;
+        }
+        domain.signals.push(DebugProbeSignal {
+            path: trimmed.to_owned(),
+            width: None,
+            radix: None,
+        });
+        if !self.config.enabled {
+            self.config.enabled = true;
+        }
+        self.save_debug_config(cx);
+    }
+
+    fn remove_probe_signal(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(domain) = self.config.domains.first_mut()
+            && index < domain.signals.len()
+        {
+            domain.signals.remove(index);
+            self.save_debug_config(cx);
+        }
+    }
+
+    fn cycle_probe_config_radix(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(domain) = self.config.domains.first_mut()
+            && let Some(sig) = domain.signals.get_mut(index)
+        {
+            sig.radix = match sig.radix.as_deref() {
+                None | Some("hex") => Some("unsigned".to_owned()),
+                Some("unsigned") => Some("signed".to_owned()),
+                Some("signed") => Some("binary".to_owned()),
+                Some("binary") => Some("ascii".to_owned()),
+                _ => None,
+            };
+            self.save_debug_config(cx);
+        }
+    }
+
+    fn add_custom_signal_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.custom_signal_input.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        self.add_probe_signal(text, cx);
+        self.custom_signal_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+    }
+
+    fn refresh_project_signal_candidates(&mut self) {
+        let rev = self.shared.hierarchy_revision.get();
+        if self.cached_hierarchy_rev == rev {
+            return;
+        }
+        self.cached_hierarchy_rev = rev;
+        self.cached_candidates.clear();
+
+        let hierarchy = self.shared.hierarchy.borrow();
+        let Some(root) = hierarchy.root.as_ref() else {
+            return;
+        };
+        let documents = self.shared.documents.borrow();
+        let mut seen = HashSet::new();
+        collect_hierarchy_signals(
+            root,
+            "",
+            0,
+            &documents,
+            &mut seen,
+            &mut self.cached_candidates,
+        );
+    }
+
+    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.devices.clear();
+            self.selected_device = None;
+            cx.notify();
+        }
+        #[cfg(not(test))]
+        {
+            let panel = cx.entity().downgrade();
+            let (sender, receiver) = async_channel::bounded(1);
+            thread::spawn(move || {
+                let _lock = UsbUtil::lock()
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
+            });
+            cx.spawn(async move |_, cx| {
+                let Ok(result) = receiver.recv().await else {
+                    return;
+                };
+                let _ = panel.update(cx, |panel, cx| {
+                    if let Ok(found) = result {
+                        let devices = collect_detected_devices(found);
+                        panel.selected_device = panel
+                            .selected_device
+                            .filter(|d| devices.contains(d))
+                            .or_else(|| devices.first().copied());
+                        if let Some((board, _)) = panel.selected_device
+                            && panel.connection.is_none()
+                            && board.family() != FpgaFamily::Artix7
+                        {
+                            panel.selected_transport = ActiveTransportChoice::Uart;
+                        }
+                        panel.devices = devices;
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    fn parsed_baud(&self, cx: &App) -> u32 {
+        self.baud_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|&b| b >= 9600)
+            .unwrap_or(DEFAULT_DEBUG_UART_BAUD)
+    }
+
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connection.is_some() {
+            return;
+        }
+        let Some((board, device_index)) = self.selected_device else {
+            self.state.status_message =
+                "No board selected — connect a board and click Refresh.".to_owned();
+            cx.notify();
+            return;
+        };
+        let transport = self.selected_transport;
+        let baud = self.parsed_baud(cx);
+        self.connect_with(board, device_index, transport, baud, window, cx);
+    }
+
+    fn connect_with(
+        &mut self,
+        board: Board,
+        device_index: usize,
+        transport: ActiveTransportChoice,
+        baud: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.reload_manifest_from_build_dir();
+        let mode = match transport {
+            ActiveTransportChoice::Jtag => DebuggerTransportMode::Jtag {
+                tck_hz: DEFAULT_DEBUG_TCK_HZ as u32,
+                chain: self
+                    .state
+                    .manifest
+                    .as_ref()
+                    .map_or(self.config.jtag_chain, |m| m.jtag_chain),
+            },
+            ActiveTransportChoice::Uart => DebuggerTransportMode::Uart { baud },
+        };
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (evt_tx, evt_rx) = async_channel::unbounded();
+
+        let worker_stop = stop.clone();
+        thread::Builder::new()
+            .name("alchitry-hw-debugger".to_owned())
+            .spawn(move || {
+                debugger_worker(board, device_index, mode, worker_stop, cmd_rx, evt_tx);
+            })
+            .expect("spawn hardware debugger worker");
+
+        self.connection = Some(ActiveDebuggerConnection {
+            board,
+            device_index,
+            transport,
+            baud,
+            stop,
+            commands: cmd_tx,
+        });
+        self.state.status_message = format!(
+            "Connecting to {} #{} via {}…",
+            board.name(),
+            device_index + 1,
+            match transport {
+                ActiveTransportChoice::Jtag => "JTAG (USER4)",
+                ActiveTransportChoice::Uart => "UART",
+            }
+        );
+        self.active_tab = DebuggerViewTab::LiveCapture;
+
+        let panel = cx.entity().downgrade();
+        cx.spawn_in(window, async move |_, cx| {
+            while let Ok(event) = evt_rx.recv().await {
+                let alive = panel.update_in(cx, |panel, window, cx| {
+                    panel.handle_worker_event(event, window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn disconnect(&mut self, reason: Option<&str>, cx: &mut Context<Self>) {
+        if let Some(conn) = self.connection.take() {
+            conn.stop.store(true, Ordering::Relaxed);
+        }
+        self.live_status = None;
+        self.state.disconnect(reason);
+        self.notify_tab_group(cx);
+        cx.notify();
+    }
+
+    pub(crate) fn pause_for_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(conn) = self.connection.take() {
+            conn.stop.store(true, Ordering::Relaxed);
+            self.paused_for_load = Some(PausedForLoad {
+                board: conn.board,
+                device_index: conn.device_index,
+                transport: conn.transport,
+                baud: conn.baud,
+            });
+            self.live_status = None;
+            self.state
+                .disconnect(Some("Paused while loading FPGA bitstream…"));
+            self.notify_tab_group(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn resume_after_load(&mut self, cx: &mut Context<Self>) {
+        if let Some(paused) = self.paused_for_load.take() {
+            self.reload_manifest_from_build_dir();
+            self.selected_device = Some((paused.board, paused.device_index));
+            self.selected_transport = paused.transport;
+            self.state.status_message = format!(
+                "Load complete — click Connect to re-attach to {} #{}.",
+                paused.board.name(),
+                paused.device_index + 1
+            );
+            let _ = paused.baud;
+            cx.notify();
+        }
+    }
+
+    fn handle_worker_event(
+        &mut self,
+        event: DebuggerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            DebuggerEvent::Connected { info, status } => {
+                let manifest = self.state.manifest.clone().or_else(|| {
+                    self.current_build_dir()
+                        .and_then(|dir| load_debug_manifest(&dir).ok())
+                });
+                self.state.attach(info, manifest);
+                self.live_status = Some(status);
+                self.notify_tab_group(cx);
+            }
+            DebuggerEvent::Status(status) => {
+                self.live_status = Some(status);
+            }
+            DebuggerEvent::CaptureComplete {
+                status,
+                capture,
+                streaming_update,
+            } => {
+                self.live_status = Some(status);
+                let wave = self.state.apply_decoded_capture(&capture);
+                if !streaming_update {
+                    self.capture_seq = self.capture_seq.wrapping_add(1);
+                }
+                let label = if streaming_update {
+                    "Hardware Stream (Live)".to_owned()
+                } else {
+                    format!("Hardware Capture #{}", self.capture_seq)
+                };
+                let update_key = streaming_update.then_some("hardware-debugger::live-stream");
+                let shell = self.shell.clone();
+                let focus_waveform = !streaming_update;
+                window.defer(cx, move |window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.open_hardware_capture_waveform(
+                            label,
+                            wave,
+                            update_key,
+                            focus_waveform,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }
+            DebuggerEvent::Error(err) => {
+                self.state.status_message = format!("Error: {err}");
+            }
+            DebuggerEvent::Closed => {
+                self.connection = None;
+                self.live_status = None;
+                if self.state.connected_info.is_some() {
+                    self.state.disconnect(Some("Board connection closed."));
+                }
+                self.notify_tab_group(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn arm_capture(&mut self, cx: &mut Context<Self>) {
+        let Some(conn) = &self.connection else {
+            return;
+        };
+        let req = ArmCaptureRequest {
+            enable_mask: self.state.build_enable_mask(),
+            trigger_rules: self.state.build_trigger_rules(),
+            post_trigger_words: self.state.post_trigger_words(),
+            holdoff_count: self.state.holdoff_count,
+            decim_div: self.state.decim_div,
+            rle_enabled: self.state.rle_enabled,
+            delta_enabled: self.state.delta_enabled,
+            stream_mode: self.state.streaming_mode,
+        };
+        let _ = conn.commands.try_send(DebuggerCommand::ArmCapture(req));
+        self.state.status_message = if self.state.streaming_mode {
+            "Streaming live capture…".to_owned()
+        } else {
+            "Armed — waiting for trigger…".to_owned()
+        };
+        cx.notify();
+    }
+
+    fn force_trigger(&mut self, cx: &mut Context<Self>) {
+        if let Some(conn) = &self.connection {
+            let _ = conn.commands.try_send(DebuggerCommand::ForceTrigger);
+            self.state.status_message = "Trigger forced — capturing…".to_owned();
+            cx.notify();
+        }
+    }
+
+    fn stop_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some(conn) = &self.connection {
+            let _ = conn.commands.try_send(DebuggerCommand::Stop);
+            self.state.status_message = "Stopped.".to_owned();
+            cx.notify();
+        }
+    }
+
+    fn view_last_waveform(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(wave) = self.state.last_waveform.clone() else {
+            return;
+        };
+        let label = format!("Hardware Capture #{}", self.capture_seq.max(1));
+        let shell = self.shell.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |shell, cx| {
+                shell.open_hardware_capture_waveform(label, wave, None, true, window, cx);
+            });
+        });
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let connected = self.connection.is_some();
+        let has_core = self.state.connected_info.is_some();
+        let is_running = self.live_status.as_ref().is_some_and(|s| {
+            matches!(
+                s.state,
+                CaptureState::Armed | CaptureState::PostTrigger | CaptureState::Streaming
+            )
+        });
+
+        let selected_label = match self.selected_device {
+            Some((board, idx)) => format!("{} #{}", board.name(), idx + 1),
+            None => "No Board".to_owned(),
+        };
+        let devices = self.devices.clone();
+        let panel_entity = cx.entity();
+
+        let device_menu = Button::new("dbg-device-picker")
+            .small()
+            .outline()
+            .flex_shrink_0()
+            .disabled(connected)
+            .label(selected_label)
+            .dropdown_menu(move |mut menu, window, _| {
+                if devices.is_empty() {
+                    menu = menu.item(PopupMenuItem::new("No Alchitry boards found").disabled(true));
+                } else {
+                    for &(board, idx) in &devices {
+                        let view = panel_entity.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{} #{}", board.name(), idx + 1)).on_click(
+                                window.listener_for(&view, move |panel, _, _, cx| {
+                                    panel.selected_device = Some((board, idx));
+                                    if board.family() != FpgaFamily::Artix7 {
+                                        panel.selected_transport = ActiveTransportChoice::Uart;
+                                    }
+                                    cx.notify();
+                                }),
+                            ),
+                        );
+                    }
+                }
+                let view = panel_entity.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("Refresh Boards").on_click(window.listener_for(
+                            &view,
+                            |panel, _, _, cx| {
+                                panel.refresh_devices(cx);
+                            },
+                        )),
+                    )
+            });
+
+        let transport_label = match self.selected_transport {
+            ActiveTransportChoice::Jtag => "JTAG (USER4)",
+            ActiveTransportChoice::Uart => "UART",
+        };
+        let transport_btn = Button::new("dbg-transport-toggle")
+            .small()
+            .outline()
+            .flex_shrink_0()
+            .disabled(connected)
+            .label(transport_label)
+            .tooltip("Toggle between JTAG USER4 (Artix-7 Au/Pt) and UART transport")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.selected_transport = match this.selected_transport {
+                    ActiveTransportChoice::Jtag => ActiveTransportChoice::Uart,
+                    ActiveTransportChoice::Uart => ActiveTransportChoice::Jtag,
+                };
+                cx.notify();
+            }));
+
+        let connect_btn = Button::new("dbg-connect-toggle")
+            .small()
+            .flex_shrink_0()
+            .disabled(!connected && self.selected_device.is_none())
+            .icon(Icon::default().path(if connected {
+                "alchitry/icons/link-off.svg"
+            } else {
+                "alchitry/icons/link.svg"
+            }))
+            .label(if connected { "Disconnect" } else { "Connect" })
+            .when(connected, |btn| {
+                btn.primary().on_click(cx.listener(|this, _, _, cx| {
+                    this.disconnect(None, cx);
+                }))
+            })
+            .when(!connected, |btn| {
+                btn.outline().on_click(cx.listener(|this, _, window, cx| {
+                    this.connect(window, cx);
+                }))
+            });
+
+        let arm_btn = Button::new("dbg-arm-capture")
+            .small()
+            .primary()
+            .flex_shrink_0()
+            .disabled(!has_core)
+            .icon(Icon::default().path("alchitry/icons/play.svg"))
+            .label(if self.state.streaming_mode {
+                "Start Stream"
+            } else {
+                "Arm"
+            })
+            .on_click(cx.listener(|this, _, _, cx| this.arm_capture(cx)));
+
+        let force_btn = Button::new("dbg-force-trigger")
+            .small()
+            .outline()
+            .flex_shrink_0()
+            .disabled(!has_core || self.state.streaming_mode)
+            .label("Force Trigger")
+            .on_click(cx.listener(|this, _, _, cx| this.force_trigger(cx)));
+
+        let stop_btn = Button::new("dbg-stop-capture")
+            .small()
+            .outline()
+            .flex_shrink_0()
+            .disabled(!has_core || !is_running)
+            .icon(Icon::default().path("alchitry/icons/pause.svg"))
+            .label("Stop")
+            .on_click(cx.listener(|this, _, _, cx| this.stop_capture(cx)));
+
+        let view_wave_btn = Button::new("dbg-open-waveform")
+            .small()
+            .outline()
+            .flex_shrink_0()
+            .disabled(self.state.last_waveform.is_none())
+            .icon(Icon::default().path("alchitry/icons/chart.svg"))
+            .label("View Waveform")
+            .on_click(cx.listener(|this, _, window, cx| this.view_last_waveform(window, cx)));
+
+        let tab_btn = |id: &'static str, label: &'static str, target: DebuggerViewTab| {
+            let active = self.active_tab == target;
+            let variant = if active {
+                ButtonCustomVariant::new(cx)
+                    .color(theme.primary.alpha(0.18))
+                    .foreground(theme.primary)
+                    .hover(theme.primary.alpha(0.24))
+                    .hover_foreground(theme.primary)
+                    .active(theme.primary.alpha(0.30))
+            } else {
+                ButtonCustomVariant::new(cx)
+                    .color(theme.muted.alpha(0.45))
+                    .foreground(theme.muted_foreground)
+                    .hover(theme.muted)
+                    .hover_foreground(theme.foreground)
+                    .active(theme.border)
+            };
+            Button::new(id)
+                .small()
+                .flex_shrink_0()
+                .custom(variant)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.active_tab = target;
+                    cx.notify();
+                }))
+        };
+
+        let toolbar_content =
+            div()
+                .flex_none()
+                .min_w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .px_2p5()
+                .py_1p5()
+                .font_family(theme.font_family.clone())
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(tab_btn(
+                            "dbg-tab-live",
+                            "Live Capture",
+                            DebuggerViewTab::LiveCapture,
+                        ))
+                        .child(tab_btn(
+                            "dbg-tab-setup",
+                            "Probe Setup",
+                            DebuggerViewTab::ProbeSetup,
+                        ))
+                        .child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme.border))
+                        .child(device_menu)
+                        .child(transport_btn)
+                        .when(
+                            self.selected_transport == ActiveTransportChoice::Uart,
+                            |el| {
+                                el.child(div().w(px(92.)).flex_shrink_0().child(
+                                    Input::new(&self.baud_input).small().disabled(connected),
+                                ))
+                            },
+                        )
+                        .child(connect_btn),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap_1p5()
+                        .child(arm_btn)
+                        .child(force_btn)
+                        .child(stop_btn)
+                        .child(view_wave_btn),
+                );
+
+        div()
+            .id("hardware-debugger-toolbar")
+            .test_support()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .bg(theme.title_bar)
+            .border_b_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .id("hardware-debugger-toolbar-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(toolbar_content)
+                    .smooth_scroll(&self.toolbar_scroll)
+                    .map_vertical_wheel_to_horizontal(),
+            )
+            .horizontal_scrollbar(self.toolbar_scroll.scroll_handle())
+            .into_any_element()
+    }
+
+    fn render_live_capture_view(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
         let depth = self.state.effective_uncompressed_depth();
         let active_bits = self.state.enabled_bit_count();
         let masking_enabled = self.state.supports_signal_masking();
         let supports_rle = self.state.supports_rle();
         let supports_stream = self.state.supports_streaming();
+        let is_full = self
+            .state
+            .connected_info
+            .as_ref()
+            .is_some_and(|i| i.profile == DebugProfile::Full);
 
-        let header = div()
+        let (state_label, state_color) = match self.live_status.as_ref().map(|s| s.state) {
+            Some(CaptureState::Idle) => ("Idle", theme.muted_foreground),
+            Some(CaptureState::Armed) => ("Armed", theme.warning),
+            Some(CaptureState::PostTrigger) => ("Post-Trigger", theme.primary),
+            Some(CaptureState::Done) => ("Done", theme.success),
+            Some(CaptureState::Streaming) => ("Streaming", theme.success),
+            _ => ("Disconnected", theme.muted_foreground),
+        };
+
+        let status_strip = div()
+            .flex_none()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
@@ -97,20 +1145,29 @@ impl Render for HardwareDebuggerPanel {
             .py_2()
             .border_b_1()
             .border_color(theme.border)
+            .bg(theme.secondary.alpha(0.35))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(Icon::new(IconName::Cpu).small())
                     .child(
                         div()
-                            .text_sm()
+                            .id("dbg-fsm-state")
+                            .test_support()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(state_color.alpha(0.16))
+                            .text_color(state_color)
+                            .text_xs()
                             .font_semibold()
-                            .child("In-Chip Hardware Debugger"),
+                            .child(state_label),
                     )
                     .child(
                         div()
+                            .id("dbg-status-message")
+                            .test_support()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(self.state.status_message.clone()),
@@ -119,16 +1176,35 @@ impl Render for HardwareDebuggerPanel {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
+                            .id("dbg-depth-readout")
+                            .test_support()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .font_semibold()
+                            .text_color(theme.foreground)
                             .child(format!(
-                                "Active: {active_bits}b | Depth: {depth} samples | Pre-trigger: {}%",
-                                self.state.pre_trigger_percent
+                                "Active: {active_bits}b  •  Est. Depth: {depth} samples"
                             )),
+                    )
+                    .child(
+                        Button::new("dbg-pre-trigger-pct")
+                            .xsmall()
+                            .outline()
+                            .label(format!("Pre-trigger: {}%", self.state.pre_trigger_percent))
+                            .tooltip("Click to cycle pre-trigger buffer percentage")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = PRE_TRIGGER_PRESETS
+                                    .iter()
+                                    .copied()
+                                    .find(|&p| p > this.state.pre_trigger_percent)
+                                    .unwrap_or(PRE_TRIGGER_PRESETS[0]);
+                                this.state.pre_trigger_percent = next;
+                                cx.notify();
+                            })),
                     )
                     .when(supports_rle, |el| {
                         let rle_on = self.state.rle_enabled;
@@ -139,6 +1215,20 @@ impl Render for HardwareDebuggerPanel {
                                 .label(if rle_on { "RLE: On" } else { "RLE: Off" })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.rle_enabled = !this.state.rle_enabled;
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .when(is_full && supports_rle && self.state.rle_enabled, |el| {
+                        let delta_on = self.state.delta_enabled;
+                        el.child(
+                            Button::new("dbg-toggle-delta")
+                                .xsmall()
+                                .outline()
+                                .label(if delta_on { "Delta: On" } else { "Delta: Off" })
+                                .tooltip("Toggle sparse-byte delta compression (Full profile)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.delta_enabled = !this.state.delta_enabled;
                                     cx.notify();
                                 })),
                         )
@@ -162,49 +1252,125 @@ impl Render for HardwareDebuggerPanel {
                     }),
             );
 
-        let mut rows_list = div().flex().flex_col().gap_1().p_2().flex_1();
+        let mismatch_banner = self.state.schema_mismatch.then(|| {
+            div()
+                .flex_none()
+                .px_3()
+                .py_1p5()
+                .bg(theme.danger.alpha(0.12))
+                .border_b_1()
+                .border_color(theme.danger.alpha(0.35))
+                .text_xs()
+                .text_color(theme.danger)
+                .child("Bitstream schema hash does not match build/debug_manifest.json — rebuild and reload your FPGA to keep signal names in sync.")
+        });
+
+        let mut rows_col = div().flex().flex_col().gap_1().p_3().w_full();
         if self.state.rows.is_empty() {
-            rows_list = rows_list.child(
+            rows_col = rows_col.child(
                 div()
-                    .p_4()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
+                    .p_6()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.secondary.alpha(0.25))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(
-                        "No signals attached. Enable hardware debugging in project config, build, and connect over JTAG (USER4) or UART.",
+                        div()
+                            .text_sm()
+                            .font_semibold()
+                            .child("No hardware debugger probes loaded yet"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("1. Open the Probe Setup tab to select Lucid signals and enable instrumentation in debug.json."),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("2. Build and load your project onto an Alchitry board (Au/Au+/Pt over JTAG USER4, or Cu over UART)."),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("3. Click Connect, configure triggers or disable signals to reclaim BRAM depth, and press Arm."),
+                    )
+                    .child(
+                        div().pt_1().child(
+                            Button::new("dbg-go-to-setup")
+                                .small()
+                                .primary()
+                                .label("Configure Probes (Probe Setup)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_tab = DebuggerViewTab::ProbeSetup;
+                                    cx.notify();
+                                })),
+                        ),
                     ),
             );
         } else {
             for (idx, row) in self.state.rows.iter().enumerate() {
-                let en_label = if row.enabled { "[x]" } else { "[ ]" };
+                let en_label = if row.enabled { "On" } else { "Off" };
                 let trig_label = trigger_rule_badge(row.trigger_rule);
-                rows_list = rows_list.child(
+                let radix_label = radix_badge(row.radix);
+                rows_col = rows_col.child(
                     div()
                         .id(("dbg-row", idx))
+                        .test_support()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .px_2()
-                        .py_1()
+                        .gap_2()
+                        .px_2p5()
+                        .py_1p5()
                         .rounded_sm()
                         .border_1()
                         .border_color(theme.border)
+                        .bg(if row.enabled {
+                            theme.background
+                        } else {
+                            theme.muted.alpha(0.22)
+                        })
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap_2()
+                                .min_w_0()
                                 .child(
                                     Button::new(("dbg-en", idx))
                                         .xsmall()
-                                        .ghost()
+                                        .when(row.enabled, |b| b.primary())
+                                        .when(!row.enabled, |b| b.outline())
                                         .disabled(!masking_enabled)
                                         .label(en_label)
+                                        .tooltip(if masking_enabled {
+                                            "Toggle capture enable to reclaim BRAM depth for other signals"
+                                        } else {
+                                            "Signal masking requires Balanced or Full profile (Simple captures all bits)"
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.state.toggle_signal_enabled(idx);
                                             cx.notify();
                                         })),
                                 )
-                                .child(div().text_sm().child(row.lucid_path.clone()))
+                                .child(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_sm()
+                                        .text_color(if row.enabled {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .child(row.lucid_path.clone()),
+                                )
                                 .child(
                                     div()
                                         .text_xs()
@@ -213,27 +1379,692 @@ impl Render for HardwareDebuggerPanel {
                                 ),
                         )
                         .child(
-                            Button::new(("dbg-trig", idx))
-                                .xsmall()
-                                .outline()
-                                .label(format!("Trig: {trig_label}"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.state.cycle_trigger_rule(idx);
-                                    cx.notify();
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1p5()
+                                .flex_shrink_0()
+                                .child(
+                                    Button::new(("dbg-radix", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(radix_label)
+                                        .tooltip("Cycle waveform display radix")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.cycle_signal_radix(idx);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("dbg-trig", idx))
+                                        .xsmall()
+                                        .when(row.trigger_rule != TriggerRule::DontCare, |b| {
+                                            b.primary()
+                                        })
+                                        .when(row.trigger_rule == TriggerRule::DontCare, |b| {
+                                            b.outline()
+                                        })
+                                        .label(format!("Trig: {trig_label}"))
+                                        .tooltip("Cycle trigger rule (X, 0, 1, Rise, Fall, Any)")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.cycle_trigger_rule(idx);
+                                            cx.notify();
+                                        })),
+                                ),
                         ),
                 );
             }
         }
 
         div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(status_strip)
+            .children(mismatch_banner)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("hardware-debugger-live-scroll")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .child(rows_col)
+                            .smooth_scroll(&self.body_scroll),
+                    )
+                    .vertical_scrollbar(self.body_scroll.scroll_handle()),
+            )
+            .into_any_element()
+    }
+
+    fn render_probe_setup_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.refresh_project_signal_candidates();
+        let theme = cx.theme().clone();
+        let project_info = self.current_project_info();
+        let board_label = match project_info.as_ref() {
+            Some((_, Some(b))) => {
+                let resolved_prof = self.config.profile.resolve_for_board(*b);
+                let resolved_trans = self.config.transport.resolve_for_board(*b);
+                format!(
+                    "Board: {} (Auto → {:?} / {:?})",
+                    b.name(),
+                    resolved_prof,
+                    resolved_trans
+                )
+            }
+            Some((_, None)) => "Board: Unspecified".to_owned(),
+            None => "No project open".to_owned(),
+        };
+
+        let selected_signals: Vec<DebugProbeSignal> = self
+            .config
+            .domains
+            .first()
+            .map(|d| d.signals.clone())
+            .unwrap_or_default();
+        let selected_paths: HashSet<String> =
+            selected_signals.iter().map(|s| s.path.clone()).collect();
+
+        let filter_lower = self.signal_filter.trim().to_ascii_lowercase();
+        let filtered_candidates: Vec<ProjectSignalCandidate> = self
+            .cached_candidates
+            .iter()
+            .filter(|c| {
+                filter_lower.is_empty() || c.path.to_ascii_lowercase().contains(&filter_lower)
+            })
+            .cloned()
+            .collect();
+
+        let profile_btn = |id: &'static str, label: &'static str, choice: DebugProfileChoice| {
+            let active = self.config.profile == choice;
+            Button::new(id)
+                .xsmall()
+                .when(active, |b| b.primary())
+                .when(!active, |b| b.outline())
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.config.profile = choice;
+                    this.save_debug_config(cx);
+                }))
+        };
+
+        let transport_btn =
+            |id: &'static str, label: &'static str, choice: DebugTransportChoice| {
+                let active = self.config.transport == choice;
+                Button::new(id)
+                    .xsmall()
+                    .when(active, |b| b.primary())
+                    .when(!active, |b| b.outline())
+                    .label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.config.transport = choice;
+                        this.save_debug_config(cx);
+                    }))
+            };
+
+        let settings_card = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.alpha(0.25))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                toggle_button(
+                                    "dbg-enable-instrumentation",
+                                    if self.config.enabled {
+                                        "Instrumentation: Enabled"
+                                    } else {
+                                        "Instrumentation: Disabled"
+                                    },
+                                    self.config.enabled,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.config.enabled = !this.config.enabled;
+                                        this.save_debug_config(cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(board_label),
+                            ),
+                    )
+                    .child(
+                        Button::new("dbg-build-project")
+                            .small()
+                            .primary()
+                            .disabled(project_info.is_none())
+                            .icon(Icon::default().path("alchitry/icons/build.svg"))
+                            .label("Build with Debugger")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.sync_domain_metadata_from_inputs(cx);
+                                window.dispatch_action(Box::new(BuildProject), cx);
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Profile:"),
+                            )
+                            .child(profile_btn(
+                                "dbg-prof-auto",
+                                "Auto",
+                                DebugProfileChoice::Auto,
+                            ))
+                            .child(profile_btn(
+                                "dbg-prof-simple",
+                                "Simple",
+                                DebugProfileChoice::Simple,
+                            ))
+                            .child(profile_btn(
+                                "dbg-prof-balanced",
+                                "Balanced",
+                                DebugProfileChoice::Balanced,
+                            ))
+                            .child(profile_btn(
+                                "dbg-prof-full",
+                                "Full",
+                                DebugProfileChoice::Full,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Transport:"),
+                            )
+                            .child(transport_btn(
+                                "dbg-tr-auto",
+                                "Auto",
+                                DebugTransportChoice::Auto,
+                            ))
+                            .child(transport_btn(
+                                "dbg-tr-jtag",
+                                "JTAG",
+                                DebugTransportChoice::Jtag,
+                            ))
+                            .child(transport_btn(
+                                "dbg-tr-uart",
+                                "UART",
+                                DebugTransportChoice::Uart,
+                            ))
+                            .child(transport_btn(
+                                "dbg-tr-spi",
+                                "SPI",
+                                DebugTransportChoice::Spi,
+                            ))
+                            .child(transport_btn("dbg-tr-ft", "Ft", DebugTransportChoice::Ft)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("RAM Depth:"),
+                            )
+                            .child(
+                                Button::new("dbg-ram-depth-cycle")
+                                    .xsmall()
+                                    .outline()
+                                    .label(format!("{} words", self.config.ram_depth))
+                                    .tooltip("Click to cycle BRAM capture depth")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let next = RAM_DEPTH_PRESETS
+                                            .iter()
+                                            .copied()
+                                            .find(|&d| d > this.config.ram_depth)
+                                            .unwrap_or(RAM_DEPTH_PRESETS[0]);
+                                        this.config.ram_depth = next;
+                                        this.save_debug_config(cx);
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Clock:"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(80.))
+                                    .child(Input::new(&self.clock_input).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .child(Input::new(&self.freq_mhz_input).xsmall()),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("MHz"),
+                            ),
+                    ),
+            )
+            .children(
+                self.config_feedback
+                    .clone()
+                    .map(|msg| div().text_xs().text_color(theme.primary).child(msg)),
+            );
+
+        let mut selected_list =
+            div()
+                .flex()
+                .flex_col()
+                .gap_1p5()
+                .p_3()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .child(format!("Selected Probes ({})", selected_signals.len())),
+                        )
+                        .child(div().text_xs().text_color(theme.muted_foreground).child(
+                            "Stored in debug.json — widths inferred automatically at build",
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .flex_1()
+                                .child(Input::new(&self.custom_signal_input).small()),
+                        )
+                        .child(
+                            Button::new("dbg-add-custom-signal")
+                                .small()
+                                .outline()
+                                .icon(Icon::default().path("alchitry/icons/add.svg"))
+                                .label("Add")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_custom_signal_from_input(window, cx);
+                                })),
+                        ),
+                );
+
+        if selected_signals.is_empty() {
+            selected_list = selected_list.child(
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("No probes selected yet. Pick signals from your project below or type any Lucid hierarchical path above."),
+            );
+        } else {
+            for (idx, sig) in selected_signals.iter().enumerate() {
+                let radix_label = sig.radix.as_deref().unwrap_or("hex");
+                selected_list = selected_list.child(
+                    div()
+                        .id(("dbg-selected-probe", idx))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .bg(theme.secondary.alpha(0.35))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_xs()
+                                        .child(sig.path.clone()),
+                                )
+                                .children(sig.width.map(|w| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(format!("[{w}b]"))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new(("dbg-cfg-radix", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .label(radix_label)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cycle_probe_config_radix(idx, cx);
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("dbg-cfg-remove", idx))
+                                        .xsmall()
+                                        .ghost()
+                                        .icon(Icon::default().path("alchitry/icons/close.svg"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.remove_probe_signal(idx, cx);
+                                        })),
+                                ),
+                        ),
+                );
+            }
+        }
+
+        let mut browser_card = div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .child(format!("Project Signals ({})", filtered_candidates.len())),
+                    )
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .child(Input::new(&self.signal_filter_input).xsmall()),
+                    ),
+            );
+
+        if filtered_candidates.is_empty() {
+            browser_card = browser_card.child(
+                div()
+                    .py_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if project_info.is_none() {
+                        "Open a Lucid project to browse signals."
+                    } else {
+                        "No matching signals in the current design hierarchy."
+                    }),
+            );
+        } else {
+            for (idx, candidate) in filtered_candidates.iter().take(200).enumerate() {
+                let already_added = selected_paths.contains(&candidate.path);
+                let path_for_click = candidate.path.clone();
+                browser_card = browser_card.child(
+                    div()
+                        .id(("dbg-candidate", idx))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .border_b_1()
+                        .border_color(theme.border.alpha(0.45))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded_sm()
+                                        .bg(theme.muted.alpha(0.6))
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(candidate.kind_label),
+                                )
+                                .child(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_xs()
+                                        .child(candidate.path.clone()),
+                                )
+                                .children(candidate.width_hint.clone().map(|w| {
+                                    div().text_xs().text_color(theme.muted_foreground).child(w)
+                                })),
+                        )
+                        .child(
+                            Button::new(("dbg-candidate-add", idx))
+                                .xsmall()
+                                .when(already_added, |b| b.ghost().disabled(true).label("Added"))
+                                .when(!already_added, |b| {
+                                    b.outline().label("+ Probe").on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.add_probe_signal(path_for_click.clone(), cx);
+                                        },
+                                    ))
+                                }),
+                        ),
+                );
+            }
+        }
+
+        let content = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .w_full()
+            .child(settings_card)
+            .child(selected_list)
+            .child(browser_card);
+
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("hardware-debugger-setup-scroll")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .child(content)
+                    .smooth_scroll(&self.body_scroll),
+            )
+            .vertical_scrollbar(self.body_scroll.scroll_handle())
+            .into_any_element()
+    }
+}
+
+impl Render for HardwareDebuggerPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let toolbar = self.render_toolbar(cx);
+        let body = match self.active_tab {
+            DebuggerViewTab::LiveCapture => self.render_live_capture_view(cx),
+            DebuggerViewTab::ProbeSetup => self.render_probe_setup_view(cx),
+        };
+
+        div()
+            .id("hardware-debugger-panel")
+            .test_support()
             .track_focus(&self.focus_handle)
             .flex()
             .flex_col()
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(header)
-            .child(rows_list)
+            .font_family(theme.font_family)
+            .child(toolbar)
+            .child(body)
+    }
+}
+
+fn trigger_rule_badge(rule: TriggerRule) -> &'static str {
+    match rule {
+        TriggerRule::DontCare => "X",
+        TriggerRule::Low => "0",
+        TriggerRule::High => "1",
+        TriggerRule::Rising => "Rise",
+        TriggerRule::Falling => "Fall",
+        TriggerRule::AnyEdge => "Any",
+    }
+}
+
+fn radix_badge(radix: ValueRadix) -> &'static str {
+    match radix {
+        ValueRadix::Hex => "Hex",
+        ValueRadix::UnsignedDec => "Uint",
+        ValueRadix::SignedDec => "Int",
+        ValueRadix::Binary => "Bin",
+        ValueRadix::Ascii => "ASCII",
+        ValueRadix::Analog => "Analog",
+        ValueRadix::Enum => "Enum",
+    }
+}
+
+#[cfg(not(test))]
+fn collect_detected_devices(found: HashMap<Option<Board>, usize>) -> Vec<(Board, usize)> {
+    let mut devices = found
+        .into_iter()
+        .filter_map(|(board, count)| board.map(|board| (board, count)))
+        .flat_map(|(board, count)| (0..count).map(move |index| (board, index)))
+        .collect::<Vec<_>>();
+    devices.sort_by_key(|(board, index)| (board.name(), *index));
+    devices
+}
+
+fn collect_hierarchy_signals(
+    node: &HierarchyNode,
+    prefix: &str,
+    depth: usize,
+    documents: &crate::services::document::DocumentStore,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<ProjectSignalCandidate>,
+) {
+    if node.is_cycle || depth > MAX_HIERARCHY_DEPTH {
+        return;
+    }
+    if let Some(def) = node.definition
+        && let Some(doc) = documents.get(def.file)
+    {
+        let outline = extract_file_outline(doc.language, &doc.path, &doc.text);
+        let module_item = outline
+            .iter()
+            .find(|item| item.kind == OutlineKind::Module && item.name == node.module_name)
+            .or_else(|| outline.iter().find(|item| item.kind == OutlineKind::Module));
+        if let Some(module_item) = module_item {
+            collect_outline_signals(&module_item.children, prefix, seen, out);
+        }
+    }
+
+    for child in &node.children {
+        let seg = if child.array_dims.is_empty() {
+            child.instance_name.clone()
+        } else {
+            format!("{}[0]", child.instance_name)
+        };
+        let next_prefix = if prefix.is_empty() {
+            seg
+        } else {
+            format!("{prefix}.{seg}")
+        };
+        collect_hierarchy_signals(child, &next_prefix, depth + 1, documents, seen, out);
+    }
+}
+
+fn collect_outline_signals(
+    items: &[OutlineItem],
+    prefix: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<ProjectSignalCandidate>,
+) {
+    for item in items {
+        let (kind_label, suffix) = match item.kind {
+            OutlineKind::PortInput => ("in", ""),
+            OutlineKind::PortOutput => ("out", ""),
+            OutlineKind::PortInOut => ("inout", ""),
+            OutlineKind::Port => ("port", ""),
+            OutlineKind::Signal => ("sig", ""),
+            OutlineKind::Dff => ("dff", ".q"),
+            OutlineKind::Fsm => ("fsm", ".q"),
+            _ => continue,
+        };
+        let path = if prefix.is_empty() {
+            format!("{}{suffix}", item.name)
+        } else {
+            format!("{prefix}.{}{suffix}", item.name)
+        };
+        if seen.insert(path.clone()) {
+            out.push(ProjectSignalCandidate {
+                path,
+                kind_label,
+                width_hint: item.detail.clone(),
+            });
+        }
     }
 }

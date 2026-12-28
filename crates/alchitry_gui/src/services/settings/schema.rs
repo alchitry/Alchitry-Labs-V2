@@ -218,6 +218,7 @@ pub(crate) enum SavedTab {
     },
     SerialTerminal,
     RegisterInterface,
+    HardwareDebugger,
     Simulation,
     PinPlanner,
     TimingAnalyzer,

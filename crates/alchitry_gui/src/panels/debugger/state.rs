@@ -128,6 +128,45 @@ impl HardwareDebuggerState {
         self.manifest = manifest;
     }
 
+    /// Loads a build manifest for offline preview before connecting to a board.
+    pub fn load_manifest_preview(&mut self, manifest: DebugManifest) {
+        if self.connected_info.is_some() {
+            self.schema_mismatch = self
+                .connected_info
+                .as_ref()
+                .is_some_and(|info| info.schema_hash != manifest.schema_hash);
+            self.manifest = Some(manifest);
+            return;
+        }
+        self.rows = manifest
+            .signals
+            .iter()
+            .map(|s| SignalRowState {
+                lucid_path: s.lucid_path.clone(),
+                lsb: s.lsb,
+                width: s.width,
+                enabled: true,
+                trigger_rule: TriggerRule::DontCare,
+                radix: parse_radix(s.radix.as_deref()),
+            })
+            .collect();
+        self.schema_mismatch = false;
+        self.status_message = format!(
+            "Manifest ready ({:?}, {} probe bits, {} BRAM words) — connect board to capture.",
+            manifest.profile, manifest.probe_width, manifest.ram_depth
+        );
+        self.manifest = Some(manifest);
+    }
+
+    /// Clears live board connection state while preserving manifest rows if present.
+    pub fn disconnect(&mut self, reason: Option<&str>) {
+        self.connected_info = None;
+        self.schema_mismatch = false;
+        self.status_message = reason
+            .map(str::to_owned)
+            .unwrap_or_else(|| "Disconnected.".to_owned());
+    }
+
     pub fn supports_signal_masking(&self) -> bool {
         self.connected_info
             .as_ref()
@@ -190,6 +229,20 @@ impl HardwareDebuggerState {
                 TriggerRule::Rising => TriggerRule::Falling,
                 TriggerRule::Falling => TriggerRule::AnyEdge,
                 TriggerRule::AnyEdge => TriggerRule::DontCare,
+            };
+        }
+    }
+
+    /// Cycles the per-signal waveform display radix.
+    pub fn cycle_signal_radix(&mut self, index: usize) {
+        if let Some(row) = self.rows.get_mut(index) {
+            row.radix = match row.radix {
+                ValueRadix::Hex => ValueRadix::UnsignedDec,
+                ValueRadix::UnsignedDec => ValueRadix::SignedDec,
+                ValueRadix::SignedDec => ValueRadix::Binary,
+                ValueRadix::Binary => ValueRadix::Ascii,
+                ValueRadix::Ascii => ValueRadix::Analog,
+                ValueRadix::Analog | ValueRadix::Enum => ValueRadix::Hex,
             };
         }
     }

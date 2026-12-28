@@ -15,6 +15,36 @@ pub trait SerialDevice: Send {
     fn flush_read_buffer(&mut self) -> Result<()>;
 }
 
+impl<T: SerialDevice + ?Sized> SerialDevice for Box<T> {
+    fn set_baudrate(&mut self, baud: u32) -> Result<u32> {
+        (**self).set_baudrate(baud)
+    }
+
+    fn set_dtr_rts(&mut self, dtr: bool, rts: bool) -> Result<()> {
+        (**self).set_dtr_rts(dtr, rts)
+    }
+
+    fn set_timeouts(&mut self, read_ms: u32, write_ms: u32) -> Result<()> {
+        (**self).set_timeouts(read_ms, write_ms)
+    }
+
+    fn write_data(&mut self, data: &[u8]) -> Result<usize> {
+        (**self).write_data(data)
+    }
+
+    fn read_data_with_timeout(&mut self, data: &mut [u8]) -> Result<usize> {
+        (**self).read_data_with_timeout(data)
+    }
+
+    fn read_data(&mut self, data: &mut [u8]) -> Result<usize> {
+        (**self).read_data(data)
+    }
+
+    fn flush_read_buffer(&mut self) -> Result<()> {
+        (**self).flush_read_buffer()
+    }
+}
+
 pub struct GenericSerial {
     port: Box<dyn SerialPort>,
     read_timeout_ms: u32,

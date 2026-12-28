@@ -22,9 +22,9 @@ use gpui_kit::{
 
 use crate::{
     panels::{
-        BoardSimulationPanel, DocumentChanged, DocumentFocusLost, EditorTabPanel, PinPlannerPanel,
-        RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel, SvPreviewPanel, TimingPanel,
-        simulation::find_document_by_path,
+        BoardSimulationPanel, DocumentChanged, DocumentFocusLost, EditorTabPanel,
+        HardwareDebuggerPanel, PinPlannerPanel, RegisterInterfacePanel, SerialTerminalPanel,
+        SimulationPanel, SvPreviewPanel, TimingPanel, simulation::find_document_by_path,
     },
     services::{
         search::{ProjectSearchOptions, replace_all_in_documents},
@@ -93,6 +93,8 @@ impl WorkspaceShell {
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.register_interfaces
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+        self.hardware_debuggers
+            .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.simulation_panels
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.board_simulations
@@ -132,6 +134,7 @@ impl WorkspaceShell {
         if self.editor_panels.is_empty()
             && self.serial_terminals.is_empty()
             && self.register_interfaces.is_empty()
+            && self.hardware_debuggers.is_empty()
             && self.simulation_panels.is_empty()
             && self.board_simulations.is_empty()
             && self.sv_preview_panels.is_empty()
@@ -151,6 +154,7 @@ impl WorkspaceShell {
         if !self.editor_panels.is_empty()
             || !self.serial_terminals.is_empty()
             || !self.register_interfaces.is_empty()
+            || !self.hardware_debuggers.is_empty()
             || !self.simulation_panels.is_empty()
             || !self.board_simulations.is_empty()
             || !self.sv_preview_panels.is_empty()
@@ -322,6 +326,14 @@ impl WorkspaceShell {
                             self.register_interfaces.push(panel.clone());
                             Some(panel_handle(panel))
                         }
+                        SavedTab::HardwareDebugger => {
+                            let shell = cx.entity().downgrade();
+                            let shared = self.shared.clone();
+                            let panel =
+                                cx.new(|cx| HardwareDebuggerPanel::new(shared, shell, window, cx));
+                            self.hardware_debuggers.push(panel.clone());
+                            Some(panel_handle(panel))
+                        }
                         SavedTab::Simulation => {
                             let shell = cx.entity().downgrade();
                             let shared = self.shared.clone();
@@ -422,6 +434,8 @@ impl WorkspaceShell {
         } else if let Some(panel) = self.serial_terminals.first() {
             panel.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(panel) = self.register_interfaces.first() {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self.hardware_debuggers.first() {
             panel.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
@@ -526,6 +540,26 @@ impl WorkspaceShell {
     ) {
         let Some(panel) = self
             .register_interfaces
+            .iter()
+            .find(|panel| panel.entity_id() == panel_id)
+            .cloned()
+        else {
+            return;
+        };
+        self.dock_area.update(cx, |area, cx| {
+            area.remove_panel(panel, window, cx);
+        });
+        self.reconcile_dock_layout(window, cx);
+    }
+
+    pub(crate) fn close_hardware_debugger(
+        &mut self,
+        panel_id: EntityId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self
+            .hardware_debuggers
             .iter()
             .find(|panel| panel.entity_id() == panel_id)
             .cloned()
@@ -648,6 +682,10 @@ impl WorkspaceShell {
                 .iter()
                 .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
             || self
+                .hardware_debuggers
+                .iter()
+                .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            || self
                 .simulation_panels
                 .iter()
                 .any(|panel| PanelId::from(panel.entity_id()) == panel_id)
@@ -713,6 +751,13 @@ impl WorkspaceShell {
             area.remove_panel(panel, window, cx);
         } else if let Some(panel) = self
             .register_interfaces
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
+            .cloned()
+        {
+            area.remove_panel(panel, window, cx);
+        } else if let Some(panel) = self
+            .hardware_debuggers
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == panel_id)
             .cloned()
@@ -981,6 +1026,7 @@ impl WorkspaceShell {
         let only_empty_open = self.editor_panels.is_empty()
             && self.serial_terminals.is_empty()
             && self.register_interfaces.is_empty()
+            && self.hardware_debuggers.is_empty()
             && self.simulation_panels.is_empty()
             && self.board_simulations.is_empty()
             && self.sv_preview_panels.is_empty();
@@ -1563,6 +1609,12 @@ impl WorkspaceShell {
                         .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
                 })
                 .or_else(|| {
+                    self.hardware_debuggers
+                        .iter()
+                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                })
+                .or_else(|| {
                     self.simulation_panels
                         .iter()
                         .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
@@ -1639,6 +1691,12 @@ impl WorkspaceShell {
             panel.read(cx).focus_handle(cx).focus(window, cx);
         } else if let Some(panel) = self
             .register_interfaces
+            .iter()
+            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+        {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+        } else if let Some(panel) = self
+            .hardware_debuggers
             .iter()
             .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
         {
@@ -1770,6 +1828,19 @@ impl WorkspaceShell {
             return Some(node);
         }
         if let Some(panel) = self.register_interfaces.last()
+            && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(focused) = self
+            .hardware_debuggers
+            .iter()
+            .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
+            && let Some(node) = tree.find_panel_node(PanelId::from(focused.entity_id()))
+        {
+            return Some(node);
+        }
+        if let Some(panel) = self.hardware_debuggers.last()
             && let Some(node) = tree.find_panel_node(PanelId::from(panel.entity_id()))
         {
             return Some(node);
@@ -2029,6 +2100,84 @@ impl WorkspaceShell {
         cx.notify();
     }
 
+    pub(crate) fn open_hardware_debugger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        alchitry_analytics::track("open_hardware_debugger");
+        self.prune_closed_editor_panels(cx);
+        if let Some(panel) = self.hardware_debuggers.first().cloned() {
+            self.dock_area.update(cx, |area, cx| {
+                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+            });
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            cx.notify();
+            return;
+        }
+
+        let shell = cx.entity().downgrade();
+        let shared = self.shared.clone();
+        let panel = cx.new(|cx| HardwareDebuggerPanel::new(shared, shell, window, cx));
+        let target_group = self.find_editor_target_group(window, cx);
+        let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
+        let empty_panel = self.empty_editor_panel.clone();
+        let panel_id = PanelId::from(panel.entity_id());
+        self.dock_area.update(cx, |area, cx| {
+            if let Some(node) = target_group {
+                area.add_panel_view(
+                    panel_handle(panel.clone()),
+                    DockPlacement::Center,
+                    None,
+                    window,
+                    cx,
+                );
+                area.move_panel(
+                    panel_id,
+                    InsertTarget::Tabs {
+                        node,
+                        ix: None,
+                        activate: true,
+                    },
+                    window,
+                    cx,
+                );
+                if area.panel(empty_id).is_some() {
+                    area.remove_panel(empty_panel, window, cx);
+                }
+            } else {
+                area.set_center(
+                    DockLayout::tabs().panel_view(panel_handle(panel.clone()), cx),
+                    window,
+                    cx,
+                );
+            }
+        });
+        self.hardware_debuggers.push(panel.clone());
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_hardware_capture_waveform(
+        &mut self,
+        label: String,
+        waveform: std::sync::Arc<alchitry_waveform::LoadedWaveform>,
+        update_existing_key: Option<&str>,
+        focus_waveform: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.shared.simulation.borrow_mut().push_hardware_capture(
+            label,
+            waveform,
+            update_existing_key,
+        );
+        if focus_waveform || self.simulation_panels.is_empty() {
+            self.open_simulation_panel(window, cx);
+        } else {
+            for panel in &self.simulation_panels {
+                panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
+            }
+        }
+        cx.notify();
+    }
+
     pub(in crate::workspace) fn split_editor(
         &mut self,
         window: &mut Window,
@@ -2138,6 +2287,7 @@ fn capture_saved_tab(state: &PanelState) -> Option<SavedTab> {
         }
         "SerialTerminalPanel" => Some(SavedTab::SerialTerminal),
         "RegisterInterfacePanel" => Some(SavedTab::RegisterInterface),
+        "HardwareDebuggerPanel" => Some(SavedTab::HardwareDebugger),
         "SimulationPanel" => Some(SavedTab::Simulation),
         "PinPlannerPanel" => Some(SavedTab::PinPlanner),
         "TimingAnalyzerPanel" => Some(SavedTab::TimingAnalyzer),

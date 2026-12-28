@@ -29,6 +29,32 @@ pub trait DebugTransport {
     fn read_stream_frames(&mut self, frame_count: usize) -> Result<Vec<MicroFrame>>;
 }
 
+impl<T: DebugTransport + ?Sized> DebugTransport for Box<T> {
+    fn status(&mut self) -> Result<u8> {
+        (**self).status()
+    }
+
+    fn flush_stream(&mut self) -> Result<()> {
+        (**self).flush_stream()
+    }
+
+    fn read_reg(&mut self, addr: u8) -> Result<u32> {
+        (**self).read_reg(addr)
+    }
+
+    fn write_reg(&mut self, addr: u8, value: u32) -> Result<()> {
+        (**self).write_reg(addr, value)
+    }
+
+    fn shift_config(&mut self, bytes: &[u8]) -> Result<()> {
+        (**self).shift_config(bytes)
+    }
+
+    fn read_stream_frames(&mut self, frame_count: usize) -> Result<Vec<MicroFrame>> {
+        (**self).read_stream_frames(frame_count)
+    }
+}
+
 /// Single-`BSCANE2` (`USER4`) JTAG transport for Artix-7 boards (Au / Au+ / Au V2 / Pt V2).
 pub struct JtagDebugTransport {
     jtag: XilinxJtag,

@@ -770,9 +770,14 @@ fn collect_pinned_signal_rows(
 
 fn group_visible_for_scope(group: &WaveGroup, scope: SignalScopeFilter) -> bool {
     match scope {
-        SignalScopeFilter::Ports => group.id == "ports" || group.id == "top",
+        SignalScopeFilter::Ports => {
+            group.id == "ports" || group.id == "top" || group.id == "hw_debugger"
+        }
         SignalScopeFilter::WithInternal => {
-            group.id == "ports" || group.id == "top" || group.id == "internal"
+            group.id == "ports"
+                || group.id == "top"
+                || group.id == "internal"
+                || group.id == "hw_debugger"
         }
         SignalScopeFilter::All => true,
     }
@@ -985,6 +990,65 @@ impl SimulationModel {
         if matches!(
             self.run_state,
             SimulationRunState::Idle | SimulationRunState::Cancelled
+        ) {
+            self.run_state = SimulationRunState::Finished {
+                summary: label,
+                success: true,
+            };
+        }
+        idx
+    }
+
+    /// Inserts or updates a hardware debugger capture directly in the waveform viewer.
+    pub(crate) fn push_hardware_capture(
+        &mut self,
+        label: String,
+        waveform: Arc<LoadedWaveform>,
+        update_existing_key: Option<&str>,
+    ) -> usize {
+        let key = update_existing_key
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("hardware-debugger::{label}"));
+        let trigger_ps = waveform.trigger_marker.as_ref().map(|m| m.time_ps);
+        let report = TestReport {
+            file: PathBuf::from("hardware_debugger"),
+            name: label.clone(),
+            kind: Default::default(),
+            status: TestStatus::Passed,
+            message: None,
+            traceback: None,
+            location: None,
+            sim_time_ps: waveform.duration_ps,
+            wall_ms: 0,
+            waveform: None,
+            output: String::new(),
+            target_module: None,
+            ports: Vec::new(),
+            name_map: None,
+        };
+        let entry = TestEntry {
+            key: key.clone(),
+            report,
+            waveform: WaveformLoadState::Loaded(waveform.clone()),
+            name_map: None,
+            console_lines: Vec::new(),
+        };
+        let idx = if let Some(existing_idx) = self.tests.iter().position(|e| e.key == key) {
+            self.tests[existing_idx] = entry;
+            existing_idx
+        } else {
+            let idx = self.tests.len();
+            self.tests.push(entry);
+            idx
+        };
+        self.selected_test = Some(idx);
+        self.viewport
+            .sync_for_waveform_with_layout(&waveform, trigger_ps, None, None);
+        if matches!(
+            self.run_state,
+            SimulationRunState::Idle
+                | SimulationRunState::Cancelled
+                | SimulationRunState::Finished { .. }
         ) {
             self.run_state = SimulationRunState::Finished {
                 summary: label,
