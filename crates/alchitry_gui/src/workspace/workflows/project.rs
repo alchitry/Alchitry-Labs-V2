@@ -31,9 +31,13 @@ impl WorkspaceShell {
         let Some((dialog_id, project_revision)) = self.begin_dialog() else {
             return;
         };
+        let initial_dir = self.open_project_dialog_directory();
         cx.spawn_in(window, async move |this, cx| {
-            let path = AsyncFileDialog::new()
-                .add_filter("Alchitry Project", &["alp"])
+            let mut dialog = AsyncFileDialog::new().add_filter("Alchitry Project", &["alp"]);
+            if let Some(dir) = initial_dir {
+                dialog = dialog.set_directory(dir);
+            }
+            let path = dialog
                 .pick_file()
                 .await
                 .map(|file| file.path().to_path_buf());
@@ -54,6 +58,17 @@ impl WorkspaceShell {
             });
         })
         .detach();
+    }
+
+    fn open_project_dialog_directory(&self) -> Option<PathBuf> {
+        let current_project = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone());
+        let workspace = self.settings_store.default_workspace();
+        open_project_initial_directory(current_project.as_deref(), &workspace)
     }
 
     pub(crate) fn open_recent_project(
@@ -1727,6 +1742,25 @@ pub(crate) fn find_module_declaration(
     })
 }
 
+fn open_project_initial_directory(
+    current_project_file: Option<&Path>,
+    fallback_workspace: &Path,
+) -> Option<PathBuf> {
+    let from_project = current_project_file.and_then(|alp_path| {
+        let project_dir = alp_path.parent()?;
+        project_dir
+            .parent()
+            .filter(|parent| parent.is_dir())
+            .or_else(|| project_dir.is_dir().then_some(project_dir))
+            .map(Path::to_path_buf)
+    });
+    from_project.or_else(|| {
+        fallback_workspace
+            .is_dir()
+            .then(|| fallback_workspace.to_path_buf())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1835,5 +1869,28 @@ mod tests {
             project_relative_file_path(NewFileKind::SystemVerilogTest, "counter_tb.sv"),
             Path::new("tests/counter_tb.sv")
         );
+    }
+
+    #[test]
+    fn open_project_initial_directory_starts_one_level_above_current_project() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-open-dir-test-{}", std::process::id()));
+        let projects_root = root.join("alchitry");
+        let project_dir = projects_root.join("project");
+        let fallback_dir = root.join("fallback");
+        std::fs::create_dir_all(&project_dir).unwrap();
+        std::fs::create_dir_all(&fallback_dir).unwrap();
+
+        let alp_path = project_dir.join("project.alp");
+        assert_eq!(
+            super::open_project_initial_directory(Some(&alp_path), &fallback_dir),
+            Some(projects_root.clone())
+        );
+        assert_eq!(
+            super::open_project_initial_directory(None, &fallback_dir),
+            Some(fallback_dir.clone())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
