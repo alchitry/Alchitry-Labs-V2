@@ -4,7 +4,8 @@ use std::{cell::Cell, collections::BTreeSet, ops::Range, path::Path, rc::Rc};
 
 use alchitry_build::{
     ResolvedLucidLocation, TimingCheckType, TimingDiagnosisKind, TimingHistoryEntry, TimingHopKind,
-    TimingPath, TimingStatus, TimingSummary, TimingToolchain, read_timing_history,
+    TimingPath, TimingStatus, TimingSummary, TimingToolchain, path_hotspot_key,
+    read_timing_history,
 };
 use alchitry_diagnostics::FileId;
 use alchitry_project::{
@@ -1095,20 +1096,19 @@ impl TimingPanel {
             return cached_indices.clone();
         }
 
-        let loc_matches = |loc: &ResolvedLucidLocation, q: &str| {
-            loc.display.to_ascii_lowercase().contains(q)
-                || loc
-                    .module
-                    .as_deref()
-                    .is_some_and(|m| m.to_ascii_lowercase().contains(q))
-                || loc
-                    .file
-                    .as_deref()
-                    .is_some_and(|f| f.to_ascii_lowercase().contains(q))
-                || loc
-                    .instance_path
-                    .iter()
-                    .any(|seg| seg.to_ascii_lowercase().contains(q))
+        let query_with_dots = normalized_query.replace('/', ".");
+        let query_with_slashes = normalized_query.replace('.', "/");
+        let text_matches = |text: &str| {
+            let lower = text.to_ascii_lowercase();
+            lower.contains(&normalized_query)
+                || lower.contains(&query_with_dots)
+                || lower.contains(&query_with_slashes)
+        };
+        let loc_matches = |loc: &ResolvedLucidLocation| {
+            text_matches(&loc.display)
+                || loc.module.as_deref().is_some_and(text_matches)
+                || loc.file.as_deref().is_some_and(text_matches)
+                || (!loc.instance_path.is_empty() && text_matches(&loc.instance_path.join(".")))
         };
         let mut indices: Vec<usize> = timing
             .paths
@@ -1129,28 +1129,15 @@ impl TimingPanel {
                     }
                 }
                 if !normalized_query.is_empty() {
-                    let matches_endpoint_or_hop = p
-                        .display_source()
-                        .to_ascii_lowercase()
-                        .contains(&normalized_query)
-                        || p.display_destination()
-                            .to_ascii_lowercase()
-                            .contains(&normalized_query)
-                        || p.source.to_ascii_lowercase().contains(&normalized_query)
-                        || p.destination
-                            .to_ascii_lowercase()
-                            .contains(&normalized_query)
-                        || p.source_lucid
-                            .as_ref()
-                            .is_some_and(|l| loc_matches(l, &normalized_query))
-                        || p.destination_lucid
-                            .as_ref()
-                            .is_some_and(|l| loc_matches(l, &normalized_query))
+                    let matches_endpoint_or_hop = text_matches(p.display_source())
+                        || text_matches(p.display_destination())
+                        || text_matches(&p.source)
+                        || text_matches(&p.destination)
+                        || text_matches(&path_hotspot_key(p))
+                        || p.source_lucid.as_ref().is_some_and(&loc_matches)
+                        || p.destination_lucid.as_ref().is_some_and(&loc_matches)
                         || p.hops.iter().any(|h| {
-                            h.resource.to_ascii_lowercase().contains(&normalized_query)
-                                || h.lucid
-                                    .as_ref()
-                                    .is_some_and(|l| loc_matches(l, &normalized_query))
+                            text_matches(&h.resource) || h.lucid.as_ref().is_some_and(&loc_matches)
                         });
                     if !matches_endpoint_or_hop {
                         return None;
@@ -3148,7 +3135,11 @@ impl TimingPanel {
                     let s_color = slack_color(hs.worst_slack_ns, theme);
                     let module_query = hs.instance_path.clone();
                     let lucid_file = hs.file.clone();
-                    let full_title = format!("{} ({})", hs.instance_path, hs.module_name);
+                    let full_title = if hs.instance_path == hs.module_name {
+                        hs.instance_path.clone()
+                    } else {
+                        format!("{} ({})", hs.instance_path, hs.module_name)
+                    };
                     let display_title = condense_middle(&full_title, 64);
                     let title_tooltip = (display_title != full_title
                         || full_title.chars().count() > 36)
@@ -3219,6 +3210,10 @@ impl TimingPanel {
                                         .outline()
                                         .label("Filter Paths")
                                         .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.clock_filter = None;
+                                            this.check_filter = CheckFilter::All;
+                                            this.failing_only = false;
+                                            this.selected_path_index = None;
                                             this.search_input.update(cx, |input, cx| {
                                                 input.set_value(module_query.clone(), window, cx);
                                             });

@@ -3,7 +3,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use lucid_sv::{InstanceName, ModuleName, NameMap, SignalName, SignalShape};
 
 use crate::timing_model::{
-    ModuleTimingHotspot, ResolvedEndpointConfidence, ResolvedLucidLocation, TimingSummary,
+    ModuleTimingHotspot, ResolvedEndpointConfidence, ResolvedLucidLocation, TimingPath,
+    TimingSummary,
 };
 
 pub struct NameMapResolver<'a> {
@@ -262,27 +263,36 @@ pub fn apply_name_map_to_timing(
     summary.module_hotspots = compute_module_hotspots(summary);
 }
 
+/// Returns the hotspot key (`instance_path`) that [`compute_module_hotspots`] assigns to `path`.
+pub fn path_hotspot_key(path: &TimingPath) -> String {
+    path_hotspot_scope(path).0
+}
+
+fn path_hotspot_scope(path: &TimingPath) -> (String, String, Option<String>) {
+    let loc = path
+        .destination_lucid
+        .as_ref()
+        .or(path.source_lucid.as_ref());
+    if let Some(loc) = loc {
+        let inst = if loc.instance_path.is_empty() {
+            loc.module.clone().unwrap_or_else(|| "(top)".to_owned())
+        } else {
+            loc.instance_path.join(".")
+        };
+        let module = loc.module.clone().unwrap_or_else(|| inst.clone());
+        (inst, module, loc.file.clone())
+    } else {
+        let inferred = infer_raw_scope(&path.destination)
+            .or_else(|| infer_raw_scope(&path.source))
+            .unwrap_or_else(|| "(top)".to_owned());
+        (inferred.clone(), inferred, None)
+    }
+}
+
 pub fn compute_module_hotspots(summary: &TimingSummary) -> Vec<ModuleTimingHotspot> {
     let mut by_key: BTreeMap<String, ModuleTimingHotspot> = BTreeMap::new();
     for path in &summary.paths {
-        let loc = path
-            .destination_lucid
-            .as_ref()
-            .or(path.source_lucid.as_ref());
-        let (instance_path, module_name, file) = if let Some(loc) = loc {
-            let inst = if loc.instance_path.is_empty() {
-                loc.module.clone().unwrap_or_else(|| "(top)".to_owned())
-            } else {
-                loc.instance_path.join(".")
-            };
-            let module = loc.module.clone().unwrap_or_else(|| inst.clone());
-            (inst, module, loc.file.clone())
-        } else {
-            let inferred = infer_raw_scope(&path.destination)
-                .or_else(|| infer_raw_scope(&path.source))
-                .unwrap_or_else(|| "(top)".to_owned());
-            (inferred.clone(), inferred, None)
-        };
+        let (instance_path, module_name, file) = path_hotspot_scope(path);
 
         let entry = by_key
             .entry(instance_path.clone())

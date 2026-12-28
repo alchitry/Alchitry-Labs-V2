@@ -49,7 +49,9 @@ pub use timing::{
     parse_vivado_timing_meta, read_timing_history, record_timing_history,
 };
 pub use timing_diagnosis::{diagnose_path, diagnose_timing_summary};
-pub use timing_map::{NameMapResolver, apply_name_map_to_timing, compute_module_hotspots};
+pub use timing_map::{
+    NameMapResolver, apply_name_map_to_timing, compute_module_hotspots, path_hotspot_key,
+};
 pub use tools::{
     IceCubePaths, detect_icecube_dir, detect_vivado_dir, resolve_icecube_license,
     resolve_icecube_paths, resolve_vivado_executable, vivado_open_checkpoint_command,
