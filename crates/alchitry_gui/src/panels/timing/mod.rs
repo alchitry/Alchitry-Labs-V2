@@ -644,7 +644,6 @@ impl TimingPanel {
         i: usize,
         pair: &ClockPairEntry,
         panel: WeakEntity<Self>,
-        fixed_height: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -670,6 +669,10 @@ impl TimingPanel {
         let clk_b = pair.clock_b.clone();
         let control = if is_exclusive {
             div()
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .whitespace_nowrap()
                 .text_color(muted_fg)
                 .child("Exclusive in ACF")
                 .into_any_element()
@@ -721,7 +724,6 @@ impl TimingPanel {
             .test_support()
             .w_full()
             .min_w_0()
-            .when(fixed_height, |el| el.h(px(36.)))
             .flex()
             .items_center()
             .gap_2()
@@ -824,7 +826,7 @@ impl TimingPanel {
                 .flex()
                 .flex_col()
                 .children(visible_pairs.iter().enumerate().map(|(i, pair)| {
-                    Self::render_clock_relationship_row(i, pair, panel.clone(), false, window, cx)
+                    Self::render_clock_relationship_row(i, pair, panel.clone(), window, cx)
                 }))
                 .into_any_element()
         } else {
@@ -841,7 +843,6 @@ impl TimingPanel {
                                 i,
                                 pair,
                                 panel_for_list.clone(),
-                                true,
                                 window,
                                 cx,
                             ));
@@ -1764,97 +1765,94 @@ impl TimingPanel {
 
         // Clocks table
         const INLINE_CLOCK_LIMIT: usize = 20;
-        let render_clock_row = |i: usize,
-                                clk: &alchitry_build::ClockTiming,
-                                fixed_height: bool,
-                                theme: &gpui_kit::component::Theme| {
-            let row_color = slack_color(clk.wns_ns, theme);
-            let display_name = condense_middle(&clk.name, 56);
-            let name_tooltip = (display_name != clk.name || clk.name.chars().count() > 36)
-                .then(|| clk.name.clone());
-            div()
-                .id(("timing-clock-row", i))
-                .w_full()
-                .min_w_0()
-                .when(fixed_height, |el| el.h(px(28.)))
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_3()
-                .py_1p5()
-                .border_t_1()
-                .border_color(theme.border.alpha(0.5))
-                .text_xs()
-                .font_family(theme.mono_font_family.clone())
-                .child(
-                    div()
-                        .id(("timing-clock-name", i))
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_color(theme.foreground)
-                        .when_some(name_tooltip, |el, tip| {
-                            el.tooltip(move |window, cx| {
-                                Tooltip::new(tip.clone()).build(window, cx)
+        let render_clock_row =
+            |i: usize, clk: &alchitry_build::ClockTiming, theme: &gpui_kit::component::Theme| {
+                let row_color = slack_color(clk.wns_ns, theme);
+                let display_name = condense_middle(&clk.name, 56);
+                let name_tooltip = (display_name != clk.name || clk.name.chars().count() > 36)
+                    .then(|| clk.name.clone());
+                div()
+                    .id(("timing-clock-row", i))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(theme.border.alpha(0.5))
+                    .text_xs()
+                    .font_family(theme.mono_font_family.clone())
+                    .child(
+                        div()
+                            .id(("timing-clock-name", i))
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_color(theme.foreground)
+                            .when_some(name_tooltip, |el, tip| {
+                                el.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                })
                             })
-                        })
-                        .child(display_name),
-                )
-                .child(
-                    div()
-                        .w(px(90.))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            clk.target_mhz()
-                                .map(|m| format!("{m:.1} MHz"))
-                                .unwrap_or_else(|| "—".to_owned()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(95.))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_color(theme.foreground)
-                        .child(
-                            clk.estimated_fmax_mhz()
-                                .map(|m| format!("{m:.1} MHz"))
-                                .unwrap_or_else(|| "—".to_owned()),
-                        ),
-                )
-                .child(
-                    div()
-                        .w(px(85.))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_color(row_color)
-                        .child(fmt_slack(clk.wns_ns)),
-                )
-                .child(
-                    div()
-                        .w(px(85.))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_color(slack_color(clk.whs_ns, theme))
-                        .child(fmt_slack(clk.whs_ns)),
-                )
-                .child(
-                    div()
-                        .w(px(70.))
-                        .flex_shrink_0()
-                        .whitespace_nowrap()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            clk.failing_endpoints
-                                .map(|f| f.to_string())
-                                .unwrap_or_else(|| "—".to_owned()),
-                        ),
-                )
-        };
+                            .child(display_name),
+                    )
+                    .child(
+                        div()
+                            .w(px(90.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                clk.target_mhz()
+                                    .map(|m| format!("{m:.1} MHz"))
+                                    .unwrap_or_else(|| "—".to_owned()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(95.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(theme.foreground)
+                            .child(
+                                clk.estimated_fmax_mhz()
+                                    .map(|m| format!("{m:.1} MHz"))
+                                    .unwrap_or_else(|| "—".to_owned()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w(px(85.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(row_color)
+                            .child(fmt_slack(clk.wns_ns)),
+                    )
+                    .child(
+                        div()
+                            .w(px(85.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(slack_color(clk.whs_ns, theme))
+                            .child(fmt_slack(clk.whs_ns)),
+                    )
+                    .child(
+                        div()
+                            .w(px(70.))
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .text_color(theme.muted_foreground)
+                            .child(
+                                clk.failing_endpoints
+                                    .map(|f| f.to_string())
+                                    .unwrap_or_else(|| "—".to_owned()),
+                            ),
+                    )
+            };
 
         let clocks_section = if timing.clocks.is_empty() {
             div()
@@ -1873,7 +1871,7 @@ impl TimingPanel {
                             .clocks
                             .iter()
                             .enumerate()
-                            .map(|(i, clk)| render_clock_row(i, clk, false, theme)),
+                            .map(|(i, clk)| render_clock_row(i, clk, theme)),
                     )
                     .into_any_element()
             } else {
@@ -1886,7 +1884,7 @@ impl TimingPanel {
                         let mut items = Vec::with_capacity(range.len());
                         for i in range {
                             if let Some(clk) = timing_for_clocks.clocks.get(i) {
-                                items.push(render_clock_row(i, clk, true, theme));
+                                items.push(render_clock_row(i, clk, theme));
                             }
                         }
                         items
@@ -2364,7 +2362,6 @@ impl TimingPanel {
                                 div()
                                     .id(("timing-path-row", p_idx))
                                     .test_support()
-                                    .h(px(52.))
                                     .px_2()
                                     .py_1p5()
                                     .rounded_sm()
@@ -2383,7 +2380,7 @@ impl TimingPanel {
                                     }))
                                     .flex()
                                     .flex_col()
-                                    .justify_between()
+                                    .gap_1()
                                     .overflow_hidden()
                                     .child(
                                         div()
