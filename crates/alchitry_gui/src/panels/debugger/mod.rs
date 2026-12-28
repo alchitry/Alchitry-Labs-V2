@@ -5,8 +5,6 @@
 pub(crate) mod state;
 pub(crate) mod worker;
 
-#[cfg(not(test))]
-use std::collections::HashMap;
 use std::{
     cell::Cell,
     collections::HashSet,
@@ -21,8 +19,6 @@ use std::{
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_build::load_debug_manifest;
-#[cfg(not(test))]
-use alchitry_interface::UsbUtil;
 use alchitry_interface::debugger::{
     CaptureState, CoreStatus, DEFAULT_DEBUG_TCK_HZ, DEFAULT_DEBUG_UART_BAUD, DebugProfile,
     TriggerRule,
@@ -40,7 +36,6 @@ use gpui_kit::{
         checkbox::Checkbox,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
         scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
@@ -52,10 +47,12 @@ use worker::{
     ArmCaptureRequest, DebuggerCommand, DebuggerEvent, DebuggerTransportMode, debugger_worker,
 };
 
+#[cfg(not(test))]
+use crate::ui::spawn_board_scan;
 use crate::{
     ui::{
-        SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button, tab_close_button,
-        toggle_button,
+        BoardConnectionControls, BoardConnectionState, SmoothScrollExt, SmoothScrollHandle,
+        fading_tab_close_button, tab_close_button, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -133,8 +130,7 @@ pub(crate) struct HardwareDebuggerPanel {
     expanded_tree_nodes: HashSet<String>,
 
     // Live hardware connection state
-    devices: Vec<(Board, usize)>,
-    selected_device: Option<(Board, usize)>,
+    board_connection: BoardConnectionState,
     selected_transport: ActiveTransportChoice,
     baud_input: Entity<InputState>,
     connection: Option<ActiveDebuggerConnection>,
@@ -320,8 +316,7 @@ impl HardwareDebuggerPanel {
             cached_hierarchy_rev: u64::MAX,
             cached_signal_tree: None,
             expanded_tree_nodes: HashSet::new(),
-            devices: Vec::new(),
-            selected_device: None,
+            board_connection: BoardConnectionState::default(),
             selected_transport: ActiveTransportChoice::Jtag,
             baud_input,
             connection: None,
@@ -598,43 +593,27 @@ impl HardwareDebuggerPanel {
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
         #[cfg(test)]
         {
-            self.devices.clear();
-            self.selected_device = None;
+            self.board_connection.clear();
             cx.notify();
         }
         #[cfg(not(test))]
         {
-            let panel = cx.entity().downgrade();
-            let (sender, receiver) = async_channel::bounded(1);
-            thread::spawn(move || {
-                let _lock = UsbUtil::lock()
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner());
-                let _ = sender.send_blocking(UsbUtil::try_detect_attached_boards());
-            });
-            cx.spawn(async move |_, cx| {
-                let Ok(result) = receiver.recv().await else {
+            let generation = self.board_connection.next_refresh_generation();
+            spawn_board_scan(None, cx, move |panel, result, cx| {
+                if !panel.board_connection.is_current_generation(generation) {
                     return;
-                };
-                let _ = panel.update(cx, |panel, cx| {
-                    if let Ok(found) = result {
-                        let devices = collect_detected_devices(found);
-                        panel.selected_device = panel
-                            .selected_device
-                            .filter(|d| devices.contains(d))
-                            .or_else(|| devices.first().copied());
-                        if let Some((board, _)) = panel.selected_device
-                            && panel.connection.is_none()
-                            && board.family() != FpgaFamily::Artix7
-                        {
-                            panel.selected_transport = ActiveTransportChoice::Uart;
-                        }
-                        panel.devices = devices;
+                }
+                if let Ok(devices) = result {
+                    panel.board_connection.apply_devices(devices);
+                    if let Some((board, _)) = panel.board_connection.selected()
+                        && panel.connection.is_none()
+                        && board.family() != FpgaFamily::Artix7
+                    {
+                        panel.selected_transport = ActiveTransportChoice::Uart;
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
+                }
+                cx.notify();
+            });
         }
     }
 
@@ -653,7 +632,7 @@ impl HardwareDebuggerPanel {
         if self.connection.is_some() {
             return;
         }
-        let Some((board, device_index)) = self.selected_device else {
+        let Some((board, device_index)) = self.board_connection.selected() else {
             self.state.status_message =
                 "No board selected — connect a board and click Refresh.".to_owned();
             cx.notify();
@@ -762,7 +741,8 @@ impl HardwareDebuggerPanel {
     pub(crate) fn resume_after_load(&mut self, cx: &mut Context<Self>) {
         if let Some(paused) = self.paused_for_load.take() {
             self.reload_manifest_from_build_dir();
-            self.selected_device = Some((paused.board, paused.device_index));
+            self.board_connection
+                .select(Some((paused.board, paused.device_index)));
             self.selected_transport = paused.transport;
             self.state.status_message = format!(
                 "Load complete — click Connect to re-attach to {} #{}.",
@@ -902,50 +882,6 @@ impl HardwareDebuggerPanel {
             )
         });
 
-        let selected_label = match self.selected_device {
-            Some((board, idx)) => format!("{} #{}", board.name(), idx + 1),
-            None => "No Board".to_owned(),
-        };
-        let devices = self.devices.clone();
-        let panel_entity = cx.entity();
-
-        let device_menu = Button::new("dbg-device-picker")
-            .small()
-            .outline()
-            .flex_shrink_0()
-            .disabled(connected)
-            .label(selected_label)
-            .dropdown_menu(move |mut menu, window, _| {
-                if devices.is_empty() {
-                    menu = menu.item(PopupMenuItem::new("No Alchitry boards found").disabled(true));
-                } else {
-                    for &(board, idx) in &devices {
-                        let view = panel_entity.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("{} #{}", board.name(), idx + 1)).on_click(
-                                window.listener_for(&view, move |panel, _, _, cx| {
-                                    panel.selected_device = Some((board, idx));
-                                    if board.family() != FpgaFamily::Artix7 {
-                                        panel.selected_transport = ActiveTransportChoice::Uart;
-                                    }
-                                    cx.notify();
-                                }),
-                            ),
-                        );
-                    }
-                }
-                let view = panel_entity.clone();
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new("Refresh Boards").on_click(window.listener_for(
-                            &view,
-                            |panel, _, _, cx| {
-                                panel.refresh_devices(cx);
-                            },
-                        )),
-                    )
-            });
-
         let transport_label = match self.selected_transport {
             ActiveTransportChoice::Jtag => "JTAG (USER4)",
             ActiveTransportChoice::Uart => "UART",
@@ -965,26 +901,29 @@ impl HardwareDebuggerPanel {
                 cx.notify();
             }));
 
-        let connect_btn = Button::new("dbg-connect-toggle")
-            .small()
-            .flex_shrink_0()
-            .disabled(!connected && self.selected_device.is_none())
-            .icon(Icon::default().path(if connected {
-                "alchitry/icons/link-off.svg"
-            } else {
-                "alchitry/icons/link.svg"
-            }))
-            .label(if connected { "Disconnect" } else { "Connect" })
-            .when(connected, |btn| {
-                btn.primary().on_click(cx.listener(|this, _, _, cx| {
-                    this.disconnect(None, cx);
-                }))
-            })
-            .when(!connected, |btn| {
-                btn.outline().on_click(cx.listener(|this, _, window, cx| {
-                    this.connect(window, cx);
-                }))
-            });
+        let mut connection_controls = BoardConnectionControls::new(
+            cx.entity(),
+            "dbg-device-picker",
+            "dbg-connect-toggle",
+            &self.board_connection,
+            connected,
+            |panel, device, _, cx| {
+                panel.board_connection.select(Some(device));
+                if device.0.family() != FpgaFamily::Artix7 {
+                    panel.selected_transport = ActiveTransportChoice::Uart;
+                }
+                cx.notify();
+            },
+            |panel, _, cx| panel.refresh_devices(cx),
+            |panel, window, cx| panel.connect(window, cx),
+            |panel, _, cx| panel.disconnect(None, cx),
+        )
+        .small()
+        .middle_control(transport_btn);
+        if self.selected_transport == ActiveTransportChoice::Uart {
+            connection_controls = connection_controls.baud_input(self.baud_input.clone(), px(92.));
+        }
+        let connection_controls = connection_controls.render(cx);
 
         let arm_btn = Button::new("dbg-arm-capture")
             .small()
@@ -1053,60 +992,49 @@ impl HardwareDebuggerPanel {
                 }))
         };
 
-        let toolbar_content =
-            div()
-                .flex_none()
-                .min_w_full()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap_3()
-                .px_2p5()
-                .py_1p5()
-                .font_family(theme.font_family.clone())
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(tab_btn(
-                            "dbg-tab-live",
-                            "Live Capture",
-                            DebuggerViewTab::LiveCapture,
-                        ))
-                        .child(tab_btn(
-                            "dbg-tab-setup",
-                            "Probe Setup",
-                            DebuggerViewTab::ProbeSetup,
-                        ))
-                        .child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme.border))
-                        .child(device_menu)
-                        .child(transport_btn)
-                        .when(
-                            self.selected_transport == ActiveTransportChoice::Uart,
-                            |el| {
-                                el.child(div().w(px(92.)).flex_shrink_0().child(
-                                    Input::new(&self.baud_input).small().disabled(connected),
-                                ))
-                            },
-                        )
-                        .child(connect_btn),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap_1p5()
-                        .child(arm_btn)
-                        .child(force_btn)
-                        .child(stop_btn)
-                        .child(view_wave_btn),
-                );
+        let toolbar_content = div()
+            .flex_none()
+            .min_w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap_3()
+            .px_2p5()
+            .py_1p5()
+            .font_family(theme.font_family.clone())
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(tab_btn(
+                        "dbg-tab-live",
+                        "Live Capture",
+                        DebuggerViewTab::LiveCapture,
+                    ))
+                    .child(tab_btn(
+                        "dbg-tab-setup",
+                        "Probe Setup",
+                        DebuggerViewTab::ProbeSetup,
+                    ))
+                    .child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme.border))
+                    .child(connection_controls),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1p5()
+                    .child(arm_btn)
+                    .child(force_btn)
+                    .child(stop_btn)
+                    .child(view_wave_btn),
+            );
 
         div()
             .id("hardware-debugger-toolbar")
@@ -2155,17 +2083,6 @@ fn radix_badge(radix: ValueRadix) -> &'static str {
         ValueRadix::Analog => "Analog",
         ValueRadix::Enum => "Enum",
     }
-}
-
-#[cfg(not(test))]
-fn collect_detected_devices(found: HashMap<Option<Board>, usize>) -> Vec<(Board, usize)> {
-    let mut devices = found
-        .into_iter()
-        .filter_map(|(board, count)| board.map(|board| (board, count)))
-        .flat_map(|(board, count)| (0..count).map(move |index| (board, index)))
-        .collect::<Vec<_>>();
-    devices.sort_by_key(|(board, index)| (board.name(), *index));
-    devices
 }
 
 enum VisibleSignalTreeRow {
