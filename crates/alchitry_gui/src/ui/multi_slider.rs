@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui_base::{Spring, motion::spring};
 use gpui_kit::{
-    base::TestSupportExt,
+    base::{StyledExt, TestSupportExt},
     component::{ActiveTheme, tooltip::Tooltip},
     prelude::FluentBuilder as _,
     *,
@@ -14,6 +14,9 @@ use gpui_kit::{
 const SLIDER_HEIGHT_PX: f32 = 30.0;
 const CORNER_RADIUS_PX: f32 = 8.0;
 const SKEW_PX: f32 = 8.0;
+const COMPACT_SLIDER_HEIGHT_PX: f32 = 24.0;
+const COMPACT_CORNER_RADIUS_PX: f32 = 6.0;
+const COMPACT_SKEW_PX: f32 = 6.0;
 const SLIDE_DURATION: Duration = Duration::from_millis(220);
 
 pub(crate) struct MultiSliderOption<T> {
@@ -104,6 +107,8 @@ struct SkewIndicator {
     animated_index: f32,
     left_offset: f32,
     right_offset: f32,
+    skew: f32,
+    corner_radius: f32,
     color: Hsla,
     hovered_index: Option<usize>,
     hover_color: Hsla,
@@ -169,8 +174,8 @@ impl Element for SkewIndicator {
                     index,
                     left_offset,
                     right_offset,
-                    SKEW_PX,
-                    CORNER_RADIUS_PX,
+                    self.skew,
+                    self.corner_radius,
                 );
                 if pts.len() < 3 {
                     return;
@@ -188,9 +193,9 @@ impl Element for SkewIndicator {
 
         // Paint hovered slot highlight first so the sliding accent indicator glides over it cleanly.
         if let Some(hovered) = self.hovered_index {
-            let left_offset = if hovered == 0 { -SKEW_PX * 0.5 } else { 0.0 };
+            let left_offset = if hovered == 0 { -self.skew * 0.5 } else { 0.0 };
             let right_offset = if hovered + 1 == self.count {
-                SKEW_PX * 0.5
+                self.skew * 0.5
             } else {
                 0.0
             };
@@ -223,7 +228,60 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
     cx: &mut App,
     on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
-    let id: ElementId = id.into();
+    multi_slider_inner(
+        id.into(),
+        options,
+        selected,
+        width,
+        SLIDER_HEIGHT_PX,
+        CORNER_RADIUS_PX,
+        SKEW_PX,
+        false,
+        window,
+        cx,
+        on_change,
+    )
+}
+
+/// Renders a compact (24 px, `text_xs`) segmented slider matching `Button::small()` / `Input::small()`.
+pub(crate) fn multi_slider_compact<T: Copy + PartialEq + 'static>(
+    id: impl Into<ElementId>,
+    options: Vec<MultiSliderOption<T>>,
+    selected: T,
+    width: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+    on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
+    multi_slider_inner(
+        id.into(),
+        options,
+        selected,
+        width,
+        COMPACT_SLIDER_HEIGHT_PX,
+        COMPACT_CORNER_RADIUS_PX,
+        COMPACT_SKEW_PX,
+        true,
+        window,
+        cx,
+        on_change,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn multi_slider_inner<T: Copy + PartialEq + 'static>(
+    id: ElementId,
+    options: Vec<MultiSliderOption<T>>,
+    selected: T,
+    width: Pixels,
+    height_px: f32,
+    corner_radius_px: f32,
+    skew_px: f32,
+    compact_text: bool,
+    window: &mut Window,
+    cx: &mut App,
+    on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
+) -> AnyElement {
     let count = options.len().max(1);
     let selected_index = options
         .iter()
@@ -241,7 +299,7 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
     let left_offset = spring(
         (id.clone(), "left-skew"),
         if selected_index == 0 {
-            -SKEW_PX * 0.5
+            -skew_px * 0.5
         } else {
             0.0
         },
@@ -252,7 +310,7 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
     let right_offset = spring(
         (id.clone(), "right-skew"),
         if selected_index + 1 == count {
-            SKEW_PX * 0.5
+            skew_px * 0.5
         } else {
             0.0
         },
@@ -283,8 +341,8 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
         .test_support()
         .aria_label(indicator_aria)
         .w(width)
-        .h(px(SLIDER_HEIGHT_PX))
-        .rounded(px(CORNER_RADIUS_PX))
+        .h(px(height_px))
+        .rounded(px(corner_radius_px))
         .bg(track_bg)
         .relative()
         .overflow_hidden()
@@ -294,6 +352,8 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
             animated_index,
             left_offset,
             right_offset,
+            skew: skew_px,
+            corner_radius: corner_radius_px,
             color: highlight,
             hovered_index,
             hover_color: hover_highlight,
@@ -319,8 +379,10 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
                         .flex()
                         .items_center()
                         .justify_center()
+                        .whitespace_nowrap()
                         .cursor_pointer()
-                        .text_sm()
+                        .when(compact_text, |this| this.text_xs().font_medium())
+                        .when(!compact_text, |this| this.text_sm())
                         .when(is_selected, |this| this.text_color(active_fg))
                         .when(!is_selected, |this| {
                             this.text_color(inactive_fg)

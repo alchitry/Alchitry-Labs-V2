@@ -627,8 +627,8 @@ fn timing_panel_toggles_clock_relationships_and_applies_cdc_quick_fix(cx: &mut T
             .to_owned();
         assert_eq!(badge_before, "Timed");
 
-        // Click Mark Async in Clock Relationships table.
-        window.click("timing-clock-rel-toggle-0", cx);
+        // Click Async in the Clock Relationships selector.
+        window.click("timing-clock-rel-async-0", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -651,8 +651,8 @@ fn timing_panel_toggles_clock_relationships_and_applies_cdc_quick_fix(cx: &mut T
         });
         assert!(has_clock_group, "expected clock_group async written to ACF");
 
-        // Toggle back to Timed.
-        window.click("timing-clock-rel-toggle-0", cx);
+        // Switch back to Timed.
+        window.click("timing-clock-rel-timed-0", cx);
         window.render_frame(cx);
     })
     .unwrap();

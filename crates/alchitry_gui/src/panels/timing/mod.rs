@@ -30,8 +30,8 @@ use gpui_kit::{
 
 use crate::{
     ui::{
-        SmoothScrollHandle, fading_tab_close_button, smooth_vertical_scroll_region,
-        tab_close_button,
+        MultiSliderOption, SmoothScrollHandle, fading_tab_close_button, multi_slider,
+        multi_slider_compact, smooth_vertical_scroll_region, tab_close_button, toggle_button,
     },
     workspace::{BuildState, SharedWorkspace, TimingEditorHighlight, WorkspaceShell},
 };
@@ -425,6 +425,7 @@ impl TimingPanel {
     fn render_clock_relationships(
         &self,
         pairs: &[ClockPairEntry],
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if pairs.is_empty() {
@@ -434,7 +435,121 @@ impl TimingPanel {
         let border = theme.border;
         let muted = theme.muted;
         let muted_fg = theme.muted_foreground;
+        let fg = theme.foreground;
+        let danger = theme.danger;
+        let info = theme.info;
+        let warning = theme.warning;
         let mono = theme.mono_font_family.clone();
+        let panel = cx.weak_entity();
+
+        let rows: Vec<AnyElement> = pairs
+            .iter()
+            .enumerate()
+            .map(|(i, pair)| {
+                let is_async = pair.state == ClockRelationState::Asynchronous;
+                let is_exclusive = pair.state == ClockRelationState::Exclusive;
+                let badge_color = match pair.state {
+                    ClockRelationState::Timed if pair.unsafe_cdc => danger,
+                    ClockRelationState::Timed => info,
+                    ClockRelationState::Asynchronous => warning,
+                    ClockRelationState::Exclusive => muted_fg,
+                };
+                let wns_color = slack_color(pair.interaction_wns_ns, cx.theme());
+                let clk_a = pair.clock_a.clone();
+                let clk_b = pair.clock_b.clone();
+                let control = if is_exclusive {
+                    div()
+                        .text_color(muted_fg)
+                        .child("Exclusive in ACF")
+                        .into_any_element()
+                } else {
+                    let panel = panel.clone();
+                    multi_slider_compact(
+                        SharedString::from(format!("timing-clock-rel-slider-{i}")),
+                        vec![
+                            MultiSliderOption {
+                                value: false,
+                                label: "Timed".into(),
+                                tooltip: Some(
+                                    "Analyze timing paths between these two clocks".into(),
+                                ),
+                                id: ElementId::Name(format!("timing-clock-rel-timed-{i}").into()),
+                            },
+                            MultiSliderOption {
+                                value: true,
+                                label: "Async".into(),
+                                tooltip: Some(
+                                    "Mark these clocks asynchronous (`clock_group async` in ACF)"
+                                        .into(),
+                                ),
+                                id: ElementId::Name(format!("timing-clock-rel-async-{i}").into()),
+                            },
+                        ],
+                        is_async,
+                        px(124.),
+                        window,
+                        cx,
+                        move |make_async, window, cx| {
+                            if make_async == is_async {
+                                return;
+                            }
+                            let _ = panel.update(cx, |this, cx| {
+                                this.toggle_clock_pair_async(
+                                    clk_a.clone(),
+                                    clk_b.clone(),
+                                    make_async,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    )
+                };
+                div()
+                    .id(("timing-clock-rel-row", i))
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .py_1p5()
+                    .border_t_1()
+                    .border_color(border.alpha(0.5))
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex_1()
+                            .font_family(mono.clone())
+                            .text_color(fg)
+                            .child(format!("{} ↔ {}", pair.clock_a, pair.clock_b)),
+                    )
+                    .child(
+                        div().w(px(110.)).child(
+                            div()
+                                .id(SharedString::from(format!("timing-clock-rel-badge-{i}")))
+                                .test_support()
+                                .aria_label(pair.state.label())
+                                .flex()
+                                .items_center()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(badge_color.alpha(0.14))
+                                .text_color(badge_color)
+                                .font_medium()
+                                .child(pair.state.label()),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .w(px(85.))
+                            .font_family(mono.clone())
+                            .text_color(wns_color)
+                            .child(fmt_slack(pair.interaction_wns_ns)),
+                    )
+                    .child(div().w(px(132.)).child(control))
+                    .into_any_element()
+            })
+            .collect();
 
         Some(
             div()
@@ -477,87 +592,9 @@ impl TimingPanel {
                                 .child(div().flex_1().child("Clock Pair"))
                                 .child(div().w(px(110.)).child("Relationship"))
                                 .child(div().w(px(85.)).child("WNS"))
-                                .child(div().w(px(110.)).child("Action")),
+                                .child(div().w(px(132.)).child("Mode")),
                         )
-                        .children(pairs.iter().enumerate().map(|(i, pair)| {
-                            let is_async = pair.state == ClockRelationState::Asynchronous;
-                            let is_exclusive = pair.state == ClockRelationState::Exclusive;
-                            let badge_color = match pair.state {
-                                ClockRelationState::Timed if pair.unsafe_cdc => theme.danger,
-                                ClockRelationState::Timed => theme.info,
-                                ClockRelationState::Asynchronous => theme.warning,
-                                ClockRelationState::Exclusive => muted_fg,
-                            };
-                            let clk_a = pair.clock_a.clone();
-                            let clk_b = pair.clock_b.clone();
-                            let make_async = !is_async;
-                            div()
-                                .id(("timing-clock-rel-row", i))
-                                .test_support()
-                                .flex()
-                                .items_center()
-                                .px_3()
-                                .py_1p5()
-                                .border_t_1()
-                                .border_color(border.alpha(0.5))
-                                .text_xs()
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .font_family(mono.clone())
-                                        .text_color(theme.foreground)
-                                        .child(format!("{} ↔ {}", pair.clock_a, pair.clock_b)),
-                                )
-                                .child(
-                                    div().w(px(110.)).child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "timing-clock-rel-badge-{i}"
-                                            )))
-                                            .test_support()
-                                            .aria_label(pair.state.label())
-                                            .flex()
-                                            .items_center()
-                                            .px_1p5()
-                                            .py_0p5()
-                                            .rounded_sm()
-                                            .bg(badge_color.alpha(0.14))
-                                            .text_color(badge_color)
-                                            .font_medium()
-                                            .child(pair.state.label()),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(85.))
-                                        .font_family(mono.clone())
-                                        .text_color(slack_color(pair.interaction_wns_ns, theme))
-                                        .child(fmt_slack(pair.interaction_wns_ns)),
-                                )
-                                .child(div().w(px(110.)).child(if is_exclusive {
-                                    div()
-                                        .text_color(muted_fg)
-                                        .child("Exclusive in ACF")
-                                        .into_any_element()
-                                } else {
-                                    Button::new(SharedString::from(format!(
-                                        "timing-clock-rel-toggle-{i}"
-                                    )))
-                                        .small()
-                                        .outline()
-                                        .label(if is_async { "Make Timed" } else { "Mark Async" })
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.toggle_clock_pair_async(
-                                                clk_a.clone(),
-                                                clk_b.clone(),
-                                                make_async,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                        .into_any_element()
-                                }))
-                        })),
+                        .children(rows),
                 )
                 .into_any_element(),
         )
@@ -936,19 +973,20 @@ impl TimingPanel {
                     .gap_1p5()
                     .when(timing.is_some(), |bar| {
                         bar.child(
-                            Button::new("timing-highlight-toggle")
-                                .small()
-                                .outline()
-                                .label(if highlight_active {
-                                    "Hide Editor Highlights"
-                                } else {
-                                    "Highlight in Editor"
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.highlight_in_editor = !this.highlight_in_editor;
-                                    this.sync_editor_highlight(timing_for_highlight.as_ref(), cx);
-                                    cx.notify();
-                                })),
+                            toggle_button(
+                                "timing-highlight-toggle",
+                                "Highlight in Editor",
+                                highlight_active,
+                            )
+                            .small()
+                            .tooltip(
+                                "Highlight the selected timing path's source, hops, and destination in open editors",
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.highlight_in_editor = !this.highlight_in_editor;
+                                this.sync_editor_highlight(timing_for_highlight.as_ref(), cx);
+                                cx.notify();
+                            })),
                         )
                     })
                     .when_some(timing_for_copy, |bar, summary| {
@@ -1042,73 +1080,70 @@ impl TimingPanel {
         &self,
         timing: Option<&TimingSummary>,
         history_count: usize,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
-        let active_bg = theme.accent;
-        let active_fg = theme.accent_foreground;
-        let muted = theme.muted_foreground;
-        let hover_bg = theme.muted;
-        let primary = theme.primary;
+        let bg = theme.background;
 
         let path_count = timing.map_or(0, |t| t.paths.len());
         let hotspot_count = timing.map_or(0, |t| t.module_hotspots.len());
+        let panel = cx.weak_entity();
 
-        let tabs = [
-            (
-                "timing-tab-overview",
-                TimingTab::Overview,
-                "Overview & Clocks".to_owned(),
-            ),
-            (
-                "timing-tab-paths",
-                TimingTab::Paths,
-                format!("Paths ({path_count})"),
-            ),
-            (
-                "timing-tab-hotspots",
-                TimingTab::Hotspots,
-                format!("Module Hotspots ({hotspot_count})"),
-            ),
-            (
-                "timing-tab-history",
-                TimingTab::History,
-                format!("History ({history_count})"),
-            ),
+        let options = vec![
+            MultiSliderOption {
+                value: TimingTab::Overview,
+                label: "Overview".into(),
+                tooltip: Some("Overview, clocks, and clock relationships".into()),
+                id: ElementId::Name("timing-tab-overview".into()),
+            },
+            MultiSliderOption {
+                value: TimingTab::Paths,
+                label: format!("Paths ({path_count})").into(),
+                tooltip: Some("Inspect failing and critical timing paths".into()),
+                id: ElementId::Name("timing-tab-paths".into()),
+            },
+            MultiSliderOption {
+                value: TimingTab::Hotspots,
+                label: format!("Hotspots ({hotspot_count})").into(),
+                tooltip: Some("Modules contributing the most negative slack".into()),
+                id: ElementId::Name("timing-tab-hotspots".into()),
+            },
+            MultiSliderOption {
+                value: TimingTab::History,
+                label: format!("History ({history_count})").into(),
+                tooltip: Some("Compare timing across recent builds".into()),
+                id: ElementId::Name("timing-tab-history".into()),
+            },
         ];
+
+        let slider = multi_slider(
+            "timing-tabs-slider",
+            options,
+            self.active_tab,
+            px(460.),
+            window,
+            cx,
+            move |tab, _window, cx| {
+                let _ = panel.update(cx, |this, cx| {
+                    if this.active_tab != tab {
+                        this.active_tab = tab;
+                        cx.notify();
+                    }
+                });
+            },
+        );
 
         div()
             .flex()
             .items_center()
-            .gap_1()
             .px_4()
             .py_1p5()
             .border_b_1()
             .border_color(border)
-            .bg(theme.background)
-            .children(tabs.into_iter().map(|(id, tab, label)| {
-                let active = self.active_tab == tab;
-                div()
-                    .id(id)
-                    .test_support()
-                    .px_2p5()
-                    .py_1()
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if active { primary } else { border })
-                    .bg(if active { active_bg } else { theme.background })
-                    .text_xs()
-                    .font_medium()
-                    .text_color(if active { active_fg } else { muted })
-                    .cursor_pointer()
-                    .when(!active, |el| el.hover(move |el| el.bg(hover_bg)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_tab = tab;
-                        cx.notify();
-                    }))
-                    .child(label)
-            }))
+            .bg(bg)
+            .child(slider)
             .into_any_element()
     }
 
@@ -1158,7 +1193,12 @@ impl TimingPanel {
         )
     }
 
-    fn render_overview(&self, timing: &TimingSummary, cx: &mut Context<Self>) -> AnyElement {
+    fn render_overview(
+        &self,
+        timing: &TimingSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted;
@@ -1487,7 +1527,7 @@ impl TimingPanel {
 
         let (constraints, _) = self.live_constraints_and_ports();
         let clock_pairs = collect_clock_pairs(constraints.as_ref(), Some(timing));
-        let relationships_section = self.render_clock_relationships(&clock_pairs, cx);
+        let relationships_section = self.render_clock_relationships(&clock_pairs, window, cx);
 
         smooth_vertical_scroll_region(
             "timing-overview-scroll-region",
@@ -1511,16 +1551,12 @@ impl TimingPanel {
         .into_any_element()
     }
 
-    fn render_paths(&self, timing: &TimingSummary, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let border = theme.border;
-        let muted_fg = theme.muted_foreground;
-        let mono = theme.mono_font_family.clone();
-        let hover_bg = theme.muted;
-        let active_bg = theme.accent;
-        let active_fg = theme.accent_foreground;
-        let primary = theme.primary;
-
+    fn render_paths(
+        &self,
+        timing: &TimingSummary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let query = self.search_input.read(cx).value().to_string();
         let paths = self.filtered_paths(timing, &query);
         let selected = self
@@ -1528,22 +1564,103 @@ impl TimingPanel {
             .and_then(|idx| paths.iter().copied().find(|p| p.index == idx))
             .or_else(|| paths.first().copied());
 
-        let chip = |id: &'static str, label: &'static str, active: bool| {
-            div()
-                .id(id)
-                .test_support()
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .border_1()
-                .border_color(if active { primary } else { border })
-                .bg(if active { active_bg } else { theme.background })
-                .text_xs()
-                .text_color(if active { active_fg } else { muted_fg })
-                .cursor_pointer()
-                .when(!active, |el| el.hover(move |el| el.bg(hover_bg)))
-                .child(label)
-        };
+        let panel_for_filter = cx.weak_entity();
+        let check_filter_slider = multi_slider_compact(
+            "timing-filter-check-slider",
+            vec![
+                MultiSliderOption {
+                    value: CheckFilter::All,
+                    label: "All".into(),
+                    tooltip: Some("Show all timing check types".into()),
+                    id: ElementId::Name("timing-filter-all".into()),
+                },
+                MultiSliderOption {
+                    value: CheckFilter::Setup,
+                    label: "Setup".into(),
+                    tooltip: Some("Show setup / max-delay timing paths".into()),
+                    id: ElementId::Name("timing-filter-setup".into()),
+                },
+                MultiSliderOption {
+                    value: CheckFilter::Hold,
+                    label: "Hold".into(),
+                    tooltip: Some("Show hold / min-delay timing paths".into()),
+                    id: ElementId::Name("timing-filter-hold".into()),
+                },
+                MultiSliderOption {
+                    value: CheckFilter::PulseWidth,
+                    label: "Pulse Width".into(),
+                    tooltip: Some("Show minimum pulse width / clock period checks".into()),
+                    id: ElementId::Name("timing-filter-pulse-width".into()),
+                },
+            ],
+            self.check_filter,
+            px(304.),
+            window,
+            cx,
+            move |filter, _window, cx| {
+                let _ = panel_for_filter.update(cx, |this, cx| {
+                    if this.check_filter != filter {
+                        this.check_filter = filter;
+                        let current = this.current_timing();
+                        this.sync_editor_highlight(current.as_ref(), cx);
+                        cx.notify();
+                    }
+                });
+            },
+        );
+
+        let panel_for_sort = cx.weak_entity();
+        let sort_slider = multi_slider_compact(
+            "timing-sort-slider",
+            vec![
+                MultiSliderOption {
+                    value: PathSort::Slack,
+                    label: "Slack".into(),
+                    tooltip: Some("Sort by worst slack first".into()),
+                    id: ElementId::Name("timing-sort-slack".into()),
+                },
+                MultiSliderOption {
+                    value: PathSort::Delay,
+                    label: "Delay".into(),
+                    tooltip: Some("Sort by largest total path delay first".into()),
+                    id: ElementId::Name("timing-sort-delay".into()),
+                },
+                MultiSliderOption {
+                    value: PathSort::Levels,
+                    label: "Levels".into(),
+                    tooltip: Some("Sort by deepest logic levels first".into()),
+                    id: ElementId::Name("timing-sort-levels".into()),
+                },
+                MultiSliderOption {
+                    value: PathSort::RoutePct,
+                    label: "Route %".into(),
+                    tooltip: Some("Sort by highest routing-delay share first".into()),
+                    id: ElementId::Name("timing-sort-route".into()),
+                },
+            ],
+            self.sort_by,
+            px(256.),
+            window,
+            cx,
+            move |sort, _window, cx| {
+                let _ = panel_for_sort.update(cx, |this, cx| {
+                    if this.sort_by != sort {
+                        this.sort_by = sort;
+                        let current = this.current_timing();
+                        this.sync_editor_highlight(current.as_ref(), cx);
+                        cx.notify();
+                    }
+                });
+            },
+        );
+
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted_fg = theme.muted_foreground;
+        let mono = theme.mono_font_family.clone();
+        let hover_bg = theme.muted;
+        let active_bg = theme.accent;
+        let primary = theme.primary;
 
         let filter_bar = div()
             .flex()
@@ -1559,135 +1676,33 @@ impl TimingPanel {
                     .w(px(200.))
                     .child(Input::new(&self.search_input).small().cleanable(true)),
             )
+            .child(check_filter_slider)
             .child(
-                chip(
-                    "timing-filter-all",
-                    "All",
-                    self.check_filter == CheckFilter::All,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.check_filter = CheckFilter::All;
-                    let current = this.current_timing();
-                    this.sync_editor_highlight(current.as_ref(), cx);
-                    cx.notify();
-                })),
-            )
-            .child(
-                chip(
-                    "timing-filter-setup",
-                    "Setup",
-                    self.check_filter == CheckFilter::Setup,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.check_filter = CheckFilter::Setup;
-                    let current = this.current_timing();
-                    this.sync_editor_highlight(current.as_ref(), cx);
-                    cx.notify();
-                })),
-            )
-            .child(
-                chip(
-                    "timing-filter-hold",
-                    "Hold",
-                    self.check_filter == CheckFilter::Hold,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.check_filter = CheckFilter::Hold;
-                    let current = this.current_timing();
-                    this.sync_editor_highlight(current.as_ref(), cx);
-                    cx.notify();
-                })),
-            )
-            .child(
-                chip(
-                    "timing-filter-pulse-width",
-                    "Pulse Width",
-                    self.check_filter == CheckFilter::PulseWidth,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.check_filter = CheckFilter::PulseWidth;
-                    let current = this.current_timing();
-                    this.sync_editor_highlight(current.as_ref(), cx);
-                    cx.notify();
-                })),
-            )
-            .child(
-                chip("timing-filter-failing", "Failing Only", self.failing_only).on_click(
-                    cx.listener(|this, _, _, cx| {
+                toggle_button("timing-filter-failing", "Failing Only", self.failing_only)
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.failing_only = !this.failing_only;
                         let current = this.current_timing();
                         this.sync_editor_highlight(current.as_ref(), cx);
                         cx.notify();
-                    }),
-                ),
+                    })),
             )
             .child(
-                chip("timing-toggle-raw-names", "Raw Names", self.show_raw_names).on_click(
-                    cx.listener(|this, _, _, cx| {
+                toggle_button("timing-toggle-raw-names", "Raw Names", self.show_raw_names)
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
                         this.show_raw_names = !this.show_raw_names;
                         cx.notify();
-                    }),
-                ),
+                    })),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap_1p5()
                     .ml_auto()
                     .child(div().text_xs().text_color(muted_fg).child("Sort:"))
-                    .child(
-                        chip(
-                            "timing-sort-slack",
-                            "Slack",
-                            self.sort_by == PathSort::Slack,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sort_by = PathSort::Slack;
-                            let current = this.current_timing();
-                            this.sync_editor_highlight(current.as_ref(), cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        chip(
-                            "timing-sort-delay",
-                            "Delay",
-                            self.sort_by == PathSort::Delay,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sort_by = PathSort::Delay;
-                            let current = this.current_timing();
-                            this.sync_editor_highlight(current.as_ref(), cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        chip(
-                            "timing-sort-levels",
-                            "Levels",
-                            self.sort_by == PathSort::Levels,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sort_by = PathSort::Levels;
-                            let current = this.current_timing();
-                            this.sync_editor_highlight(current.as_ref(), cx);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        chip(
-                            "timing-sort-route",
-                            "Route %",
-                            self.sort_by == PathSort::RoutePct,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.sort_by = PathSort::RoutePct;
-                            let current = this.current_timing();
-                            this.sync_editor_highlight(current.as_ref(), cx);
-                            cx.notify();
-                        })),
-                    ),
+                    .child(sort_slider),
             );
 
         let timing_clone_for_select = timing.clone();
@@ -2540,7 +2555,7 @@ impl TimingPanel {
 }
 
 impl Render for TimingPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bg = cx.theme().background;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted;
@@ -2555,8 +2570,8 @@ impl Render for TimingPanel {
 
         let body = match timing.as_ref() {
             Some(summary) => match self.active_tab {
-                TimingTab::Overview => self.render_overview(summary, cx),
-                TimingTab::Paths => self.render_paths(summary, cx),
+                TimingTab::Overview => self.render_overview(summary, window, cx),
+                TimingTab::Paths => self.render_paths(summary, window, cx),
                 TimingTab::Hotspots => self.render_hotspots(summary, cx),
                 TimingTab::History => self.render_history(&history_entries, cx),
             },
@@ -2567,7 +2582,8 @@ impl Render for TimingPanel {
                     let shell_build = self.shell.clone();
                     let (constraints, _) = self.live_constraints_and_ports();
                     let clock_pairs = collect_clock_pairs(constraints.as_ref(), None);
-                    let relationships_section = self.render_clock_relationships(&clock_pairs, cx);
+                    let relationships_section =
+                        self.render_clock_relationships(&clock_pairs, window, cx);
                     div()
                         .flex_1()
                         .flex()
@@ -2611,7 +2627,7 @@ impl Render for TimingPanel {
         };
 
         let header = self.render_header(timing.as_ref(), cx);
-        let tab_bar = self.render_tab_bar(timing.as_ref(), history_count, cx);
+        let tab_bar = self.render_tab_bar(timing.as_ref(), history_count, window, cx);
 
         div()
             .id("timing-analyzer-panel")
