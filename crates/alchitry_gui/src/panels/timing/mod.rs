@@ -31,8 +31,9 @@ use gpui_kit::{
 
 use crate::{
     ui::{
-        MultiSliderOption, SmoothScrollHandle, fading_tab_close_button, multi_slider,
-        multi_slider_compact, smooth_vertical_scroll_region, tab_close_button, toggle_button,
+        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button,
+        multi_slider, multi_slider_compact, smooth_vertical_scroll_region, tab_close_button,
+        toggle_button,
     },
     workspace::{BuildState, SharedWorkspace, TimingEditorHighlight, WorkspaceShell},
 };
@@ -155,6 +156,8 @@ pub(crate) struct TimingPanel {
     main_scroll: SmoothScrollHandle,
     paths_list_scroll: UniformListScrollHandle,
     path_detail_scroll: SmoothScrollHandle,
+    path_from_scroll: SmoothScrollHandle,
+    path_to_scroll: SmoothScrollHandle,
     status_notice: Option<String>,
 }
 
@@ -283,6 +286,8 @@ impl TimingPanel {
             main_scroll: SmoothScrollHandle::default(),
             paths_list_scroll: UniformListScrollHandle::new(),
             path_detail_scroll: SmoothScrollHandle::default(),
+            path_from_scroll: SmoothScrollHandle::default(),
+            path_to_scroll: SmoothScrollHandle::default(),
             status_notice: None,
         }
     }
@@ -810,6 +815,8 @@ impl TimingPanel {
 
     fn select_path(&mut self, path_index: usize, cx: &mut Context<Self>) {
         self.selected_path_index = Some(path_index);
+        self.path_from_scroll.reset_to_origin();
+        self.path_to_scroll.reset_to_origin();
         self.sync_editor_highlight_current(cx);
         cx.notify();
     }
@@ -1951,6 +1958,9 @@ impl TimingPanel {
                         let s_color = slack_color(path.slack_ns, theme);
                         let src_label = path_source(path, show_raw);
                         let dst_label = path_dest(path, show_raw);
+                        let full_route = format!("{src_label} → {dst_label}");
+                        let display_route = condense_path_pair(src_label, dst_label, 40);
+                        let route_tooltip = (display_route != full_route).then_some(full_route);
                         let meta = format!(
                             "{} · {} levels · route {}",
                             path.check_type.label(),
@@ -1976,6 +1986,11 @@ impl TimingPanel {
                                     .bg(if is_selected { active_bg } else { bg })
                                     .cursor_pointer()
                                     .when(!is_selected, |el| el.hover(move |el| el.bg(hover_bg)))
+                                    .when_some(route_tooltip, |el, tip| {
+                                        el.tooltip(move |window, cx| {
+                                            Tooltip::new(tip.clone()).build(window, cx)
+                                        })
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.select_path(p_idx, cx);
                                     }))
@@ -1989,6 +2004,7 @@ impl TimingPanel {
                                             .items_center()
                                             .justify_between()
                                             .gap_1()
+                                            .min_w_0()
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -2011,13 +2027,15 @@ impl TimingPanel {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .text_xs()
                                             .font_family(mono.clone())
                                             .text_color(fg)
                                             .overflow_hidden()
                                             .whitespace_nowrap()
                                             .text_ellipsis()
-                                            .child(format!("{src_label} → {dst_label}")),
+                                            .child(display_route),
                                     ),
                             ),
                         );
@@ -2049,6 +2067,7 @@ impl TimingPanel {
             } else {
                 div()
                     .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2062,13 +2081,17 @@ impl TimingPanel {
             .flex()
             .flex_col()
             .flex_1()
+            .min_w_0()
             .min_h_0()
+            .overflow_hidden()
             .child(filter_bar)
             .child(
                 div()
                     .flex()
                     .flex_1()
+                    .min_w_0()
                     .min_h_0()
+                    .overflow_hidden()
                     .child(list_pane)
                     .child(detail_pane),
             )
@@ -2330,11 +2353,11 @@ impl TimingPanel {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(muted_fg)
-                                .child(div().w(px(32.)).child("#"))
-                                .child(div().w(px(58.)).child("Kind"))
-                                .child(div().flex_1().child("Signal / Cell"))
-                                .child(div().w(px(52.)).child("Fanout"))
-                                .child(div().w(px(72.)).child("Delay")),
+                                .child(div().w(px(32.)).flex_shrink_0().child("#"))
+                                .child(div().w(px(58.)).flex_shrink_0().child("Kind"))
+                                .child(div().flex_1().min_w_0().child("Signal / Cell"))
+                                .child(div().w(px(52.)).flex_shrink_0().child("Fanout"))
+                                .child(div().w(px(72.)).flex_shrink_0().child("Delay")),
                         )
                         .children(path.hops.iter().enumerate().map(|(i, hop)| {
                             let hop_loc = hop.lucid.clone();
@@ -2385,23 +2408,33 @@ impl TimingPanel {
                             row.child(
                                 div()
                                     .w(px(32.))
+                                    .flex_shrink_0()
                                     .text_color(muted_fg)
                                     .child((i + 1).to_string()),
                             )
-                            .child(div().w(px(58.)).text_color(kind_color).child(kind_label))
+                            .child(
+                                div()
+                                    .w(px(58.))
+                                    .flex_shrink_0()
+                                    .text_color(kind_color)
+                                    .child(kind_label),
+                            )
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w_0()
                                     .text_color(if clickable {
                                         theme.primary
                                     } else {
                                         theme.foreground
                                     })
-                                    .overflow_x_hidden()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
                                     .child(display_name),
                             )
                             .child(
-                                div().w(px(52.)).text_color(muted_fg).child(
+                                div().w(px(52.)).flex_shrink_0().text_color(muted_fg).child(
                                     hop.fanout
                                         .map(|f| f.to_string())
                                         .unwrap_or_else(|| "—".to_owned()),
@@ -2410,6 +2443,7 @@ impl TimingPanel {
                             .child(
                                 div()
                                     .w(px(72.))
+                                    .flex_shrink_0()
                                     .text_color(theme.foreground)
                                     .child(fmt_ns(hop.incr_delay_ns)),
                             )
@@ -2417,11 +2451,65 @@ impl TimingPanel {
                 )
         };
 
+        let from_scroll_box = div()
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("timing-path-from-scroll")
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .pb_1()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(mono.clone())
+                            .child(src_text),
+                    )
+                    .smooth_scroll(&self.path_from_scroll),
+            )
+            .horizontal_scrollbar(self.path_from_scroll.scroll_handle());
+
+        let to_scroll_box = div()
+            .flex_1()
+            .min_w_0()
+            .relative()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("timing-path-to-scroll")
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .pb_1()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .whitespace_nowrap()
+                            .font_family(mono.clone())
+                            .child(dst_text),
+                    )
+                    .smooth_scroll(&self.path_to_scroll),
+            )
+            .horizontal_scrollbar(self.path_to_scroll.scroll_handle());
+
         smooth_vertical_scroll_region(
             "timing-path-detail-region",
             "timing-path-detail",
             &self.path_detail_scroll,
             div()
+                .w_full()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -2431,10 +2519,13 @@ impl TimingPanel {
                         .flex()
                         .items_center()
                         .justify_between()
+                        .gap_2()
+                        .min_w_0()
                         .child(
                             div()
                                 .text_sm()
                                 .font_semibold()
+                                .whitespace_nowrap()
                                 .text_color(slack_color(path.slack_ns, theme))
                                 .child(format!(
                                     "Path #{} · {} · Slack {}",
@@ -2445,6 +2536,10 @@ impl TimingPanel {
                         )
                         .child(
                             div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_xs()
                                 .font_family(mono.clone())
                                 .text_color(muted_fg)
@@ -2457,6 +2552,8 @@ impl TimingPanel {
                 )
                 .child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -2465,51 +2562,74 @@ impl TimingPanel {
                         .border_1()
                         .border_color(border)
                         .bg(muted)
+                        .overflow_hidden()
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
-                                .justify_between()
                                 .gap_2()
                                 .text_xs()
                                 .child(
                                     div()
+                                        .w(px(38.))
+                                        .flex_shrink_0()
                                         .font_family(mono.clone())
-                                        .child(format!("From: {src_text}")),
+                                        .text_color(muted_fg)
+                                        .child("From:"),
                                 )
+                                .child(from_scroll_box)
                                 .when_some(src_loc, |row, loc| {
                                     row.child(
-                                        Button::new("timing-jump-source")
-                                            .xsmall()
-                                            .outline()
-                                            .label("Jump to Source")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.jump_to_lucid_location(&loc, window, cx);
-                                            })),
+                                        div().flex_shrink_0().child(
+                                            Button::new("timing-jump-source")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Jump to Source")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.jump_to_lucid_location(
+                                                            &loc, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                        ),
                                     )
                                 }),
                         )
                         .child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .flex()
                                 .items_center()
-                                .justify_between()
                                 .gap_2()
                                 .text_xs()
                                 .child(
                                     div()
+                                        .w(px(38.))
+                                        .flex_shrink_0()
                                         .font_family(mono.clone())
-                                        .child(format!("To:   {dst_text}")),
+                                        .text_color(muted_fg)
+                                        .child("To:"),
                                 )
+                                .child(to_scroll_box)
                                 .when_some(dst_loc, |row, loc| {
                                     row.child(
-                                        Button::new("timing-jump-dest")
-                                            .xsmall()
-                                            .outline()
-                                            .label("Jump to Dest")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.jump_to_lucid_location(&loc, window, cx);
-                                            })),
+                                        div().flex_shrink_0().child(
+                                            Button::new("timing-jump-dest")
+                                                .xsmall()
+                                                .outline()
+                                                .label("Jump to Dest")
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.jump_to_lucid_location(
+                                                            &loc, window, cx,
+                                                        );
+                                                    },
+                                                )),
+                                        ),
                                     )
                                 }),
                         ),
@@ -2520,6 +2640,7 @@ impl TimingPanel {
                 .child(hops_table),
         )
         .flex_1()
+        .min_w_0()
         .min_h_0()
         .into_any_element()
     }
@@ -2940,5 +3061,101 @@ fn slack_color(slack: Option<f64>, theme: &gpui_kit::component::Theme) -> Hsla {
         Some(s) if s < 0.25 => theme.warning,
         Some(_) => theme.success,
         None => theme.muted_foreground,
+    }
+}
+
+/// Condenses a long hierarchical path by collapsing the middle with `…`, keeping
+/// both the beginning and end intact (slightly favoring the tail so leaf signal
+/// or register names remain readable).
+fn condense_middle(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let char_count = text.chars().count();
+    if char_count <= max_chars {
+        return text.to_owned();
+    }
+    if max_chars == 1 {
+        return "…".to_owned();
+    }
+    let avail = max_chars - 1;
+    let mut head_len = (avail * 2) / 5;
+    if avail >= 2 && head_len == 0 {
+        head_len = 1;
+    }
+    let tail_len = avail - head_len;
+    let head: String = text.chars().take(head_len).collect();
+    let tail: String = text.chars().skip(char_count - tail_len).collect();
+    format!("{head}…{tail}")
+}
+
+/// Formats `src → dst` within `max_total_chars`, sharing unused budget from a
+/// short endpoint with the longer endpoint before condensing either middle.
+fn condense_path_pair(src: &str, dst: &str, max_total_chars: usize) -> String {
+    const SEP: &str = " → ";
+    const SEP_CHARS: usize = 3;
+
+    let src_len = src.chars().count();
+    let dst_len = dst.chars().count();
+    if src_len + SEP_CHARS + dst_len <= max_total_chars {
+        return format!("{src}{SEP}{dst}");
+    }
+
+    let budget = max_total_chars.saturating_sub(SEP_CHARS);
+    let half = budget / 2;
+    let other_half = budget - half;
+
+    let (src_budget, dst_budget) = if src_len <= half {
+        (src_len, budget - src_len)
+    } else if dst_len <= other_half {
+        (budget - dst_len, dst_len)
+    } else {
+        (half, other_half)
+    };
+
+    format!(
+        "{}{SEP}{}",
+        condense_middle(src, src_budget),
+        condense_middle(dst, dst_budget),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{condense_middle, condense_path_pair};
+
+    #[test]
+    fn condense_middle_preserves_short_and_shrinks_long_middle() {
+        assert_eq!(condense_middle("clk", 10), "clk");
+        let long = "top_module/sub_unit/pipeline_stage/reg_data_q[15]";
+        let condensed = condense_middle(long, 20);
+        assert_eq!(condensed.chars().count(), 20);
+        assert!(condensed.starts_with("top_mod"));
+        assert!(condensed.ends_with("data_q[15]"));
+        assert!(condensed.contains('…'));
+    }
+
+    #[test]
+    fn condense_path_pair_shares_unused_budget_with_longer_side() {
+        assert_eq!(condense_path_pair("a.q", "b.d", 40), "a.q → b.d");
+
+        let long_dst = "top/very_deep_hierarchy/sub_module/stage_3/reg_out_q[31]";
+        let pair = condense_path_pair("btn", long_dst, 40);
+        assert_eq!(pair.chars().count(), 40);
+        assert!(pair.starts_with("btn → top/"));
+        assert!(pair.ends_with("reg_out_q[31]"));
+    }
+
+    #[test]
+    fn condense_path_pair_condenses_both_long_endpoints() {
+        let long_src = "top/module_alpha/datapath/counter_state_q[12]";
+        let long_dst = "top/module_beta/output_mux/result_reg_q[12]";
+        let pair = condense_path_pair(long_src, long_dst, 40);
+        assert_eq!(pair.chars().count(), 40);
+        let (left, right) = pair.split_once(" → ").expect("separator present");
+        assert!(left.contains('…'));
+        assert!(right.contains('…'));
+        assert!(left.starts_with("top/"));
+        assert!(right.ends_with("reg_q[12]"));
     }
 }
