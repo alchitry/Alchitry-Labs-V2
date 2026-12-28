@@ -22,7 +22,7 @@ import androidx.compose.ui.unit.Constraints
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
-val MINI_TEXT_SCALE = 0.08f
+const val MINI_TEXT_SCALE = 0.08f
 
 @Composable
 fun ScrollStateMiniScrollBar(
