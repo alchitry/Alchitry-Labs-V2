@@ -191,10 +191,17 @@ module alchitry_top (input clk, output led[8]) {
     );
 
     // Clicking "Copy SV" copies the generated SystemVerilog to the clipboard.
+    // The single-row header scrolls horizontally when the split pane is narrower than its content.
     cx.update_window(window_handle.into(), |_, window, cx| {
         assert!(window.try_find("sv-preview-header").is_some());
         assert!(window.try_find("sv-preview-status").is_some());
         assert!(window.try_find("sv-preview-error-banner").is_none());
+        let header_scroll = sv_panel.read(cx).header_scroll.scroll_handle().clone();
+        let max_x = header_scroll.max_offset().x;
+        if max_x > gpui_kit::px(0.0) {
+            header_scroll.set_offset(gpui_kit::point(-max_x, gpui_kit::px(0.0)));
+            window.render_frame(cx);
+        }
         window.click("sv-preview-copy", cx);
         window.render_frame(cx);
     })

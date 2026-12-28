@@ -675,12 +675,17 @@ module top_dots (
     );
 
     // Both `pipeline for` dot products should modulo-schedule with II = 4 (3-cycle FP add + 1-cycle RecWrite).
+    let loop_reports: Vec<_> = translation
+        .hls_reports
+        .iter()
+        .filter(|r| matches!(r.kind, lucid_sv::ScheduleKind::PipelineFor { .. }))
+        .collect();
     assert!(
-        translation.hls_reports.len() >= 2,
+        loop_reports.len() >= 2,
         "expected schedule reports for both pipelined dot products: {:#?}",
         translation.hls_reports
     );
-    for report in &translation.hls_reports {
+    for report in loop_reports {
         assert!(
             report.achieved_ii >= 4,
             "expected RecMII >= 4 for FP accumulation recurrence `{}`: {report:#?}",

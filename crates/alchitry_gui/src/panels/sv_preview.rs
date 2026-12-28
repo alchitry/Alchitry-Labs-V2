@@ -65,7 +65,7 @@ pub(crate) struct SvPreviewPanel {
     pub(crate) editor: Entity<EditorState>,
     pub(crate) search_bar: Entity<EditorSearchBar>,
     smooth_scroll: SmoothEditorScroll,
-    header_scroll: SmoothScrollHandle,
+    pub(crate) header_scroll: SmoothScrollHandle,
     param_bar_scroll: SmoothScrollHandle,
     minimap_state: Rc<RefCell<MinimapState>>,
     last_scrollbar_style: Option<ScrollbarStyle>,
@@ -917,8 +917,10 @@ impl SvPreviewPanel {
         let header_content = div()
             .id("sv-preview-header")
             .test_support()
+            .flex_none()
             .min_w_full()
             .flex()
+            .flex_row()
             .flex_nowrap()
             .items_center()
             .justify_between()
@@ -1089,8 +1091,10 @@ impl SvPreviewPanel {
         let param_bar_content = div()
             .id("sv-preview-param-bar")
             .test_support()
+            .flex_none()
             .min_w_full()
             .flex()
+            .flex_row()
             .flex_nowrap()
             .items_center()
             .gap_2()
