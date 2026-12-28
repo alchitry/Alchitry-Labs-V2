@@ -2,6 +2,7 @@ mod acf_hover;
 mod alp;
 mod code_actions;
 mod completion;
+mod debug_config;
 mod diagnostics;
 mod hierarchy;
 mod hls_schedule;
@@ -21,6 +22,10 @@ pub use alchitry_constraints::{
 pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo, UNSUPPORTED_VERSION};
 pub use code_actions::{CodeActionKind, WorkspaceCodeAction};
 pub use completion::{CompletionKind, WorkspaceCompletion};
+pub use debug_config::{
+    DebugConfig, DebugManifest, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice,
+    DebugTransportChoice, ManifestSignal, ResolvedDebugProfile,
+};
 pub use hierarchy::{DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode};
 pub use hls_schedule::{WorkspaceInlayHint, format_schedule_markdown};
 pub use hover::{HoverDeclaration, WorkspaceHover};

@@ -1,0 +1,342 @@
+/**
+    "name": "Debugger Ft Parallel FIFO Transport"
+    "description": "High-speed 8-bit parallel FIFO transport adapter (FT245/FT600 style) for Alchitry hardware debugger cores."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_transport_ft (
+    input clk,
+    input rst,
+
+    // 8-bit FT parallel FIFO handshake (active-low rxf_n/txe_n/rd_n/wr_n)
+    input ft_rxf_n,
+    input ft_txe_n,
+    output ft_rd_n,
+    output ft_wr_n,
+    input ft_data_in[8],
+    output ft_data_out[8],
+    output ft_oe,
+
+    // Transport-agnostic core bus
+    output reg_req<DbgDefs.reg_req>,
+    input reg_resp<DbgDefs.reg_resp>,
+    output cfg_shift<DbgDefs.cfg_shift>,
+    input stream_out<DbgDefs.stream_out>,
+    output stream_ready
+) {
+    enum State {
+        IDLE,
+        READ_ADDR,
+        READ_WAIT,
+        WRITE_ADDR,
+        WRITE_DATA,
+        CFG_LEN_LO,
+        CFG_LEN_HI,
+        CFG_DATA,
+        CFG_FINISH,
+        STREAM_CNT,
+        TX_BYTES,
+        TX_STREAM
+    }
+
+    .clk(clk), .rst(rst) {
+        dff state[$width(State)](#INIT(State.IDLE))
+        dff cmd_addr[8](#INIT(0))
+        dff wdata_buf[24](#INIT(0))
+        dff wbyte_idx[2](#INIT(0))
+        dff read_timeout[4](#INIT(0))
+
+        dff tx_buf[32](#INIT(0))
+        dff tx_rem[3](#INIT(0))
+
+        // Serial config loader state
+        dff cfg_rem[16](#INIT(0))
+        dff cfg_active(#INIT(0))
+        dff cfg_bit_rem[3](#INIT(0))
+        dff cfg_byte_shift[7](#INIT(0))
+
+        // 64-byte micro-frame streamer state
+        dff frames_rem[8](#INIT(0))
+        dff mf_byte[6](#INIT(0))
+        dff mf_word[32](#INIT(0))
+        dff mf_valid_mask[15](#INIT(0))
+        dff mf_seq[4](#INIT(0))
+    }
+
+    sig rx_avail
+    sig tx_space
+    sig slot_offset[6]
+    sig slot_idx[4]
+    sig slot_sub[2]
+    sig stream_tx_byte[8]
+
+    always {
+        rx_avail = !ft_rxf_n
+        tx_space = !ft_txe_n
+
+        ft_rd_n = 1
+        ft_wr_n = 1
+        ft_oe = 0
+        ft_data_out = 8h00
+
+        reg_req.valid = 0
+        reg_req.write = 0
+        reg_req.addr = cmd_addr.q
+        reg_req.wdata = 32h0
+
+        cfg_shift.en = 0
+        cfg_shift.data = 0
+        stream_ready = 0
+
+        if (cfg_active.q) {
+            cfg_shift.en = 1
+            cfg_shift.data = cfg_byte_shift.q[0]
+            cfg_byte_shift.d = c{1b0, cfg_byte_shift.q[6:1]}
+            if (cfg_bit_rem.q <= 1) {
+                cfg_active.d = 0
+                cfg_bit_rem.d = 0
+            } else {
+                cfg_bit_rem.d = cfg_bit_rem.q - 1
+            }
+        }
+
+        slot_offset = mf_byte.q - 6d1
+        slot_idx = slot_offset[5:2]
+        slot_sub = slot_offset[1:0]
+        stream_tx_byte = 8h00
+
+        case (state.q) {
+            State.IDLE:
+                if (rx_avail) {
+                    ft_rd_n = 0
+                    case (ft_data_in[7:6]) {
+                        DbgDefs.OP_STATUS:
+                            tx_buf.d = c{24h0, stream_out.flags, 4hA}
+                            tx_rem.d = 3d1
+                            state.d = State.TX_BYTES
+
+                        DbgDefs.OP_REG_READ:
+                            state.d = State.READ_ADDR
+
+                        DbgDefs.OP_REG_WRITE:
+                            wbyte_idx.d = 0
+                            state.d = State.WRITE_ADDR
+
+                        DbgDefs.OP_EXT:
+                            if (ft_data_in[5] == 1b0) {
+                                state.d = State.CFG_LEN_LO
+                            } else {
+                                state.d = State.STREAM_CNT
+                            }
+
+                        default:
+                            state.d = State.IDLE
+                    }
+                }
+
+            State.READ_ADDR:
+                if (rx_avail) {
+                    ft_rd_n = 0
+                    cmd_addr.d = ft_data_in
+                    reg_req.valid = 1
+                    reg_req.write = 0
+                    reg_req.addr = ft_data_in
+                    read_timeout.d = 4d15
+                    state.d = State.READ_WAIT
+                }
+
+            State.READ_WAIT:
+                if (reg_resp.valid) {
+                    tx_buf.d = reg_resp.rdata
+                    tx_rem.d = 3d4
+                    state.d = State.TX_BYTES
+                } else if (read_timeout.q == 0) {
+                    tx_buf.d = 32hDEADBEEF
+                    tx_rem.d = 3d4
+                    state.d = State.TX_BYTES
+                } else {
+                    read_timeout.d = read_timeout.q - 1
+                }
+
+            State.WRITE_ADDR:
+                if (rx_avail) {
+                    ft_rd_n = 0
+                    cmd_addr.d = ft_data_in
+                    wbyte_idx.d = 0
+                    state.d = State.WRITE_DATA
+                }
+
+            State.WRITE_DATA:
+                if (rx_avail) {
+                    ft_rd_n = 0
+                    case (wbyte_idx.q) {
+                        2d0:
+                            wdata_buf.d[7:0] = ft_data_in
+                            wbyte_idx.d = 2d1
+                        2d1:
+                            wdata_buf.d[15:8] = ft_data_in
+                            wbyte_idx.d = 2d2
+                        2d2:
+                            wdata_buf.d[23:16] = ft_data_in
+                            wbyte_idx.d = 2d3
+                        default:
+                            reg_req.valid = 1
+                            reg_req.write = 1
+                            reg_req.addr = cmd_addr.q
+                            reg_req.wdata = c{ft_data_in, wdata_buf.q}
+                            tx_buf.d = c{24h0, stream_out.flags, 4hA}
+                            tx_rem.d = 3d1
+                            state.d = State.TX_BYTES
+                    }
+                }
+
+            State.CFG_LEN_LO:
+                if (rx_avail) {
+                    ft_rd_n = 0
+                    cfg_rem.d[7:0] = ft_data_in
+                    state.d = State.CFG_LEN_HI
+                }
+
+            State.CFG_LEN_HI:
+                if (rx_avail) {
+                    ft_rd_n = 0
+                    cfg_rem.d[15:8] = ft_data_in
+                    if (ft_data_in == 8h00 && cfg_rem.q[7:0] == 8h00) {
+                        tx_buf.d = c{24h0, stream_out.flags, 4hA}
+                        tx_rem.d = 3d1
+                        state.d = State.TX_BYTES
+                    } else {
+                        state.d = State.CFG_DATA
+                    }
+                }
+
+            State.CFG_DATA:
+                // Only accept next config byte once previous 8-bit shift finished
+                if (!cfg_active.q && rx_avail) {
+                    ft_rd_n = 0
+                    cfg_shift.en = 1
+                    cfg_shift.data = ft_data_in[0]
+                    cfg_byte_shift.d = ft_data_in[7:1]
+                    cfg_bit_rem.d = 3d7
+                    cfg_active.d = 1
+
+                    if (cfg_rem.q <= 16d1) {
+                        cfg_rem.d = 16d0
+                        state.d = State.CFG_FINISH
+                    } else {
+                        cfg_rem.d = cfg_rem.q - 16d1
+                    }
+                }
+
+            State.CFG_FINISH:
+                if (!cfg_active.q) {
+                    tx_buf.d = c{24h0, stream_out.flags, 4hA}
+                    tx_rem.d = 3d1
+                    state.d = State.TX_BYTES
+                }
+
+            State.STREAM_CNT:
+                if (rx_avail) {
+                    ft_rd_n = 0
+                    if (ft_data_in == 8h00) {
+                        state.d = State.IDLE
+                    } else {
+                        frames_rem.d = ft_data_in
+                        mf_byte.d = 6d0
+                        mf_valid_mask.d = 15b0
+                        state.d = State.TX_STREAM
+                    }
+                }
+
+            State.TX_BYTES:
+                ft_oe = 1
+                ft_data_out = tx_buf.q[7:0]
+                if (tx_space) {
+                    ft_wr_n = 0
+                    tx_buf.d = c{8h00, tx_buf.q[31:8]}
+                    if (tx_rem.q <= 3d1) {
+                        tx_rem.d = 3d0
+                        state.d = State.IDLE
+                    } else {
+                        tx_rem.d = tx_rem.q - 3d1
+                    }
+                }
+
+            State.TX_STREAM:
+                ft_oe = 1
+                if (tx_space) {
+                    if (mf_byte.q == 6d0) {
+                        stream_tx_byte = DbgDefs.STREAM_SYNC_BYTE
+                        mf_valid_mask.d = 15b0
+                    } else if (mf_byte.q <= 6d60) {
+                        if (slot_sub == 2d0) {
+                            stream_ready = 1
+                            if (stream_out.valid) {
+                                mf_word.d = stream_out.data
+                                mf_valid_mask.d[slot_idx] = 1b1
+                                stream_tx_byte = stream_out.data[7:0]
+                            } else {
+                                mf_word.d = 32h0
+                                stream_tx_byte = 8h00
+                            }
+                        } else if (slot_sub == 2d1) {
+                            stream_tx_byte = mf_word.q[15:8]
+                        } else if (slot_sub == 2d2) {
+                            stream_tx_byte = mf_word.q[23:16]
+                        } else {
+                            stream_tx_byte = mf_word.q[31:24]
+                        }
+                    } else if (mf_byte.q == 6d61) {
+                        stream_tx_byte = mf_valid_mask.q[7:0]
+                    } else if (mf_byte.q == 6d62) {
+                        stream_tx_byte = c{1b0, mf_valid_mask.q[14:8]}
+                    } else {
+                        stream_tx_byte = c{stream_out.flags, mf_seq.q}
+                    }
+
+                    ft_data_out = stream_tx_byte
+                    ft_wr_n = 0
+
+                    if (mf_byte.q == 6d63) {
+                        mf_byte.d = 6d0
+                        mf_seq.d = mf_seq.q + 1
+                        if (frames_rem.q <= 8d1) {
+                            frames_rem.d = 8d0
+                            state.d = State.IDLE
+                        } else {
+                            frames_rem.d = frames_rem.q - 8d1
+                        }
+                    } else {
+                        mf_byte.d = mf_byte.q + 1
+                    }
+                }
+
+            default:
+                state.d = State.IDLE
+        }
+    }
+}

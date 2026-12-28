@@ -1,0 +1,212 @@
+/**
+    "name": "Debugger Variable-Width Bit-Packer"
+    "description": "Zero-stall barrel-shifter bit-packer with 3x-width accumulator supporting both 100%-dense bit-exact raw packing and page-aligned keyframe framing."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_bit_packer #(
+    RAM_WIDTH = 36 : RAM_WIDTH >= 16 && RAM_WIDTH <= 144,
+    MAX_TOK_BITS = 56 : MAX_TOK_BITS >= 16,
+    PAGE_WORDS = 16 : PAGE_WORDS >= 4 && PAGE_WORDS == $pow(2, $clog2(PAGE_WORDS))
+)(
+    input clk,
+    input rst,
+    input clear,
+    input paged_mode,     // 0 = continuous bit-exact raw; 1 = page-aligned keyframes + 1-padded EOP
+    input flush_partial,  // flush residual bits when entering DONE
+
+    input tok_valid,
+    input tok_bits[MAX_TOK_BITS],
+    input tok_len[8],
+    input tok_trig,
+
+    input kf_bits[MAX_TOK_BITS],
+    input kf_len[8],
+
+    output word_valid,
+    output word_data[RAM_WIDTH],
+    output word_trig,
+    output page_seq[15],
+    output last_fill[8]
+) {
+    const ACC_BITS = 3 * RAM_WIDTH
+    const PAGE_BITS = PAGE_WORDS * RAM_WIDTH
+
+    .clk(clk), .rst(rst) {
+        dff acc[ACC_BITS](#INIT(0))
+        dff fill[10](#INIT(0))
+        dff page_word_idx[8](#INIT(0))
+        dff page_started(#INIT(0))
+        dff page_seq_cnt[15](#INIT(0))
+        dff trig_pending(#INIT(0))
+    }
+
+    sig next_acc[ACC_BITS]
+    sig next_fill[10]
+    sig used_in_page[16]
+    sig rem_in_page[16]
+    sig eop_mask[RAM_WIDTH]
+    sig eop_word[RAM_WIDTH]
+
+    always {
+        word_valid = 0
+        word_data = 0
+        word_trig = 0
+        page_seq = page_seq_cnt.q
+        last_fill = fill.q[7:0]
+
+        next_acc = acc.q
+        next_fill = fill.q
+        used_in_page = ($resize(page_word_idx.q, 16) * RAM_WIDTH) + $resize(fill.q, 16)
+        rem_in_page = (used_in_page >= PAGE_BITS) ? 16d0 : (PAGE_BITS - used_in_page)
+
+        // All-1s mask from fill.q up to RAM_WIDTH-1 cleanly closes any page (4b1111 EOP if >=4b remain, or 1-3 trailing 1s)
+        eop_mask = (RAM_WIDTH)x{1b1} << fill.q[7:0]
+        eop_word = acc.q[RAM_WIDTH - 1:0] | eop_mask
+
+        if (clear) {
+            acc.d = 0
+            fill.d = 0
+            page_word_idx.d = 0
+            page_started.d = 0
+            page_seq_cnt.d = 0
+            trig_pending.d = 0
+        } else if (!paged_mode) {
+            // Continuous 100%-dense bit-exact raw packing
+            if (tok_valid) {
+                next_acc = acc.q | ($resize(tok_bits, ACC_BITS) << fill.q)
+                next_fill = fill.q + $resize(tok_len, 10)
+            }
+
+            if (next_fill >= RAM_WIDTH) {
+                word_valid = 1
+                word_data = next_acc[RAM_WIDTH - 1:0]
+                word_trig = trig_pending.q | (tok_valid & tok_trig)
+                acc.d = next_acc >> RAM_WIDTH
+                fill.d = next_fill - RAM_WIDTH
+                trig_pending.d = 0
+            } else if (flush_partial && next_fill > 0) {
+                word_valid = 1
+                word_data = next_acc[RAM_WIDTH - 1:0]
+                word_trig = trig_pending.q | (tok_valid & tok_trig)
+                acc.d = 0
+                fill.d = 0
+                trig_pending.d = 0
+            } else {
+                acc.d = next_acc
+                fill.d = next_fill
+                if (tok_valid) {
+                    trig_pending.d = trig_pending.q | tok_trig
+                }
+            }
+        } else {
+            // Page-aligned keyframe framing (each PAGE_WORDS block is self-contained)
+            if (tok_valid && !page_started.q) {
+                // Start first page with a full Keyframe at bit 0
+                next_acc = $resize(kf_bits, ACC_BITS)
+                next_fill = $resize(kf_len, 10)
+                page_started.d = 1
+                page_word_idx.d = 0
+
+                if (next_fill >= RAM_WIDTH) {
+                    word_valid = 1
+                    word_data = next_acc[RAM_WIDTH - 1:0]
+                    word_trig = tok_trig
+                    acc.d = next_acc >> RAM_WIDTH
+                    fill.d = next_fill - RAM_WIDTH
+                    page_word_idx.d = 8d1
+                    trig_pending.d = 0
+                } else {
+                    acc.d = next_acc
+                    fill.d = next_fill
+                    trig_pending.d = tok_trig
+                }
+            } else if (tok_valid && page_started.q && (rem_in_page < $resize(tok_len, 16))) {
+                // Token does not fit in current page: close final word with 1-padding (EOP)
+                // and load the next page's Keyframe into acc starting at bit 0
+                if (page_word_idx.q == (PAGE_WORDS - 1)) {
+                    word_valid = 1
+                    word_data = eop_word
+                    word_trig = trig_pending.q
+                    acc.d = $resize(kf_bits, ACC_BITS)
+                    fill.d = $resize(kf_len, 10)
+                    page_word_idx.d = 0
+                    page_seq_cnt.d = page_seq_cnt.q + 1
+                    trig_pending.d = tok_trig
+                } else {
+                    // Drain one full word first if fill >= RAM_WIDTH, else emit EOP word and pad
+                    word_valid = 1
+                    if (fill.q >= RAM_WIDTH) {
+                        word_data = acc.q[RAM_WIDTH - 1:0]
+                        acc.d = acc.q >> RAM_WIDTH
+                        fill.d = fill.q - RAM_WIDTH
+                    } else {
+                        word_data = eop_word
+                        acc.d = (ACC_BITS)x{1b1}
+                        fill.d = 0
+                    }
+                    page_word_idx.d = page_word_idx.q + 1
+                }
+            } else {
+                // Normal intra-page packing
+                if (tok_valid) {
+                    next_acc = acc.q | ($resize(tok_bits, ACC_BITS) << fill.q)
+                    next_fill = fill.q + $resize(tok_len, 10)
+                }
+
+                if (next_fill >= RAM_WIDTH) {
+                    word_valid = 1
+                    word_data = next_acc[RAM_WIDTH - 1:0]
+                    word_trig = trig_pending.q | (tok_valid & tok_trig)
+                    acc.d = next_acc >> RAM_WIDTH
+                    fill.d = next_fill - RAM_WIDTH
+                    trig_pending.d = 0
+                    if (page_word_idx.q == (PAGE_WORDS - 1)) {
+                        page_word_idx.d = 0
+                        page_seq_cnt.d = page_seq_cnt.q + 1
+                        page_started.d = 0
+                    } else {
+                        page_word_idx.d = page_word_idx.q + 1
+                    }
+                } else if (flush_partial && page_started.q && next_fill > 0) {
+                    word_valid = 1
+                    word_data = next_acc[RAM_WIDTH - 1:0] | ((RAM_WIDTH)x{1b1} << next_fill[7:0])
+                    word_trig = trig_pending.q | (tok_valid & tok_trig)
+                    acc.d = 0
+                    fill.d = 0
+                    trig_pending.d = 0
+                } else {
+                    acc.d = next_acc
+                    fill.d = next_fill
+                    if (tok_valid) {
+                        trig_pending.d = trig_pending.q | tok_trig
+                    }
+                }
+            }
+        }
+    }
+}

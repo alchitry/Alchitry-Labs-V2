@@ -1,0 +1,202 @@
+/**
+    "name": "Debugger Bitstream RLE & Delta Encoder"
+    "description": "Sample-level prefix-free encoder supporting Raw bit-exact bypass, bitstream RLE, and optional Sparse-Byte Delta tokens with page keyframe metadata."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_rle_framer #(
+    CAPTURE_WIDTH = 16 : CAPTURE_WIDTH >= 1 && CAPTURE_WIDTH <= 128
+)(
+    input clk,
+    input rst,
+    input clear,
+    input raw_bypass,     // 1 = raw exact K-bit samples (0 bits overhead)
+    input rle_enable,     // 1 = enable RLE suppression
+    input delta_enable,   // 1 = enable sparse-byte delta when smaller than raw
+    input k_active[12],   // number of active bits in sample_data[k_active-1:0]
+    input page_seq[15],   // current page sequence / flags for keyframe token
+
+    input sample_valid,
+    input sample_data[CAPTURE_WIDTH],
+    input sample_trig,
+
+    // Prefix-free LSB-first token output:
+    //   Raw bypass:         sample[K-1:0]                            (len = K)
+    //   0 + sample[K-1:0] : raw changed sample (no preceding run)    (len = 1 + K)
+    //   10 + R-1[3:0] + 0 + sample[K-1:0] : short run + sample       (len = 7 + K)
+    //   110 + R-1[11:0] + 0 + sample[K-1:0]: long run + sample       (len = 16 + K)
+    //   110 + R-1[11:0]   : standalone saturated run (4096 cycles)   (len = 15)
+    //   11100 + seq[14:0] + sample[K-1:0]  : page keyframe           (len = 20 + K)
+    //   11101 + mask + changed_bytes       : sparse-byte delta       (len = 5 + B + 8*C)
+    output tok_valid,
+    output tok_bits[CAPTURE_WIDTH + 24],
+    output tok_len[8],
+    output tok_trig,
+
+    // Keyframe token always ready for page-boundary rollover
+    output kf_bits[CAPTURE_WIDTH + 24],
+    output kf_len[8]
+) {
+    const TOK_W = CAPTURE_WIDTH + 24
+    const NUM_BYTES = (CAPTURE_WIDTH + 7) / 8
+
+    .clk(clk), .rst(rst) {
+        dff have_prev(#INIT(0))
+        dff prev_data[CAPTURE_WIDTH](#INIT(0))
+        dff run_cnt[12](#INIT(0))
+    }
+
+    sig eff_k[8]
+    sig diff[CAPTURE_WIDTH]
+    sig byte_changed[NUM_BYTES]
+    sig active_bytes[5]
+    sig changed_cnt[5]
+    sig delta_payload[NUM_BYTES * 8]
+    sig delta_pos[8]
+    sig delta_total_len[8]
+    sig use_delta
+    sig sample_tok[TOK_W]
+    sig sample_tok_len[8]
+    sig rle_prefix_len[8]
+
+    always {
+        eff_k = (k_active == 0 || k_active > CAPTURE_WIDTH) ? $resize(CAPTURE_WIDTH, 8) : k_active[7:0]
+        active_bytes = ($resize(eff_k, 5) + 5d7) >> 3
+
+        // Always provide a ready page-boundary Keyframe token for the incoming sample:
+        // LSB-first: 5b00111 (bits [4:0] = 1,1,1,0,0), page_seq[14:0] at [19:5], sample at [20 +: K]
+        kf_bits = c{4b0, sample_data, page_seq, 5b00111}
+        kf_len = 8d20 + eff_k
+
+        // Sparse-byte delta candidate (only used when delta_enable=1 and strictly shorter than 1+K)
+        diff = sample_data ^ prev_data.q
+        changed_cnt = 0
+        delta_payload = 0
+        delta_pos = 0
+        repeat (b, NUM_BYTES) {
+            byte_changed[b] = 0
+            if (b < active_bytes) {
+                repeat (bit_i, 8) {
+                    if ((b * 8 + bit_i) < CAPTURE_WIDTH) {
+                        if (diff[(b * 8 + bit_i < CAPTURE_WIDTH) ? (b * 8 + bit_i) : 0]) {
+                            byte_changed[b] = 1
+                        }
+                    }
+                }
+            }
+            if (byte_changed[b]) {
+                repeat (bit_i, 8) {
+                    if ((b * 8 + bit_i) < CAPTURE_WIDTH) {
+                        delta_payload[delta_pos + bit_i] = sample_data[(b * 8 + bit_i < CAPTURE_WIDTH) ? (b * 8 + bit_i) : 0]
+                    }
+                }
+                delta_pos = delta_pos + 8d8
+                changed_cnt = changed_cnt + 1
+            }
+        }
+        delta_total_len = 8d5 + $resize(active_bytes, 8) + delta_pos
+        use_delta = delta_enable && have_prev.q && (active_bytes >= 2) && (changed_cnt > 0) && (delta_total_len < (8d1 + eff_k))
+
+        // Build changed-sample sub-token (either 11101 sparse delta or 0 raw)
+        if (use_delta) {
+            sample_tok = ($resize(delta_payload, TOK_W) << (8d5 + $resize(active_bytes, 8)))
+                       | ($resize(byte_changed, TOK_W) << 8d5)
+                       | $resize(5b10111, TOK_W)
+            sample_tok_len = delta_total_len
+        } else {
+            sample_tok = ($resize(sample_data, TOK_W) << 1)
+            sample_tok_len = 8d1 + eff_k
+        }
+
+        tok_valid = 0
+        tok_bits = 0
+        tok_len = 0
+        tok_trig = 0
+        rle_prefix_len = 0
+
+        if (clear) {
+            have_prev.d = 0
+            prev_data.d = 0
+            run_cnt.d = 0
+        } else if (sample_valid) {
+            if (raw_bypass) {
+                tok_valid = 1
+                tok_bits = $resize(sample_data, TOK_W)
+                tok_len = eff_k
+                tok_trig = sample_trig
+            } else if (!rle_enable) {
+                have_prev.d = 1
+                prev_data.d = sample_data
+                run_cnt.d = 0
+                tok_valid = 1
+                tok_bits = sample_tok
+                tok_len = sample_tok_len
+                tok_trig = sample_trig
+            } else if (!have_prev.q) {
+                have_prev.d = 1
+                prev_data.d = sample_data
+                run_cnt.d = 0
+                tok_valid = 1
+                tok_bits = ($resize(sample_data, TOK_W) << 1)
+                tok_len = 8d1 + eff_k
+                tok_trig = sample_trig
+            } else if (sample_data == prev_data.q && !sample_trig) {
+                if (run_cnt.q == 12hFFF) {
+                    // 4096 identical cycles accumulated: emit standalone Long RLE (3b011 + 12hFFF)
+                    tok_valid = 1
+                    tok_bits = $resize(c{12hFFF, 3b011}, TOK_W)
+                    tok_len = 8d15
+                    tok_trig = 0
+                    run_cnt.d = 0
+                } else {
+                    run_cnt.d = run_cnt.q + 1
+                }
+            } else {
+                // Sample changed (or trigger fired): emit optional preceding RLE + sample token
+                tok_valid = 1
+                tok_trig = sample_trig
+                prev_data.d = sample_data
+                run_cnt.d = 0
+
+                if (run_cnt.q == 0) {
+                    tok_bits = sample_tok
+                    tok_len = sample_tok_len
+                } else if (run_cnt.q <= 12d16) {
+                    // Short RLE (6b: 2b01 + (R-1)[3:0]) followed immediately by sample_tok
+                    rle_prefix_len = 8d6
+                    tok_bits = (sample_tok << rle_prefix_len) | $resize(c{$resize(run_cnt.q - 1, 4), 2b01}, TOK_W)
+                    tok_len = rle_prefix_len + sample_tok_len
+                } else {
+                    // Long RLE (15b: 3b011 + (R-1)[11:0]) followed immediately by sample_tok
+                    rle_prefix_len = 8d15
+                    tok_bits = (sample_tok << rle_prefix_len) | $resize(c{$resize(run_cnt.q - 1, 12), 3b011}, TOK_W)
+                    tok_len = rle_prefix_len + sample_tok_len
+                }
+            }
+        }
+    }
+}

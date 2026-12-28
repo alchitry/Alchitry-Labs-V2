@@ -132,6 +132,7 @@ module dbg_core_simple #(
         mem.wr_data = trig.data_out
         mem.trigger_fire = trig.triggered
         mem.stream_ready = stream_ready
+        mem.raw_entry_ready = 0
 
         stream_out = mem.stream_out
     }

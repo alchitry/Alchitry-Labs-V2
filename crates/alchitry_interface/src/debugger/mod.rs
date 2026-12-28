@@ -5,7 +5,11 @@ pub mod decoder;
 pub mod protocol;
 pub mod transport;
 
-pub use decoder::{DecodedCapture, DecodedSample, compute_compactor_routing, decode_simple_raw};
+pub use decoder::{
+    DecodedCapture, DecodedSample, balanced_pack_params, compute_compactor_routing,
+    decode_balanced_stream, decode_full_paged_bitstream, decode_full_raw_bitstream,
+    decode_simple_raw, encode_balanced_config, encode_full_config,
+};
 pub use protocol::{
     CAP_ADV_TRIGGER, CAP_BIT_EXACT, CAP_BITSTREAM_RLE, CAP_COMPACTOR, CAP_POW2_PACK,
     CAP_PRETRIGGER, CAP_STREAMING, CAP_WORD_RLE, CTRL_ARM, CTRL_FORCE_TRIGGER, CTRL_RAW_BYPASS,
@@ -17,11 +21,15 @@ pub use protocol::{
     STREAM_SYNC_BYTE, TriggerRule, encode_basic_trigger_rules, pack_serial_config_bits,
     parse_micro_frames,
 };
-pub use transport::{DEFAULT_DEBUG_TCK_HZ, DebugClient, DebugTransport, JtagDebugTransport};
+pub use transport::{
+    DEFAULT_DEBUG_TCK_HZ, DEFAULT_DEBUG_UART_BAUD, DebugClient, DebugTransport, JtagDebugTransport,
+    UartDebugTransport,
+};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usb::serial::SerialDevice;
 
     #[test]
     fn pack_serial_config_bits_places_leading_padding_for_right_shift_regs() {
@@ -141,6 +149,293 @@ mod tests {
                 .collect();
             assert_eq!(compacted, indices);
         }
+    }
+
+    #[test]
+    fn decode_balanced_stream_unpacks_pow2_lanes_inline_runs_and_long_rle() {
+        // PROBE_WIDTH=16, 2 bits enabled (bits 2 and 9) -> k_pow2=2 -> 8 samples per 16b word
+        let mut mask = vec![false; 16];
+        mask[2] = true;
+        mask[9] = true;
+
+        let status = CoreStatus {
+            state: CaptureState::Done,
+            wrapped: true,
+            overflow_seen: false,
+            fifo_avail_words: 4,
+            write_ptr: 4,
+            last_fill: 0,
+            sample_count: 48,
+            trigger_pos: 0,
+            dropped_cycles: 0,
+        };
+
+        // Leading orphan RLE_LONG (after circular wrap) must be ignored safely.
+        // Word A = 0x5555 (every lane has bit0=1, bit1=0 -> orig bit 2 = 1, bit 9 = 0)
+        // Word B = 0xAAAA with inline_run=2 (repeats Word A twice before Word B)
+        // Trailing RLE_LONG count=2 (repeats Word B twice)
+        // Total packed words = 1 (A) + 2 (A) + 1 (B) + 2 (B) = 6 words = 48 samples!
+        let stream = vec![
+            0x8000_0005, // orphan RLE_LONG ignored
+            0x0000_5555, // Word A
+            0x0200_AAAA, // inline_run=2 of A, then Word B
+            0x8000_0002, // RLE_LONG count=2 of B
+        ];
+
+        let decoded = decode_balanced_stream(16, &mask, &stream, &status).unwrap();
+        assert_eq!(decoded.samples.len(), 48);
+        for s in &decoded.samples[0..24] {
+            assert!(s.bit(2));
+            assert!(!s.bit(9));
+        }
+        for s in &decoded.samples[24..48] {
+            assert!(!s.bit(2));
+            assert!(s.bit(9));
+        }
+    }
+
+    #[test]
+    fn decode_full_raw_and_paged_bitstream_with_sparse_byte_delta() {
+        // Helper bit writer (LSB-first into Vec<u32>)
+        struct BitWriter {
+            words: Vec<u32>,
+            bit_pos: usize,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    words: Vec::new(),
+                    bit_pos: 0,
+                }
+            }
+            fn push_bits(&mut self, val: u64, count: usize) {
+                for i in 0..count {
+                    let limb = self.bit_pos / 32;
+                    let off = self.bit_pos % 32;
+                    if limb >= self.words.len() {
+                        self.words.push(0);
+                    }
+                    if ((val >> i) & 1) != 0 {
+                        self.words[limb] |= 1u32 << off;
+                    }
+                    self.bit_pos += 1;
+                }
+            }
+        }
+
+        let status = CoreStatus {
+            state: CaptureState::Done,
+            wrapped: false,
+            overflow_seen: false,
+            fifo_avail_words: 0,
+            write_ptr: 0,
+            last_fill: 0,
+            sample_count: 0,
+            trigger_pos: 0,
+            dropped_cycles: 0,
+        };
+
+        // 1. Exact non-power-of-2 3-bit raw packing
+        let mut mask3 = vec![false; 10];
+        mask3[1] = true;
+        mask3[4] = true;
+        mask3[9] = true;
+        let mut rw = BitWriter::new();
+        for v in 0u64..8 {
+            rw.push_bits(v, 3);
+        }
+        let raw_dec = decode_full_raw_bitstream(10, &mask3, 24, &rw.words, &status).unwrap();
+        assert_eq!(raw_dec.samples.len(), 8);
+        for (i, s) in raw_dec.samples.iter().enumerate() {
+            assert_eq!(s.bit(1), (i & 1) != 0);
+            assert_eq!(s.bit(4), (i & 2) != 0);
+            assert_eq!(s.bit(9), (i & 4) != 0);
+        }
+
+        // 2. Paged bitstream with Keyframe (11100), Short RLE (10), Sparse-Byte Delta (11101),
+        //    Long RLE (110), and all-1s EOP (1111) padding on 16 active bits (2 active bytes)
+        let mask16 = vec![true; 16];
+        let ram_width = 32usize;
+        let page_words = 4usize; // 128 bits per page
+        let mut pw = BitWriter::new();
+
+        // Keyframe (11100 LSB-first = 0b00111 -> bits 1,1,1,0,0), seq=0x0042 (15b), data=0x1234 (16b)
+        pw.push_bits(0b00111, 5);
+        pw.push_bits(0x0042, 15);
+        pw.push_bits(0x1234, 16);
+
+        // Short RLE (10 LSB-first = 0b01 -> bits 1,0), r_m1=2 => 3 repeats of 0x1234
+        pw.push_bits(0b01, 2);
+        pw.push_bits(2, 4);
+
+        // Sparse-Byte Delta (11101 LSB-first = 0b10111 -> bits 1,1,1,0,1), byte_mask=0b10 (high byte changed), new byte=0xAB => 0xAB34
+        pw.push_bits(0b10111, 5);
+        pw.push_bits(0b10, 2);
+        pw.push_bits(0xAB, 8);
+
+        // Long RLE (110 LSB-first = 0b011 -> bits 1,1,0), r_m1=1 => 2 repeats of 0xAB34
+        pw.push_bits(0b011, 3);
+        pw.push_bits(1, 12);
+
+        // Raw sample (0 + 16b): 0xCAFE
+        pw.push_bits(0, 1);
+        pw.push_bits(0xCAFE, 16);
+
+        // Fill remaining bits of page with all 1s (EOP sentinel 1111...)
+        while pw.bit_pos < ram_width * page_words {
+            pw.push_bits(1, 1);
+        }
+
+        let paged_dec =
+            decode_full_paged_bitstream(16, ram_width, page_words, &mask16, &pw.words, &status)
+                .unwrap();
+        // 1 (keyframe) + 3 (short RLE) + 1 (delta) + 2 (long RLE) + 1 (raw) = 8 samples
+        assert_eq!(paged_dec.samples.len(), 8);
+        assert_eq!(paged_dec.samples[0].slice_u64(0, 16), 0x1234);
+        assert_eq!(paged_dec.samples[3].slice_u64(0, 16), 0x1234);
+        assert_eq!(paged_dec.samples[4].slice_u64(0, 16), 0xAB34);
+        assert_eq!(paged_dec.samples[6].slice_u64(0, 16), 0xAB34);
+        assert_eq!(paged_dec.samples[7].slice_u64(0, 16), 0xCAFE);
+    }
+
+    #[test]
+    fn uart_debug_transport_round_trips_protocol_over_serial_device() {
+        struct MockUartFpga {
+            rx_queue: std::collections::VecDeque<u8>,
+            written: Vec<u8>,
+            regs: std::collections::HashMap<u8, u32>,
+            last_cfg: Vec<u8>,
+            stream_words: std::collections::VecDeque<u32>,
+        }
+
+        impl MockUartFpga {
+            fn handle_tx(&mut self, bytes: &[u8]) {
+                self.written.extend_from_slice(bytes);
+                let mut i = 0;
+                while i < bytes.len() {
+                    let cmd = bytes[i];
+                    i += 1;
+                    match cmd & 0xC0 {
+                        0x00 => self.rx_queue.push_back(0x3A), // STATUS / FLUSH
+                        0x40 => {
+                            let addr = bytes[i];
+                            i += 1;
+                            let val = *self.regs.get(&addr).unwrap_or(&0);
+                            self.rx_queue.extend(val.to_le_bytes());
+                        }
+                        0x80 => {
+                            let addr = bytes[i];
+                            let val = u32::from_le_bytes([
+                                bytes[i + 1],
+                                bytes[i + 2],
+                                bytes[i + 3],
+                                bytes[i + 4],
+                            ]);
+                            i += 5;
+                            self.regs.insert(addr, val);
+                            self.rx_queue.push_back(0x3A);
+                        }
+                        0xC0 => {
+                            if (cmd & 0x20) == 0 {
+                                let len = usize::from(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+                                i += 2;
+                                self.last_cfg = bytes[i..i + len].to_vec();
+                                i += len;
+                                self.rx_queue.push_back(0x3A);
+                            } else {
+                                let frames = usize::from(bytes[i]);
+                                i += 1;
+                                for seq in 0..frames {
+                                    let mut frame = [0u8; MICRO_FRAME_BYTES];
+                                    frame[0] = STREAM_SYNC_BYTE;
+                                    let mut vmask = 0u16;
+                                    for slot in 0..SLOTS_PER_FRAME {
+                                        if let Some(w) = self.stream_words.pop_front() {
+                                            frame[1 + slot * 4..1 + slot * 4 + 4]
+                                                .copy_from_slice(&w.to_le_bytes());
+                                            vmask |= 1u16 << slot;
+                                        }
+                                    }
+                                    frame[61..63].copy_from_slice(&vmask.to_le_bytes());
+                                    frame[63] = (0x3 << 4) | ((seq as u8) & 0x0F);
+                                    self.rx_queue.extend(frame);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        impl SerialDevice for MockUartFpga {
+            fn set_baudrate(&mut self, baud: u32) -> crate::Result<u32> {
+                Ok(baud)
+            }
+            fn set_dtr_rts(&mut self, _dtr: bool, _rts: bool) -> crate::Result<()> {
+                Ok(())
+            }
+            fn set_timeouts(&mut self, _read_ms: u32, _write_ms: u32) -> crate::Result<()> {
+                Ok(())
+            }
+            fn write_data(&mut self, data: &[u8]) -> crate::Result<usize> {
+                self.handle_tx(data);
+                Ok(data.len())
+            }
+            fn read_data_with_timeout(&mut self, data: &mut [u8]) -> crate::Result<usize> {
+                let n = data.len().min(self.rx_queue.len());
+                for slot in data.iter_mut().take(n) {
+                    *slot = self.rx_queue.pop_front().unwrap();
+                }
+                Ok(n)
+            }
+            fn read_data(&mut self, data: &mut [u8]) -> crate::Result<usize> {
+                self.read_data_with_timeout(data)
+            }
+            fn flush_read_buffer(&mut self) -> crate::Result<()> {
+                self.rx_queue.clear();
+                Ok(())
+            }
+        }
+
+        let mut regs = std::collections::HashMap::new();
+        regs.insert(REG_MAGIC_VER, MAGIC_VER);
+        regs.insert(REG_SCHEMA_LO, 0xAAAA_BBBB);
+        regs.insert(REG_SCHEMA_HI, 0xCCCC_DDDD);
+        regs.insert(
+            REG_GEOMETRY,
+            (u32::from(PROFILE_SIMPLE) << 24) | (8 << 12) | 8,
+        );
+        regs.insert(REG_RAM_INFO, (8 << 24) | (16 << 8));
+        regs.insert(REG_CAPS, CAP_STREAMING | CAP_PRETRIGGER);
+        regs.insert(REG_STATUS, (3 << 16) | 0x03);
+        regs.insert(REG_WRITE_PTR, 3);
+        regs.insert(REG_SAMPLE_CNT_LO, 3);
+        regs.insert(REG_TRIG_POS_LO, 1);
+
+        let serial = MockUartFpga {
+            rx_queue: std::collections::VecDeque::new(),
+            written: Vec::new(),
+            regs,
+            last_cfg: Vec::new(),
+            stream_words: std::collections::VecDeque::from(vec![0x11, 0x22, 0x33]),
+        };
+
+        let transport = UartDebugTransport::new(serial, DEFAULT_DEBUG_UART_BAUD).unwrap();
+        let mut client = DebugClient::new(transport);
+        let info = client.discover().unwrap();
+        assert_eq!(info.profile, DebugProfile::Simple);
+        assert_eq!(info.probe_width, 8);
+
+        client
+            .configure_basic_capture(&[TriggerRule::High, TriggerRule::DontCare], 2, 0, 0)
+            .unwrap();
+        assert!(!client.transport().serial().last_cfg.is_empty());
+
+        client.arm(false).unwrap();
+        let (status, words) = client.drain_capture(&info).unwrap();
+        assert_eq!(words, vec![0x11, 0x22, 0x33]);
+        assert_eq!(status.trigger_pos, 1);
     }
 
     #[test]

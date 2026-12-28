@@ -1359,6 +1359,8 @@ def helper():
                     }],
                 },
             ],
+            trigger_marker: None,
+            overflow_gaps: Vec::new(),
         }
     }
 

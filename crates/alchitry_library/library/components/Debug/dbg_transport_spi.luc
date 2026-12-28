@@ -1,0 +1,231 @@
+/**
+    "name": "Debugger SPI Transport"
+    "description": "Board-agnostic SPI Mode 0 peripheral transport adapter for Alchitry hardware debugger cores (works on Cu, Cu V2, Au, and Pt boards)."
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_transport_spi (
+    input clk,
+    input rst,
+    input sck,
+    input mosi,
+    output miso,
+    input cs_n,
+
+    // Transport-agnostic core bus
+    output reg_req<DbgDefs.reg_req>,
+    input reg_resp<DbgDefs.reg_resp>,
+    output cfg_shift<DbgDefs.cfg_shift>,
+    input stream_out<DbgDefs.stream_out>,
+    output stream_ready
+) {
+    spi_peripheral spi (
+        #CPOL(0),
+        #CPHA(0),
+        .clk(clk),
+        .rst(rst),
+        .cs(cs_n),
+        .sdi(mosi),
+        .sck(sck)
+    )
+
+    .clk(clk), .rst(rst) {
+        dff byte_idx[16](#INIT(0))
+        dff op[2](#INIT(0))
+        dff sub_op(#INIT(0))
+        dff cmd_addr[8](#INIT(0))
+        dff wdata_buf[24](#INIT(0))
+        dff rdata_buf[32](#INIT(0))
+
+        // Serial config byte-to-bit unroller
+        dff cfg_active(#INIT(0))
+        dff cfg_bit_rem[3](#INIT(0))
+        dff cfg_byte_shift[7](#INIT(0))
+
+        // 64-byte micro-frame state
+        dff mf_byte[6](#INIT(0))
+        dff mf_word[32](#INIT(0))
+        dff mf_valid_mask[15](#INIT(0))
+        dff mf_seq[4](#INIT(0))
+    }
+
+    sig next_mf_byte[6]
+    sig slot_offset[6]
+    sig slot_idx[4]
+    sig slot_sub[2]
+    sig tx_next[8]
+
+    always {
+        miso = spi.sdo
+
+        reg_req.valid = 0
+        reg_req.write = 0
+        reg_req.addr = cmd_addr.q
+        reg_req.wdata = 32h0
+
+        cfg_shift.en = 0
+        cfg_shift.data = 0
+        stream_ready = 0
+
+        if (reg_resp.valid) {
+            rdata_buf.d = reg_resp.rdata
+        }
+
+        // Unroll active config byte LSB-first
+        if (cfg_active.q) {
+            cfg_shift.en = 1
+            cfg_shift.data = cfg_byte_shift.q[0]
+            cfg_byte_shift.d = c{1b0, cfg_byte_shift.q[6:1]}
+            if (cfg_bit_rem.q <= 1) {
+                cfg_active.d = 0
+                cfg_bit_rem.d = 0
+            } else {
+                cfg_bit_rem.d = cfg_bit_rem.q - 1
+            }
+        }
+
+        next_mf_byte = (mf_byte.q == 6d63) ? 6d0 : (mf_byte.q + 1)
+        slot_offset = next_mf_byte - 6d1
+        slot_idx = slot_offset[5:2]
+        slot_sub = slot_offset[1:0]
+
+        tx_next = c{stream_out.flags, 4hA}
+
+        if (spi.cs_sync) {
+            byte_idx.d = 0
+            op.d = 0
+            sub_op.d = 0
+            mf_byte.d = 0
+            mf_valid_mask.d = 0
+            mf_seq.d = 0
+        } else if (spi.data_out_valid) {
+            if (!(&byte_idx.q)) {
+                byte_idx.d = byte_idx.q + 1
+            }
+
+            if (byte_idx.q == 0) {
+                op.d = spi.data_out[7:6]
+                sub_op.d = spi.data_out[5]
+                if (spi.data_out[7:5] == 3b111) {
+                    mf_byte.d = 0
+                    mf_valid_mask.d = 0
+                    mf_seq.d = 0
+                    tx_next = DbgDefs.STREAM_SYNC_BYTE
+                }
+            } else {
+                case (op.q) {
+                    DbgDefs.OP_STATUS:
+                        tx_next = c{stream_out.flags, 4hA}
+
+                    DbgDefs.OP_REG_READ:
+                        if (byte_idx.q == 1) {
+                            cmd_addr.d = spi.data_out
+                            reg_req.valid = 1
+                            reg_req.write = 0
+                            reg_req.addr = spi.data_out
+                            tx_next = 8h00
+                        } else if (byte_idx.q == 3) {
+                            tx_next = rdata_buf.q[7:0]
+                        } else if (byte_idx.q == 4) {
+                            tx_next = rdata_buf.q[15:8]
+                        } else if (byte_idx.q == 5) {
+                            tx_next = rdata_buf.q[23:16]
+                        } else if (byte_idx.q == 6) {
+                            tx_next = rdata_buf.q[31:24]
+                        } else {
+                            tx_next = 8h00
+                        }
+
+                    DbgDefs.OP_REG_WRITE:
+                        if (byte_idx.q == 1) {
+                            cmd_addr.d = spi.data_out
+                        } else if (byte_idx.q == 2) {
+                            wdata_buf.d[7:0] = spi.data_out
+                        } else if (byte_idx.q == 3) {
+                            wdata_buf.d[15:8] = spi.data_out
+                        } else if (byte_idx.q == 4) {
+                            wdata_buf.d[23:16] = spi.data_out
+                        } else if (byte_idx.q == 5) {
+                            reg_req.valid = 1
+                            reg_req.write = 1
+                            reg_req.addr = cmd_addr.q
+                            reg_req.wdata = c{spi.data_out, wdata_buf.q}
+                        }
+                        tx_next = c{stream_out.flags, 4hA}
+
+                    DbgDefs.OP_EXT:
+                        if (sub_op.q == 1b0) {
+                            // Serial config shift (LSB-first)
+                            cfg_shift.en = 1
+                            cfg_shift.data = spi.data_out[0]
+                            cfg_byte_shift.d = spi.data_out[7:1]
+                            cfg_bit_rem.d = 3d7
+                            cfg_active.d = 1
+                            tx_next = c{stream_out.flags, 4hA}
+                        } else {
+                            // 64-byte micro-frame streaming
+                            mf_byte.d = next_mf_byte
+                            if (next_mf_byte == 6d0) {
+                                mf_valid_mask.d = 15b0
+                                mf_seq.d = mf_seq.q + 1
+                                tx_next = DbgDefs.STREAM_SYNC_BYTE
+                            } else if (next_mf_byte <= 6d60) {
+                                if (slot_sub == 2d0) {
+                                    stream_ready = 1
+                                    if (stream_out.valid) {
+                                        mf_word.d = stream_out.data
+                                        mf_valid_mask.d[slot_idx] = 1b1
+                                        tx_next = stream_out.data[7:0]
+                                    } else {
+                                        mf_word.d = 32h0
+                                        tx_next = 8h00
+                                    }
+                                } else if (slot_sub == 2d1) {
+                                    tx_next = mf_word.q[15:8]
+                                } else if (slot_sub == 2d2) {
+                                    tx_next = mf_word.q[23:16]
+                                } else {
+                                    tx_next = mf_word.q[31:24]
+                                }
+                            } else if (next_mf_byte == 6d61) {
+                                tx_next = mf_valid_mask.q[7:0]
+                            } else if (next_mf_byte == 6d62) {
+                                tx_next = c{1b0, mf_valid_mask.q[14:8]}
+                            } else {
+                                tx_next = c{stream_out.flags, mf_seq.q}
+                            }
+                        }
+
+                    default:
+                        tx_next = c{stream_out.flags, 4hA}
+                }
+            }
+        }
+
+        spi.data_in = tx_next
+    }
+}

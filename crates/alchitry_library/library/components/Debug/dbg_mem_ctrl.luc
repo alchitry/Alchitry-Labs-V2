@@ -31,7 +31,8 @@
 module dbg_mem_ctrl #(
     RAM_WIDTH = 32 : RAM_WIDTH >= 1 && RAM_WIDTH <= 256,
     RAM_DEPTH = 256 : RAM_DEPTH >= 16 && RAM_DEPTH == $pow(2, $clog2(RAM_DEPTH)),
-    HYSTERESIS = 4 : HYSTERESIS >= 1 && HYSTERESIS < RAM_DEPTH
+    HYSTERESIS = 4 : HYSTERESIS >= 1 && HYSTERESIS < RAM_DEPTH,
+    USE_RAW_ENTRY = 0 : USE_RAW_ENTRY == 0 || USE_RAW_ENTRY == 1
 )(
     input clk,
     input rst,
@@ -48,9 +49,14 @@ module dbg_mem_ctrl #(
     input wr_data[RAM_WIDTH],
     input trigger_fire,
 
-    // Readout 32-bit stream to transport
+    // Readout 32-bit stream to transport (used when USE_RAW_ENTRY == 0)
     output stream_out<DbgDefs.stream_out>,
     input stream_ready,
+
+    // Raw full-width BRAM entry readout (used when USE_RAW_ENTRY == 1)
+    output raw_entry_valid,
+    output raw_entry_data[RAM_WIDTH],
+    input raw_entry_ready,
 
     // Live status outputs
     output fsm_state[3],
@@ -101,6 +107,7 @@ module dbg_mem_ctrl #(
     sig can_write_stream
     sig total_words_32[24]
     sig eff_post_words[16]
+    sig entry_consumed
 
     always {
         ram.waddr = wptr.q[ADDR_BITS - 1:0]
@@ -108,6 +115,7 @@ module dbg_mem_ctrl #(
         ram.write_enable = 0
         ram.raddr = rptr.q[ADDR_BITS - 1:0]
         can_write_stream = 0
+        entry_consumed = 0
 
         fifo_used = wptr.q - rptr.q
         next_wptr = wptr.q + 1
@@ -225,8 +233,15 @@ module dbg_mem_ctrl #(
                 avail_entries = fifo_used
             }
 
-            // Consume current 32-bit word when accepted downstream
-            if (has_entry.q && stream_ready) {
+            // Consume current entry or 32-bit sub-word when accepted downstream
+            entry_consumed = 0
+            if (USE_RAW_ENTRY == 1) {
+                if (has_entry.q && raw_entry_ready) {
+                    has_entry.d = 0
+                    sub_rem.d = 0
+                    entry_consumed = 1
+                }
+            } else if (has_entry.q && stream_ready) {
                 if (sub_rem.q > 1) {
                     sub_rem.d = sub_rem.q - 1
                     if (WORDS_PER_ENTRY > 1) {
@@ -235,6 +250,7 @@ module dbg_mem_ctrl #(
                 } else {
                     has_entry.d = 0
                     sub_rem.d = 0
+                    entry_consumed = 1
                 }
             }
 
@@ -247,7 +263,7 @@ module dbg_mem_ctrl #(
             }
 
             // Issue next BRAM read when buffer is empty or being emptied on this cycle
-            if (!ram_rd_pending.q && (!has_entry.q || (stream_ready && sub_rem.q == 1)) && avail_entries > 0) {
+            if (!ram_rd_pending.q && (!has_entry.q || entry_consumed) && avail_entries > 0) {
                 ram.raddr = rptr.q[ADDR_BITS - 1:0]
                 rptr.d = rptr.q + 1
                 if (state.q == DbgDefs.STATE_DONE) {
@@ -266,6 +282,9 @@ module dbg_mem_ctrl #(
         }
         total_words_32 = (avail_entries * WORDS_PER_ENTRY) + (has_entry.q ? sub_rem.q : 0) + (ram_rd_pending.q ? WORDS_PER_ENTRY : 0)
         fifo_avail = (total_words_32 > 24hFFFF) ? 16hFFFF : total_words_32[15:0]
+
+        raw_entry_valid = has_entry.q
+        raw_entry_data = read_shift.q[RAM_WIDTH - 1:0]
 
         stream_out.valid = has_entry.q
         stream_out.data = read_shift.q[31:0]

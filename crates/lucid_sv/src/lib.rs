@@ -1,3 +1,4 @@
+pub mod debug_instrument;
 mod monomorphize;
 mod names;
 mod translate;
@@ -6,6 +7,10 @@ pub mod width;
 use alchitry_diagnostics::Diagnostic;
 use serde::{Deserialize, Serialize};
 
+pub use debug_instrument::{
+    DebugInstrumentSpec, InstrumentProfile, InstrumentTransport, InstrumentedResult, TappedSignal,
+    generate_vivado_debugger_xdc, instrument_translation,
+};
 pub use lucid_calyx::{Bottleneck, BottleneckKind, ScheduleKind, ScheduleReport, TargetFamily};
 pub use monomorphize::{ExternalLucidInstance, ExternalSvCall, external_sv_instantiations};
 pub use translate::{translate, translate_file_detached, translate_file_preview, translate_with};
