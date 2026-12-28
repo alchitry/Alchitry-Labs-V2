@@ -75,9 +75,10 @@ fn completion_prefix_start(text: &str, offset: usize) -> Option<usize> {
 }
 
 pub(super) fn is_completion_trigger(new_text: &str) -> bool {
-    new_text.chars().last().is_some_and(|character| {
-        character.is_alphanumeric() || matches!(character, '_' | '.' | ':' | '#')
-    })
+    matches!(new_text, "[]" | "()")
+        || new_text.chars().last().is_some_and(|character| {
+            character.is_alphanumeric() || matches!(character, '_' | '.' | ':' | '#' | '[' | '(')
+        })
 }
 
 pub(super) fn completion_item_with_edit(

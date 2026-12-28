@@ -174,6 +174,14 @@ pub fn lucid_completions(
         });
     let module = node.ancestors().find_map(ast::Module::cast);
     let hls_module = node.ancestors().find_map(ast::HlsModule::cast);
+    if prefix.qualifier.is_none()
+        && !prefix.after_dot
+        && !cursor_in_comment_or_string(&root, TextSize::from(cursor as u32))
+        && let Some(attr_ctx) =
+            attribute_completion_context(text, &prefix, &node, hls_module.as_ref())
+    {
+        return attribute_completions(attr_ctx, &prefix.value);
+    }
     let index = project_index(db, project);
     let context = classify_context(
         db,
@@ -399,6 +407,8 @@ fn classify_context(
                 | SyntaxKind::SIGNAL_WIDTH
                 | SyntaxKind::FIXED_TYPE
                 | SyntaxKind::CONST_DEC
+                | SyntaxKind::ATTRIBUTE
+                | SyntaxKind::ATTR_ARG
         )
     }) || case_label_position(&ancestors, cursor_offset)
     {
@@ -1793,6 +1803,192 @@ fn line_is_statement_start(text: &str, cursor: usize) -> bool {
 
 fn is_identifier_continue(character: char) -> bool {
     character == '_' || character == '$' || character.is_alphanumeric()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttributeCompletion {
+    Name {
+        loop_only: bool,
+        allow_backpressure: bool,
+    },
+    PipelineArg,
+    ShareArg,
+}
+
+fn cursor_in_comment_or_string(root: &SyntaxNode, offset: TextSize) -> bool {
+    match root.token_at_offset(offset) {
+        rowan::TokenAtOffset::Single(token) => matches!(
+            token.kind(),
+            SyntaxKind::COMMENT | SyntaxKind::BLOCK_COMMENT | SyntaxKind::STRING
+        ),
+        rowan::TokenAtOffset::Between(left, right) => {
+            (left.kind() == SyntaxKind::COMMENT && left.text().starts_with("//"))
+                || (left.kind() == SyntaxKind::BLOCK_COMMENT && !left.text().ends_with("*/"))
+                || (left.kind() == SyntaxKind::STRING
+                    && (left.text().len() < 2 || !left.text().ends_with('"')))
+                || (matches!(
+                    right.kind(),
+                    SyntaxKind::COMMENT | SyntaxKind::BLOCK_COMMENT
+                ) && left.kind() == right.kind())
+        }
+        rowan::TokenAtOffset::None => false,
+    }
+}
+
+fn attribute_completion_context(
+    text: &str,
+    prefix: &Prefix,
+    node: &SyntaxNode,
+    hls_module: Option<&ast::HlsModule>,
+) -> Option<AttributeCompletion> {
+    let before = text.get(..prefix.start)?;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    for (index, character) in before.char_indices().rev() {
+        match character {
+            ')' => paren_depth += 1,
+            '(' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    continue;
+                }
+                let inside_paren = before[index + 1..].trim();
+                if inside_paren.ends_with('=') {
+                    return None;
+                }
+                if !inside_paren.is_empty() && !inside_paren.ends_with(',') {
+                    return None;
+                }
+                let before_paren = before[..index].trim_end();
+                let name_start = before_paren
+                    .char_indices()
+                    .rev()
+                    .take_while(|(_, ch)| is_identifier_continue(*ch))
+                    .last()
+                    .map(|(offset, _)| offset)
+                    .unwrap_or(before_paren.len());
+                let attr_name = &before_paren[name_start..];
+                if !before_paren[..name_start].trim_end().ends_with("#[") {
+                    return None;
+                }
+                return match attr_name {
+                    "pipeline" => Some(AttributeCompletion::PipelineArg),
+                    "share" => Some(AttributeCompletion::ShareArg),
+                    _ => None,
+                };
+            }
+            ']' => bracket_depth += 1,
+            '[' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                    continue;
+                }
+                if !before[..index].ends_with('#') || !before[index + 1..].trim().is_empty() {
+                    return None;
+                }
+                let loop_only = node.ancestors().any(|ancestor| {
+                    matches!(ancestor.kind(), SyntaxKind::HLS_BODY | SyntaxKind::BLOCK)
+                });
+                let is_explicit_hls_module = !loop_only
+                    && hls_module.is_some_and(|module| {
+                        module
+                            .syntax()
+                            .children_with_tokens()
+                            .filter_map(|element| element.into_token())
+                            .any(|token| token.kind() == SyntaxKind::MODULE_KW)
+                    });
+                return Some(AttributeCompletion::Name {
+                    loop_only,
+                    allow_backpressure: !loop_only && !is_explicit_hls_module,
+                });
+            }
+            '{' | '}' | ';' => return None,
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn attribute_completions(context: AttributeCompletion, prefix: &str) -> Vec<LucidCompletion> {
+    let mut candidates = Vec::new();
+    match context {
+        AttributeCompletion::Name {
+            loop_only,
+            allow_backpressure,
+        } => {
+            if allow_backpressure {
+                candidates.push(completion(
+                    "backpressure",
+                    LucidCompletionKind::Keyword,
+                    "#[backpressure] — Add in_ready/out_ready handshaking with output skid buffer (hls pipeline)",
+                ));
+            }
+            candidates.push(completion(
+                "ii",
+                LucidCompletionKind::Keyword,
+                "#[ii(N)] — Target initiation interval >= 1",
+            ));
+            candidates.push(completion(
+                "pipeline",
+                LucidCompletionKind::Keyword,
+                "#[pipeline(ii = N, depth = M)] — Pipeline scheduling constraints",
+            ));
+            if !loop_only {
+                candidates.push(completion(
+                    "target_freq",
+                    LucidCompletionKind::Keyword,
+                    "#[target_freq(\"125MHz\")] — Override target clock frequency for stage cutting",
+                ));
+                candidates.push(completion(
+                    "clock_margin",
+                    LucidCompletionKind::Keyword,
+                    "#[clock_margin(0.25)] — Routing delay safety margin fraction (0.0–1.0)",
+                ));
+            }
+            candidates.push(completion(
+                "share",
+                LucidCompletionKind::Keyword,
+                "#[share(false)] — Enable or disable resource sharing",
+            ));
+        }
+        AttributeCompletion::PipelineArg => {
+            candidates.push(completion(
+                "ii",
+                LucidCompletionKind::Keyword,
+                "ii = N — Target initiation interval >= 1",
+            ));
+            candidates.push(completion(
+                "depth",
+                LucidCompletionKind::Keyword,
+                "depth = M — Pipeline depth >= 1",
+            ));
+        }
+        AttributeCompletion::ShareArg => {
+            candidates.push(completion(
+                "true",
+                LucidCompletionKind::Keyword,
+                "Enable resource sharing",
+            ));
+            candidates.push(completion(
+                "false",
+                LucidCompletionKind::Keyword,
+                "Disable resource sharing",
+            ));
+        }
+    }
+
+    let mut scored = candidates
+        .into_iter()
+        .filter_map(|item| completion_match_score(&item.label, prefix).map(|score| (score, item)))
+        .collect::<Vec<_>>();
+    scored.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.label.cmp(&right.1.label))
+    });
+    scored.into_iter().map(|(_, item)| item).collect()
 }
 
 #[cfg(test)]

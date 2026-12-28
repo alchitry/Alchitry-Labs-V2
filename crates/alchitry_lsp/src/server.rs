@@ -110,7 +110,12 @@ fn server_capabilities() -> ServerCapabilities {
         references_provider: Some(OneOf::Left(true)),
         document_highlight_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions {
-            trigger_characters: Some(vec![".".to_owned(), ":".to_owned()]),
+            trigger_characters: Some(vec![
+                ".".to_owned(),
+                ":".to_owned(),
+                "[".to_owned(),
+                "(".to_owned(),
+            ]),
             ..CompletionOptions::default()
         }),
         hover_provider: Some(HoverProviderCapability::Simple(true)),

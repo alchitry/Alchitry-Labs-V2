@@ -1,4 +1,9 @@
-use std::{cell::Cell, collections::HashMap, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    time::Duration,
+};
 
 use alchitry_diagnostics::FileId;
 use alchitry_project::Language;
@@ -14,18 +19,23 @@ use gpui_kit::{
         input::{
             Editor, EditorState, Input, InputEvent, InputState, TabSize, default_context_menu,
         },
+        scroll::ScrollableElement,
         tooltip::Tooltip,
     },
     *,
 };
 
 use crate::{
-    language::highlighter_factory,
+    language::{highlight_code_block, highlighter_factory},
     panels::editor::{code_editor_style, code_gutter_style, minimal_text_edit},
-    services::analysis::{SvPreviewDiagnostic, SvPreviewModule, SvPreviewOutput, SvPreviewParam},
+    services::{
+        analysis::{SvPreviewDiagnostic, SvPreviewModule, SvPreviewOutput, SvPreviewParam},
+        settings::ScrollbarStyle,
+    },
     ui::{
-        EditorChrome, EditorSearchBar, SmoothEditorScroll, SmoothScrollEditor,
-        fading_tab_close_button, tab_close_button,
+        EditorChrome, EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll,
+        SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button,
+        horizontal_only_scrollbar_renderer, tab_close_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::ToggleEditorLineWrap},
 };
@@ -55,6 +65,12 @@ pub(crate) struct SvPreviewPanel {
     pub(crate) editor: Entity<EditorState>,
     pub(crate) search_bar: Entity<EditorSearchBar>,
     smooth_scroll: SmoothEditorScroll,
+    header_scroll: SmoothScrollHandle,
+    param_bar_scroll: SmoothScrollHandle,
+    minimap_state: Rc<RefCell<MinimapState>>,
+    last_scrollbar_style: Option<ScrollbarStyle>,
+    cached_char_advance: Option<(SharedString, Pixels, f64)>,
+    text_revision: u64,
     pub(crate) status: SvPreviewStatus,
     pub(crate) modules: Vec<SvPreviewModule>,
     pub(crate) selected_module: Option<String>,
@@ -186,6 +202,12 @@ impl SvPreviewPanel {
             editor,
             search_bar,
             smooth_scroll,
+            header_scroll: SmoothScrollHandle::default(),
+            param_bar_scroll: SmoothScrollHandle::default(),
+            minimap_state: Rc::new(RefCell::new(MinimapState::default())),
+            last_scrollbar_style: None,
+            cached_char_advance: None,
+            text_revision: 0,
             status: SvPreviewStatus::Idle,
             modules: Vec::new(),
             selected_module: None,
@@ -768,6 +790,7 @@ impl SvPreviewPanel {
         if !preserve_scroll {
             self.smooth_scroll.stop();
         }
+        self.text_revision = self.text_revision.wrapping_add(1);
     }
 
     fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -836,7 +859,9 @@ impl SvPreviewPanel {
             div()
                 .id("sv-preview-module-selector")
                 .test_support()
+                .flex_none()
                 .flex()
+                .flex_nowrap()
                 .items_center()
                 .gap_1()
                 .children(buttons)
@@ -889,31 +914,30 @@ impl SvPreviewPanel {
                 this.copy_sv(window, cx);
             }));
 
-        div()
+        let header_content = div()
             .id("sv-preview-header")
             .test_support()
-            .flex_none()
+            .min_w_full()
             .flex()
-            .flex_wrap()
+            .flex_nowrap()
             .items_center()
             .justify_between()
             .gap_2()
             .px_2p5()
             .py_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .font_family(theme.font_family.clone())
             .child(
                 div()
+                    .flex_none()
                     .flex()
-                    .flex_wrap()
+                    .flex_nowrap()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
                             .id("sv-preview-source-file")
                             .test_support()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_sm()
                             .font_semibold()
                             .text_color(theme.foreground)
@@ -921,21 +945,52 @@ impl SvPreviewPanel {
                     )
                     .children(sv_file_name.map(|sv_name| {
                         div()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(format!("→ {sv_name}"))
                     }))
                     .children(module_selector)
-                    .child(status_pill),
+                    .child(status_pill.flex_none().whitespace_nowrap()),
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
+                    .flex_nowrap()
                     .items_center()
                     .gap_1p5()
                     .child(follow_button)
                     .child(copy_button),
+            );
+
+        div()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .font_family(theme.font_family.clone())
+            .child(
+                div()
+                    .id("sv-preview-header-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(header_content)
+                    .smooth_scroll(&self.header_scroll)
+                    .map_vertical_wheel_to_horizontal(),
             )
+            .horizontal_scrollbar(self.header_scroll.scroll_handle())
             .into_any_element()
     }
 
@@ -973,15 +1028,20 @@ impl SvPreviewPanel {
                 div()
                     .id(("sv-preview-param-field", index))
                     .test_support()
+                    .flex_none()
                     .flex()
+                    .flex_nowrap()
                     .items_center()
                     .gap_1()
                     .child(
                         div()
                             .id(("sv-preview-param-label", index))
+                            .flex_none()
                             .flex()
+                            .flex_nowrap()
                             .items_center()
                             .gap_0p5()
+                            .whitespace_nowrap()
                             .font_family(mono_font_family.clone())
                             .text_xs()
                             .tooltip(move |window, cx| {
@@ -999,6 +1059,7 @@ impl SvPreviewPanel {
                         div()
                             .id(("sv-preview-param-input", index))
                             .test_support()
+                            .flex_none()
                             .w(px(88.))
                             .font_family(mono_font_family.clone())
                             .child(Input::new(&entry.input).xsmall()),
@@ -1025,30 +1086,55 @@ impl SvPreviewPanel {
                 }))
         });
 
+        let param_bar_content = div()
+            .id("sv-preview-param-bar")
+            .test_support()
+            .min_w_full()
+            .flex()
+            .flex_nowrap()
+            .items_center()
+            .gap_2()
+            .px_2p5()
+            .py_1()
+            .child(
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child("Parameters:"),
+            )
+            .children(fields)
+            .children(reset_button);
+
         Some(
             div()
-                .id("sv-preview-param-bar")
-                .test_support()
+                .relative()
+                .w_full()
+                .min_w_0()
                 .flex_none()
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .px_2p5()
-                .py_1()
+                .flex_row()
+                .overflow_hidden()
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.tab_bar)
                 .font_family(theme.font_family.clone())
                 .child(
                     div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground)
-                        .child("Parameters:"),
+                        .id("sv-preview-param-bar-scroll")
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_row()
+                        .overflow_x_scroll()
+                        .restrict_scroll_to_axis()
+                        .child(param_bar_content)
+                        .smooth_scroll(&self.param_bar_scroll)
+                        .map_vertical_wheel_to_horizontal(),
                 )
-                .children(fields)
-                .children(reset_button)
+                .horizontal_scrollbar(self.param_bar_scroll.scroll_handle())
                 .into_any_element(),
         )
     }
@@ -1128,6 +1214,16 @@ impl Render for SvPreviewPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_translation_current(window, cx);
 
+        let scrollbar_style = self.shared.editor_scrollbar.get();
+        if self.last_scrollbar_style != Some(scrollbar_style) {
+            self.last_scrollbar_style = Some(scrollbar_style);
+            let scrollbar_renderer = (scrollbar_style == ScrollbarStyle::Minimap)
+                .then(horizontal_only_scrollbar_renderer);
+            self.editor.update(cx, |state, _| {
+                state.set_scrollbar_renderer(scrollbar_renderer)
+            });
+        }
+
         let entity_id = cx.entity_id().as_u64();
         let mono_font_family = cx.theme().mono_font_family.clone();
         let mono_font_size = cx.theme().mono_font_size;
@@ -1145,6 +1241,60 @@ impl Render for SvPreviewPanel {
         let error_banner = self.render_error_banner(cx);
 
         let content: AnyElement = if self.displayed_sv_text().is_some() {
+            let (minimap, minimap_width) = if scrollbar_style == ScrollbarStyle::Minimap {
+                let foreground = cx.theme().foreground;
+                let source = self.minimap_state.borrow_mut().ensure_source(
+                    self.text_revision,
+                    foreground,
+                    || {
+                        let text = self.editor.read(cx).value().to_string();
+                        let spans = highlight_code_block("systemverilog", &text)
+                            .into_iter()
+                            .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
+                            .collect::<Vec<_>>();
+                        (text, spans)
+                    },
+                );
+                let char_advance = match &self.cached_char_advance {
+                    Some((family, size, advance))
+                        if *family == mono_font_family && *size == mono_font_size =>
+                    {
+                        *advance
+                    }
+                    _ => {
+                        let text_system = window.text_system();
+                        let font_id = text_system.resolve_font(&font(mono_font_family.clone()));
+                        let advance = f64::from(f32::from(text_system.layout_width(
+                            font_id,
+                            mono_font_size,
+                            '0',
+                        )));
+                        self.cached_char_advance =
+                            Some((mono_font_family.clone(), mono_font_size, advance));
+                        advance
+                    }
+                };
+                let panel = cx.weak_entity();
+                let on_hover_change = Rc::new(move |cx: &mut App| {
+                    let _ = panel.update(cx, |_, cx| cx.notify());
+                });
+                let minimap = Minimap::new(
+                    ("sv-preview-minimap", entity_id),
+                    &self.smooth_scroll,
+                    source,
+                    char_advance,
+                    Rc::new(Vec::new()),
+                    editor_background,
+                    cx.theme().muted.alpha(0.28),
+                    cx.theme().muted_foreground.alpha(0.25),
+                    cx.theme().muted_foreground.alpha(0.25),
+                    &self.minimap_state,
+                    on_hover_change,
+                );
+                (Some(minimap), Some(Minimap::element_width()))
+            } else {
+                (None, None)
+            };
             let editor_view = SmoothScrollEditor::new(
                 ("sv-preview-smooth-scroll-inner", entity_id),
                 &self.smooth_scroll,
@@ -1174,12 +1324,24 @@ impl Render for SvPreviewPanel {
             );
             let editor_chrome = EditorChrome::new(&self.editor, &self.smooth_scroll, editor_view)
                 .editor_style(Rc::new(code_editor_style));
-            div()
+            let mut editor_row = div()
+                .flex()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .child(editor_chrome)
-                .into_any_element()
+                .child(div().flex_1().min_w_0().h_full().child(editor_chrome));
+            if let (Some(minimap), Some(width)) = (minimap, minimap_width) {
+                editor_row = editor_row.child(
+                    div()
+                        .id("sv-preview-minimap")
+                        .test_support()
+                        .w(width)
+                        .flex_none()
+                        .h_full()
+                        .child(minimap),
+                );
+            }
+            editor_row.into_any_element()
         } else {
             let empty_message = match self.status {
                 SvPreviewStatus::Translating => "Translating Lucid to SystemVerilog…",
