@@ -33,6 +33,72 @@ pub fn read_build_reports(
     read_build_reports_with_name_map(directory, board, captured_output, None, None)
 }
 
+/// Returns true when the build directory has no `source/name_map.json` or its `name_map.json`
+/// was produced before `SignalShape` metadata was recorded (no signal carries a `shape`).
+pub fn build_name_map_needs_shapes(directory: &Path) -> bool {
+    let Some(map) = fs::read_to_string(directory.join("source").join("name_map.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<lucid_sv::NameMap>(&text).ok())
+    else {
+        return true;
+    };
+    !map.modules
+        .iter()
+        .flat_map(|m| &m.signals)
+        .any(|s| s.shape.is_some())
+}
+
+/// Reads build timing/utilization reports, merging missing `SignalShape` metadata from
+/// `live_name_map` into an older on-disk `source/name_map.json` (or using `live_name_map`
+/// directly if no on-disk `name_map.json` exists).
+pub fn read_build_reports_with_live_name_map(
+    directory: &Path,
+    board: Board,
+    captured_output: Option<&str>,
+    live_name_map: Option<&lucid_sv::NameMap>,
+) -> BuildReports {
+    let merged = match (
+        fs::read_to_string(directory.join("source").join("name_map.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<lucid_sv::NameMap>(&text).ok()),
+        live_name_map,
+    ) {
+        (Some(mut disk), Some(live)) => {
+            enrich_name_map_shapes(&mut disk, live);
+            Some(disk)
+        }
+        (Some(disk), None) => Some(disk),
+        (None, Some(live)) => Some(live.clone()),
+        (None, None) => None,
+    };
+    read_build_reports_with_name_map(directory, board, captured_output, merged.as_ref(), None)
+}
+
+fn enrich_name_map_shapes(target: &mut lucid_sv::NameMap, live: &lucid_sv::NameMap) {
+    for module in &mut target.modules {
+        let Some(live_module) = live
+            .modules
+            .iter()
+            .find(|m| m.lucid_module == module.lucid_module || m.sv_module == module.sv_module)
+        else {
+            continue;
+        };
+        for signal in &mut module.signals {
+            if signal.shape.is_some() {
+                continue;
+            }
+            if let Some(live_sig) = live_module
+                .signals
+                .iter()
+                .find(|s| s.sv_name == signal.sv_name || s.lucid_name == signal.lucid_name)
+                && live_sig.shape.is_some()
+            {
+                signal.shape = live_sig.shape.clone();
+            }
+        }
+    }
+}
+
 fn read_build_reports_with_name_map(
     directory: &Path,
     board: Board,

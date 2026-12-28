@@ -240,6 +240,12 @@ impl AnalysisController {
         controller
     }
 
+    pub fn pending_name_map(&self) -> Option<alchitry_build::NameMap> {
+        self.pending_worker
+            .as_ref()
+            .map(|worker| worker.workspace.translate().name_map)
+    }
+
     /// Starts the analysis worker on a dedicated GPUI scheduler session.
     ///
     /// Under `PlatformScheduler` (production), this runs on its own dedicated OS

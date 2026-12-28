@@ -163,14 +163,18 @@ impl<'a> NameMapResolver<'a> {
             idx += 1;
         }
 
-        // Before falling back to ModuleOnly, try fuzzy matching the leaf segment inside `current_module`
-        // (e.g. Vivado `proj/D_acc_q_reg[0]_i_2/O` or Yosys `$abc$...$D_acc_q[0]`).
+        // Before falling back to ModuleOnly, try fuzzy matching Yosys `$abc$...` leaf segments
+        // inside `current_module`. Do NOT fuzzy-match arbitrary Vivado synthesized cells/nets
+        // (such as `D_dmin_q_reg[31]_i_3` or `D_dmin_q_reg[31]_3[1]`), which are combinational
+        // logic or internal buses rather than the Lucid register itself.
         let fuzzy_target = if instance_path.is_empty() {
             trimmed
         } else {
             segments.last().map(String::as_str).unwrap_or(trimmed)
         };
-        if let Some((signal, bit_index)) = fuzzy_match_signal(current_module, fuzzy_target) {
+        if fuzzy_target.starts_with('$')
+            && let Some((signal, bit_index)) = fuzzy_match_signal(current_module, fuzzy_target)
+        {
             let display =
                 format_lucid_display(&instance_path, &signal.lucid_name, bit_index.as_deref());
             return Some(ResolvedLucidLocation {
@@ -452,8 +456,49 @@ fn tokenize_netlist_path(raw: &str) -> Vec<String> {
 }
 
 fn is_pin_suffix(token: &str) -> bool {
+    let (base, brackets, tail) = split_leaf_token(token);
+    if !tail.is_empty() {
+        return false;
+    }
+    if let Some(raw_brackets) = brackets {
+        // Indexed uppercase FPGA primitive pins (e.g. CARRY4 `CO[0..3]`, `O[0..3]`, `S[0..3]`,
+        // `DI[0..3]`, DSP `A[..]`, `B[..]`, `C[..]`, `D[..]`, `P[..]`, BRAM `DOADO[..]`, etc.).
+        if parse_bracket_tokens(raw_brackets)
+            .is_none_or(|tokens| tokens.iter().any(|t| t.parse::<u32>().is_err()))
+        {
+            return false;
+        }
+        return matches!(
+            base,
+            "O" | "CO"
+                | "S"
+                | "DI"
+                | "DO"
+                | "A"
+                | "B"
+                | "C"
+                | "D"
+                | "P"
+                | "Q"
+                | "WE"
+                | "WEBWE"
+                | "WEA"
+                | "WEB"
+                | "DOADO"
+                | "DOBDO"
+                | "DOPADOP"
+                | "DOPBDOP"
+                | "DIADI"
+                | "DIBDI"
+                | "ADDRARDADDR"
+                | "ADDRBWRADDR"
+                | "OPMODE"
+                | "ALUMODE"
+                | "INMODE"
+        );
+    }
     matches!(
-        token,
+        base,
         "C" | "D"
             | "Q"
             | "O"
@@ -474,6 +519,7 @@ fn is_pin_suffix(token: &str) -> bool {
             | "CLKOUT"
             | "CO"
             | "CI"
+            | "CYINIT"
             | "DI"
             | "DO"
             | "DOA"
@@ -484,22 +530,37 @@ fn is_pin_suffix(token: &str) -> bool {
             | "E"
             | "SR"
             | "LO"
-            | "CO[3]"
-            | "O[0]"
-            | "O[1]"
-            | "O[2]"
-            | "O[3]"
     )
 }
 
-fn strip_brackets(token: &str) -> (&str, Option<&str>) {
-    if let Some(open) = token.find('[')
-        && let Some(close) = token[open..].rfind(']')
-    {
-        let end = open + close + 1;
-        return (&token[..open], Some(&token[open..end]));
+/// Splits a netlist token into `(base, contiguous_brackets, trailing_suffix)`.
+///
+/// Only contiguous `[...]` groups starting at the first `[` are returned as `brackets`,
+/// leaving any trailing synthesized suffix (such as `_repN`, `_i_3`, or `_3[1]`) in `tail`.
+fn split_leaf_token(token: &str) -> (&str, Option<&str>, &str) {
+    let Some(first_open) = token.find('[') else {
+        return (token, None, "");
+    };
+    let base = &token[..first_open];
+    let mut cursor = first_open;
+    while token[cursor..].starts_with('[') {
+        let Some(rel_close) = token[cursor..].find(']') else {
+            return (base, None, &token[first_open..]);
+        };
+        cursor += rel_close + 1;
     }
-    (token, None)
+    let brackets = (cursor > first_open).then_some(&token[first_open..cursor]);
+    let tail = &token[cursor..];
+    (base, brackets, tail)
+}
+
+fn strip_brackets(token: &str) -> (&str, Option<&str>) {
+    let (base, brackets, tail) = split_leaf_token(token);
+    if tail.is_empty() {
+        (base, brackets)
+    } else {
+        (token, None)
+    }
 }
 
 fn parse_bracket_tokens(raw_bracket: &str) -> Option<Vec<&str>> {
@@ -615,15 +676,48 @@ fn resolve_brackets_with_shape(shape: &SignalShape, tokens: &[&str]) -> Option<S
     }
 }
 
-fn resolve_signal_suffix(signal: &SignalName, raw_bracket: Option<&str>) -> Option<String> {
-    let raw = raw_bracket?;
-    if let Some(shape) = &signal.shape
-        && let Some(tokens) = parse_bracket_tokens(raw)
-        && let Some(resolved) = resolve_brackets_with_shape(shape, &tokens)
-    {
-        return (!resolved.is_empty()).then_some(resolved);
+/// Resolves netlist brackets against `signal`.
+///
+/// Returns:
+/// - `Some(None)` when the signal has no brackets (or resolves to a 1-bit scalar with no suffix)
+/// - `Some(Some(suffix))` when brackets map cleanly to a Lucid suffix (e.g. `.x[15]` or `[7]`)
+/// - `None` when brackets are malformed or incompatible with `signal.shape` (rejecting the match)
+fn resolve_signal_suffix(signal: &SignalName, raw_bracket: Option<&str>) -> Option<Option<String>> {
+    let Some(raw) = raw_bracket else {
+        return Some(None);
+    };
+    let tokens = parse_bracket_tokens(raw)?;
+    if let Some(shape) = &signal.shape {
+        let resolved = resolve_brackets_with_shape(shape, &tokens)?;
+        return Some((!resolved.is_empty()).then_some(resolved));
     }
-    Some(raw.to_owned())
+    // Without a structured shape, only accept plain non-negative integer indices (e.g. `[7]`).
+    if tokens.iter().all(|tok| tok.parse::<u32>().is_ok()) {
+        Some(Some(raw.to_owned()))
+    } else {
+        None
+    }
+}
+
+/// Returns true only when a trailing suffix after signal brackets (e.g. `_repN`, `_replica_1`,
+/// `__0`, `_srl2`) still refers to the same flip-flop/signal rather than a synthesized
+/// combinational cell (`_i_3`), internal wire (`_n_0`), or synthetic sub-bus (`_3[1]`).
+fn is_allowed_post_bracket_suffix(tail: &str) -> bool {
+    if tail.is_empty() {
+        return true;
+    }
+    let mut current = tail.to_owned();
+    for _ in 0..6 {
+        if current.is_empty() {
+            return true;
+        }
+        let next = strip_one_register_or_buf_suffix(&current);
+        if next == current {
+            return false;
+        }
+        current = next;
+    }
+    current.is_empty()
 }
 
 fn match_signal_in_module<'a>(
@@ -635,15 +729,18 @@ fn match_signal_in_module<'a>(
     }
     // Strip any `$...` Yosys suffix first (e.g. `D_cnt_q[0]$_DFF_P_` -> `D_cnt_q[0]`).
     let before_dollar = segment.split('$').next().unwrap_or(segment);
-    let (raw_base, raw_bracket) = strip_brackets(before_dollar);
+    let (raw_base, raw_bracket, tail) = split_leaf_token(before_dollar);
+    if !is_allowed_post_bracket_suffix(tail) {
+        return None;
+    }
 
     for candidate in demangle_leaf_candidates(raw_base) {
         if let Some(signal) = module
             .signals
             .iter()
             .find(|s| s.sv_name == candidate || s.lucid_name == candidate)
+            && let Some(suffix) = resolve_signal_suffix(signal, raw_bracket)
         {
-            let suffix = resolve_signal_suffix(signal, raw_bracket);
             return Some((signal, suffix));
         }
     }
@@ -672,8 +769,14 @@ fn fuzzy_match_signal<'a>(
                 || after.starts_with('/')
                 || after.starts_with('.');
             if boundary_before && boundary_after {
-                let raw_bracket = strip_brackets(after).1;
-                let suffix = resolve_signal_suffix(signal, raw_bracket);
+                let before_dollar = after.split('$').next().unwrap_or(after);
+                let (mid, raw_bracket, tail) = split_leaf_token(before_dollar);
+                if !is_allowed_post_bracket_suffix(mid) || !is_allowed_post_bracket_suffix(tail) {
+                    continue;
+                }
+                let Some(suffix) = resolve_signal_suffix(signal, raw_bracket) else {
+                    continue;
+                };
                 if best
                     .as_ref()
                     .is_none_or(|(prev, _)| signal.sv_name.len() > prev.sv_name.len())
@@ -696,7 +799,7 @@ fn demangle_leaf_candidates(raw_base: &str) -> Vec<String> {
 
     push(raw_base);
 
-    // Strip Vivado / Synplify / Yosys suffixes iteratively.
+    // Strip Vivado / Synplify / Yosys register/buffer suffixes iteratively.
     let mut current = raw_base.to_owned();
     for _ in 0..6 {
         let next = strip_one_tool_suffix(&current);
@@ -733,21 +836,10 @@ fn demangle_leaf_candidates(raw_base: &str) -> Vec<String> {
     candidates
 }
 
-fn strip_one_tool_suffix(s: &str) -> String {
-    // Strip trailing `_n_<digits>_` or `_n_<digits>` (Vivado internal register net suffix, e.g. `foo_reg_n_0_`)
-    if let Some(idx) = s.rfind("_n_") {
-        let tail = s[idx + 3..].trim_end_matches('_');
-        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
-            return s[..idx].to_owned();
-        }
-    }
-    // Strip trailing `_i_<digits>` (Vivado combinational cell suffix)
-    if let Some(idx) = s.rfind("_i_")
-        && s[idx + 3..].chars().all(|c| c.is_ascii_digit())
-        && !s[idx + 3..].is_empty()
-    {
-        return s[..idx].to_owned();
-    }
+/// Strips a single register-replication, SRL, or IO/clock buffer suffix.
+/// Deliberately does NOT strip Vivado combinational cell suffixes (`_i_<N>`) or
+/// synthesized internal net suffixes (`_n_<N>`, `_<N>[<M>]`).
+fn strip_one_register_or_buf_suffix(s: &str) -> String {
     // Strip trailing `__<digits>` (Vivado duplicate register suffix, e.g. `foo_reg__0`)
     if let Some(idx) = s.rfind("__")
         && !s[idx + 2..].is_empty()
@@ -755,7 +847,7 @@ fn strip_one_tool_suffix(s: &str) -> String {
     {
         return s[..idx].to_owned();
     }
-    // Strip trailing `_srl<digits>` (Vivado shift-register LUT suffix)
+    // Strip trailing `_srl<digits>` (Vivado shift-register LUT implementing a FF stage)
     if let Some(idx) = s.rfind("_srl")
         && !s[idx + 4..].is_empty()
         && s[idx + 4..].chars().all(|c| c.is_ascii_digit())
@@ -770,13 +862,6 @@ fn strip_one_tool_suffix(s: &str) -> String {
                 return s[..idx].to_owned();
             }
         }
-    }
-    // Strip trailing `_RN<alnum>` (Synplify net suffix)
-    if let Some(idx) = s.rfind("_RN")
-        && s[idx + 3..].len() >= 2
-        && s[idx + 3..].chars().all(|c| c.is_ascii_alphanumeric())
-    {
-        return s[..idx].to_owned();
     }
     for suffix in [
         "_inferred",
@@ -797,6 +882,28 @@ fn strip_one_tool_suffix(s: &str) -> String {
         }
     }
     s.to_owned()
+}
+
+fn strip_one_tool_suffix(s: &str) -> String {
+    // Strip Vivado's `_reg_n_<digits>_` register naming (e.g. `D_dmin_q_reg_n_0_[31]`),
+    // keeping `_reg` intact for the next iteration. Does NOT strip `_i_<N>_n_0` LUT nets.
+    if let Some(idx) = s.rfind("_reg_n_") {
+        let rest = &s[idx + "_reg_n_".len()..];
+        if let Some(digits) = rest.strip_suffix('_')
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("{}_reg", &s[..idx]);
+        }
+    }
+    // Strip trailing `_RN<alnum>` (Synplify net suffix)
+    if let Some(idx) = s.rfind("_RN")
+        && s[idx + 3..].len() >= 2
+        && s[idx + 3..].chars().all(|c| c.is_ascii_alphanumeric())
+    {
+        return s[..idx].to_owned();
+    }
+    strip_one_register_or_buf_suffix(s)
 }
 
 #[cfg(test)]
@@ -1239,6 +1346,39 @@ mod tests {
             .resolve("proj/D_pmin_q_reg[y][3]/D")
             .expect("should resolve named struct bracket");
         assert_eq!(named.display, "proj.pmin.q.y[3]");
+
+        // Post-bracket register replication/duplication suffixes STILL resolve to the exact struct bit
+        let post_rep = resolver
+            .resolve("proj/D_pmin_q_reg[31]_repN_1/Q")
+            .expect("should resolve post-bracket _repN_1");
+        assert_eq!(post_rep.display, "proj.pmin.q.x[15]");
+        assert_eq!(post_rep.confidence, ResolvedEndpointConfidence::Exact);
+
+        let post_dup = resolver
+            .resolve("proj/D_pmin_q_reg[31]__0/Q")
+            .expect("should resolve post-bracket __0");
+        assert_eq!(post_dup.display, "proj.pmin.q.x[15]");
+        assert_eq!(post_dup.confidence, ResolvedEndpointConfidence::Exact);
+
+        // Vivado synthesized sub-buses (`_3[1]`), combinational LUTs (`_i_3`), internal nets
+        // (`_i_3_n_0`), and shape-mismatched brackets must NOT be mis-translated as the register
+        for bogus in [
+            "proj/D_pmin_q_reg[31]_3[1]",
+            "proj/D_pmin_q_reg[31]_i_3/O",
+            "proj/D_pmin_q_reg[31]_i_3_n_0",
+            "proj/D_pmin_q_reg[31][0]/Q",
+            "proj/D_pmin_q_reg[64]/Q",
+        ] {
+            let res = resolver
+                .resolve(bogus)
+                .expect("should still map to enclosing module");
+            assert_eq!(
+                res.confidence,
+                ResolvedEndpointConfidence::ModuleOnly,
+                "expected ModuleOnly for synthesized/mismatched `{bogus}`, got {res:?}"
+            );
+            assert!(!res.has_meaningful_name());
+        }
 
         // ModuleOnly and IpCore must NOT override raw display names on TimingPath / TimingHop
         let mut summary = TimingSummary {

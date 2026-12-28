@@ -1,4 +1,3 @@
-use alchitry_build::read_build_reports;
 use gpui_kit::*;
 
 use crate::{
@@ -182,19 +181,34 @@ impl WorkspaceShell {
                         .parent()
                         .unwrap_or_else(|| std::path::Path::new("."));
                     let build_directory = project_directory.join("build");
-                    build_directory.is_dir().then_some((build_directory, board))
+                    build_directory.is_dir().then(|| {
+                        let live_name_map =
+                            alchitry_build::build_name_map_needs_shapes(&build_directory)
+                                .then(|| session.analysis.pending_name_map())
+                                .flatten();
+                        (build_directory, board, live_name_map)
+                    })
                 });
                 #[cfg(test)]
                 {
-                    let last_build = candidate.map(|(build_directory, board)| {
-                        let reports = read_build_reports(&build_directory, board, None);
+                    let last_build = candidate.map(|(build_directory, board, live_name_map)| {
+                        let reports = alchitry_build::read_build_reports_with_live_name_map(
+                            &build_directory,
+                            board,
+                            None,
+                            live_name_map.as_ref(),
+                        );
                         BuildState::Previous {
                             timing: reports.timing,
                             utilization: reports.utilization,
                         }
                     });
                     *self.shared.last_build.borrow_mut() = last_build;
-                    None::<(std::path::PathBuf, alchitry_boards::Board)>
+                    None::<(
+                        std::path::PathBuf,
+                        alchitry_boards::Board,
+                        Option<alchitry_build::NameMap>,
+                    )>
                 }
                 #[cfg(not(test))]
                 {
@@ -204,12 +218,19 @@ impl WorkspaceShell {
             }
         };
         #[cfg(not(test))]
-        if let Some((build_directory, board)) = async_build_lookup {
+        if let Some((build_directory, board, live_name_map)) = async_build_lookup {
             let shell = cx.entity().downgrade();
             cx.spawn(async move |_, cx| {
                 let reports = cx
                     .background_executor()
-                    .spawn(async move { read_build_reports(&build_directory, board, None) })
+                    .spawn(async move {
+                        alchitry_build::read_build_reports_with_live_name_map(
+                            &build_directory,
+                            board,
+                            None,
+                            live_name_map.as_ref(),
+                        )
+                    })
                     .await;
                 let _ = shell.update(cx, |shell, cx| {
                     if shell.project_revision != project_revision

@@ -2493,14 +2493,19 @@ impl TimingPanel {
                         let p_idx = path.index;
                         let is_selected = selected_path_number == Some(p_idx);
                         let s_color = slack_color(path.slack_ns, theme);
+                        let src_is_translated = path.translated_source().is_some();
+                        let dst_is_translated = path.translated_destination().is_some();
                         let src_label = path.display_source();
                         let dst_label = path.display_destination();
                         let full_route = format!("{src_label} → {dst_label}");
-                        let display_route = condense_path_pair(src_label, dst_label, 40);
-                        let has_raw_diff = (path.translated_source().is_some()
+                        let (display_src, display_dst) =
+                            condense_path_pair_parts(src_label, dst_label, " → ", 40);
+                        let display_route_condensed =
+                            display_src != src_label || display_dst != dst_label;
+                        let has_raw_diff = (src_is_translated
                             && !path.source.is_empty()
                             && src_label != path.source)
-                            || (path.translated_destination().is_some()
+                            || (dst_is_translated
                                 && !path.destination.is_empty()
                                 && dst_label != path.destination);
                         let route_tooltip = if has_raw_diff {
@@ -2515,7 +2520,7 @@ impl TimingPanel {
                                 path.destination.as_str()
                             };
                             Some(format!("{full_route}\nRaw: {raw_src} → {raw_dst}"))
-                        } else if display_route != full_route {
+                        } else if display_route_condensed {
                             Some(full_route)
                         } else {
                             None
@@ -2591,13 +2596,40 @@ impl TimingPanel {
                                         div()
                                             .w_full()
                                             .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .overflow_hidden()
                                             .text_xs()
                                             .font_family(mono.clone())
-                                            .text_color(fg)
-                                            .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(display_route),
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(if src_is_translated {
+                                                        fg
+                                                    } else {
+                                                        muted_fg
+                                                    })
+                                                    .child(display_src),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .text_color(muted_fg)
+                                                    .child(" → "),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .text_ellipsis()
+                                                    .text_color(if dst_is_translated {
+                                                        fg
+                                                    } else {
+                                                        muted_fg
+                                                    })
+                                                    .child(display_dst),
+                                            ),
                                     ),
                             ),
                         );
@@ -2674,6 +2706,7 @@ impl TimingPanel {
 
         let src_loc = path.source_lucid.clone();
         let dst_loc = path.destination_lucid.clone();
+        let src_is_translated = path.translated_source().is_some();
         let src_translated = path
             .translated_source()
             .filter(|t| !path.source.is_empty() && *t != path.source)
@@ -2683,6 +2716,7 @@ impl TimingPanel {
         } else {
             path.display_source().to_owned()
         };
+        let dst_is_translated = path.translated_destination().is_some();
         let dst_translated = path
             .translated_destination()
             .filter(|t| !path.destination.is_empty() && *t != path.destination)
@@ -3056,6 +3090,7 @@ impl TimingPanel {
                                 TimingHopKind::Unknown => muted_fg,
                             };
                             let raw_label = hop.raw_label().to_owned();
+                            let hop_is_translated = hop.translated_name().is_some();
                             let translated_label = hop
                                 .translated_name()
                                 .filter(|t| *t != raw_label)
@@ -3138,7 +3173,11 @@ impl TimingPanel {
                                 div()
                                     .flex_1()
                                     .min_w(px(220.))
-                                    .text_color(name_color)
+                                    .text_color(if hop_is_translated {
+                                        name_color
+                                    } else {
+                                        muted_fg
+                                    })
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
@@ -3230,7 +3269,7 @@ impl TimingPanel {
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .font_family(mono.clone())
-                .text_color(fg)
+                .text_color(if src_is_translated { fg } else { muted_fg })
                 .cursor_text()
                 .child(SelectableText::new(
                     ("timing-path-from-raw", path_id),
@@ -3280,7 +3319,7 @@ impl TimingPanel {
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .font_family(mono.clone())
-                .text_color(fg)
+                .text_color(if dst_is_translated { fg } else { muted_fg })
                 .cursor_text()
                 .child(SelectableText::new(
                     ("timing-path-to-raw", path_id),
@@ -4172,14 +4211,19 @@ fn condense_middle(text: &str, max_chars: usize) -> String {
     format!("{head}…{tail}")
 }
 
-/// Formats `src<sep>dst` within `max_total_chars`, sharing unused budget from a
-/// short endpoint with the longer endpoint before condensing either middle.
-fn condense_path_pair_with_sep(src: &str, dst: &str, sep: &str, max_total_chars: usize) -> String {
+/// Condenses `(src, dst)` to fit `src<sep>dst` within `max_total_chars`, sharing unused
+/// budget from a short endpoint with the longer endpoint before condensing either middle.
+fn condense_path_pair_parts(
+    src: &str,
+    dst: &str,
+    sep: &str,
+    max_total_chars: usize,
+) -> (String, String) {
     let sep_chars = sep.chars().count();
     let src_len = src.chars().count();
     let dst_len = dst.chars().count();
     if src_len + sep_chars + dst_len <= max_total_chars {
-        return format!("{src}{sep}{dst}");
+        return (src.to_owned(), dst.to_owned());
     }
 
     let budget = max_total_chars.saturating_sub(sep_chars);
@@ -4194,11 +4238,17 @@ fn condense_path_pair_with_sep(src: &str, dst: &str, sep: &str, max_total_chars:
         (half, other_half)
     };
 
-    format!(
-        "{}{sep}{}",
+    (
         condense_middle(src, src_budget),
         condense_middle(dst, dst_budget),
     )
+}
+
+/// Formats `src<sep>dst` within `max_total_chars`, sharing unused budget from a
+/// short endpoint with the longer endpoint before condensing either middle.
+fn condense_path_pair_with_sep(src: &str, dst: &str, sep: &str, max_total_chars: usize) -> String {
+    let (left, right) = condense_path_pair_parts(src, dst, sep, max_total_chars);
+    format!("{left}{sep}{right}")
 }
 
 /// Formats `src → dst` within `max_total_chars`, sharing unused budget from a

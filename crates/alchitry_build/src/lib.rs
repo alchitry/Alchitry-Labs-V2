@@ -37,7 +37,11 @@ pub use ip::{
     ip_regeneration_script, mig_core_script, open_ip_catalog, regenerate_ip_cores,
     render_initial_ip_script,
 };
-pub use runner::{BuildReports, board_bin_path, board_bitstream_path, read_build_reports};
+pub use lucid_sv::NameMap;
+pub use runner::{
+    BuildReports, board_bin_path, board_bitstream_path, build_name_map_needs_shapes,
+    read_build_reports, read_build_reports_with_live_name_map,
+};
 pub use stage::stage_sources;
 pub use timing::{
     ClockInteraction, ClockTiming, ModuleTimingHotspot, PostRoutePhysOptOutcome,

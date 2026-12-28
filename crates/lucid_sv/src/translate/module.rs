@@ -561,16 +561,52 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 continue;
             };
             let qualified_name = names.join(".");
-            let Some(structure) = self.ctx.struct_layouts.values().find(|structure| {
-                structure.name == qualified_name || structure.name == *short_name
-            }) else {
+            let structure = if names.len() == 1 {
+                self.state
+                    .types
+                    .structs
+                    .iter()
+                    .find(|structure| structure.name == *short_name)
+                    .or_else(|| {
+                        self.ctx
+                            .struct_layouts
+                            .values()
+                            .find(|structure| structure.name == qualified_name)
+                    })
+                    .or_else(|| {
+                        self.ctx
+                            .struct_layouts
+                            .values()
+                            .find(|structure| structure.name == *short_name)
+                    })
+            } else {
+                self.ctx
+                    .struct_layouts
+                    .values()
+                    .find(|structure| structure.name == qualified_name)
+                    .or_else(|| {
+                        self.state
+                            .types
+                            .structs
+                            .iter()
+                            .find(|structure| structure.name == qualified_name)
+                    })
+                    .or_else(|| {
+                        self.ctx
+                            .struct_layouts
+                            .values()
+                            .find(|structure| structure.name == *short_name)
+                    })
+            };
+            let Some(structure) = structure else {
                 continue;
             };
+            let struct_id = structure.id;
             let dimensions = width
                 .array_sizes()
                 .filter_map(|dimension| dimension.expr())
                 .collect::<Vec<_>>();
-            let mut shape = Width::Struct(structure.id);
+            let mut shape = Width::Struct(struct_id);
             for dimension in dimensions.into_iter().rev() {
                 let size = self
                     .expression_info(&dimension)
