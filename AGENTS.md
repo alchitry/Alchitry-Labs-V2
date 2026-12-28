@@ -8,7 +8,7 @@ Unless the user explicitly asks you to open a PR or push to a normal branch, **d
 
 Instead:
 
-1. **Base your work** on the latest `origin/rust-v2.1.0` (or the branch specified in the task).
+1. **Base your work** on the latest `origin/master` (or the branch specified in the task).
 2. **Run local verification checks** (see [Local Verification Checks](#local-verification-checks)).
 3. **Run an automatic independent review** using a fresh `pro`-tier reviewer subagent (see [Pre-Publish Independent Review](#pre-publish-independent-review)) and address any blocking findings before publishing.
 4. **Commit your changes cleanly with the expected Git identity and structured trailers:**
@@ -82,7 +82,7 @@ Whenever a change (or rework) is "done" and local verification checks pass, **au
 1. **Invoke the reviewer subagent:** Call `invoke_subagent` with `TypeName: "alchitry-reviewer"` (defined in `.agents/agents/alchitry-reviewer.md`) and `Model: "pro"`.
    - Always start a **fresh** subagent invocation (never reuse an older subagent conversation) so the reviewer inspects the diff with a clean context window.
    - If `alchitry-reviewer` is not available in the current session's subagent list, define a fresh read-only subagent via `define_subagent` (with a distinct name such as `fresh-reviewer` and `enable_write_tools: false`) or invoke `research`, using `Model: "pro"` and the checklist in `.agents/agents/alchitry-reviewer.md`. Include `git status`, `git diff`, and paths/contents of any untracked files in the prompt so it can review without shell access, and record the actual reviewer name in `Reviewed-By:`.
-2. **Provide neutral context:** Pass the task requirements, the base ref (default `origin/rust-v2.1.0`), the list of changed and untracked files, and the exact verification commands that passed. Let the reviewer read `git diff` and the repository files directly rather than steering its conclusion.
+2. **Provide neutral context:** Pass the task requirements, the base ref (default `origin/master`), the list of changed and untracked files, and the exact verification commands that passed. Let the reviewer read `git diff` and the repository files directly rather than steering its conclusion.
 3. **Handle the verdict:**
    - **`APPROVE`:** Proceed to commit (recording the review in the `Reviewed-By:` trailer) and publish.
    - **`CHANGES_REQUESTED`:** Fix all valid blocking issues, re-run the relevant local verification checks, and invoke a **fresh** `alchitry-reviewer` (`Model: "pro"`) pass on the updated diff. If you believe a blocking finding is a false positive, verify it in code and note your concrete rationale when launching pass 2 so the fresh reviewer can evaluate it independently.

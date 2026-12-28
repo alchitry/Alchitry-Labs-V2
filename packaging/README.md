@@ -1,8 +1,8 @@
 # Packaging & Release with Hydraulic Conveyor
 
-Alchitry Labs V2.1 packages both the GPUI desktop app (`alchitry-labs`) and the CLI (`alchitry`) using [Hydraulic Conveyor](https://conveyor.hydraulic.dev/), mirroring the `stable` and `beta` distribution channels from the `master` branch plus a dedicated `nightly` channel for GitHub Releases / GitHub Pages testing.
+Alchitry Labs V2.1 packages both the GPUI desktop app (`alchitry-labs`) and the CLI (`alchitry`) using [Hydraulic Conveyor](https://conveyor.hydraulic.dev/), mirroring the `stable` and `beta` distribution channels from the `kotlin-v2.0.x` branch plus a dedicated `nightly` channel for GitHub Releases / GitHub Pages testing.
 
-Unlike the Kotlin/JVM build on `master`, the Rust rewrite compiles native binaries per OS/architecture, so release builds compile on native GitHub Actions runners (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`) and then hand off the staged binaries to Conveyor on a single Linux runner to package, sign, notarize, and publish.
+Unlike the Kotlin/JVM build on `kotlin-v2.0.x`, the Rust rewrite compiles native binaries per OS/architecture, so release builds compile on native GitHub Actions runners (`linux-x64`, `linux-arm64`, `darwin-arm64`, `windows-x64`) and then hand off the staged binaries to Conveyor on a single Linux runner to package, sign, notarize, and publish.
 
 ## Configuration Files
 
@@ -27,7 +27,7 @@ Run **Actions -> Release** (`.github/workflows/release.yml`) with:
 
 ## Automated Nightly Builds
 
-**Actions -> Nightly** (`.github/workflows/nightly.yml`) runs at `08:00 UTC` daily (once this branch is the repository's default branch) or on demand via `workflow_dispatch`:
+**Actions -> Nightly** (`.github/workflows/nightly.yml`) runs at `08:00 UTC` daily or on demand via `workflow_dispatch`:
 
 1. Checks the latest release on `alchitry/Alchitry-Labs-V2-Nightly` and skips the build if `HEAD` matches the last nightly's `Source-Commit:` (unless `force: true` or `action: site`).
 2. Computes the next monotonically increasing MSIX-compatible version (`<base>.<rev>`) via `packaging/nightly-version.py` and captures a single shared UTC `build_date`.
@@ -58,7 +58,7 @@ Run **Actions -> Release** (`.github/workflows/release.yml`) with:
 
 ## Local Commands (`cargo xtask`)
 
-Local packaging mirrors the Gradle tasks from `master`:
+Local packaging mirrors the Gradle tasks from `kotlin-v2.0.x`:
 
 ```bash
 # 1. Build and stage host release binaries into dist/stage/<host-platform>/
@@ -81,6 +81,6 @@ cargo xtask publish
 cargo xtask publish --beta
 ```
 
-Local secrets follow the same gitignored files as `master`:
+Local secrets follow the same gitignored files as `kotlin-v2.0.x`:
 - `secrets.properties`: `conveyorRootKey=YOUR_ROOT_KEY` (or set `CONVEYOR_SIGNING_KEY` env var), plus optional telemetry fallbacks (`ALCHITRY_APTABASE_KEY`, `ALCHITRY_APTABASE_HOST`, `ALCHITRY_SENTRY_DSN`, `ALCHITRY_RELEASE_CHANNEL`, `ALCHITRY_APP_VERSION`, `ALCHITRY_BUILD_DATE`) read by `crates/alchitry_analytics/build.rs` when the corresponding env vars are unset
 - `conveyor-local.conf` / `conveyor-local-beta.conf` / `conveyor-local-nightly.conf`: `app.site.github.oauth-token`, signing settings, and (for `stable`/`beta`) `app.windows.store`.

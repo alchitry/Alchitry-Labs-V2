@@ -2,7 +2,7 @@ name: Nightly
 
 on:
   schedule:
-    # Run nightly at 08:00 UTC (midnight PST / 1am PDT) once this branch is default.
+    # Run nightly at 08:00 UTC (midnight PST / 1am PDT).
     - cron: "0 8 * * *"
   workflow_dispatch:
     inputs:

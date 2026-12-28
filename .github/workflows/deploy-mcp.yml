@@ -3,9 +3,7 @@ name: Deploy Hosted MCP
 on:
   push:
     branches:
-      # Switch to `master` when ready; the GCP Workload Identity Provider
-      # already authorizes both `rust-v2.1.0` and `master`.
-      - rust-v2.1.0
+      - master
     paths:
       - "crates/alchitry_mcp/**"
       - "crates/alchitry_boards/**"
