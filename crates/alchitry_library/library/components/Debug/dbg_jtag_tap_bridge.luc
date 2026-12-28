@@ -30,6 +30,7 @@
 
 module dbg_jtag_tap_bridge #(
     CORE_ID = 0 : CORE_ID >= 0 && CORE_ID <= 15,
+    CFG_FIFO_DEPTH = 64 : CFG_FIFO_DEPTH >= 16 && CFG_FIFO_DEPTH == $pow(2, $clog2(CFG_FIFO_DEPTH)),
     STREAM_FIFO_DEPTH = 32 : STREAM_FIFO_DEPTH >= 16 && STREAM_FIFO_DEPTH == $pow(2, $clog2(STREAM_FIFO_DEPTH))
 )(
     // Capture clock domain
@@ -53,10 +54,10 @@ module dbg_jtag_tap_bridge #(
     input stream_out<DbgDefs.stream_out>,
     output stream_ready
 ) {
-    // CDC FIFOs between TCK and capture_clk (512-byte cfg_fifo absorbs full multi-term config bursts even when TCK > clk)
+    // CDC FIFOs between TCK and capture_clk
     async_fifo cmd_fifo    (#WIDTH(41), #ENTRIES(4),                 .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
     async_fifo resp_fifo   (#WIDTH(32), #ENTRIES(4),                 .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
-    async_fifo cfg_fifo    (#WIDTH(8),  #ENTRIES(512),               .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
+    async_fifo cfg_fifo    (#WIDTH(8),  #ENTRIES(CFG_FIFO_DEPTH),    .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
     async_fifo stream_fifo (#WIDTH(32), #ENTRIES(STREAM_FIFO_DEPTH), .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
 
     // Glitch-free closed-loop toggle handshake CDC for 4-bit live status flags (clk -> tck)

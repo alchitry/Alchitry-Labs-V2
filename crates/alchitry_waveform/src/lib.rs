@@ -2183,6 +2183,7 @@ b0011 %
                         start: 0,
                         end: 5,
                         shape: None,
+                        dims: Vec::new(),
                     },
                     SignalName {
                         lucid_name: "ctr.d".to_owned(),
@@ -2191,6 +2192,7 @@ b0011 %
                         start: 6,
                         end: 11,
                         shape: None,
+                        dims: Vec::new(),
                     },
                 ],
                 instances: Vec::new(),
@@ -3123,6 +3125,7 @@ b0101 !
                     start: 0,
                     end: 8,
                     shape: None,
+                    dims: Vec::new(),
                 }],
                 instances: Vec::new(),
                 timing_constraints: Vec::new(),

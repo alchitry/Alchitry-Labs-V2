@@ -420,6 +420,7 @@ fn translate_with_plan(
                                             start: decl.map_or(0, |d| d.start),
                                             end: decl.map_or(0, |d| d.end),
                                             shape: None,
+                                            dims: Vec::new(),
                                         }
                                     })
                                     .collect()

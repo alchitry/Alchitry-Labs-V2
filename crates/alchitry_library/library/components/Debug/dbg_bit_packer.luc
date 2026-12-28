@@ -1,6 +1,6 @@
 /**
     "name": "Debugger Variable-Width Bit-Packer"
-    "description": "Zero-stall barrel-shifter bit-packer with 3x-width accumulator supporting both 100%-dense bit-exact raw packing and page-aligned keyframe framing."
+    "description": "Zero-stall barrel-shifter bit-packer supporting both 100%-dense bit-exact raw packing and page-aligned keyframe framing."
 **/
 /******************************************************************************
 

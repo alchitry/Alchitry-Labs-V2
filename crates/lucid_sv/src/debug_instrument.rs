@@ -903,9 +903,10 @@ pub fn instrument_translation(
         ),
     };
 
+    let cfg_fifo_depth = recommended_cfg_fifo_depth(spec.profile, probe_width);
     let transport_inst = match spec.transport {
         InstrumentTransport::Jtag { chain } => format!(
-            "    dbg_transport_jtag #(\n        .JTAG_CHAIN({chain})\n    ) __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
+            "    dbg_transport_jtag #(\n        .JTAG_CHAIN({chain}),\n        .CFG_FIFO_DEPTH({cfg_fifo_depth})\n    ) __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
         ),
         InstrumentTransport::Uart { clk_freq_hz, baud } => format!(
             "    // Connect rx/tx to your board UART pins or top-level ports\n    dbg_transport_uart #(\n        .CLK_FREQ({clk_freq_hz}),\n        .BAUD({baud})\n    ) __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .rx(usb_rx),\n        .tx(usb_tx),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
@@ -957,25 +958,53 @@ pub fn instrument_translation(
     })
 }
 
+/// Computes the minimum power-of-2 `CFG_FIFO_DEPTH` (at least 16) so a full
+/// serial config burst fits without dropping bytes even when `TCK > clk`.
+pub fn recommended_cfg_fifo_depth(profile: InstrumentProfile, probe_width: u32) -> u32 {
+    let w = probe_width.max(1);
+    let comp_bits = |width: u32| -> u32 {
+        if width <= 1 {
+            return 0;
+        }
+        let stages = u32::BITS - (width - 1).leading_zeros();
+        stages * width - ((1u32 << stages) - 1)
+    };
+    let total_bits = match profile {
+        InstrumentProfile::Simple => w * 3,
+        InstrumentProfile::Balanced => w * 3 + comp_bits(w),
+        InstrumentProfile::Full => w * 9 + comp_bits(w),
+    };
+    let payload_bytes = total_bits.div_ceil(8);
+    // `async_fifo` holds ENTRIES - 1 items before `full` asserts.
+    (payload_bytes + 1).next_power_of_two().clamp(16, 1024)
+}
+
 /// Generates Vivado XDC timing constraints for the `BSCANE2` JTAG clock domain,
-/// closed-loop status-flag handshake, and bidirectional `async_fifo` Gray-code CDC
-/// paths inside `dbg_jtag_tap_bridge`.
+/// closed-loop status-flag handshake, bidirectional `async_fifo` Gray-code CDC
+/// pointers, and `async_fifo` RAM storage-to-read-register data paths inside
+/// `dbg_jtag_tap_bridge`.
 pub fn generate_vivado_debugger_xdc(tck_max_mhz: f64) -> String {
     let period_ns = 1000.0 / tck_max_mhz.max(1.0);
     format!(
         "# Alchitry In-Chip Hardware Debugger CDC & JTAG Constraints\n\
          create_clock -name alchitry_dbg_tck -period {period_ns:.3} [get_pins -hier -filter {{NAME =~ *bscan*/TCK}}]\n\
-         set_false_path -to [get_cells -hier -filter {{NAME =~ *flags_req_s0*}}]\n\
-         set_false_path -to [get_cells -hier -filter {{NAME =~ *flags_ack_s0*}}]\n\
-         set_false_path -from [get_cells -hier -filter {{NAME =~ *flags_hold*}}] -to [get_cells -hier -filter {{NAME =~ *flags_tck*}}]\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *cmd_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *cmd_fifo*rsync*}}] 10.0\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *cmd_fifo*grsync*}}] -to [get_cells -hier -filter {{NAME =~ *cmd_fifo*wsync*}}] 10.0\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *resp_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *resp_fifo*rsync*}}] 10.0\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *resp_fifo*grsync*}}] -to [get_cells -hier -filter {{NAME =~ *resp_fifo*wsync*}}] 10.0\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *cfg_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *cfg_fifo*rsync*}}] 10.0\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *cfg_fifo*grsync*}}] -to [get_cells -hier -filter {{NAME =~ *cfg_fifo*wsync*}}] 10.0\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *stream_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *stream_fifo*rsync*}}] 10.0\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *stream_fifo*grsync*}}] -to [get_cells -hier -filter {{NAME =~ *stream_fifo*wsync*}}] 10.0\n"
+         set_property -quiet ASYNC_REG TRUE [get_cells -quiet -hier -filter {{NAME =~ *flags_req_s* || NAME =~ *flags_ack_s*}}]\n\
+         set_property -quiet ASYNC_REG TRUE [get_cells -quiet -hier -filter {{NAME =~ *cmd_fifo*wsync* || NAME =~ *cmd_fifo*rsync* || NAME =~ *resp_fifo*wsync* || NAME =~ *resp_fifo*rsync* || NAME =~ *cfg_fifo*wsync* || NAME =~ *cfg_fifo*rsync* || NAME =~ *stream_fifo*wsync* || NAME =~ *stream_fifo*rsync*}}]\n\
+         set_false_path -quiet -to [get_cells -quiet -hier -filter {{NAME =~ *flags_req_s0*}}]\n\
+         set_false_path -quiet -to [get_cells -quiet -hier -filter {{NAME =~ *flags_ack_s0*}}]\n\
+         set_false_path -quiet -from [get_cells -quiet -hier -filter {{NAME =~ *flags_hold*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *flags_tck*}}]\n\
+         set_max_delay -quiet -datapath_only -from [get_cells -quiet -hier -filter {{NAME =~ *cmd_fifo*gwsync*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *cmd_fifo*rsync*}}] 10.0\n\
+         set_max_delay -quiet -datapath_only -from [get_cells -quiet -hier -filter {{NAME =~ *cmd_fifo*grsync*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *cmd_fifo*wsync*}}] 10.0\n\
+         set_max_delay -quiet -datapath_only -from [get_cells -quiet -hier -filter {{NAME =~ *resp_fifo*gwsync*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *resp_fifo*rsync*}}] 10.0\n\
+         set_max_delay -quiet -datapath_only -from [get_cells -quiet -hier -filter {{NAME =~ *resp_fifo*grsync*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *resp_fifo*wsync*}}] 10.0\n\
+         set_max_delay -quiet -datapath_only -from [get_cells -quiet -hier -filter {{NAME =~ *cfg_fifo*gwsync*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *cfg_fifo*rsync*}}] 10.0\n\
+         set_max_delay -quiet -datapath_only -from [get_cells -quiet -hier -filter {{NAME =~ *cfg_fifo*grsync*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *cfg_fifo*wsync*}}] 10.0\n\
+         set_max_delay -quiet -datapath_only -from [get_cells -quiet -hier -filter {{NAME =~ *stream_fifo*gwsync*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *stream_fifo*rsync*}}] 10.0\n\
+         set_max_delay -quiet -datapath_only -from [get_cells -quiet -hier -filter {{NAME =~ *stream_fifo*grsync*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *stream_fifo*wsync*}}] 10.0\n\
+         set_false_path -quiet -from [get_cells -quiet -hier -filter {{NAME =~ *cmd_fifo*ram*mem_reg*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *cmd_fifo*ram*read_data_reg*}}]\n\
+         set_false_path -quiet -from [get_cells -quiet -hier -filter {{NAME =~ *resp_fifo*ram*mem_reg*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *resp_fifo*ram*read_data_reg*}}]\n\
+         set_false_path -quiet -from [get_cells -quiet -hier -filter {{NAME =~ *cfg_fifo*ram*mem_reg*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *cfg_fifo*ram*read_data_reg*}}]\n\
+         set_false_path -quiet -from [get_cells -quiet -hier -filter {{NAME =~ *stream_fifo*ram*mem_reg*}}] -to [get_cells -quiet -hier -filter {{NAME =~ *stream_fifo*ram*read_data_reg*}}]\n"
     )
 }
 
@@ -1012,6 +1041,12 @@ mod tests {
                             kind: "DffQ".into(),
                             start: 0,
                             end: 0,
+                            dims: vec![8],
+                        }],
+                        instances: vec![crate::InstanceName {
+                            lucid_name: "sub".into(),
+                            sv_name: "sub".into(),
+                            sv_module: "child_mod".into(),
                         }],
                     },
                     ModuleName {
@@ -1025,7 +1060,9 @@ mod tests {
                             kind: "DffQ".into(),
                             start: 0,
                             end: 0,
+                            dims: vec![4],
                         }],
+                        instances: Vec::new(),
                     },
                 ],
             },
@@ -1362,5 +1399,40 @@ mod tests {
             !(top_sv.contains("usb_tx =") && top_sv.contains(".tx(usb_tx)")),
             "UART instrumentation left procedural `usb_tx =` colliding with `.tx(usb_tx)`:\n{top_sv}"
         );
+    }
+
+    #[test]
+    fn sizes_cfg_fifo_depth_and_emits_async_fifo_ram_xdc_constraints() {
+        assert_eq!(
+            recommended_cfg_fifo_depth(InstrumentProfile::Simple, 16),
+            16
+        );
+        assert_eq!(
+            recommended_cfg_fifo_depth(InstrumentProfile::Balanced, 64),
+            128
+        );
+        assert_eq!(recommended_cfg_fifo_depth(InstrumentProfile::Full, 64), 128);
+        assert_eq!(
+            recommended_cfg_fifo_depth(InstrumentProfile::Full, 128),
+            256
+        );
+        assert_eq!(
+            recommended_cfg_fifo_depth(InstrumentProfile::Full, 256),
+            1024
+        );
+
+        let xdc = generate_vivado_debugger_xdc(30.0);
+        assert!(!xdc.contains("set_clock_groups"));
+        assert!(xdc.contains("ASYNC_REG TRUE"));
+        for fifo in ["cmd_fifo", "resp_fifo", "cfg_fifo", "stream_fifo"] {
+            assert!(
+                xdc.contains(&format!("*{fifo}*ram*mem_reg*")),
+                "missing RAM data-path false path for {fifo} in:\n{xdc}"
+            );
+            assert!(
+                xdc.contains(&format!("*{fifo}*ram*read_data_reg*")),
+                "missing RAM read_data_reg false path for {fifo} in:\n{xdc}"
+            );
+        }
     }
 }

@@ -33,303 +33,7 @@ pub struct StagedDebugArtifacts {
 use alchitry_diagnostics::Severity;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{CONSTRAINT_DIR, FileRole, Workspace};
-use lucid_sv::{
-    SvFile,
-    debug_instrument::{
-        find_child_module_type, required_debugger_components, resolve_sv_signal_in_module_with_sv,
-    },
-};
-
-fn eval_sv_const_expr(expr: &str) -> Option<i64> {
-    fn parse_expr(tokens: &[u8], pos: &mut usize) -> Option<i64> {
-        let mut lhs = parse_term(tokens, pos)?;
-        loop {
-            skip_ws(tokens, pos);
-            match tokens.get(*pos).copied() {
-                Some(b'+') => {
-                    *pos += 1;
-                    lhs = lhs.checked_add(parse_term(tokens, pos)?)?;
-                }
-                Some(b'-') => {
-                    *pos += 1;
-                    lhs = lhs.checked_sub(parse_term(tokens, pos)?)?;
-                }
-                _ => break,
-            }
-        }
-        Some(lhs)
-    }
-
-    fn parse_term(tokens: &[u8], pos: &mut usize) -> Option<i64> {
-        let mut lhs = parse_factor(tokens, pos)?;
-        loop {
-            skip_ws(tokens, pos);
-            match tokens.get(*pos).copied() {
-                Some(b'*') => {
-                    *pos += 1;
-                    lhs = lhs.checked_mul(parse_factor(tokens, pos)?)?;
-                }
-                Some(b'/') => {
-                    *pos += 1;
-                    let rhs = parse_factor(tokens, pos)?;
-                    if rhs == 0 {
-                        return None;
-                    }
-                    lhs = lhs.checked_div(rhs)?;
-                }
-                _ => break,
-            }
-        }
-        Some(lhs)
-    }
-
-    fn parse_factor(tokens: &[u8], pos: &mut usize) -> Option<i64> {
-        skip_ws(tokens, pos);
-        match tokens.get(*pos).copied()? {
-            b'(' => {
-                *pos += 1;
-                let val = parse_expr(tokens, pos)?;
-                skip_ws(tokens, pos);
-                if tokens.get(*pos).copied() != Some(b')') {
-                    return None;
-                }
-                *pos += 1;
-                Some(val)
-            }
-            b'+' => {
-                *pos += 1;
-                parse_factor(tokens, pos)
-            }
-            b'-' => {
-                *pos += 1;
-                parse_factor(tokens, pos)?.checked_neg()
-            }
-            b if b.is_ascii_digit() => {
-                let start = *pos;
-                while *pos < tokens.len()
-                    && (tokens[*pos].is_ascii_alphanumeric()
-                        || tokens[*pos] == b'_'
-                        || tokens[*pos] == b'\'')
-                {
-                    *pos += 1;
-                }
-                let raw = std::str::from_utf8(&tokens[start..*pos]).ok()?;
-                let clean = raw.replace('_', "");
-                if let Some((_, after_quote)) = clean.split_once('\'') {
-                    let after_s = after_quote
-                        .strip_prefix('s')
-                        .or_else(|| after_quote.strip_prefix('S'))
-                        .unwrap_or(after_quote);
-                    if let Some(hex) = after_s
-                        .strip_prefix('h')
-                        .or_else(|| after_s.strip_prefix('H'))
-                    {
-                        i64::from_str_radix(hex, 16).ok()
-                    } else if let Some(bin) = after_s
-                        .strip_prefix('b')
-                        .or_else(|| after_s.strip_prefix('B'))
-                    {
-                        i64::from_str_radix(bin, 2).ok()
-                    } else {
-                        let dec = after_s
-                            .strip_prefix('d')
-                            .or_else(|| after_s.strip_prefix('D'))
-                            .unwrap_or(after_s);
-                        dec.parse::<i64>().ok()
-                    }
-                } else {
-                    clean.parse::<i64>().ok()
-                }
-            }
-            _ => None,
-        }
-    }
-
-    fn skip_ws(tokens: &[u8], pos: &mut usize) {
-        while *pos < tokens.len() && tokens[*pos].is_ascii_whitespace() {
-            *pos += 1;
-        }
-    }
-
-    let bytes = expr.as_bytes();
-    let mut pos = 0;
-    let val = parse_expr(bytes, &mut pos)?;
-    skip_ws(bytes, &mut pos);
-    (pos == bytes.len()).then_some(val)
-}
-
-fn find_mod_sv<'a>(translation: &'a Translation, sv_mod: &str) -> Option<&'a str> {
-    let target_file = format!("{sv_mod}.sv");
-    let pat_space = format!("module {sv_mod} ");
-    let pat_paren = format!("module {sv_mod}(");
-    let pat_hash = format!("module {sv_mod}#");
-    translation
-        .files
-        .iter()
-        .find(|f| {
-            f.name == target_file
-                || f.text.contains(&pat_space)
-                || f.text.contains(&pat_paren)
-                || f.text.contains(&pat_hash)
-        })
-        .map(|f| f.text.as_str())
-}
-
-fn find_ident_outside_brackets(line: &str, ident: &str) -> Option<usize> {
-    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    let bytes = line.as_bytes();
-    let mut bracket_depth = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'[' => {
-                bracket_depth += 1;
-                i += 1;
-            }
-            b']' => {
-                bracket_depth = bracket_depth.saturating_sub(1);
-                i += 1;
-            }
-            _ if bracket_depth == 0 && line[i..].starts_with(ident) => {
-                let end = i + ident.len();
-                let before_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
-                let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
-                if before_ok && after_ok {
-                    return Some(i);
-                }
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    None
-}
-
-fn parse_packed_dims_before(prefix: &str) -> Vec<u32> {
-    let mut dims = Vec::new();
-    let bytes = prefix.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'[' {
-            let start = i + 1;
-            let mut depth = 1usize;
-            i += 1;
-            while i < bytes.len() && depth > 0 {
-                match bytes[i] {
-                    b'[' => depth += 1,
-                    b']' => depth -= 1,
-                    _ => {}
-                }
-                i += 1;
-            }
-            if depth == 0 {
-                let inner = &prefix[start..i - 1];
-                if let Some((msb_s, lsb_s)) = inner.split_once(':')
-                    && let (Some(msb), Some(lsb)) =
-                        (eval_sv_const_expr(msb_s), eval_sv_const_expr(lsb_s))
-                {
-                    let w = (msb - lsb).unsigned_abs() as u32 + 1;
-                    dims.push(w.max(1));
-                }
-            }
-        } else {
-            i += 1;
-        }
-    }
-    dims
-}
-
-fn lookup_sv_decl_packed_dims(mod_sv: &str, sv_ident: &str) -> Option<Vec<u32>> {
-    let decl_keywords = ["input", "output", "inout", "logic", "wire", "reg"];
-    for raw_line in mod_sv.lines() {
-        let line = raw_line.split("//").next().unwrap_or(raw_line).trim();
-        if line.is_empty() {
-            continue;
-        }
-        let first_word = line
-            .split(|c: char| c.is_ascii_whitespace() || c == '[')
-            .next()
-            .unwrap_or("");
-        if !decl_keywords.contains(&first_word) {
-            continue;
-        }
-        if let Some(ident_pos) = find_ident_outside_brackets(line, sv_ident) {
-            return Some(parse_packed_dims_before(&line[..ident_pos]));
-        }
-    }
-    None
-}
-
-fn infer_signal_width_from_translation(
-    translation: &Translation,
-    top_module: &str,
-    lucid_path: &str,
-) -> Option<u32> {
-    let mut curr_mod = top_module.to_owned();
-    let mut rem = lucid_path.trim();
-    let mut depth = 0usize;
-    while let Some((inst_cand, rest)) = rem.split_once('.') {
-        if depth > 32 || inst_cand.contains('[') {
-            break;
-        }
-        let mod_sv = find_mod_sv(translation, &curr_mod)?;
-        let Some(child_mod) = find_child_module_type(mod_sv, inst_cand) else {
-            break;
-        };
-        if find_mod_sv(translation, &child_mod).is_some() {
-            curr_mod = child_mod;
-            rem = rest;
-            depth += 1;
-        } else {
-            break;
-        }
-    }
-
-    // Check explicit slice suffix on the leaf signal (e.g. `wide[7:0]`, `bus[0 +: 4]`, `arr[1]`)
-    let mut index_brackets = Vec::new();
-    let base_rem = if let Some(first_bracket) = rem.find('[') {
-        let mut s = &rem[first_bracket..];
-        while let Some(open) = s.find('[') {
-            let close = s[open + 1..].find(']')? + open + 1;
-            index_brackets.push(&s[open + 1..close]);
-            s = &s[close + 1..];
-        }
-        &rem[..first_bracket]
-    } else {
-        rem
-    };
-
-    if let Some(&last_sel) = index_brackets.last() {
-        if let Some((_, len_s)) = last_sel
-            .split_once("+:")
-            .or_else(|| last_sel.split_once("-:"))
-        {
-            if let Some(w) = eval_sv_const_expr(len_s)
-                && w > 0
-            {
-                return Some(w as u32);
-            }
-        } else if let Some((msb_s, lsb_s)) = last_sel.split_once(':')
-            && let (Some(msb), Some(lsb)) = (eval_sv_const_expr(msb_s), eval_sv_const_expr(lsb_s))
-        {
-            return Some((msb - lsb).unsigned_abs() as u32 + 1);
-        }
-    }
-
-    let mod_sv = find_mod_sv(translation, &curr_mod)?;
-    let sv_ident = resolve_sv_signal_in_module_with_sv(
-        &translation.name_map,
-        &curr_mod,
-        Some(mod_sv),
-        base_rem,
-    );
-    let dims = lookup_sv_decl_packed_dims(mod_sv, &sv_ident)?;
-    if index_brackets.len() >= dims.len() {
-        return Some(1);
-    }
-    let width: u32 = dims[index_brackets.len()..].iter().copied().product();
-    Some(width.max(1))
-}
+use lucid_sv::{SvFile, debug_instrument::required_debugger_components};
 
 fn merge_debugger_components_into_translation(
     translation: &mut Translation,
@@ -478,9 +182,11 @@ pub(crate) fn stage_debug_instrumentation_with_library(
     let mut tapped_signals = Vec::with_capacity(domain.signals.len());
     let mut lsb = 0u32;
     for sig in &domain.signals {
-        let inferred = sig
-            .width
-            .or_else(|| infer_signal_width_from_translation(translation, top_module, &sig.path));
+        let inferred = sig.width.or_else(|| {
+            translation
+                .name_map
+                .infer_signal_width(top_module, &sig.path)
+        });
         let width = inferred.unwrap_or(1).max(1);
         manifest_signals.push(ManifestSignal {
             lucid_path: sig.path.clone(),
@@ -752,7 +458,33 @@ mod tests {
                 text: "module alchitry_top (\n    input logic clk,\n    input logic rst,\n    output logic [7:0] led\n);\n    logic [3:0] D_state_q;\nendmodule\n"
                     .into(),
             }],
-            name_map: NameMap::default(),
+            name_map: NameMap {
+                modules: vec![lucid_sv::ModuleName {
+                    lucid_module: "alchitry_top".into(),
+                    lucid_file: "alchitry_top.luc".into(),
+                    sv_module: "alchitry_top".into(),
+                    sv_file: "alchitry_top.sv".into(),
+                    signals: vec![
+                        lucid_sv::SignalName {
+                            lucid_name: "led".into(),
+                            sv_name: "led".into(),
+                            kind: "Output".into(),
+                            start: 0,
+                            end: 0,
+                            dims: vec![8],
+                        },
+                        lucid_sv::SignalName {
+                            lucid_name: "state.q".into(),
+                            sv_name: "D_state_q".into(),
+                            kind: "DffQ".into(),
+                            start: 0,
+                            end: 0,
+                            dims: vec![4],
+                        },
+                    ],
+                    instances: Vec::new(),
+                }],
+            },
             diagnostics: Vec::new(),
         };
 
@@ -832,8 +564,13 @@ mod tests {
         fs::create_dir_all(&src_dir).unwrap();
 
         fs::write(
+            src_dir.join("sub_worker.luc"),
+            "module sub_worker (\n    input clk,\n    output out[6]\n) {\n    .clk(clk) {\n        dff sub_cnt[6](#INIT(0))\n    }\n    always {\n        sub_cnt.d = sub_cnt.q + 1\n        out = sub_cnt.q\n    }\n}\n",
+        )
+        .unwrap();
+        fs::write(
             src_dir.join("alchitry_top.luc"),
-            "module alchitry_top (\n    input clk,\n    input rst_n,\n    output led[8]\n) {\n    .clk(clk) {\n        dff ctr[8](#INIT(0))\n    }\n    always {\n        ctr.d = ctr.q + 1\n        led = ctr.q\n    }\n}\n",
+            "module alchitry_top (\n    input clk,\n    input rst_n,\n    output led[8]\n) {\n    struct pkt {\n        hdr[4],\n        payload[8]\n    }\n    .clk(clk) {\n        dff ctr[8](#INIT(0))\n        dff bank[2][4](#INIT({4d0, 4d0}))\n        dff cur_pkt<pkt>\n        sub_worker worker\n    }\n    always {\n        ctr.d = ctr.q + 1\n        bank.d = {ctr.q[7:4], ctr.q[3:0]}\n        cur_pkt.d.hdr = ctr.q[3:0]\n        cur_pkt.d.payload = ctr.q\n        led = ctr.q ^ c{2b0, worker.out}\n    }\n}\n",
         )
         .unwrap();
 
@@ -844,7 +581,8 @@ mod tests {
                 "projectName": "Demo",
                 "board": "Alchitry Au",
                 "sourceFiles": [
-                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true }
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
+                    { "file": { "type": "DiskFile", "path": "source/sub_worker.luc" } }
                 ],
                 "constraintFiles": []
             }
@@ -860,11 +598,33 @@ mod tests {
             clock: "clk".to_owned(),
             reset: None,
             clock_freq_hz: Some(100_000_000),
-            signals: vec![DebugProbeSignal {
-                path: "ctr".to_owned(),
-                width: None,
-                radix: Some("unsigned".to_owned()),
-            }],
+            signals: vec![
+                DebugProbeSignal {
+                    path: "ctr".to_owned(), // DFF shorthand -> 8
+                    width: None,
+                    radix: Some("unsigned".to_owned()),
+                },
+                DebugProbeSignal {
+                    path: "bank[1]".to_owned(), // 2D array indexed -> 4
+                    width: None,
+                    radix: None,
+                },
+                DebugProbeSignal {
+                    path: "ctr.q[3:1]".to_owned(), // explicit bit slice -> 3
+                    width: None,
+                    radix: None,
+                },
+                DebugProbeSignal {
+                    path: "cur_pkt".to_owned(), // struct (4 + 8) -> 12
+                    width: None,
+                    radix: None,
+                },
+                DebugProbeSignal {
+                    path: "worker.sub_cnt".to_owned(), // child instance DFF -> 6
+                    width: None,
+                    radix: None,
+                },
+            ],
         });
         cfg.save_sidecar(&alp_path).unwrap();
 
@@ -893,6 +653,10 @@ mod tests {
         assert!(prepared.source_directory.join("bscane2.v").is_file());
         let manifest = load_debug_manifest(&build_dir).unwrap();
         assert_eq!(manifest.signals[0].width, 8);
+        assert_eq!(manifest.signals[1].width, 4);
+        assert_eq!(manifest.signals[2].width, 3);
+        assert_eq!(manifest.signals[3].width, 12);
+        assert_eq!(manifest.signals[4].width, 6);
 
         let sanitized = crate::xray::sanitize_xdc(&generate_vivado_debugger_xdc(30.0));
         assert!(

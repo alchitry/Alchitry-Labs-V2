@@ -109,6 +109,10 @@ pub struct SignalName {
     pub end: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape: Option<SignalShape>,
+    /// Packed bit/array dimensions from outermost to innermost (e.g. `led[8]` -> `[8]`,
+    /// `arr[4][8]` -> `[4, 8]`, scalar -> `[1]`), derived directly from `lucid_analysis::Width`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dims: Vec<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,6 +184,91 @@ pub struct ModuleName {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameMap {
     pub modules: Vec<ModuleName>,
+}
+
+impl NameMap {
+    /// Infers the bit width of a Lucid signal path (supporting multi-hop child instances,
+    /// DFF base shorthand, array indexing, and explicit constant bit-slices such as
+    /// `wide[7:0]` or `bus[0 +: 4]`) directly from semantic `SignalName.dims` and
+    /// `ModuleName.instances` without parsing generated SystemVerilog text.
+    pub fn infer_signal_width(&self, sv_module: &str, lucid_path: &str) -> Option<u32> {
+        let mut curr_mod = sv_module;
+        let mut rem = lucid_path.trim();
+
+        for _ in 0..32 {
+            let Some((inst_cand, rest)) = rem.split_once('.') else {
+                break;
+            };
+            if inst_cand.contains('[') {
+                break;
+            }
+            let module = self.modules.iter().find(|m| m.sv_module == curr_mod)?;
+            let Some(child) = module
+                .instances
+                .iter()
+                .find(|i| i.lucid_name == inst_cand || i.sv_name == inst_cand)
+            else {
+                break;
+            };
+            if self.modules.iter().any(|m| m.sv_module == child.sv_module) {
+                curr_mod = child.sv_module.as_str();
+                rem = rest;
+            } else {
+                break;
+            }
+        }
+
+        // Split optional trailing `[...]` selectors from the base signal identifier
+        let mut selectors = Vec::new();
+        let base = if let Some(first_bracket) = rem.find('[') {
+            let mut s = &rem[first_bracket..];
+            while let Some(open) = s.find('[') {
+                let close = s[open + 1..].find(']')? + open + 1;
+                selectors.push(s[open + 1..close].trim());
+                s = &s[close + 1..];
+            }
+            rem[..first_bracket].trim()
+        } else {
+            rem
+        };
+
+        // Explicit constant slice selector (`[7:0]`, `[0 +: 4]`, `[7 -: 4]`)
+        if let Some(&last_sel) = selectors.last() {
+            if let Some((_, len_s)) = last_sel
+                .split_once("+:")
+                .or_else(|| last_sel.split_once("-:"))
+            {
+                if let Ok(w) = len_s.trim().replace('_', "").parse::<u32>()
+                    && w > 0
+                {
+                    return Some(w);
+                }
+            } else if let Some((msb_s, lsb_s)) = last_sel.split_once(':')
+                && let (Ok(msb), Ok(lsb)) = (
+                    msb_s.trim().replace('_', "").parse::<i64>(),
+                    lsb_s.trim().replace('_', "").parse::<i64>(),
+                )
+            {
+                return Some((msb - lsb).unsigned_abs() as u32 + 1);
+            }
+        }
+
+        let module = self.modules.iter().find(|m| m.sv_module == curr_mod)?;
+        let with_q = format!("{base}.q");
+        let signal = module
+            .signals
+            .iter()
+            .find(|s| s.lucid_name == base)
+            .or_else(|| module.signals.iter().find(|s| s.lucid_name == with_q))?;
+        if signal.dims.is_empty() {
+            return None;
+        }
+        if selectors.len() >= signal.dims.len() {
+            return Some(1);
+        }
+        let width: u32 = signal.dims[selectors.len()..].iter().copied().product();
+        Some(width.max(1))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
