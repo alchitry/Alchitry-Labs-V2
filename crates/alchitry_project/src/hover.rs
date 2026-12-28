@@ -58,6 +58,22 @@ impl Workspace {
                 }),
             });
         }
+        if let Some((name, range)) = attribute_token(&file_data.text, file_data.language, offset)
+            && let Some(info) = attribute_info(&name)
+        {
+            return Some(WorkspaceHover {
+                range,
+                text: format!("attribute #[{name}]"),
+                declaration: Some(HoverDeclaration {
+                    line: info.signature.to_owned(),
+                    language: Language::Lucid,
+                    detail: Some(format!(
+                        "{}\n\nValues: {}\n\nApplies to: {}",
+                        info.description, info.values, info.applies_to
+                    )),
+                }),
+            });
+        }
         if let Some(hls_hover) = self.hls_schedule_hover(file, offset) {
             return Some(hls_hover);
         }
@@ -545,6 +561,111 @@ fn function_token(text: &str, language: Language, offset: TextSize) -> Option<(S
         Language::SystemVerilog | Language::SystemVerilogHeader => sv_function_token(text, offset),
         _ => None,
     }
+}
+
+#[derive(Clone, Copy)]
+struct AttributeInfo {
+    name: &'static str,
+    signature: &'static str,
+    description: &'static str,
+    values: &'static str,
+    applies_to: &'static str,
+}
+
+const LUCID_ATTRIBUTES: &[AttributeInfo] = &[
+    AttributeInfo {
+        name: "backpressure",
+        signature: "#[backpressure]",
+        description: "Synthesizes `output in_ready` and `input out_ready` flow-control handshaking on an `hls pipeline`, inserting a 2-entry output skid buffer to break combinational ready chains.",
+        values: "none (takes no arguments).",
+        applies_to: "`hls pipeline` modules.",
+    },
+    AttributeInfo {
+        name: "ii",
+        signature: "#[ii(N)]",
+        description: "Requests a target initiation interval (cycles between successive pipeline launches or loop iterations). Defaults to `max(ResMII, RecMII)` when omitted.",
+        values: "`N` — a positive integer constant >= 1 (e.g. `#[ii(1)]`, `#[ii(2)]`).",
+        applies_to: "`hls module`, `hls pipeline`, and HLS loops (`for`, `pipeline for`).",
+    },
+    AttributeInfo {
+        name: "pipeline",
+        signature: "#[pipeline(ii = N, depth = M)]",
+        description: "Configures pipeline scheduling constraints for an HLS module, pipeline, or loop.",
+        values: "named arguments `ii = N` (positive integer >= 1, target initiation interval) and/or `depth = M` (positive integer >= 1, target pipeline depth).",
+        applies_to: "`hls module`, `hls pipeline`, and HLS loops (`for`, `pipeline for`).",
+    },
+    AttributeInfo {
+        name: "target_freq",
+        signature: "#[target_freq(freq)]",
+        description: "Overrides the project `.acf` clock period for this module's timing-driven SDC stage-cutting budget (useful for PLL-derived clocks or tightening timing slack).",
+        values: "a positive integer in Hz (e.g. `125_000_000`) or a frequency string with `Hz`, `kHz`, `MHz`, or `GHz` suffix (e.g. `\"125MHz\"`).",
+        applies_to: "`hls module` and `hls pipeline`.",
+    },
+    AttributeInfo {
+        name: "clock_margin",
+        signature: "#[clock_margin(fraction)]",
+        description: "Overrides the default routing-delay safety margin subtracted from the clock period before inserting pipeline stage registers.",
+        values: "a real number strictly between `0.0` and `1.0` (e.g. `0.25` for a 25% routing margin).",
+        applies_to: "`hls module` and `hls pipeline`.",
+    },
+    AttributeInfo {
+        name: "share",
+        signature: "#[share(enabled)]",
+        description: "Enables or disables Calyx hardware resource sharing (`cell-share`). Disabling sharing can improve Fmax on timing-critical paths by reducing state-mux fan-in.",
+        values: "`true`, `false`, `1`, or `0` (e.g. `#[share(false)]`).",
+        applies_to: "`hls module`, `hls pipeline`, and HLS loops (`for`, `pipeline for`).",
+    },
+];
+
+fn attribute_info(name: &str) -> Option<AttributeInfo> {
+    LUCID_ATTRIBUTES
+        .iter()
+        .find(|attr| attr.name == name)
+        .copied()
+}
+
+fn attribute_token(
+    text: &str,
+    language: Language,
+    offset: TextSize,
+) -> Option<(String, TextRange)> {
+    if language != Language::Lucid {
+        return None;
+    }
+    let root = lucid_syntax::parse(text).syntax_node();
+    let token = root
+        .token_at_offset(offset)
+        .max_by_key(|token| token.text_range().start() == offset)?;
+    if matches!(
+        token.kind(),
+        SyntaxKind::COMMENT | SyntaxKind::BLOCK_COMMENT
+    ) {
+        return None;
+    }
+    let attr = token.parent_ancestors().find_map(ast::Attribute::cast)?;
+    let name = attr.name()?.text();
+
+    // If hovering a symbol reference inside an attribute argument value expression
+    // (such as a constant `MY_II` in `#[ii(MY_II)]`), let normal symbol hover win.
+    let in_attr_arg_value = token.parent_ancestors().any(|ancestor| {
+        if let Some(arg) = ast::AttrArg::cast(ancestor) {
+            arg.value()
+                .is_some_and(|val| val.syntax().text_range().contains_range(token.text_range()))
+        } else {
+            false
+        }
+    });
+    if in_attr_arg_value
+        && matches!(
+            token.kind(),
+            SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID
+        )
+        && !matches!(token.text(), "true" | "false")
+    {
+        return None;
+    }
+
+    Some((name, attr.syntax().text_range()))
 }
 
 fn sv_function_token(text: &str, offset: TextSize) -> Option<(String, TextRange)> {
