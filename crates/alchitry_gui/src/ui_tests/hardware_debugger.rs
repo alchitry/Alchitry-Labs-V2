@@ -47,13 +47,19 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
         assert!(tabs.contains(&SavedTab::HardwareDebugger));
 
         // Probe Setup tab is active initially when no manifest exists yet.
-        // The hierarchical project signal tree starts collapsed so signal checkboxes are hidden until expanded.
+        // The hierarchical project signal tree starts with the top-level module expanded
+        // (and child modules collapsed), so root signal checkboxes are immediately visible.
         window.click("dbg-prof-balanced", cx);
         window.render_frame(cx);
         assert!(window.try_find(("dbg-tree-node", 0usize)).is_some());
+        assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());
+
+        // Clicking the top-level module node collapses it and hides its signal rows;
+        // clicking it again re-expands it so signal checkboxes can be toggled.
+        window.click(("dbg-tree-node", 0usize), cx);
+        window.render_frame(cx);
         assert!(window.try_find(("dbg-signal-row", 0usize)).is_none());
 
-        // Expanding the top module reveals signal checkboxes on the left; toggling adds/removes probes in debug.json.
         window.click(("dbg-tree-node", 0usize), cx);
         window.render_frame(cx);
         assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());

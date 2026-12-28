@@ -315,7 +315,7 @@ impl HardwareDebuggerPanel {
             signal_filter: String::new(),
             cached_hierarchy_rev: u64::MAX,
             cached_signal_tree: None,
-            expanded_tree_nodes: HashSet::new(),
+            expanded_tree_nodes: HashSet::from([String::new()]),
             board_connection: BoardConnectionState::default(),
             selected_transport: ActiveTransportChoice::Jtag,
             baud_input,
@@ -359,6 +359,7 @@ impl HardwareDebuggerPanel {
         self.cached_hierarchy_rev = u64::MAX;
         self.cached_signal_tree = None;
         self.expanded_tree_nodes.clear();
+        self.expanded_tree_nodes.insert(String::new());
         self.config_feedback = None;
 
         if let Some((alp_path, board)) = self.current_project_info() {
