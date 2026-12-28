@@ -200,6 +200,18 @@ fn new_project_dialog_git_checkbox_defaults_checked_and_disables_with_tooltip_wh
             .any(|line| line.trim() == "workspace.json"),
         "generated .gitignore should include workspace.json, got:\n{gitignore}"
     );
+    let snapshot = cx.update(|cx| shell.read(cx).shared.git.borrow().snapshot.clone());
+    assert!(
+        snapshot.has_commits,
+        "new project repo should have initial commit"
+    );
+    assert_eq!(snapshot.commits.len(), 1);
+    assert_eq!(snapshot.commits[0].subject, "Project created");
+    assert!(
+        snapshot.files.is_empty(),
+        "new project repo should start clean after initial commit, got: {:?}",
+        snapshot.files
+    );
 
     // 2. Unchecking the checkbox creates the project without initializing a Git repository.
     let no_git_workspace = TestDirectory::new();

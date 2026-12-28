@@ -364,7 +364,12 @@ impl WorkspaceShell {
         .map_err(|error| format!("Could not create project: {error}"))?;
         let git_init_warning = if create_git_repo {
             match self.resolve_git_binary() {
-                Some(binary) => crate::services::git::init_repo(&destination, &binary).err(),
+                Some(binary) => crate::services::git::init_repo_with_initial_commit(
+                    &destination,
+                    "Project created",
+                    &binary,
+                )
+                .err(),
                 None => Some("Git is not installed.".to_owned()),
             }
         } else {

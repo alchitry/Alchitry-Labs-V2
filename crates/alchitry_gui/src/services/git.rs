@@ -225,6 +225,33 @@ pub(crate) fn init_repo(project_dir: &Path, binary: &GitBinary) -> Result<(), St
     Ok(())
 }
 
+/// Initializes a new Git repository in `project_dir`, creates a default
+/// `.gitignore` if absent, stages all project files, and creates an initial
+/// commit with `message`.
+pub(crate) fn init_repo_with_initial_commit(
+    project_dir: &Path,
+    message: &str,
+    binary: &GitBinary,
+) -> Result<(), String> {
+    init_repo(project_dir, binary)?;
+    stage_all(project_dir, binary)?;
+
+    let mut args = Vec::new();
+    let has_name = run_git_text(binary, project_dir, &["config", "--get", "user.name"])
+        .is_ok_and(|value| !value.trim().is_empty());
+    let has_email = run_git_text(binary, project_dir, &["config", "--get", "user.email"])
+        .is_ok_and(|value| !value.trim().is_empty());
+    if !has_name {
+        args.extend(["-c", "user.name=Alchitry Labs"]);
+    }
+    if !has_email {
+        args.extend(["-c", "user.email=alchitry@localhost"]);
+    }
+    args.extend(["commit", "-m", message]);
+    run_git_text(binary, project_dir, &args)?;
+    Ok(())
+}
+
 /// Loads a full snapshot of the Git repository status for `project_dir`.
 pub(crate) fn load_snapshot(
     project_dir: Option<&Path>,
