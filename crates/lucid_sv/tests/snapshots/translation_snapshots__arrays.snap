@@ -32,7 +32,7 @@ typedef struct packed {
         points[1'd0].x = words[(1'd0) * (8) +: (8)];
         points[1'd0].y = words[(1'd1) * (8) +: (8)];
         points[1'd1] = points[1'd0];
-        last = 9'((points[1'd1].x + words[(((4) - 1)) * (8) +: (8)]));
+        last = (points[1'd1].x + words[(((4) - 1)) * (8) +: (8)]);
         chosen = words[(1'd1) * (8) + ((($signed(offset)) < 0 ? (8) + ($signed(offset)) : ($signed(offset)))) * (1)];
     end
     function automatic logic [((4) * (8))-1:0] _R_reverse_0(input logic [((4) * (8))-1:0] value);

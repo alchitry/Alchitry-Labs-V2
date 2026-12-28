@@ -147,79 +147,132 @@ fn highlight_style(kind: &str) -> HighlightStyle {
 }
 
 pub(super) fn lucid_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
-    use lucid_syntax::SyntaxKind as Kind;
-    let mut offset = 0;
-    lucid_syntax::lex(text)
-        .into_iter()
-        .filter_map(|token| {
-            let start = offset;
-            offset += u32::from(token.len) as usize;
-            let kind = match token.kind {
-                Kind::GLOBAL_KW | Kind::MODULE_KW | Kind::TESTBENCH_KW => Some("module"),
-                Kind::INPUT_KW
-                | Kind::OUTPUT_KW
-                | Kind::INOUT_KW
-                | Kind::SIG_KW
-                | Kind::DFF_KW
-                | Kind::CONST_KW
-                | Kind::ENUM_KW
-                | Kind::STRUCT_KW => Some("declaration"),
-                Kind::SIGNED_KW => Some("signed"),
-                Kind::FUN_KW
-                | Kind::TEST_KW
-                | Kind::ALWAYS_KW
-                | Kind::IF_KW
-                | Kind::ELSE_KW
-                | Kind::CASE_KW
-                | Kind::REPEAT_KW => Some("keyword"),
-                Kind::DEFAULT_KW => Some("default_keyword"),
-                Kind::STRING => Some("string"),
-                Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
-                Kind::REAL => Some("real"),
-                Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
-                Kind::FUNCTION_ID => Some("function"),
-                Kind::CONST_ID => Some("constant"),
-                Kind::SPACE_ID => Some("namespace"),
-                Kind::SEMICOLON => Some("punctuation"),
-                Kind::HASH
-                | Kind::HASH_PAREN
-                | Kind::DOT
-                | Kind::COMMA
-                | Kind::L_PAREN
-                | Kind::R_PAREN
-                | Kind::L_BRACKET
-                | Kind::R_BRACKET
-                | Kind::L_BRACE
-                | Kind::R_BRACE
-                | Kind::LT
-                | Kind::GT
-                | Kind::C_OPEN
-                | Kind::X_OPEN
-                | Kind::COLON
-                | Kind::EQ
-                | Kind::TILDE
-                | Kind::BANG
-                | Kind::MINUS
-                | Kind::PLUS
-                | Kind::STAR
-                | Kind::SLASH
-                | Kind::SHR
-                | Kind::SHL
-                | Kind::SHR_ARITH
-                | Kind::SHL_ARITH
-                | Kind::AMP
-                | Kind::CARET
-                | Kind::PIPE
-                | Kind::AND_AND
-                | Kind::OR_OR
-                | Kind::EQ_EQ
-                | Kind::NOT_EQ
-                | Kind::GE
-                | Kind::LE
-                | Kind::QUESTION => Some("operator"),
-                _ => None,
+    use lucid_syntax::{SyntaxElement, SyntaxKind as Kind};
+    let parsed = lucid_syntax::parse(text);
+    parsed
+        .syntax_node()
+        .descendants_with_tokens()
+        .filter_map(|element| {
+            let SyntaxElement::Token(token) = element else {
+                return None;
+            };
+            let range = token.text_range();
+            let start = usize::from(range.start());
+            let end = usize::from(range.end());
+            let in_attribute = token
+                .parent_ancestors()
+                .any(|parent| parent.kind() == Kind::ATTRIBUTE);
+            let is_attr_or_arg_name = in_attribute
+                && token.parent().is_some_and(|parent| {
+                    parent.kind() == Kind::NAME
+                        && parent
+                            .parent()
+                            .is_some_and(|gp| matches!(gp.kind(), Kind::ATTRIBUTE | Kind::ATTR_ARG))
+                });
+            let kind = if is_attr_or_arg_name {
+                Some("annotation")
+            } else if in_attribute {
+                match token.kind() {
+                    Kind::WHITESPACE | Kind::NEWLINE => None,
+                    Kind::STRING => Some("string"),
+                    Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
+                    Kind::REAL => Some("real"),
+                    Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
+                    Kind::FUNCTION_ID => Some("function"),
+                    Kind::CONST_ID => Some("constant"),
+                    Kind::SPACE_ID => Some("namespace"),
+                    _ => Some("annotation"),
+                }
+            } else {
+                match token.kind() {
+                    Kind::GLOBAL_KW | Kind::MODULE_KW | Kind::TESTBENCH_KW | Kind::HLS_KW => {
+                        Some("module")
+                    }
+                    Kind::PIPELINE_KW => {
+                        if token
+                            .parent()
+                            .is_some_and(|parent| parent.kind() == Kind::HLS_MODULE)
+                        {
+                            Some("module")
+                        } else {
+                            Some("keyword")
+                        }
+                    }
+                    Kind::INPUT_KW
+                    | Kind::OUTPUT_KW
+                    | Kind::INOUT_KW
+                    | Kind::SIG_KW
+                    | Kind::VAR_KW
+                    | Kind::MEM_KW
+                    | Kind::STREAM_KW
+                    | Kind::DFF_KW
+                    | Kind::CONST_KW
+                    | Kind::ENUM_KW
+                    | Kind::STRUCT_KW => Some("declaration"),
+                    Kind::SIGNED_KW
+                    | Kind::FIXED_KW
+                    | Kind::FLOAT32_KW
+                    | Kind::FLOAT16_KW
+                    | Kind::BFLOAT16_KW => Some("signed"),
+                    Kind::FUN_KW
+                    | Kind::TEST_KW
+                    | Kind::ALWAYS_KW
+                    | Kind::IF_KW
+                    | Kind::ELSE_KW
+                    | Kind::CASE_KW
+                    | Kind::REPEAT_KW
+                    | Kind::WHILE_KW
+                    | Kind::FOR_KW
+                    | Kind::PAR_KW => Some("keyword"),
+                    Kind::DEFAULT_KW => Some("default_keyword"),
+                    Kind::STRING => Some("string"),
+                    Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
+                    Kind::REAL => Some("real"),
+                    Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
+                    Kind::FUNCTION_ID => Some("function"),
+                    Kind::CONST_ID => Some("constant"),
+                    Kind::SPACE_ID => Some("namespace"),
+                    Kind::SEMICOLON => Some("punctuation"),
+                    Kind::HASH
+                    | Kind::HASH_PAREN
+                    | Kind::DOT
+                    | Kind::COMMA
+                    | Kind::L_PAREN
+                    | Kind::R_PAREN
+                    | Kind::L_BRACKET
+                    | Kind::R_BRACKET
+                    | Kind::L_BRACE
+                    | Kind::R_BRACE
+                    | Kind::LT
+                    | Kind::GT
+                    | Kind::C_OPEN
+                    | Kind::X_OPEN
+                    | Kind::COLON
+                    | Kind::EQ
+                    | Kind::TILDE
+                    | Kind::BANG
+                    | Kind::MINUS
+                    | Kind::PLUS
+                    | Kind::STAR
+                    | Kind::SLASH
+                    | Kind::SHR
+                    | Kind::SHL
+                    | Kind::SHR_ARITH
+                    | Kind::SHL_ARITH
+                    | Kind::AMP
+                    | Kind::CARET
+                    | Kind::PIPE
+                    | Kind::AND_AND
+                    | Kind::OR_OR
+                    | Kind::EQ_EQ
+                    | Kind::NOT_EQ
+                    | Kind::GE
+                    | Kind::LE
+                    | Kind::QUESTION => Some("operator"),
+                    _ => None,
+                }
             }?;
-            (start < offset).then_some((start..offset, kind))
+            (start < end).then_some((start..end, kind))
         })
         .collect()
 }

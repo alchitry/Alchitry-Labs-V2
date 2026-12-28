@@ -205,6 +205,81 @@ fn extract_lucid_outline(text: &str) -> Vec<OutlineItem> {
                     children,
                 });
             }
+            lucid_ast::Item::HlsModule(module) => {
+                let Some(name_node) = module.name() else {
+                    continue;
+                };
+                let name = name_node.text();
+                if name.is_empty() {
+                    continue;
+                }
+                let mut children = Vec::new();
+                if let Some(param_list) = module.param_list() {
+                    for param in param_list.params() {
+                        let Some(pname) = param.name() else {
+                            continue;
+                        };
+                        let text = pname.text();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let detail = param
+                            .default()
+                            .and_then(|d| d.expr())
+                            .map(|expr| format!("= {}", expr.syntax().text().to_string().trim()));
+                        children.push(OutlineItem {
+                            name: text,
+                            detail,
+                            kind: OutlineKind::Parameter,
+                            range: pname.syntax().text_range(),
+                            children: Vec::new(),
+                        });
+                    }
+                }
+                if let Some(port_list) = module.port_list() {
+                    for port in port_list.ports() {
+                        let Some(pname) = port.name() else {
+                            continue;
+                        };
+                        let text = pname.text();
+                        if text.is_empty() {
+                            continue;
+                        }
+                        let kind = match port
+                            .direction()
+                            .and_then(|dir| dir.token())
+                            .map(|tok| tok.kind())
+                        {
+                            Some(LucidKind::INPUT_KW) => OutlineKind::PortInput,
+                            Some(LucidKind::OUTPUT_KW) => OutlineKind::PortOutput,
+                            Some(LucidKind::INOUT_KW) => OutlineKind::PortInOut,
+                            _ => OutlineKind::Port,
+                        };
+                        children.push(OutlineItem {
+                            name: text,
+                            detail: format_lucid_width(port.width()),
+                            kind,
+                            range: pname.syntax().text_range(),
+                            children: Vec::new(),
+                        });
+                    }
+                }
+                if let Some(body) = module.body() {
+                    collect_lucid_body_children(body.syntax(), &mut children);
+                }
+                let detail = if module.is_pipeline() {
+                    Some("hls pipeline".to_owned())
+                } else {
+                    Some("hls module".to_owned())
+                };
+                items.push(OutlineItem {
+                    name,
+                    detail,
+                    kind: OutlineKind::Module,
+                    range: name_node.syntax().text_range(),
+                    children,
+                });
+            }
         }
     }
     items
@@ -224,6 +299,32 @@ fn collect_lucid_body_children(syntax: &lucid_syntax::SyntaxNode, out: &mut Vec<
                         name: text,
                         detail: format_lucid_width(s.width()),
                         kind: OutlineKind::Signal,
+                        range: name.syntax().text_range(),
+                        children: Vec::new(),
+                    });
+                }
+            }
+        } else if let Some(v) = lucid_ast::VarDec::cast(child.clone()) {
+            if let Some(name) = v.name() {
+                let text = name.text();
+                if !text.is_empty() {
+                    out.push(OutlineItem {
+                        name: text,
+                        detail: format_lucid_width(v.width()),
+                        kind: OutlineKind::Dff,
+                        range: name.syntax().text_range(),
+                        children: Vec::new(),
+                    });
+                }
+            }
+        } else if let Some(m) = lucid_ast::MemDec::cast(child.clone()) {
+            if let Some(name) = m.name() {
+                let text = name.text();
+                if !text.is_empty() {
+                    out.push(OutlineItem {
+                        name: text,
+                        detail: format_lucid_width(m.width()),
+                        kind: OutlineKind::Dff,
                         range: name.syntax().text_range(),
                         children: Vec::new(),
                     });

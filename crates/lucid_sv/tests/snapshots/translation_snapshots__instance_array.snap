@@ -4,14 +4,14 @@ expression: "translate_fixture(\"instance_array\")"
 ---
 // ---- adder.sv ----
 module adder #(
-    parameter STEP = 1'd1
+    parameter STEP = 1
 ) (
     input logic clk,
     input logic [(8)-1:0] value,
     output logic [(8)-1:0] next
 );
     always_comb begin
-        next = ((((8) > ($bits(STEP))) ? (8) : ($bits(STEP))) + 1)'((value + STEP));
+        next = (value + STEP);
     end
 endmodule
 

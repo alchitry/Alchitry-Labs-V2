@@ -108,6 +108,7 @@ impl Access {
             Context::Write => self.write,
             Context::ReadWrite => self.read && self.write,
             Context::Constant => self.constant,
+            Context::HlsStart => self.write,
             _ => false,
         }
     }
@@ -135,6 +136,7 @@ enum Context {
     ParamNames,
     Body,
     AlwaysStart,
+    HlsStart,
     None,
 }
 
@@ -171,6 +173,15 @@ pub fn lucid_completions(
                 .is_some_and(|function| function.text().trim_start_matches('$') == "width")
         });
     let module = node.ancestors().find_map(ast::Module::cast);
+    let hls_module = node.ancestors().find_map(ast::HlsModule::cast);
+    if prefix.qualifier.is_none()
+        && !prefix.after_dot
+        && !cursor_in_comment_or_string(&root, TextSize::from(cursor as u32))
+        && let Some(attr_ctx) =
+            attribute_completion_context(text, &prefix, &node, hls_module.as_ref())
+    {
+        return attribute_completions(attr_ctx, &prefix.value);
+    }
     let index = project_index(db, project);
     let context = classify_context(
         db,
@@ -178,6 +189,7 @@ pub fn lucid_completions(
         &index.modules,
         &node,
         module.as_ref(),
+        hls_module.as_ref(),
         cursor,
         text,
         &prefix,
@@ -189,6 +201,7 @@ pub fn lucid_completions(
         let trimmed = text[..cursor].trim_end();
         if context != Context::Body
             && context != Context::AlwaysStart
+            && context != Context::HlsStart
             && context != Context::PortNames
             && context != Context::ParamNames
             && !trimmed.ends_with('#')
@@ -216,6 +229,20 @@ pub fn lucid_completions(
             kind: LucidCompletionKind::Module,
             detail: Some("Module".to_owned()),
         }));
+    } else if context == Context::HlsStart {
+        for (name, module_ref) in &index.modules {
+            if let ModuleRef::Lucid(module_id) = module_ref
+                && crate::module_signature(db, project, *module_id)
+                    .kind
+                    .is_hls()
+            {
+                modules.push(LucidCompletion {
+                    label: name.clone(),
+                    kind: LucidCompletionKind::Module,
+                    detail: Some("HLS module".to_owned()),
+                });
+            }
+        }
     }
 
     if let Some(module) = module.as_ref() {
@@ -224,6 +251,14 @@ pub fn lucid_completions(
             project,
             &index.modules,
             module,
+            TextSize::from(cursor as u32),
+            &mut candidates,
+        );
+    } else if let Some(hls_module) = hls_module.as_ref() {
+        collect_hls_module_candidates(
+            db,
+            project,
+            hls_module,
             TextSize::from(cursor as u32),
             &mut candidates,
         );
@@ -237,6 +272,9 @@ pub fn lucid_completions(
             .into_iter()
             .filter(|candidate| candidate.access.allows(context))
             .flat_map(|candidate| match candidate.completion.kind {
+                LucidCompletionKind::Instance if candidate.members.is_empty() => {
+                    vec![candidate.completion]
+                }
                 LucidCompletionKind::Instance | LucidCompletionKind::Dff => candidate
                     .members
                     .into_iter()
@@ -274,14 +312,25 @@ pub fn lucid_completions(
         ]));
     } else if context == Context::AlwaysStart {
         completions.extend(keywords(&["case", "if", "repeat", "sig"]));
+    } else if context == Context::HlsStart {
+        completions.extend(keywords(&[
+            "var", "mem", "sig", "const", "enum", "struct", "if", "else", "case", "while", "for",
+            "pipeline", "par", "repeat", "fixed", "float32", "float16", "bfloat16", "signed",
+        ]));
     }
-    if context == Context::Write
-        && node
+    if context == Context::Write && line_is_statement_start(text, prefix.start) {
+        if hls_module.is_some() {
+            completions.extend(keywords(&[
+                "var", "mem", "sig", "const", "enum", "struct", "if", "else", "case", "while",
+                "for", "pipeline", "par", "repeat", "fixed", "float32", "float16", "bfloat16",
+                "signed",
+            ]));
+        } else if node
             .ancestors()
             .any(|ancestor| ancestor.kind() == SyntaxKind::BLOCK)
-        && line_is_statement_start(text, prefix.start)
-    {
-        completions.extend(keywords(&["case", "if", "repeat", "sig"]));
+        {
+            completions.extend(keywords(&["case", "if", "repeat", "sig"]));
+        }
     }
     let mut scored = completions
         .into_iter()
@@ -310,6 +359,7 @@ fn classify_context(
     modules: &[(String, ModuleRef<'_>)],
     node: &SyntaxNode,
     module: Option<&ast::Module>,
+    hls_module: Option<&ast::HlsModule>,
     cursor: usize,
     text: &str,
     prefix: &Prefix,
@@ -331,7 +381,11 @@ fn classify_context(
                 .module_name()
                 .is_some_and(|name| contains_cursor(name.syntax().text_range(), cursor_offset));
             if first {
-                return Context::Body;
+                return if hls_module.is_some() {
+                    Context::HlsStart
+                } else {
+                    Context::Body
+                };
             }
             if instance.name().is_some_and(|instance_name| {
                 contains_cursor(instance_name.syntax().text_range(), cursor_offset)
@@ -351,7 +405,10 @@ fn classify_context(
                 | SyntaxKind::PARAM_CONSTRAINT
                 | SyntaxKind::ARRAY_SIZE
                 | SyntaxKind::SIGNAL_WIDTH
+                | SyntaxKind::FIXED_TYPE
                 | SyntaxKind::CONST_DEC
+                | SyntaxKind::ATTRIBUTE
+                | SyntaxKind::ATTR_ARG
         )
     }) || case_label_position(&ancestors, cursor_offset)
     {
@@ -437,6 +494,27 @@ fn classify_context(
         }
     }
 
+    if hls_module.is_some()
+        && ancestors
+            .iter()
+            .any(|ancestor| matches!(ancestor.kind(), SyntaxKind::HLS_BODY | SyntaxKind::BLOCK))
+        && line_is_statement_start(text, prefix.start)
+        && !ancestors.iter().any(|ancestor| {
+            matches!(
+                ancestor.kind(),
+                SyntaxKind::CALL_EXPR
+                    | SyntaxKind::FUNCTION_CALL
+                    | SyntaxKind::BIT_SELECTION
+                    | SyntaxKind::ARRAY_INDEX
+                    | SyntaxKind::VAR_DEC
+                    | SyntaxKind::MEM_DEC
+                    | SyntaxKind::SIG_DEC
+            )
+        })
+    {
+        return Context::HlsStart;
+    }
+
     if ancestors.iter().any(|ancestor| {
         matches!(
             ancestor.kind(),
@@ -444,12 +522,18 @@ fn classify_context(
                 | SyntaxKind::CASE_STAT
                 | SyntaxKind::CASE_ELEM
                 | SyntaxKind::REPEAT_STAT
+                | SyntaxKind::WHILE_STAT
+                | SyntaxKind::FOR_STAT
                 | SyntaxKind::FUNCTION_STAT
+                | SyntaxKind::CALL_EXPR
+                | SyntaxKind::CALL_STAT
                 | SyntaxKind::BIT_SELECTION
                 | SyntaxKind::ARRAY_INDEX
                 | SyntaxKind::BIT_SELECTOR_CONST
                 | SyntaxKind::BIT_SELECTOR_FIX_WIDTH
                 | SyntaxKind::SIG_DEC
+                | SyntaxKind::VAR_DEC
+                | SyntaxKind::MEM_DEC
         )
     }) {
         return Context::Read;
@@ -460,7 +544,11 @@ fn classify_context(
         .any(|ancestor| ancestor.kind() == SyntaxKind::BLOCK)
     {
         if line_is_statement_start(text, prefix.start) {
-            return Context::AlwaysStart;
+            return if hls_module.is_some() {
+                Context::HlsStart
+            } else {
+                Context::AlwaysStart
+            };
         }
         return Context::Read;
     }
@@ -468,7 +556,7 @@ fn classify_context(
     if prefix.after_dot && prefix.qualifier.is_some() {
         return Context::Read;
     }
-    if module.is_some() {
+    if module.is_some() || hls_module.is_some() {
         Context::Read
     } else {
         Context::None
@@ -484,6 +572,9 @@ fn name_in_declaration(ancestors: &[SyntaxNode], cursor: TextSize) -> bool {
             SyntaxKind::MODULE => {
                 ast::Module::cast(ancestor.clone()).is_some_and(|node| is_name(node.name()))
             }
+            SyntaxKind::HLS_MODULE => {
+                ast::HlsModule::cast(ancestor.clone()).is_some_and(|node| is_name(node.name()))
+            }
             SyntaxKind::PARAM_DEC => {
                 ast::ParamDec::cast(ancestor.clone()).is_some_and(|node| is_name(node.name()))
             }
@@ -495,6 +586,12 @@ fn name_in_declaration(ancestors: &[SyntaxNode], cursor: TextSize) -> bool {
             }
             SyntaxKind::SIG_DEC => {
                 ast::SigDec::cast(ancestor.clone()).is_some_and(|node| is_name(node.name()))
+            }
+            SyntaxKind::VAR_DEC => {
+                ast::VarDec::cast(ancestor.clone()).is_some_and(|node| is_name(node.name()))
+            }
+            SyntaxKind::MEM_DEC => {
+                ast::MemDec::cast(ancestor.clone()).is_some_and(|node| is_name(node.name()))
             }
             SyntaxKind::DFF_DEC => {
                 ast::DffDec::cast(ancestor.clone()).is_some_and(|node| is_name(node.name()))
@@ -749,6 +846,414 @@ fn collect_module_candidates(
                 "Repeat variable",
                 Access::READ,
             ));
+        }
+    }
+}
+
+fn collect_hls_module_candidates(
+    db: &dyn Db,
+    project: Project,
+    module: &ast::HlsModule,
+    cursor: TextSize,
+    candidates: &mut Vec<Candidate>,
+) {
+    if let Some(list) = module.param_list() {
+        for param in list.params() {
+            if let Some(name) = param.name() {
+                candidates.push(candidate(
+                    name.text(),
+                    LucidCompletionKind::Param,
+                    "Parameter",
+                    Access::CONSTANT,
+                ));
+            }
+        }
+    }
+    if let Some(list) = module.port_list() {
+        for port in list.ports() {
+            let Some(name) = port.name() else { continue };
+            let access = if port.is_mem() {
+                Access::READ_WRITE
+            } else {
+                match port
+                    .direction()
+                    .and_then(|direction| direction.token())
+                    .map(|token| token.kind())
+                {
+                    Some(SyntaxKind::OUTPUT_KW) => Access::WRITE,
+                    Some(SyntaxKind::INOUT_KW) => Access::READ_WRITE,
+                    _ => Access::READ,
+                }
+            };
+            let detail = if port.is_mem() { "Memory port" } else { "Port" };
+            let mut item = candidate(name.text(), LucidCompletionKind::Port, detail, access);
+            add_struct_members_for_hls_width(
+                db,
+                project,
+                module,
+                port.width().as_ref(),
+                access,
+                &mut item,
+            );
+            candidates.push(item);
+        }
+    }
+
+    let Some(body) = module.body() else { return };
+    collect_hls_statements(db, project, module, body.stats(), cursor, candidates);
+
+    for for_stat in body.syntax().descendants().filter_map(ast::ForStat::cast) {
+        if !contains_cursor(for_stat.syntax().text_range(), cursor) {
+            continue;
+        }
+        let exprs: Vec<_> = for_stat.expressions().collect();
+        if exprs.len() > 1
+            && let ast::Expr::Signal(signal) = &exprs[0]
+            && let Some(name) = signal.name()
+        {
+            candidates.push(candidate(
+                name.text(),
+                LucidCompletionKind::Signal,
+                "For loop variable",
+                Access::READ,
+            ));
+        }
+    }
+    for repeat in body
+        .syntax()
+        .descendants()
+        .filter_map(ast::RepeatStat::cast)
+    {
+        if !contains_cursor(repeat.syntax().text_range(), cursor) {
+            continue;
+        }
+        let exprs: Vec<_> = repeat.expressions().collect();
+        if exprs.len() > 1
+            && let ast::Expr::Signal(signal) = &exprs[0]
+            && let Some(name) = signal.name()
+        {
+            candidates.push(candidate(
+                name.text(),
+                LucidCompletionKind::Signal,
+                "Repeat variable",
+                Access::READ,
+            ));
+        }
+    }
+}
+
+fn collect_hls_statements(
+    db: &dyn Db,
+    project: Project,
+    module: &ast::HlsModule,
+    statements: impl Iterator<Item = ast::HlsStat>,
+    cursor: TextSize,
+    candidates: &mut Vec<Candidate>,
+) {
+    for stat in statements {
+        let before_cursor = stat.syntax().text_range().end() <= cursor;
+        match &stat {
+            ast::HlsStat::Const(constant) if before_cursor => {
+                if let Some(name) = constant.name() {
+                    candidates.push(candidate(
+                        name.text(),
+                        LucidCompletionKind::Constant,
+                        "Constant",
+                        Access::CONSTANT,
+                    ));
+                }
+            }
+            ast::HlsStat::Sig(signal) if before_cursor => {
+                if let Some(name) = signal.name() {
+                    let mut item = candidate(
+                        name.text(),
+                        LucidCompletionKind::Signal,
+                        "Local signal",
+                        Access::READ_WRITE,
+                    );
+                    add_struct_members_for_hls_width(
+                        db,
+                        project,
+                        module,
+                        signal.width().as_ref(),
+                        item.access,
+                        &mut item,
+                    );
+                    candidates.push(item);
+                }
+            }
+            ast::HlsStat::Var(var_dec) if before_cursor => {
+                if let Some(name) = var_dec.name() {
+                    let mut item = candidate(
+                        name.text(),
+                        LucidCompletionKind::Signal,
+                        "HLS variable",
+                        Access::READ_WRITE,
+                    );
+                    add_struct_members_for_hls_width(
+                        db,
+                        project,
+                        module,
+                        var_dec.width().as_ref(),
+                        item.access,
+                        &mut item,
+                    );
+                    candidates.push(item);
+                }
+            }
+            ast::HlsStat::Mem(mem_dec) if before_cursor => {
+                if let Some(name) = mem_dec.name() {
+                    let mut item = candidate(
+                        name.text(),
+                        LucidCompletionKind::Signal,
+                        "HLS memory",
+                        Access::READ_WRITE,
+                    );
+                    add_struct_members_for_hls_width(
+                        db,
+                        project,
+                        module,
+                        mem_dec.width().as_ref(),
+                        item.access,
+                        &mut item,
+                    );
+                    candidates.push(item);
+                }
+            }
+            ast::HlsStat::Enum(enumeration) if before_cursor => {
+                if let Some(name) = enumeration.name() {
+                    let mut item =
+                        candidate(name.text(), LucidCompletionKind::Enum, "Enum", Access::READ);
+                    item.access.constant = true;
+                    item.members = enumeration
+                        .variants()
+                        .map(|variant| {
+                            member(
+                                completion(
+                                    &variant.text(),
+                                    LucidCompletionKind::EnumMember,
+                                    "Enum member",
+                                ),
+                                Access::CONSTANT,
+                            )
+                        })
+                        .collect();
+                    candidates.push(item);
+                }
+            }
+            ast::HlsStat::ModuleInst(instance) if before_cursor => {
+                if let (Some(module_name), Some(instance_name)) =
+                    (instance.module_name(), instance.name())
+                {
+                    candidates.push(candidate(
+                        instance_name.text(),
+                        LucidCompletionKind::Instance,
+                        &format!("HLS instance of {}", module_name.text()),
+                        Access::READ_WRITE,
+                    ));
+                }
+            }
+            ast::HlsStat::If(if_stat) => {
+                if let Some(block) = if_stat.then_block()
+                    && contains_cursor(block.syntax().text_range(), cursor)
+                {
+                    collect_hls_statements(
+                        db,
+                        project,
+                        module,
+                        block.hls_statements(),
+                        cursor,
+                        candidates,
+                    );
+                }
+                if let Some(else_stat) = if_stat.else_stat() {
+                    if let Some(block) = else_stat.block()
+                        && contains_cursor(block.syntax().text_range(), cursor)
+                    {
+                        collect_hls_statements(
+                            db,
+                            project,
+                            module,
+                            block.hls_statements(),
+                            cursor,
+                            candidates,
+                        );
+                    }
+                    if let Some(nested) = else_stat.if_stat()
+                        && contains_cursor(nested.syntax().text_range(), cursor)
+                    {
+                        collect_hls_statements(
+                            db,
+                            project,
+                            module,
+                            std::iter::once(ast::HlsStat::If(nested)),
+                            cursor,
+                            candidates,
+                        );
+                    }
+                }
+            }
+            ast::HlsStat::Case(case_stat) => {
+                for element in case_stat.elements() {
+                    if let Some(block) = element.block()
+                        && contains_cursor(block.syntax().text_range(), cursor)
+                    {
+                        collect_hls_statements(
+                            db,
+                            project,
+                            module,
+                            block.hls_statements(),
+                            cursor,
+                            candidates,
+                        );
+                    }
+                }
+            }
+            ast::HlsStat::While(while_stat) => {
+                if let Some(block) = while_stat.block()
+                    && contains_cursor(block.syntax().text_range(), cursor)
+                {
+                    collect_hls_statements(
+                        db,
+                        project,
+                        module,
+                        block.hls_statements(),
+                        cursor,
+                        candidates,
+                    );
+                }
+            }
+            ast::HlsStat::For(for_stat) => {
+                if let Some(block) = for_stat.block()
+                    && contains_cursor(block.syntax().text_range(), cursor)
+                {
+                    collect_hls_statements(
+                        db,
+                        project,
+                        module,
+                        block.hls_statements(),
+                        cursor,
+                        candidates,
+                    );
+                }
+            }
+            ast::HlsStat::Repeat(repeat) => {
+                if let Some(block) = repeat.block()
+                    && contains_cursor(block.syntax().text_range(), cursor)
+                {
+                    collect_hls_statements(
+                        db,
+                        project,
+                        module,
+                        block.hls_statements(),
+                        cursor,
+                        candidates,
+                    );
+                }
+            }
+            ast::HlsStat::Par(par_stat) => {
+                if let Some(block) = par_stat.block()
+                    && contains_cursor(block.syntax().text_range(), cursor)
+                {
+                    collect_hls_statements(
+                        db,
+                        project,
+                        module,
+                        block.hls_statements(),
+                        cursor,
+                        candidates,
+                    );
+                }
+            }
+            ast::HlsStat::Block(block) if contains_cursor(block.syntax().text_range(), cursor) => {
+                collect_hls_statements(
+                    db,
+                    project,
+                    module,
+                    block.hls_statements(),
+                    cursor,
+                    candidates,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn add_struct_members_for_hls_width(
+    db: &dyn Db,
+    project: Project,
+    module: &ast::HlsModule,
+    width: Option<&ast::SignalWidth>,
+    access: Access,
+    candidate: &mut Candidate,
+) {
+    let Some(struct_path) = width
+        .and_then(ast::SignalWidth::struct_type)
+        .map(|struct_type| {
+            struct_type
+                .names()
+                .map(|name| name.text())
+                .collect::<Vec<_>>()
+        })
+    else {
+        return;
+    };
+    let Some(last) = struct_path.last() else {
+        return;
+    };
+    if struct_path.len() == 1 {
+        if let Some(body) = module.body() {
+            for stat in body.stats() {
+                if let ast::HlsStat::Struct(structure) = stat
+                    && structure.name().is_some_and(|name| name.text() == *last)
+                {
+                    candidate
+                        .members
+                        .extend(structure.members().filter_map(|struct_member| {
+                            struct_member.name().map(|name| {
+                                member(
+                                    completion(
+                                        &name.text(),
+                                        LucidCompletionKind::StructMember,
+                                        "Struct member",
+                                    ),
+                                    access,
+                                )
+                            })
+                        }));
+                }
+            }
+        }
+    } else if let Some(global) = project_index(db, project).global(&struct_path[0]) {
+        let parsed = parse_file(db, global.file(db));
+        for item in parsed.tree().items() {
+            if let ast::Item::Global(global) = item
+                && global
+                    .name()
+                    .is_some_and(|name| name.text() == struct_path[0])
+            {
+                for stat in global.stats() {
+                    if let ast::GlobalStat::Struct(structure) = stat
+                        && structure.name().is_some_and(|name| name.text() == *last)
+                    {
+                        candidate
+                            .members
+                            .extend(structure.members().filter_map(|struct_member| {
+                                struct_member.name().map(|name| {
+                                    member(
+                                        completion(
+                                            &name.text(),
+                                            LucidCompletionKind::StructMember,
+                                            "Struct member",
+                                        ),
+                                        access,
+                                    )
+                                })
+                            }));
+                    }
+                }
+            }
         }
     }
 }
@@ -1298,6 +1803,192 @@ fn line_is_statement_start(text: &str, cursor: usize) -> bool {
 
 fn is_identifier_continue(character: char) -> bool {
     character == '_' || character == '$' || character.is_alphanumeric()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AttributeCompletion {
+    Name {
+        loop_only: bool,
+        allow_backpressure: bool,
+    },
+    PipelineArg,
+    ShareArg,
+}
+
+fn cursor_in_comment_or_string(root: &SyntaxNode, offset: TextSize) -> bool {
+    match root.token_at_offset(offset) {
+        rowan::TokenAtOffset::Single(token) => matches!(
+            token.kind(),
+            SyntaxKind::COMMENT | SyntaxKind::BLOCK_COMMENT | SyntaxKind::STRING
+        ),
+        rowan::TokenAtOffset::Between(left, right) => {
+            (left.kind() == SyntaxKind::COMMENT && left.text().starts_with("//"))
+                || (left.kind() == SyntaxKind::BLOCK_COMMENT && !left.text().ends_with("*/"))
+                || (left.kind() == SyntaxKind::STRING
+                    && (left.text().len() < 2 || !left.text().ends_with('"')))
+                || (matches!(
+                    right.kind(),
+                    SyntaxKind::COMMENT | SyntaxKind::BLOCK_COMMENT
+                ) && left.kind() == right.kind())
+        }
+        rowan::TokenAtOffset::None => false,
+    }
+}
+
+fn attribute_completion_context(
+    text: &str,
+    prefix: &Prefix,
+    node: &SyntaxNode,
+    hls_module: Option<&ast::HlsModule>,
+) -> Option<AttributeCompletion> {
+    let before = text.get(..prefix.start)?;
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    for (index, character) in before.char_indices().rev() {
+        match character {
+            ')' => paren_depth += 1,
+            '(' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    continue;
+                }
+                let inside_paren = before[index + 1..].trim();
+                if inside_paren.ends_with('=') {
+                    return None;
+                }
+                if !inside_paren.is_empty() && !inside_paren.ends_with(',') {
+                    return None;
+                }
+                let before_paren = before[..index].trim_end();
+                let name_start = before_paren
+                    .char_indices()
+                    .rev()
+                    .take_while(|(_, ch)| is_identifier_continue(*ch))
+                    .last()
+                    .map(|(offset, _)| offset)
+                    .unwrap_or(before_paren.len());
+                let attr_name = &before_paren[name_start..];
+                if !before_paren[..name_start].trim_end().ends_with("#[") {
+                    return None;
+                }
+                return match attr_name {
+                    "pipeline" => Some(AttributeCompletion::PipelineArg),
+                    "share" => Some(AttributeCompletion::ShareArg),
+                    _ => None,
+                };
+            }
+            ']' => bracket_depth += 1,
+            '[' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                    continue;
+                }
+                if !before[..index].ends_with('#') || !before[index + 1..].trim().is_empty() {
+                    return None;
+                }
+                let loop_only = node.ancestors().any(|ancestor| {
+                    matches!(ancestor.kind(), SyntaxKind::HLS_BODY | SyntaxKind::BLOCK)
+                });
+                let is_explicit_hls_module = !loop_only
+                    && hls_module.is_some_and(|module| {
+                        module
+                            .syntax()
+                            .children_with_tokens()
+                            .filter_map(|element| element.into_token())
+                            .any(|token| token.kind() == SyntaxKind::MODULE_KW)
+                    });
+                return Some(AttributeCompletion::Name {
+                    loop_only,
+                    allow_backpressure: !loop_only && !is_explicit_hls_module,
+                });
+            }
+            '{' | '}' | ';' => return None,
+            _ => {}
+        }
+    }
+
+    None
+}
+
+fn attribute_completions(context: AttributeCompletion, prefix: &str) -> Vec<LucidCompletion> {
+    let mut candidates = Vec::new();
+    match context {
+        AttributeCompletion::Name {
+            loop_only,
+            allow_backpressure,
+        } => {
+            if allow_backpressure {
+                candidates.push(completion(
+                    "backpressure",
+                    LucidCompletionKind::Keyword,
+                    "#[backpressure] — Add in_ready/out_ready handshaking with output skid buffer (hls pipeline)",
+                ));
+            }
+            candidates.push(completion(
+                "ii",
+                LucidCompletionKind::Keyword,
+                "#[ii(N)] — Target initiation interval >= 1",
+            ));
+            candidates.push(completion(
+                "pipeline",
+                LucidCompletionKind::Keyword,
+                "#[pipeline(ii = N, depth = M)] — Pipeline scheduling constraints",
+            ));
+            if !loop_only {
+                candidates.push(completion(
+                    "target_freq",
+                    LucidCompletionKind::Keyword,
+                    "#[target_freq(\"125MHz\")] — Override target clock frequency for stage cutting",
+                ));
+                candidates.push(completion(
+                    "clock_margin",
+                    LucidCompletionKind::Keyword,
+                    "#[clock_margin(0.25)] — Routing delay safety margin fraction (0.0–1.0)",
+                ));
+            }
+            candidates.push(completion(
+                "share",
+                LucidCompletionKind::Keyword,
+                "#[share(false)] — Enable or disable resource sharing",
+            ));
+        }
+        AttributeCompletion::PipelineArg => {
+            candidates.push(completion(
+                "ii",
+                LucidCompletionKind::Keyword,
+                "ii = N — Target initiation interval >= 1",
+            ));
+            candidates.push(completion(
+                "depth",
+                LucidCompletionKind::Keyword,
+                "depth = M — Pipeline depth >= 1",
+            ));
+        }
+        AttributeCompletion::ShareArg => {
+            candidates.push(completion(
+                "true",
+                LucidCompletionKind::Keyword,
+                "Enable resource sharing",
+            ));
+            candidates.push(completion(
+                "false",
+                LucidCompletionKind::Keyword,
+                "Disable resource sharing",
+            ));
+        }
+    }
+
+    let mut scored = candidates
+        .into_iter()
+        .filter_map(|item| completion_match_score(&item.label, prefix).map(|score| (score, item)))
+        .collect::<Vec<_>>();
+    scored.sort_by(|left, right| {
+        left.0
+            .cmp(&right.0)
+            .then_with(|| left.1.label.cmp(&right.1.label))
+    });
+    scored.into_iter().map(|(_, item)| item).collect()
 }
 
 #[cfg(test)]

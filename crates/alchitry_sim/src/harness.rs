@@ -1163,6 +1163,7 @@ mod tests {
                 files: Vec::new(),
                 diagnostics: Vec::new(),
                 name_map: NameMap::default(),
+                hls_reports: Vec::new(),
             },
         };
 

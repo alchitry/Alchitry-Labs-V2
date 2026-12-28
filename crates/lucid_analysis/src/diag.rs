@@ -99,3 +99,16 @@ pub fn file_diagnostics(db: &dyn Db, project: Project, file: SourceFile) -> Vec<
         .filter(|diagnostic| diagnostic.file == file.id(db))
         .collect()
 }
+
+pub fn module_diagnostics_in(
+    db: &dyn Db,
+    project: Project,
+    module: crate::db::ModuleId<'_>,
+    env: crate::db::ParamEnv<'_>,
+) -> Vec<Diagnostic> {
+    let _ = check_module(db, project, module, env);
+    check_module::accumulated::<Diagnostics>(db, project, module, env)
+        .iter()
+        .map(|diagnostic| diagnostic.0.clone())
+        .collect()
+}

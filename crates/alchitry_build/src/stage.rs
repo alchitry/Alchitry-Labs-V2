@@ -150,7 +150,10 @@ pub fn stage_sources(
     }
 
     let inputs = workspace.build_inputs();
-    let options = lucid_sv::TranslateOptions { simulation: false };
+    let options = lucid_sv::TranslateOptions {
+        simulation: false,
+        ..Default::default()
+    };
     let translation = workspace.translate_with(&options);
     let errors = translation
         .diagnostics

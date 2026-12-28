@@ -30,7 +30,7 @@ pub(crate) struct ConstraintCacheKey {
 #[derive(Clone)]
 pub(crate) struct ConstraintCache {
     key: ConstraintCacheKey,
-    set: ConstraintSet,
+    pub(crate) set: ConstraintSet,
     diagnostics: Vec<Diagnostic>,
 }
 

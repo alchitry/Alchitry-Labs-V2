@@ -1238,6 +1238,7 @@ fn project_summary_filters_problems_and_displays_enriched_timing(cx: &mut TestAp
                         destination: Some("acc_reg[31]/D".to_owned()),
                         data_path_delay_ns: Some(11.05),
                         logic_levels: Some(8),
+                        ..Default::default()
                     }),
                     ..Default::default()
                 }),

@@ -1,0 +1,301 @@
+// Synthesizable IEEE-754 (float32, float16) and bfloat16 Calyx primitive signatures.
+// Implementations live in `float.sv` and are embedded in-memory by `lucid_calyx`.
+
+extern "float.sv" {
+  // === float32 (IEEE-754 binary32: 1 sign, 8 exp, 23 mant) ===
+  primitive std_f32_add<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 32,
+    @write_together(1) @data right: 32
+  ) -> (
+    @stable out: 32,
+    @done done: 1
+  );
+
+  primitive std_f32_sub<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 32,
+    @write_together(1) @data right: 32
+  ) -> (
+    @stable out: 32,
+    @done done: 1
+  );
+
+  primitive std_f32_mult<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 32,
+    @write_together(1) @data right: 32
+  ) -> (
+    @stable out: 32,
+    @done done: 1
+  );
+
+  primitive std_f32_div<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: 32,
+    @write_together(1) @data right: 32
+  ) -> (
+    @stable out: 32,
+    @done done: 1
+  );
+
+  primitive std_f32_sqrt<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data in: 32
+  ) -> (
+    @stable out: 32,
+    @done done: 1
+  );
+
+  comb primitive std_f32_neg<"share"=1>(@data in: 32) -> (out: 32);
+  comb primitive std_f32_eq<"share"=1>(@data left: 32, @data right: 32) -> (out: 1);
+  comb primitive std_f32_neq<"share"=1>(@data left: 32, @data right: 32) -> (out: 1);
+  comb primitive std_f32_lt<"share"=1>(@data left: 32, @data right: 32) -> (out: 1);
+  comb primitive std_f32_le<"share"=1>(@data left: 32, @data right: 32) -> (out: 1);
+  comb primitive std_f32_gt<"share"=1>(@data left: 32, @data right: 32) -> (out: 1);
+  comb primitive std_f32_ge<"share"=1>(@data left: 32, @data right: 32) -> (out: 1);
+
+  // === float16 (IEEE-754 binary16: 1 sign, 5 exp, 10 mant) ===
+  primitive std_f16_add<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 16,
+    @write_together(1) @data right: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  primitive std_f16_sub<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 16,
+    @write_together(1) @data right: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  primitive std_f16_mult<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 16,
+    @write_together(1) @data right: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  primitive std_f16_div<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: 16,
+    @write_together(1) @data right: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  primitive std_f16_sqrt<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data in: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  comb primitive std_f16_neg<"share"=1>(@data in: 16) -> (out: 16);
+  comb primitive std_f16_eq<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_f16_neq<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_f16_lt<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_f16_le<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_f16_gt<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_f16_ge<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+
+  // === bfloat16 (Brain float16: 1 sign, 8 exp, 7 mant) ===
+  primitive std_bf16_add<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 16,
+    @write_together(1) @data right: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  primitive std_bf16_sub<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 16,
+    @write_together(1) @data right: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  primitive std_bf16_mult<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @interval(3) @go go: 1,
+    @write_together(1) @data left: 16,
+    @write_together(1) @data right: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  primitive std_bf16_div<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data left: 16,
+    @write_together(1) @data right: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  primitive std_bf16_sqrt<"state_share"=1>(
+    @clk clk: 1,
+    @reset reset: 1,
+    @write_together(1) @go go: 1,
+    @write_together(1) @data in: 16
+  ) -> (
+    @stable out: 16,
+    @done done: 1
+  );
+
+  comb primitive std_bf16_neg<"share"=1>(@data in: 16) -> (out: 16);
+  comb primitive std_bf16_eq<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_bf16_neq<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_bf16_lt<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_bf16_le<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_bf16_gt<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+  comb primitive std_bf16_ge<"share"=1>(@data left: 16, @data right: 16) -> (out: 1);
+
+  // === Float <-> Float casts ===
+  comb primitive std_f32_to_f16<"share"=1>(@data in: 32) -> (out: 16);
+  comb primitive std_f32_to_bf16<"share"=1>(@data in: 32) -> (out: 16);
+  comb primitive std_f16_to_f32<"share"=1>(@data in: 16) -> (out: 32);
+  comb primitive std_f16_to_bf16<"share"=1>(@data in: 16) -> (out: 16);
+  comb primitive std_bf16_to_f32<"share"=1>(@data in: 16) -> (out: 32);
+  comb primitive std_bf16_to_f16<"share"=1>(@data in: 16) -> (out: 16);
+
+  // === Integer / Fixed-Point <-> Float casts ===
+  comb primitive std_int_to_f32<"share"=1>[IN_W, IS_SIGNED, FRAC_BITS](@data in: IN_W) -> (out: 32);
+  comb primitive std_int_to_f16<"share"=1>[IN_W, IS_SIGNED, FRAC_BITS](@data in: IN_W) -> (out: 16);
+  comb primitive std_int_to_bf16<"share"=1>[IN_W, IS_SIGNED, FRAC_BITS](@data in: IN_W) -> (out: 16);
+
+  comb primitive std_f32_to_int<"share"=1>[OUT_W, IS_SIGNED, FRAC_BITS](@data in: 32) -> (out: OUT_W);
+  comb primitive std_f16_to_int<"share"=1>[OUT_W, IS_SIGNED, FRAC_BITS](@data in: 16) -> (out: OUT_W);
+  comb primitive std_bf16_to_int<"share"=1>[OUT_W, IS_SIGNED, FRAC_BITS](@data in: 16) -> (out: OUT_W);
+
+  // === Streaming II=1 pipelined FP units (stallable via `en`, 3-cycle latency) ===
+  primitive alchitry_pipe_f32_add(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 32,
+    @data right: 32
+  ) -> (
+    out: 32
+  );
+
+  primitive alchitry_pipe_f32_sub(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 32,
+    @data right: 32
+  ) -> (
+    out: 32
+  );
+
+  primitive alchitry_pipe_f32_mult(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 32,
+    @data right: 32
+  ) -> (
+    out: 32
+  );
+
+  primitive alchitry_pipe_f16_add(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 16,
+    @data right: 16
+  ) -> (
+    out: 16
+  );
+
+  primitive alchitry_pipe_f16_sub(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 16,
+    @data right: 16
+  ) -> (
+    out: 16
+  );
+
+  primitive alchitry_pipe_f16_mult(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 16,
+    @data right: 16
+  ) -> (
+    out: 16
+  );
+
+  primitive alchitry_pipe_bf16_add(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 16,
+    @data right: 16
+  ) -> (
+    out: 16
+  );
+
+  primitive alchitry_pipe_bf16_sub(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 16,
+    @data right: 16
+  ) -> (
+    out: 16
+  );
+
+  primitive alchitry_pipe_bf16_mult(
+    @clk clk: 1,
+    @reset reset: 1,
+    en: 1,
+    @data left: 16,
+    @data right: 16
+  ) -> (
+    out: 16
+  );
+}

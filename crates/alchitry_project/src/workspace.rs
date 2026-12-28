@@ -13,12 +13,13 @@ use alchitry_library::{Component, ComponentLibrary};
 use lucid_analysis::value::{Bit, BitList, Value, Width};
 use lucid_analysis::{
     AnalysisDatabase, Direction, ExternalModule, ModuleInterface, ModuleRef, ParamInfo, PortInfo,
-    Project, SourceFile, TopInterface, parse_file, project_index, top_interface,
+    Project, SourceFile, TopInterface, module_signature, parse_file, project_index, top_interface,
 };
 use lucid_syntax::format::format as format_lucid;
 use salsa::Setter as _;
 use sv_adapter::{
-    SvAnalysis, SvDirection, SvModule, SvOptions, SvSource, SvSymbolKey, SvType, analyze,
+    LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvAnalysis, SvBits, SvDirection, SvModule, SvOptions,
+    SvRootOverride, SvSource, SvSymbolKey, SvType, analyze, discover_lucid_instantiations,
 };
 use text_size::{TextRange, TextSize};
 
@@ -129,6 +130,8 @@ pub struct Workspace {
     python_checker: Option<Box<dyn PythonChecker>>,
     cached_python_key: Option<Vec<(FileId, PathBuf, String)>>,
     cached_python_diagnostics: Vec<Diagnostic>,
+    pub(crate) hls_input_revision: u64,
+    pub(crate) cached_hls_schedule: Option<crate::hls_schedule::CachedHlsSchedule>,
 }
 
 impl Default for Workspace {
@@ -177,6 +180,8 @@ impl Workspace {
             python_checker: None,
             cached_python_key: None,
             cached_python_diagnostics: Vec::new(),
+            hls_input_revision: 0,
+            cached_hls_schedule: None,
         }
     }
 
@@ -201,17 +206,22 @@ impl Workspace {
             }
             file.language = language;
             file.role = role;
+            let file_id = file.id;
             if text_or_language_changed {
-                self.cached_acf_parses.remove(&file.id);
+                self.cached_acf_parses.remove(&file_id);
             }
             if symbols_changed {
                 self.cached_symbols = None;
                 self.constraint_cache = None;
+                self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
+                if language == Language::Lucid {
+                    self.sync_lucid_file_lists();
+                }
                 if affects_sv {
                     self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
                 }
             }
-            return Ok(file.id);
+            return Ok(file_id);
         }
 
         let id = FileId(self.next_file_id);
@@ -234,6 +244,10 @@ impl Workspace {
         );
         self.cached_symbols = None;
         self.constraint_cache = None;
+        self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
+        if language == Language::Lucid {
+            self.sync_lucid_file_lists();
+        }
         if is_sv_language(language) || role == FileRole::Test {
             self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
         }
@@ -247,6 +261,10 @@ impl Workspace {
             self.cached_acf_parses.remove(&file.id);
             self.cached_symbols = None;
             self.constraint_cache = None;
+            self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
+            if file.language == Language::Lucid {
+                self.sync_lucid_file_lists();
+            }
             if let Some(info) = self.project_info.as_mut() {
                 info.files.retain(|entry| entry.id != file.id);
                 if info.top_file == Some(file.id) {
@@ -278,6 +296,7 @@ impl Workspace {
     pub fn set_top(&mut self, top: Option<String>) {
         self.top_override = top;
         self.apply_effective_top();
+        self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
     }
 
     pub fn set_board(&mut self, board: Option<Board>) {
@@ -287,6 +306,7 @@ impl Workspace {
             info.board = board;
         }
         self.constraint_cache = None;
+        self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
     }
 
     pub fn board(&self) -> Option<Board> {
@@ -354,11 +374,15 @@ impl Workspace {
                         lucid_syntax::ast::Item::Module(module)
                             if module.name().is_some_and(|name| name.text() == top) =>
                         {
-                            Some(module)
+                            module.port_list()
+                        }
+                        lucid_syntax::ast::Item::HlsModule(module)
+                            if module.name().is_some_and(|name| name.text() == top) =>
+                        {
+                            module.port_list()
                         }
                         _ => None,
                     })
-                    .and_then(|module| module.port_list())
                     .map(|ports| {
                         ports
                             .ports()
@@ -499,11 +523,226 @@ impl Workspace {
     }
 
     pub fn translate(&self) -> lucid_sv::Translation {
-        lucid_sv::translate(&self.db, self.project)
+        self.translate_with(&lucid_sv::TranslateOptions::default())
+    }
+
+    /// Returns the HLS target FPGA family derived from the workspace's board.
+    pub fn hls_target_family(&self) -> lucid_sv::TargetFamily {
+        match self.board.map(Board::family) {
+            Some(alchitry_boards::FpgaFamily::Ice40) => lucid_sv::TargetFamily::Ice40,
+            Some(alchitry_boards::FpgaFamily::Artix7) => lucid_sv::TargetFamily::Artix7,
+            None => lucid_sv::TargetFamily::Generic,
+        }
+    }
+
+    /// Returns the fastest clock period (in nanoseconds) declared in the
+    /// project's parsed `.acf` constraints, if available.
+    pub fn hls_clock_period_ns(&self) -> Option<f64> {
+        let max_hz = if let Some(cache) = &self.constraint_cache {
+            cache
+                .set
+                .pins
+                .iter()
+                .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
+                .filter(|&hz| hz > 0)
+                .max()?
+        } else {
+            let acf_files: Vec<alchitry_constraints::ConstraintFile> = self
+                .files
+                .values()
+                .filter(|file| file.language == Language::Acf)
+                .map(|file| alchitry_constraints::ConstraintFile {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                    library: file.role == FileRole::Library,
+                })
+                .collect();
+            if acf_files.is_empty() {
+                return None;
+            }
+            let (set, _) = alchitry_constraints::check_acf(&acf_files, self.board, None);
+            set.pins
+                .iter()
+                .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
+                .filter(|&hz| hz > 0)
+                .max()?
+        };
+        Some(1_000_000_000.0 / (max_hz as f64))
     }
 
     pub fn translate_with(&self, options: &lucid_sv::TranslateOptions) -> lucid_sv::Translation {
-        lucid_sv::translate_with(&self.db, self.project, options)
+        self.translate_with_extra_sv(options, &[])
+    }
+
+    /// Translates the Lucid modules (and globals) declared in `file` as a
+    /// detached preview independent of `top` and external SV callers, applying
+    /// any user-entered parameter overrides for monomorphized modules.
+    pub fn translate_file_preview(
+        &self,
+        file: FileId,
+        param_overrides: &HashMap<String, Vec<(String, String)>>,
+    ) -> Option<lucid_sv::PreviewTranslation> {
+        let entry = self.file(file)?;
+        if entry.language != Language::Lucid {
+            return None;
+        }
+        let options = lucid_sv::TranslateOptions {
+            target_family: self.hls_target_family(),
+            clock_period_ns: self.hls_clock_period_ns(),
+            ..lucid_sv::TranslateOptions::default()
+        };
+        Some(lucid_sv::translate_file_preview(
+            &self.db,
+            self.project,
+            entry.source,
+            param_overrides,
+            &options,
+        ))
+    }
+
+    /// Translates the Lucid project to SystemVerilog, automatically discovering
+    /// concrete instantiations of Lucid modules inside project SystemVerilog
+    /// sources (and testbenches when `options.simulation` is true, plus any
+    /// `extra_sv_sources`) so monomorphized modules emit zero-modification SV
+    /// dispatch wrappers.
+    pub fn translate_with_extra_sv(
+        &self,
+        options: &lucid_sv::TranslateOptions,
+        extra_sv_sources: &[(PathBuf, String)],
+    ) -> lucid_sv::Translation {
+        let mut base_options = options.clone();
+        if base_options.target_family == lucid_sv::TargetFamily::Generic {
+            base_options.target_family = self.hls_target_family();
+        }
+        if base_options.clock_period_ns.is_none() {
+            base_options.clock_period_ns = self.hls_clock_period_ns();
+        }
+        let mut sv_sources: Vec<SvSource> = self
+            .files
+            .values()
+            .filter(|file| {
+                file.language == Language::SystemVerilog
+                    && matches!(file.role, FileRole::Source | FileRole::Library)
+                    || (base_options.simulation
+                        && file.language == Language::SystemVerilog
+                        && file.role == FileRole::Test)
+            })
+            .map(|file| SvSource {
+                file: file.id,
+                path: file.path.clone(),
+                text: file.text.clone(),
+            })
+            .collect();
+        for (idx, (path, text)) in extra_sv_sources.iter().enumerate() {
+            sv_sources.push(SvSource {
+                file: FileId(0xF000_0000u32.saturating_add(idx as u32)),
+                path: path.clone(),
+                text: text.clone(),
+            });
+        }
+        if sv_sources.is_empty() {
+            return lucid_sv::translate_with(&self.db, self.project, &base_options);
+        }
+
+        let sv_headers = self.sv_sources(Language::SystemVerilogHeader);
+        let lucid_stubs = self.lucid_stub_specs();
+        if lucid_stubs.is_empty() {
+            return lucid_sv::translate_with(&self.db, self.project, &base_options);
+        }
+
+        let mut resolved_options = base_options.clone();
+        let mut sv_root_overrides: Vec<sv_adapter::SvRootOverride> = Vec::new();
+        let mut seen_root_overrides = HashSet::<(String, Vec<(String, String)>)>::new();
+
+        // Seed SV root overrides from Lucid->SV instantiations first so SV
+        // modules instantiated by Lucid are elaborated with Lucid's actual
+        // parameter values rather than leaking unused default instantiations.
+        for call in lucid_sv::external_sv_instantiations(&self.db, self.project, &resolved_options)
+        {
+            let key = (call.module.clone(), call.params.clone());
+            if seen_root_overrides.insert(key) {
+                sv_root_overrides.push(SvRootOverride {
+                    module: call.module,
+                    params: call.params,
+                });
+            }
+        }
+
+        for _ in 0..8 {
+            let discovered = discover_lucid_instantiations(
+                &sv_sources,
+                &sv_headers,
+                &lucid_stubs,
+                &sv_root_overrides,
+            );
+            resolved_options.external_instances = options.external_instances.clone();
+            for inst in discovered {
+                let ext = lucid_sv::ExternalLucidInstance {
+                    module: inst.module,
+                    params: inst
+                        .params
+                        .into_iter()
+                        .map(|(name, bits)| (name, sv_bits_to_lucid_param(&bits)))
+                        .collect(),
+                };
+                if !resolved_options.external_instances.contains(&ext) {
+                    resolved_options.external_instances.push(ext);
+                }
+            }
+
+            let sv_calls =
+                lucid_sv::external_sv_instantiations(&self.db, self.project, &resolved_options);
+            let mut added_root = false;
+            for call in sv_calls {
+                let key = (call.module.clone(), call.params.clone());
+                if seen_root_overrides.insert(key) {
+                    sv_root_overrides.push(SvRootOverride {
+                        module: call.module,
+                        params: call.params,
+                    });
+                    added_root = true;
+                }
+            }
+            if !added_root {
+                break;
+            }
+        }
+
+        lucid_sv::translate_with(&self.db, self.project, &resolved_options)
+    }
+
+    fn lucid_stub_specs(&self) -> Vec<LucidStubSpec> {
+        let index = project_index(&self.db, self.project);
+        let extern_files = self.project.extern_files(&self.db);
+        let mut specs = Vec::new();
+        for (name, module_ref) in &index.modules {
+            let ModuleRef::Lucid(module_id) = *module_ref else {
+                continue;
+            };
+            if extern_files.contains(&module_id.file(&self.db)) {
+                continue;
+            }
+            let sig = module_signature(&self.db, self.project, module_id);
+            let params = sig
+                .params
+                .iter()
+                .map(|param| {
+                    let default_expr = param
+                        .default
+                        .as_ref()
+                        .filter(|info| info.constness.is_known())
+                        .and_then(|info| lucid_value_to_sv_literal(&info.value))
+                        .unwrap_or_else(|| REQUIRED_PARAM_SENTINEL.to_owned());
+                    (param.name.clone(), default_expr)
+                })
+                .collect();
+            specs.push(LucidStubSpec {
+                name: name.clone(),
+                params,
+            });
+        }
+        specs
     }
 
     pub fn test_files(&self) -> Vec<WorkspaceFile> {
@@ -886,12 +1125,15 @@ impl Workspace {
         for ancestor in token.parent_ancestors() {
             match ancestor.kind() {
                 lucid_syntax::SyntaxKind::SIG_DEC => return "signal",
+                lucid_syntax::SyntaxKind::VAR_DEC => return "variable",
+                lucid_syntax::SyntaxKind::MEM_DEC => return "memory",
                 lucid_syntax::SyntaxKind::DFF_DEC => return "dff",
                 lucid_syntax::SyntaxKind::CONST_DEC => return "constant",
                 lucid_syntax::SyntaxKind::MODULE_INST => return "module instance",
                 lucid_syntax::SyntaxKind::STRUCT_DEC => return "struct",
                 lucid_syntax::SyntaxKind::ENUM_DEC => return "enum",
                 lucid_syntax::SyntaxKind::REPEAT_STAT => return "repeat variable",
+                lucid_syntax::SyntaxKind::FOR_STAT => return "for variable",
                 _ => {}
             }
         }
@@ -1038,7 +1280,7 @@ impl Workspace {
         externals
     }
 
-    pub(crate) fn sync_lucid_project_inputs(&mut self, externals: Vec<ExternalModule>) {
+    pub(crate) fn sync_lucid_file_lists(&mut self) {
         let mut files = Vec::new();
         let mut extern_files = Vec::new();
         for file in self
@@ -1060,6 +1302,10 @@ impl Workspace {
         if self.project.extern_files(&self.db).as_slice() != extern_files.as_slice() {
             self.project.set_extern_files(&mut self.db).to(extern_files);
         }
+    }
+
+    pub(crate) fn sync_lucid_project_inputs(&mut self, externals: Vec<ExternalModule>) {
+        self.sync_lucid_file_lists();
         if self.project.externals(&self.db).as_slice() != externals.as_slice() {
             self.project.set_externals(&mut self.db).to(externals);
         }
@@ -1169,6 +1415,60 @@ fn unknown_width(ty: &SvType) -> Width {
     match ty {
         SvType::Bits(_) | SvType::Unknown => Width::UnknownBits,
         SvType::Array(_, element) => Width::UnknownArray(Box::new(concrete_width(element))),
+    }
+}
+
+fn sv_bits_to_lucid_param(value: &SvBits) -> Value {
+    let raw = BitList::new(
+        value
+            .bits
+            .iter()
+            .map(|bit| if *bit { Bit::B1 } else { Bit::B0 })
+            .collect(),
+        value.signed,
+    );
+    // SystemVerilog unsized integer literals (e.g. `#(.SIZE(16))`) elaborate as
+    // 32-bit signed `int`. Narrow them to Lucid's minimum-bit literal width so
+    // concatenations and widths inside Lucid behave like native Lucid literals.
+    if value.bits.len() == 32
+        && value.signed
+        && let Some(int) = raw.to_bigint(true)
+    {
+        let width = BitList::minimum_bits(&int);
+        let signed = value.bits.last().copied().unwrap_or(false);
+        return Value::Bits(BitList::from_bigint(&int, width, signed));
+    }
+    Value::Bits(raw)
+}
+
+fn lucid_value_to_sv_literal(value: &Value) -> Option<String> {
+    match value {
+        Value::Bits(bits) => {
+            if bits.bits.is_empty() {
+                return None;
+            }
+            let digits = bits
+                .bits
+                .iter()
+                .rev()
+                .map(|bit| bit.as_char())
+                .collect::<String>();
+            Some(format!(
+                "{}'{}b{digits}",
+                bits.width(),
+                if bits.signed { "s" } else { "" }
+            ))
+        }
+        Value::Array(values) => Some(format!(
+            "{{{}}}",
+            values
+                .iter()
+                .rev()
+                .map(lucid_value_to_sv_literal)
+                .collect::<Option<Vec<_>>>()?
+                .join(", ")
+        )),
+        _ => None,
     }
 }
 

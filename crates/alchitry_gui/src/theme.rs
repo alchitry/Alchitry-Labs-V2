@@ -38,6 +38,7 @@ pub(crate) fn clamp_editor_font_size(size: f32) -> f32 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct SyntaxPalette {
     pub keyword: u32,
+    pub annotation: u32,
     pub declaration: u32,
     pub module: u32,
     pub string: u32,
@@ -56,6 +57,7 @@ impl Default for SyntaxPalette {
     fn default() -> Self {
         Self {
             keyword: 0x0abfbf,
+            annotation: 0x33a87b,
             declaration: 0x0a8dbf,
             module: 0xfaac1f,
             string: 0x77bf0a,
@@ -75,6 +77,7 @@ impl SyntaxPalette {
     pub(crate) fn light() -> Self {
         Self {
             keyword: 0x007b83,
+            annotation: 0x2a7d5c,
             declaration: 0x0b63a8,
             module: 0xa85d08,
             string: 0x3f7d0a,
@@ -93,6 +96,7 @@ impl SyntaxPalette {
     pub(crate) fn style(&self, kind: &str) -> HighlightStyle {
         let color = match kind {
             "keyword" | "default_keyword" | "signed" => self.keyword,
+            "annotation" => self.annotation,
             "declaration" => self.declaration,
             "module" => self.module,
             "string" => self.string,
@@ -436,6 +440,7 @@ mod tests {
         let syntax = light.syntax;
         for color in [
             syntax.keyword,
+            syntax.annotation,
             syntax.declaration,
             syntax.module,
             syntax.string,

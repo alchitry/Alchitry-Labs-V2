@@ -145,9 +145,10 @@ fn x_brace_predicate_splits_inside_words_and_numbers() {
 }
 
 #[test]
-fn minus_before_an_integer_remains_a_separate_operator() {
+fn minus_before_an_integer_or_real_remains_a_separate_operator() {
     assert_eq!(kinds("a-2"), vec![K::TYPE_ID, K::MINUS, K::INT]);
-    assert_eq!(kinds("a-2.5"), vec![K::TYPE_ID, K::REAL]);
+    assert_eq!(kinds("a-2.5"), vec![K::TYPE_ID, K::MINUS, K::REAL]);
+    assert_eq!(kinds("1.0-0.5"), vec![K::REAL, K::MINUS, K::REAL]);
 }
 
 #[test]
@@ -205,13 +206,29 @@ fn lexes_all_punctuation_and_operators() {
 
 #[test]
 fn lexes_real_literals() {
-    let source = "-1.5 .5 -.5 2. -2. 0.0";
+    let source = "-1.5 .5 -.5 2. -2. 0.0 1e-5 2.5E+3 1_000.25";
     assert_eq!(text_from_tokens(source), source);
     let non_ws: Vec<_> = kinds(source)
         .into_iter()
         .filter(|kind| *kind != K::WHITESPACE)
         .collect();
-    assert_eq!(non_ws, vec![K::REAL; 6]);
+    assert_eq!(
+        non_ws,
+        vec![
+            K::MINUS,
+            K::REAL,
+            K::REAL,
+            K::MINUS,
+            K::REAL,
+            K::REAL,
+            K::MINUS,
+            K::REAL,
+            K::REAL,
+            K::REAL,
+            K::REAL,
+            K::REAL,
+        ]
+    );
 }
 
 #[test]

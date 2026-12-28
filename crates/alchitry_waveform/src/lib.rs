@@ -816,7 +816,47 @@ fn is_internal_simulator_var(name: &str) -> bool {
     name.starts_with("__V") || name.starts_with("_MP_")
 }
 
+/// Returns true for compiler-synthesized HLS / Calyx internal nets and pipeline
+/// stage registers that should stay hidden unless explicitly mapped to a user
+/// Lucid `var` or port in `NameMap`.
+fn is_internal_hls_var(name: &str) -> bool {
+    name.starts_with("_c_")
+        || name.starts_with("_hls_")
+        || name.starts_with("_skid_")
+        || name.starts_with("_main_")
+        || name.starts_with("_pipe_")
+        || name.starts_with("_valid")
+        || name.starts_with("_core_")
+        || name.starts_with("_bo")
+        || name.starts_with("_uo")
+        || name.starts_with("_mux")
+        || name.starts_with("_in_")
+        || name.starts_with("_out_")
+        || name.starts_with("_v_")
+        || is_pipeline_stage_wire(name)
+}
+
+fn is_pipeline_stage_wire(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("_s") else {
+        return false;
+    };
+    let Some((digits, _)) = rest.split_once('_') else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_internal_calyx_primitive_component(component: &str) -> bool {
+    component.starts_with("std_")
+        || component.starts_with("seq_mem_")
+        || component.starts_with("alchitry_pipe_")
+        || component == "undef"
+}
+
 struct ModuleNameLookup<'a> {
+    lucid_module: &'a str,
+    sv_module: &'a str,
+    is_hls: bool,
     by_sv_name: HashMap<&'a str, &'a SignalName>,
 }
 
@@ -828,10 +868,35 @@ fn build_name_lookup(name_map: &NameMap) -> DesignNameLookup<'_> {
     let mut by_module = HashMap::new();
     for module in &name_map.modules {
         let mut by_sv_name = HashMap::new();
+        let mut is_hls = false;
+        let mut has_start = false;
+        let mut has_done = false;
+        let mut has_busy = false;
+        let mut has_in_valid = false;
+        let mut has_out_valid = false;
         for signal in &module.signals {
+            if signal.kind == "Var" || signal.sv_name.starts_with("_c_") {
+                is_hls = true;
+            }
+            match signal.lucid_name.as_str() {
+                "start" => has_start = true,
+                "done" => has_done = true,
+                "busy" => has_busy = true,
+                "in_valid" => has_in_valid = true,
+                "out_valid" => has_out_valid = true,
+                _ => {}
+            }
             by_sv_name.insert(signal.sv_name.as_str(), signal);
         }
-        let lookup = ModuleNameLookup { by_sv_name };
+        if (has_start && has_done && has_busy) || (has_in_valid && has_out_valid) {
+            is_hls = true;
+        }
+        let lookup = ModuleNameLookup {
+            lucid_module: module.lucid_module.as_str(),
+            sv_module: module.sv_module.as_str(),
+            is_hls,
+            by_sv_name,
+        };
         by_module.insert(module.sv_module.as_str(), lookup);
     }
     DesignNameLookup { by_module }
@@ -845,7 +910,74 @@ impl<'a> DesignNameLookup<'a> {
             return Some(found);
         }
         let name = scope.name(hierarchy);
-        self.by_module.get(name)
+        if let Some(found) = self.by_module.get(name) {
+            return Some(found);
+        }
+        // VCD files omit module type names (`scope.component()` is None) and only
+        // record instance names (e.g. `u_gcd` for `gcd__WIDTH_16`). Match such
+        // scopes by verifying that every mapped SV signal of a known module is
+        // present in this scope (or in its synthetic `u_core` child for pipelines).
+        if scope.component(hierarchy).is_none() {
+            let scope_vars: HashSet<&str> = scope
+                .vars(hierarchy)
+                .map(|v| hierarchy[v].name(hierarchy))
+                .collect();
+            if scope_vars.is_empty() {
+                return None;
+            }
+            let core_vars: HashSet<&str> = scope
+                .scopes(hierarchy)
+                .filter(|&child_ref| hierarchy[child_ref].name(hierarchy) == "u_core")
+                .flat_map(|child_ref| hierarchy[child_ref].vars(hierarchy))
+                .map(|v| hierarchy[v].name(hierarchy))
+                .collect();
+            let mut best: Option<(usize, &ModuleNameLookup<'a>)> = None;
+            for lookup in self.by_module.values() {
+                if lookup.by_sv_name.is_empty() {
+                    continue;
+                }
+                let all_present = lookup.by_sv_name.values().all(|sig| {
+                    scope_vars.contains(sig.sv_name.as_str())
+                        || (sig.kind == "Var" && core_vars.contains(sig.sv_name.as_str()))
+                });
+                if !all_present {
+                    continue;
+                }
+                // Require at least one distinctive non-generic signal (or >= 3 matched signals)
+                // so tiny primitive cells like `std_reg` never false-match a user module.
+                let score = lookup.by_sv_name.len();
+                let distinctive = lookup.by_sv_name.values().any(|sig| {
+                    sig.kind == "Var"
+                        || sig.sv_name.starts_with("_c_")
+                        || sig.sv_name.starts_with("D_")
+                        || !matches!(sig.lucid_name.as_str(), "clk" | "rst" | "in" | "out")
+                });
+                if distinctive && best.is_none_or(|(best_score, _)| score > best_score) {
+                    best = Some((score, lookup));
+                }
+            }
+            return best.map(|(_, lookup)| lookup);
+        }
+        None
+    }
+
+    fn display_scope_name<'b>(
+        &self,
+        raw_name: &'b str,
+        module_lookup: Option<&ModuleNameLookup<'a>>,
+    ) -> &'b str
+    where
+        'a: 'b,
+    {
+        if let Some(lookup) = module_lookup
+            && raw_name == lookup.sv_module
+        {
+            return lookup.lucid_module;
+        }
+        if let Some(lookup) = self.by_module.get(raw_name) {
+            return lookup.lucid_module;
+        }
+        raw_name
     }
 }
 
@@ -858,13 +990,17 @@ fn build_root_groups(
 ) -> Vec<WaveGroup> {
     let hierarchy = wave.hierarchy();
     let root_scope = &hierarchy[root_scope_ref];
-    let root_name = root_scope.name(hierarchy).to_owned();
+    let raw_root_name = root_scope.name(hierarchy);
     let module_lookup = name_lookup.and_then(|lookup| {
         options
             .target_module
             .and_then(|m| lookup.by_module.get(m))
             .or_else(|| lookup.for_scope(hierarchy, root_scope))
     });
+    let root_name = name_lookup
+        .map(|lookup| lookup.display_scope_name(raw_root_name, module_lookup))
+        .unwrap_or(raw_root_name)
+        .to_owned();
 
     // Map var names in the root scope for fast lookup.
     let mut root_vars: Vec<VarRef> = Vec::new();
@@ -945,7 +1081,7 @@ fn build_root_groups(
             subgroups: Vec::new(),
         });
 
-        let internal_signals = build_scope_signals(
+        let mut internal_signals = build_scope_signals(
             wave,
             &root_vars,
             &consumed_vars,
@@ -955,6 +1091,17 @@ fn build_root_groups(
             module_lookup,
             true,
         );
+        if module_lookup.is_some_and(|l| l.is_hls) {
+            append_hls_core_vars(
+                wave,
+                root_scope,
+                &root_name,
+                "internal",
+                time_table_ps,
+                module_lookup,
+                &mut internal_signals,
+            );
+        }
         if !internal_signals.is_empty() {
             groups.push(WaveGroup {
                 id: "internal".to_owned(),
@@ -966,7 +1113,7 @@ fn build_root_groups(
         }
     } else {
         // SystemVerilog testbench (or Python without PortShapes): show top-level signals expanded.
-        let top_signals = build_scope_signals(
+        let mut top_signals = build_scope_signals(
             wave,
             &root_vars,
             &consumed_vars,
@@ -976,6 +1123,17 @@ fn build_root_groups(
             module_lookup,
             false,
         );
+        if module_lookup.is_some_and(|l| l.is_hls) {
+            append_hls_core_vars(
+                wave,
+                root_scope,
+                &root_name,
+                "top",
+                time_table_ps,
+                module_lookup,
+                &mut top_signals,
+            );
+        }
         let top_label = if options.style == ScopeStyle::Testbench {
             format!("Testbench ({root_name})")
         } else {
@@ -991,8 +1149,12 @@ fn build_root_groups(
     }
 
     // Submodules under root scope.
+    let parent_is_hls = module_lookup.is_some_and(|l| l.is_hls);
     let mut submodules = Vec::new();
     for child_scope_ref in root_scope.scopes(hierarchy) {
+        if should_skip_hls_child_scope(hierarchy, child_scope_ref, parent_is_hls, name_lookup) {
+            continue;
+        }
         let child_group = build_submodule_group(
             wave,
             child_scope_ref,
@@ -1030,6 +1192,88 @@ fn build_root_groups(
     groups
 }
 
+fn should_skip_hls_child_scope(
+    hierarchy: &Hierarchy,
+    child_scope_ref: ScopeRef,
+    parent_is_hls: bool,
+    name_lookup: Option<&DesignNameLookup<'_>>,
+) -> bool {
+    let child = &hierarchy[child_scope_ref];
+    let child_name = child.name(hierarchy);
+    if let Some(component) = child.component(hierarchy)
+        && is_internal_calyx_primitive_component(component)
+    {
+        return true;
+    }
+    if !parent_is_hls {
+        return false;
+    }
+    // Synthetic Calyx pipeline core wrapper (`u_core`) is flattened into its parent scope.
+    if child_name == "u_core"
+        || child
+            .component(hierarchy)
+            .is_some_and(|c| c.ends_with("__core"))
+    {
+        return true;
+    }
+    // Inside an HLS module, only expose child scopes that correspond to real
+    // user-declared sub-HLS modules present in `NameMap` (hiding internal
+    // `std_reg`, `std_add`, `fsm`, `V_*` primitive cells).
+    name_lookup.is_some_and(|lookup| lookup.for_scope(hierarchy, child).is_none())
+}
+
+/// Promotes mapped user `var` signals from a Calyx-backed `hls pipeline`'s
+/// synthetic `u_core` child scope directly into the parent pipeline's signal
+/// list so users see their `var`s cleanly without an extra `u_core` wrapper level.
+fn append_hls_core_vars(
+    wave: &wellen::simple::Waveform,
+    parent_scope: &Scope,
+    scope_path: &str,
+    id_prefix: &str,
+    time_table_ps: &[u64],
+    module_lookup: Option<&ModuleNameLookup<'_>>,
+    out: &mut Vec<WaveSignal>,
+) {
+    let Some(lookup) = module_lookup else {
+        return;
+    };
+    let hierarchy = wave.hierarchy();
+    let existing_names: HashSet<String> = out.iter().map(|s| s.name.clone()).collect();
+    for child_ref in parent_scope.scopes(hierarchy) {
+        let child = &hierarchy[child_ref];
+        let is_core = child.name(hierarchy) == "u_core"
+            || child
+                .component(hierarchy)
+                .is_some_and(|c| c.ends_with("__core"));
+        if !is_core {
+            continue;
+        }
+        let mut core_vars = Vec::new();
+        for var_ref in child.vars(hierarchy) {
+            let sv_name = hierarchy[var_ref].name(hierarchy);
+            if let Some(mapped) = lookup.by_sv_name.get(sv_name).copied()
+                && mapped.kind == "Var"
+                && !existing_names.contains(&mapped.lucid_name)
+            {
+                core_vars.push(var_ref);
+            }
+        }
+        if !core_vars.is_empty() {
+            let empty = HashSet::new();
+            out.extend(build_scope_signals(
+                wave,
+                &core_vars,
+                &empty,
+                scope_path,
+                id_prefix,
+                time_table_ps,
+                Some(lookup),
+                false,
+            ));
+        }
+    }
+}
+
 fn build_submodule_group(
     wave: &wellen::simple::Waveform,
     scope_ref: ScopeRef,
@@ -1040,10 +1284,13 @@ fn build_submodule_group(
 ) -> WaveGroup {
     let hierarchy = wave.hierarchy();
     let scope = &hierarchy[scope_ref];
-    let scope_name = scope.name(hierarchy);
+    let raw_scope_name = scope.name(hierarchy);
+    let module_lookup = name_lookup.and_then(|lookup| lookup.for_scope(hierarchy, scope));
+    let scope_name = name_lookup
+        .map(|lookup| lookup.display_scope_name(raw_scope_name, module_lookup))
+        .unwrap_or(raw_scope_name);
     let full_scope_path = format!("{parent_path}.{scope_name}");
     let group_id = format!("{id_prefix}/{scope_name}");
-    let module_lookup = name_lookup.and_then(|lookup| lookup.for_scope(hierarchy, scope));
 
     let mut vars = Vec::new();
     let mut seen_names = HashSet::new();
@@ -1058,7 +1305,7 @@ fn build_submodule_group(
     }
 
     let empty = HashSet::new();
-    let signals = build_scope_signals(
+    let mut signals = build_scope_signals(
         wave,
         &vars,
         &empty,
@@ -1068,9 +1315,24 @@ fn build_submodule_group(
         module_lookup,
         true,
     );
+    let is_hls = module_lookup.is_some_and(|l| l.is_hls);
+    if is_hls {
+        append_hls_core_vars(
+            wave,
+            scope,
+            &full_scope_path,
+            &group_id,
+            time_table_ps,
+            module_lookup,
+            &mut signals,
+        );
+    }
 
     let mut subgroups = Vec::new();
     for child in scope.scopes(hierarchy) {
+        if should_skip_hls_child_scope(hierarchy, child, is_hls, name_lookup) {
+            continue;
+        }
         let sub = build_submodule_group(
             wave,
             child,
@@ -1106,6 +1368,7 @@ fn build_scope_signals(
 ) -> Vec<WaveSignal> {
     let hierarchy = wave.hierarchy();
     let mut raw_signals = Vec::new();
+    let is_hls_scope = module_lookup.is_some_and(|l| l.is_hls);
 
     for &var_ref in vars {
         if consumed.contains(&var_ref) {
@@ -1114,6 +1377,10 @@ fn build_scope_signals(
         let var = &hierarchy[var_ref];
         let sv_name = var.name(hierarchy);
         let mapped = module_lookup.and_then(|lookup| lookup.by_sv_name.get(sv_name).copied());
+        // Hide compiler-synthesized HLS / Calyx internal nets unless mapped in NameMap.
+        if mapped.is_none() && (is_internal_hls_var(sv_name) || is_hls_scope) {
+            continue;
+        }
         let display_name = mapped
             .map(|sig| sig.lucid_name.clone())
             .unwrap_or_else(|| sv_name.to_owned());

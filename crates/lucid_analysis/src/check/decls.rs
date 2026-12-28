@@ -279,11 +279,31 @@ impl CheckContext<'_> {
                     }],
                 );
             }
-            let width = self.resolve_width(member.width());
+            let signed = member.is_signed() || member.float_type().is_some();
+            let (width, scalar) = if member.fixed_type().is_some() || member.float_type().is_some()
+            {
+                self.resolve_numeric_and_width(
+                    member.fixed_type(),
+                    member.float_type(),
+                    member.width(),
+                    signed,
+                )
+            } else {
+                let w = self.resolve_width(member.width());
+                let scalar = match &w {
+                    Width::Bits(bits) => Some(crate::signature::HlsScalarType::Int {
+                        width: *bits,
+                        signed,
+                    }),
+                    _ => None,
+                };
+                (w, scalar)
+            };
             members.push(StructMember {
                 name: member_name,
                 width,
-                signed: member.is_signed(),
+                signed,
+                scalar,
             });
         }
         self.scope.add_struct(StructType {
@@ -293,7 +313,7 @@ impl CheckContext<'_> {
         });
     }
 
-    fn check_declaration_name(&self, name: &str, range: TextRange, constant: bool) {
+    pub(crate) fn check_declaration_name(&self, name: &str, range: TextRange, constant: bool) {
         let valid = if constant {
             is_constant_name(name)
         } else {
@@ -314,7 +334,7 @@ impl CheckContext<'_> {
         }
     }
 
-    fn declare(&mut self, name: &str, range: TextRange, readonly: bool) {
+    pub(crate) fn declare(&mut self, name: &str, range: TextRange, readonly: bool) {
         if let Some(previous) = self
             .declarations
             .insert(name.to_owned(), super::Declaration { range })

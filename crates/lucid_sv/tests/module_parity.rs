@@ -124,41 +124,89 @@ fn concrete_parameter_instances_match_sv_parameter_constant_and_port_types() {
         })
         .unwrap();
 
+    let mapped_names: std::collections::HashSet<&str> = translated
+        .name_map
+        .modules
+        .iter()
+        .filter(|entry| entry.lucid_module == "parameter_child")
+        .map(|entry| entry.sv_module.as_str())
+        .collect();
+    assert_eq!(
+        mapped_names.len(),
+        3,
+        "expected 3 distinct specializations (8d4, 4d10/10, 8d10): {mapped_names:#?}"
+    );
+
     for node in child_nodes {
         let expected = module_types_in(&db, project, child_id, node.env);
         let interface = module_interface(&db, project, node.module, node.env);
-        let expected_param = expected
-            .params
-            .iter()
-            .find(|(name, _)| name == "P")
-            .map(|(_, value)| value)
-            .unwrap_or_else(|| panic!("missing concrete P for {}", node.path));
+        let expected_constants: Vec<(String, &ExprInfo)> = child_ast
+            .body()
+            .unwrap()
+            .stats()
+            .filter_map(|stat| match stat {
+                ast::Stat::Const(constant) => Some(constant),
+                _ => None,
+            })
+            .map(|constant| {
+                let name = constant.name().unwrap().text();
+                let value_expr = constant.value().unwrap();
+                let range = value_expr.syntax().text_range();
+                let expected_value = expected
+                    .expressions
+                    .iter()
+                    .find(|expression| {
+                        expression.start == u32::from(range.start())
+                            && expression.end == u32::from(range.end())
+                    })
+                    .map(|expression| &expression.info)
+                    .unwrap_or_else(|| panic!("no recorded type for {name} at {}", node.path));
+                (name, expected_value)
+            })
+            .collect();
+
         let actual_module = sv
             .modules
             .iter()
-            .filter(|module| module.name == "parameter_child")
+            .filter(|module| mapped_names.contains(module.name.as_str()))
             .find(|module| {
-                module
-                    .params
-                    .iter()
-                    .find(|param| param.name == "P")
-                    .and_then(|param| param.default.as_ref())
-                    .is_some_and(|bits| matches_bits(expected_param, bits))
+                // Monomorphized specialization has no SV parameter header; match by
+                // exact port widths and exact localparam constants (including width-sensitive INV/CAT).
+                let ports_ok = interface.ports.iter().all(|port| {
+                    module
+                        .ports
+                        .iter()
+                        .find(|sv_port| sv_port.name == port.name)
+                        .is_some_and(|sv_port| {
+                            let actual_width = match &sv_port.ty {
+                                SvType::Bits(width) => Width::Bits(*width),
+                                SvType::Array(size, element) => match element.as_ref() {
+                                    SvType::Bits(width) => {
+                                        Width::Array(*size, Box::new(Width::Bits(*width)))
+                                    }
+                                    _ => return false,
+                                },
+                                SvType::Unknown => Width::Unknown,
+                            };
+                            actual_width == port.width
+                        })
+                });
+                let consts_ok = expected_constants.iter().all(|(name, expected_value)| {
+                    module
+                        .params
+                        .iter()
+                        .find(|param| param.local && param.name == *name)
+                        .and_then(|param| param.default.as_ref())
+                        .is_some_and(|actual_value| matches_bits(expected_value, actual_value))
+                });
+                ports_ok && consts_ok
             })
             .unwrap_or_else(|| panic!("no SV specialization matching {}", node.path));
 
-        let sv_param = actual_module
-            .params
-            .iter()
-            .find(|param| param.name == "P")
-            .unwrap()
-            .default
-            .as_ref()
-            .unwrap();
-        assert_bits(
-            expected_param,
-            sv_param,
-            &format!("{} parameter P", node.path),
+        assert!(
+            actual_module.params.iter().all(|param| param.local),
+            "expected monomorphized {} to omit SV parameters",
+            actual_module.name
         );
 
         for port in &interface.ports {
@@ -183,31 +231,11 @@ fn concrete_parameter_instances_match_sv_parameter_constant_and_port_types() {
             );
         }
 
-        for constant in child_ast
-            .body()
-            .unwrap()
-            .stats()
-            .filter_map(|stat| match stat {
-                ast::Stat::Const(constant) => Some(constant),
-                _ => None,
-            })
-        {
-            let name = constant.name().unwrap().text();
-            let value_expr = constant.value().unwrap();
-            let range = value_expr.syntax().text_range();
-            let expected_value = expected
-                .expressions
-                .iter()
-                .find(|expression| {
-                    expression.start == u32::from(range.start())
-                        && expression.end == u32::from(range.end())
-                })
-                .map(|expression| &expression.info)
-                .unwrap_or_else(|| panic!("no recorded type for {name} at {}", node.path));
+        for (name, expected_value) in &expected_constants {
             let actual_value = actual_module
                 .params
                 .iter()
-                .find(|param| param.local && param.name == name)
+                .find(|param| param.local && param.name == *name)
                 .and_then(|param| param.default.as_ref())
                 .unwrap_or_else(|| panic!("no evaluated SV localparam {name} at {}", node.path));
             assert_bits(
@@ -278,15 +306,10 @@ fn library_counter_defaults_and_interface_match_its_translated_module() {
         .find(|module| module.name == "counter")
         .expect("translated counter module");
 
-    for (name, value) in &types.params {
-        let actual = sv_module
-            .params
-            .iter()
-            .find(|param| param.name == *name)
-            .and_then(|param| param.default.as_ref())
-            .unwrap_or_else(|| panic!("missing SV parameter {name}"));
-        assert_bits(value, actual, &format!("counter parameter {name}"));
-    }
+    assert!(
+        sv_module.params.iter().all(|param| param.local),
+        "expected monomorphized counter to omit SV parameter header"
+    );
     for port in &interface.ports {
         let actual = sv_module
             .ports
@@ -410,7 +433,6 @@ fn library_bin_to_dec_parameters_and_multidimensional_ports_match_sv() {
         other => panic!("missing Lucid bin_to_dec module: {other:#?}"),
     };
     let env = *default_env(&db, project, module_id);
-    let types = module_types_in(&db, project, module_id, env);
     let interface = module_interface(&db, project, ModuleRef::Lucid(module_id), env);
     let sv_module = sv
         .modules
@@ -418,15 +440,10 @@ fn library_bin_to_dec_parameters_and_multidimensional_ports_match_sv() {
         .find(|module| module.name == "bin_to_dec")
         .expect("translated bin_to_dec module");
 
-    for (name, value) in &types.params {
-        let actual = sv_module
-            .params
-            .iter()
-            .find(|param| param.name == *name)
-            .and_then(|param| param.default.as_ref())
-            .unwrap_or_else(|| panic!("missing SV parameter {name}"));
-        assert_bits(value, actual, &format!("bin_to_dec parameter {name}"));
-    }
+    assert!(
+        sv_module.params.iter().all(|param| param.local),
+        "expected monomorphized bin_to_dec to omit SV parameter header"
+    );
     for port in &interface.ports {
         let actual = sv_module
             .ports

@@ -383,11 +383,13 @@ mod tests {
                     name: "header".to_owned(),
                     width: Width::Bits(8),
                     signed: false,
+                    scalar: None,
                 },
                 StructMember {
                     name: "payload".to_owned(),
                     width: Width::Array(2, Box::new(Width::Bits(4))),
                     signed: true,
+                    scalar: None,
                 },
             ],
         };
@@ -463,11 +465,13 @@ mod tests {
                     name: "a".to_owned(),
                     width: Width::Bits(u32::MAX),
                     signed: false,
+                    scalar: None,
                 },
                 StructMember {
                     name: "b".to_owned(),
                     width: Width::Bits(1),
                     signed: false,
+                    scalar: None,
                 },
             ],
         };

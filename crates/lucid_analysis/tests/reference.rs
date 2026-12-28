@@ -110,6 +110,33 @@ fn evaluator_operator_precedence_and_values_match_reference_examples() {
     assert!(diagnostics.is_empty());
     assert_eq!(integer(&shift), BigInt::from(-2));
     assert!(bits(&shift).signed);
+
+    // Shifts follow SystemVerilog (IEEE 1800 §11.8.1): all four shift operators
+    // preserve the signedness of the left-hand operand.
+    let (log_shr, diagnostics) = evaluate("$signed(4b1100) >> 1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&log_shr), BigInt::from(6));
+    assert!(bits(&log_shr).signed);
+
+    let (log_shr_zero, diagnostics) = evaluate("$signed(4b1100) >> 0");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&log_shr_zero), BigInt::from(-4));
+    assert!(bits(&log_shr_zero).signed);
+
+    let (log_shl, diagnostics) = evaluate("$signed(4b1100) << 1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&log_shl), BigInt::from(-8));
+    assert!(bits(&log_shl).signed);
+
+    let (arith_shl, diagnostics) = evaluate("$signed(4b1100) <<< 1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&arith_shl), BigInt::from(-8));
+    assert!(bits(&arith_shl).signed);
+
+    let (unsigned_ashr, diagnostics) = evaluate("4b1100 >>> 1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&unsigned_ashr), BigInt::from(6));
+    assert!(!bits(&unsigned_ashr).signed);
 }
 
 #[test]
@@ -211,6 +238,7 @@ fn width_single_argument_returns_outer_array_size() {
             name: "field".to_owned(),
             width: Width::Bits(8),
             signed: false,
+            scalar: None,
         }],
     });
     let (value, diagnostics) = evaluate_in_scope("$width(<color>(.field(8d1)))", &scope);
@@ -575,11 +603,13 @@ fn flatten_uses_systemverilog_packed_struct_member_order() {
                 name: "red".to_owned(),
                 width: Width::Bits(8),
                 signed: false,
+                scalar: None,
             },
             StructMember {
                 name: "green".to_owned(),
                 width: Width::Bits(8),
                 signed: false,
+                scalar: None,
             },
         ],
     });

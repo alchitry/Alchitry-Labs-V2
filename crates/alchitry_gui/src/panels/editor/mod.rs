@@ -353,6 +353,7 @@ impl EditorTabPanel {
                 .set_completion_highlighter(Rc::new(fuzzy_completion_highlights));
             state.lsp_mut().completion_provider = Some(provider.clone());
             state.lsp_mut().hover_provider = Some(hover_provider);
+            state.lsp_mut().inlay_hint_provider = Some(provider.clone());
             state.lsp_mut().definition_provider = Some(provider);
             state.lsp_mut().show_document = Some(show_document);
             state
@@ -695,6 +696,21 @@ impl EditorTabPanel {
         self.cached_markers = None;
         self.analysis_epoch = self.analysis_epoch.wrapping_add(1);
         self.last_symbol_highlight_state = None;
+    }
+
+    pub(crate) fn refresh_inlay_hints_if_hls(&mut self, cx: &mut App) {
+        let is_hls = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .is_some_and(|doc| doc.language == Language::Lucid && doc.text.contains("hls"));
+        if !is_hls {
+            return;
+        }
+        self.editor.update(cx, |state, cx| {
+            state.refresh(cx);
+        });
     }
 
     pub(crate) fn sync_overview_ruler(&mut self, cx: &mut App) {

@@ -57,10 +57,34 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
             return ExprInfo::poison();
         }
+        if matches!(
+            name,
+            "to_float" | "to_float16" | "to_bfloat" | "to_int" | "to_signed" | "to_fixed" | "sqrt"
+        ) && !self.scope.is_hls()
+        {
+            self.emit(
+                call.syntax().text_range(),
+                Severity::Error,
+                crate::codes::HLS_INVALID_FLOAT_OP,
+                format!("${name}() is only supported in HLS modules"),
+            );
+            return ExprInfo::poison();
+        }
         let mut args = Vec::with_capacity(expressions.len());
         for expression in &expressions {
-            if matches!(name, "fixed_point" | "c_fixed_point" | "f_fixed_point")
-                && let Some(real) = real_literal(expression)
+            if matches!(
+                name,
+                "fixed_point"
+                    | "c_fixed_point"
+                    | "f_fixed_point"
+                    | "to_float"
+                    | "to_float16"
+                    | "to_bfloat"
+                    | "to_int"
+                    | "to_signed"
+                    | "to_fixed"
+                    | "sqrt"
+            ) && let Some(real) = real_literal(expression)
             {
                 args.push(FunctionArg::Real(real));
             } else {
@@ -83,9 +107,26 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
             "width" => Constness::Known,
             "is_sim" => Constness::Fixed,
+            "to_float" | "to_float16" | "to_bfloat" | "to_int" | "to_signed" | "to_fixed"
+            | "sqrt" => Constness::Dynamic,
             _ => input_constness,
         };
         let range = call.syntax().text_range();
+        let require_scalar_arg0 = |this: &mut Self| -> bool {
+            if let FunctionArg::Value(info) = &args[0]
+                && !info.width().is_unknown()
+                && !info.width().is_simple()
+            {
+                this.emit(
+                    expressions[0].syntax().text_range(),
+                    Severity::Error,
+                    "L0201",
+                    format!("${name}() requires a scalar operand"),
+                );
+                return false;
+            }
+            true
+        };
         match name {
             "clog2" => self.clog2(&args, &expressions, range, constness),
             "pow" => self.pow(&args, &expressions, range, constness),
@@ -99,6 +140,71 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             "width" => self.width(&args, &expressions, range, constness),
             "fixed_point" | "c_fixed_point" | "f_fixed_point" => {
                 self.fixed_point(name, &args, &expressions, range, constness)
+            }
+            "to_float" => {
+                if !require_scalar_arg0(self) {
+                    return ExprInfo::poison();
+                }
+                crate::check::undefined_info(Width::Bits(32), true, Constness::Dynamic)
+            }
+            "to_float16" | "to_bfloat" => {
+                if !require_scalar_arg0(self) {
+                    return ExprInfo::poison();
+                }
+                crate::check::undefined_info(Width::Bits(16), true, Constness::Dynamic)
+            }
+            "to_int" | "to_signed" => {
+                if !require_scalar_arg0(self) {
+                    return ExprInfo::poison();
+                }
+                let signed = name == "to_signed";
+                let bits = if args.len() == 2 {
+                    let Some(bits) =
+                        self.positive_arg(&args[1], expressions[1].syntax().text_range())
+                    else {
+                        return ExprInfo::poison();
+                    };
+                    bits
+                } else {
+                    32
+                };
+                crate::check::undefined_info(Width::Bits(bits), signed, Constness::Dynamic)
+            }
+            "to_fixed" => {
+                if !require_scalar_arg0(self) {
+                    return ExprInfo::poison();
+                }
+                let Some(int_bits) =
+                    self.nonneg_arg(&args[1], expressions[1].syntax().text_range())
+                else {
+                    return ExprInfo::poison();
+                };
+                let Some(frac_bits) =
+                    self.nonneg_arg(&args[2], expressions[2].syntax().text_range())
+                else {
+                    return ExprInfo::poison();
+                };
+                let total = int_bits.saturating_add(frac_bits);
+                if total == 0 {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        crate::codes::HLS_INVALID_FIXED_TYPE,
+                        "$to_fixed() total width (INT + FRAC) must be greater than zero",
+                    );
+                    return ExprInfo::poison();
+                }
+                crate::check::undefined_info(Width::Bits(total), true, Constness::Dynamic)
+            }
+            "sqrt" => {
+                if !require_scalar_arg0(self) {
+                    return ExprInfo::poison();
+                }
+                let width = match &args[0] {
+                    FunctionArg::Value(info) => info.value.width(),
+                    FunctionArg::Real(_) => Width::Bits(32),
+                };
+                crate::check::undefined_info(width, true, Constness::Dynamic)
             }
             "is_sim" => ExprInfo::new(
                 Value::Bits(BitList::from_bigint(&BigInt::zero(), 1, false)),
@@ -759,6 +865,34 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             }
         }
     }
+
+    fn positive_arg(&mut self, arg: &FunctionArg, range: rowan::TextRange) -> Option<u32> {
+        let value = self.constant_arg(arg, range)?;
+        let bits = value.to_u32().filter(|&v| v > 0);
+        if bits.is_none() {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "Width argument must be a positive constant integer",
+            );
+        }
+        bits
+    }
+
+    fn nonneg_arg(&mut self, arg: &FunctionArg, range: rowan::TextRange) -> Option<u32> {
+        let value = self.constant_arg(arg, range)?;
+        let bits = value.to_u32();
+        if bits.is_none() {
+            self.emit(
+                range,
+                Severity::Error,
+                "L0202",
+                "Width argument must be a non-negative constant integer",
+            );
+        }
+        bits
+    }
 }
 
 fn is_builtin(name: &str) -> bool {
@@ -777,17 +911,25 @@ fn is_builtin(name: &str) -> bool {
             | "fixed_point"
             | "c_fixed_point"
             | "f_fixed_point"
+            | "to_float"
+            | "to_float16"
+            | "to_bfloat"
+            | "to_int"
+            | "to_signed"
+            | "to_fixed"
+            | "sqrt"
             | "is_sim"
     )
 }
 
 fn valid_arg_count(name: &str, count: usize) -> bool {
     match name {
-        "clog2" | "reverse" | "flatten" | "signed" | "unsigned" => count == 1,
+        "clog2" | "reverse" | "flatten" | "signed" | "unsigned" | "to_float" | "to_float16"
+        | "to_bfloat" | "sqrt" => count == 1,
         "pow" | "cdiv" | "resize" => count == 2,
         "build" => count >= 2,
-        "width" => count == 1 || count == 2,
-        "fixed_point" | "c_fixed_point" | "f_fixed_point" => count == 3,
+        "width" | "to_int" | "to_signed" => count == 1 || count == 2,
+        "fixed_point" | "c_fixed_point" | "f_fixed_point" | "to_fixed" => count == 3,
         "is_sim" | "tick" | "silent_tick" => count == 0,
         "assert" => count == 1,
         "print" => true,
@@ -796,13 +938,39 @@ fn valid_arg_count(name: &str, count: usize) -> bool {
 }
 
 fn real_literal(expression: &ast::Expr) -> Option<f64> {
-    let ast::Expr::Literal(literal) = expression else {
-        return None;
-    };
-    let token = literal.token()?;
-    (token.kind() == SyntaxKind::REAL)
-        .then(|| token.text().parse::<f64>().ok())
-        .flatten()
+    fn eval_real(expr: &ast::Expr) -> Option<(f64, bool)> {
+        match expr {
+            ast::Expr::Literal(literal) => {
+                let token = literal.token()?;
+                match token.kind() {
+                    SyntaxKind::REAL => Some((token.text().replace('_', "").parse().ok()?, true)),
+                    SyntaxKind::INT => Some((token.text().replace('_', "").parse().ok()?, false)),
+                    _ => None,
+                }
+            }
+            ast::Expr::Group(group) => eval_real(&group.expr()?),
+            ast::Expr::Prefix(prefix) if matches!(prefix.op(), Some(ast::PrefixOp::Negate)) => {
+                let (v, saw_real) = eval_real(&prefix.expr()?)?;
+                Some((-v, saw_real))
+            }
+            ast::Expr::Bin(bin) => {
+                let mut exprs = bin.exprs();
+                let (l, l_real) = eval_real(&exprs.next()?)?;
+                let (r, r_real) = eval_real(&exprs.next()?)?;
+                let v = match bin.op()? {
+                    ast::BinOp::Add => l + r,
+                    ast::BinOp::Subtract => l - r,
+                    ast::BinOp::Multiply => l * r,
+                    ast::BinOp::Divide => l / r,
+                    _ => return None,
+                };
+                Some((v, l_real || r_real))
+            }
+            _ => None,
+        }
+    }
+
+    eval_real(expression).and_then(|(v, saw_real)| (saw_real && v.is_finite()).then_some(v))
 }
 
 fn int_result(value: BigInt, constness: Constness) -> ExprInfo {

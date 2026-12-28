@@ -245,6 +245,7 @@ pub fn translate_to_sv(state: &mut ServerState, args: Value) -> ToolOutcome {
 
     let translation = workspace.translate_with(&TranslateOptions {
         simulation: args.simulation,
+        ..Default::default()
     });
     let trans_errors = translation
         .diagnostics

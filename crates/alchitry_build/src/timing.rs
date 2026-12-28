@@ -1,5 +1,21 @@
 use crate::{ResourceUsage, UtilizationSummary};
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MappedTimingEndpoint {
+    /// Human-readable Lucid hierarchical path (e.g. `dp.acc`).
+    pub display: String,
+    /// Original Lucid module name (unmangled from monomorphization suffixes).
+    pub module: String,
+    /// Matched Lucid signal / `var` / DFF name, when identified.
+    pub signal: Option<String>,
+    /// Lucid source file path from `NameMap`, when available.
+    pub file: Option<String>,
+    /// Start byte offset of the matched declaration in `file`, when known.
+    pub byte_start: Option<u32>,
+    /// End byte offset of the matched declaration in `file`, when known.
+    pub byte_end: Option<u32>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TimingPathSummary {
     pub slack_ns: Option<f64>,
@@ -7,6 +23,8 @@ pub struct TimingPathSummary {
     pub destination: Option<String>,
     pub data_path_delay_ns: Option<f64>,
     pub logic_levels: Option<u32>,
+    pub lucid_source: Option<MappedTimingEndpoint>,
+    pub lucid_destination: Option<MappedTimingEndpoint>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -225,6 +243,8 @@ fn parse_nextpnr_critical_path(
         destination,
         data_path_delay_ns: has_delay.then_some(delay_sum),
         logic_levels: (logic_levels > 0).then_some(logic_levels),
+        lucid_source: None,
+        lucid_destination: None,
     })
 }
 
@@ -528,6 +548,8 @@ fn parse_vivado_worst_path(text: &str) -> Option<TimingPathSummary> {
         destination,
         data_path_delay_ns,
         logic_levels,
+        lucid_source: None,
+        lucid_destination: None,
     })
 }
 
@@ -611,7 +633,310 @@ fn parse_icecube_worst_path(text: &str, worst_slack: Option<f64>) -> Option<Timi
         destination,
         data_path_delay_ns: None,
         logic_levels: None,
+        lucid_source: None,
+        lucid_destination: None,
     })
+}
+
+/// Resolves post-P&R STA critical path endpoints (`source` and `destination`)
+/// from Vivado, `nextpnr-ice40` / `nextpnr-himbaechel`, or iCEcube2 back to
+/// their original Lucid module, `var`/DFF signal, file path, and byte offset
+/// using the translation [`lucid_sv::NameMap`].
+pub fn resolve_timing_with_name_map(timing: &mut TimingSummary, name_map: &lucid_sv::NameMap) {
+    let Some(path) = timing.worst_path.as_mut() else {
+        return;
+    };
+    if let Some(src) = path.source.as_deref() {
+        path.lucid_source = map_timing_endpoint(src, name_map);
+    }
+    if let Some(dst) = path.destination.as_deref() {
+        path.lucid_destination = map_timing_endpoint(dst, name_map);
+    }
+}
+
+/// Maps a single raw synthesis/P&R net or cell endpoint (e.g.
+/// `dp/V_acc/out_reg[15]/C`, `dp.V_acc.out_SB_DFF_Q[7]`, or
+/// `top/D_count_q_reg[0]/Q`) back to its original Lucid module and signal via
+/// `name_map`.
+pub fn map_timing_endpoint(
+    raw_path: &str,
+    name_map: &lucid_sv::NameMap,
+) -> Option<MappedTimingEndpoint> {
+    if name_map.modules.is_empty() {
+        return None;
+    }
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // Split on `/` and `.` (handling Vivado, nextpnr, and iCEcube2 separators),
+    // stripping leading Verilog escaped-identifier backslashes.
+    let mut segments: Vec<String> = trimmed
+        .split(['/', '.'])
+        .map(|seg| seg.trim().trim_start_matches('\\').to_owned())
+        .filter(|seg| !seg.is_empty())
+        .collect();
+    if segments.is_empty() {
+        return None;
+    }
+
+    // Drop trailing primitive pin names (e.g. `/C`, `/D`, `/Q`, `.Q`, `/CE`).
+    while segments.len() > 1 && is_primitive_pin(segments.last().map(String::as_str).unwrap_or(""))
+    {
+        segments.pop();
+    }
+
+    let cleaned: Vec<String> = segments
+        .iter()
+        .map(|seg| strip_synth_suffixes(seg))
+        .collect();
+
+    // Try matching from deepest segment upwards so leaf `var` / DFF registers
+    // take priority over enclosing module instance names.
+    for idx in (0..cleaned.len()).rev() {
+        let candidate = cleaned[idx].as_str();
+        if candidate.is_empty() || is_internal_calyx_cell(candidate) {
+            continue;
+        }
+        if let Some((module, signal)) =
+            find_signal_in_name_map(candidate, &cleaned[..idx], name_map)
+        {
+            let prefix = format_hierarchy_prefix(&cleaned[..idx], name_map);
+            let display = if prefix.is_empty() {
+                signal.lucid_name.clone()
+            } else {
+                format!("{prefix}.{}", signal.lucid_name)
+            };
+            let has_span = signal.start > 0 || signal.end > 0;
+            return Some(MappedTimingEndpoint {
+                display,
+                module: module.lucid_module.clone(),
+                signal: Some(signal.lucid_name.clone()),
+                file: (!module.lucid_file.is_empty()).then(|| module.lucid_file.clone()),
+                byte_start: has_span.then_some(signal.start),
+                byte_end: has_span.then_some(signal.end),
+            });
+        }
+    }
+
+    // Fallback: match a module or monomorphized specialization name so users
+    // still see the unmangled Lucid module & file instead of `foo__W_16`.
+    for idx in (0..cleaned.len()).rev() {
+        let candidate = cleaned[idx].as_str();
+        if let Some(module) = name_map
+            .modules
+            .iter()
+            .find(|m| m.sv_module == candidate || m.lucid_module == candidate)
+        {
+            let prefix = format_hierarchy_prefix(&cleaned[..=idx], name_map);
+            return Some(MappedTimingEndpoint {
+                display: if prefix.is_empty() {
+                    module.lucid_module.clone()
+                } else {
+                    prefix
+                },
+                module: module.lucid_module.clone(),
+                signal: None,
+                file: (!module.lucid_file.is_empty()).then(|| module.lucid_file.clone()),
+                byte_start: None,
+                byte_end: None,
+            });
+        }
+    }
+
+    None
+}
+
+fn is_primitive_pin(seg: &str) -> bool {
+    matches!(
+        seg,
+        "C" | "D"
+            | "Q"
+            | "QN"
+            | "CE"
+            | "CLK"
+            | "R"
+            | "S"
+            | "CLR"
+            | "PRE"
+            | "E"
+            | "O"
+            | "I"
+            | "I0"
+            | "I1"
+            | "I2"
+            | "I3"
+            | "I4"
+            | "I5"
+            | "CO"
+            | "LO"
+            | "P"
+            | "A"
+            | "B"
+            | "DIN"
+            | "DOUT"
+            | "WDATA"
+            | "RDATA"
+            | "WE"
+            | "EN"
+            | "out"
+            | "in"
+            | "write_en"
+    )
+}
+
+fn is_internal_calyx_cell(seg: &str) -> bool {
+    matches!(seg, "out" | "in" | "u_core" | "fsm" | "std_reg" | "reg")
+        || seg.starts_with("SB_")
+        || seg.starts_with("ICESTORM_")
+        || seg.starts_with("SLICE_")
+        || seg.starts_with("FDRE")
+        || seg.starts_with("FDSE")
+        || seg.starts_with("FDCE")
+        || seg.starts_with("LUT")
+}
+
+/// Strips synthesis/P&R suffixes (bit indices `[15]`, Yosys `$_DFF_P_`,
+/// Vivado `_reg`, nextpnr `_SB_DFF*`, iCEcube2 trailing decorators) from one
+/// hierarchy segment while preserving Lucid / Calyx prefixes (`D_`, `V_`, `_c_`).
+fn strip_synth_suffixes(seg: &str) -> String {
+    let mut s = seg.trim();
+    // Strip Yosys/nextpnr `$...` cell-type suffixes (e.g. `cnt_q[0]$_DFF_P_`).
+    if let Some((head, _)) = s.split_once('$') {
+        s = head;
+    }
+    // Strip trailing bit/array index brackets (e.g. `out_reg[15]` or `D_cnt_q[3]`).
+    while let Some(open) = s.rfind('[') {
+        if s.ends_with(']') {
+            s = &s[..open];
+        } else {
+            break;
+        }
+    }
+    // Strip common synthesis FF suffixes.
+    for marker in ["_SB_DFF", "_DFF", "_FDRE", "_FDSE", "_FDCE", "_FDPE"] {
+        if let Some((head, _)) = s.split_once(marker)
+            && !head.is_empty()
+        {
+            s = head;
+        }
+    }
+    // Strip Vivado `_reg` / `_reg_n_0` suffixes.
+    loop {
+        if let Some(head) = s.strip_suffix("_reg") {
+            s = head;
+        } else if let Some((head, tail)) = s.rsplit_once("_reg_")
+            && !head.is_empty()
+            && tail.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            s = head;
+        } else {
+            break;
+        }
+    }
+    s.to_owned()
+}
+
+fn find_signal_in_name_map<'a>(
+    candidate: &str,
+    ancestors: &[String],
+    name_map: &'a lucid_sv::NameMap,
+) -> Option<(&'a lucid_sv::ModuleName, &'a lucid_sv::SignalName)> {
+    // Score modules so if an ancestor explicitly names a module or instance in
+    // `name_map`, we prefer signals belonging to that module.
+    let mut best: Option<(u8, &'a lucid_sv::ModuleName, &'a lucid_sv::SignalName)> = None;
+
+    for module in &name_map.modules {
+        let ancestor_bonus: u8 = if ancestors
+            .iter()
+            .any(|a| a == &module.sv_module || a == &module.lucid_module)
+        {
+            2
+        } else {
+            0
+        };
+
+        for sig in &module.signals {
+            let match_score = signal_match_score(candidate, sig);
+            if match_score == 0 {
+                continue;
+            }
+            let total = match_score + ancestor_bonus;
+            if best.is_none_or(|(best_score, _, _)| total > best_score) {
+                best = Some((total, module, sig));
+            }
+        }
+    }
+
+    best.map(|(_, module, sig)| (module, sig))
+}
+
+fn signal_match_score(candidate: &str, sig: &lucid_sv::SignalName) -> u8 {
+    // 1. Exact SV signal name match (e.g. `D_count_q`, `_c_V_acc_out`, `out`).
+    if candidate == sig.sv_name {
+        return 10;
+    }
+    // 2. Calyx HLS `var` register cell match: `NameMap` records
+    //    `sv_name = "_c_V_<name>_out"` (or `_c_<cell>_out`), while Vivado /
+    //    nextpnr report the register cell as `V_<name>/out_reg[i]/C` or `V_<name>`.
+    if let Some(inner) = sig
+        .sv_name
+        .strip_prefix("_c_")
+        .and_then(|s| s.strip_suffix("_out"))
+        && candidate == inner
+    {
+        return 9;
+    }
+    // 3. Streaming `hls pipeline` stage / skid buffer registers:
+    //    `_main_<out>`, `_skid_<out>`, `_s<N>_<var>`.
+    if let Some(rest) = candidate
+        .strip_prefix("_main_")
+        .or_else(|| candidate.strip_prefix("_skid_"))
+        && (rest == sig.sv_name || rest == sig.lucid_name)
+    {
+        return 8;
+    }
+    if let Some(rest) = candidate.strip_prefix("_s")
+        && let Some((digits, tail)) = rest.split_once('_')
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && (tail == sig.sv_name || tail == sig.lucid_name)
+    {
+        return 7;
+    }
+    // 4. Calyx `V_<name>` or `_c_V_<name>` without `_out` suffix.
+    if let Some(var_name) = candidate
+        .strip_prefix("V_")
+        .or_else(|| candidate.strip_prefix("_c_V_"))
+        && sig.kind == "Var"
+        && var_name == sig.lucid_name
+    {
+        return 8;
+    }
+    // 5. RTL DFF `D_<name>_q` / `D_<name>_d` when synthesis strips `_q` or keeps base.
+    if let Some(base) = sig.sv_name.strip_suffix("_q")
+        && candidate == base
+    {
+        return 6;
+    }
+    0
+}
+
+fn format_hierarchy_prefix(ancestors: &[String], name_map: &lucid_sv::NameMap) -> String {
+    let mut parts = Vec::new();
+    for seg in ancestors {
+        if seg.is_empty() || is_internal_calyx_cell(seg) {
+            continue;
+        }
+        // Unmangle any monomorphized SV module name appearing in the hierarchy.
+        if let Some(m) = name_map.modules.iter().find(|m| m.sv_module == *seg) {
+            parts.push(m.lucid_module.clone());
+        } else {
+            parts.push(seg.clone());
+        }
+    }
+    parts.join(".")
 }
 
 fn parse_leading_number_with_unit(text: &str) -> Option<f64> {
@@ -919,5 +1244,85 @@ Ending point:                   reg_b_q[7] / D
         let path = summary.worst_path.expect("expected worst path");
         assert_eq!(path.source.as_deref(), Some("reg_a_q[0]"));
         assert_eq!(path.destination.as_deref(), Some("reg_b_q[7]"));
+    }
+
+    #[test]
+    fn resolves_vivado_nextpnr_and_icecube_hls_paths_via_name_map() {
+        let name_map = lucid_sv::NameMap {
+            modules: vec![
+                lucid_sv::ModuleName {
+                    lucid_module: "dot_product".to_owned(),
+                    lucid_file: "source/dot_product.luc".to_owned(),
+                    sv_module: "dot_product__LEN_64".to_owned(),
+                    sv_file: "dot_product__LEN_64.sv".to_owned(),
+                    signals: vec![
+                        lucid_sv::SignalName {
+                            lucid_name: "acc".to_owned(),
+                            sv_name: "_c_V_acc_out".to_owned(),
+                            kind: "Var".to_owned(),
+                            start: 140,
+                            end: 143,
+                        },
+                        lucid_sv::SignalName {
+                            lucid_name: "prod".to_owned(),
+                            sv_name: "_c_V_prod_out".to_owned(),
+                            kind: "Var".to_owned(),
+                            start: 175,
+                            end: 179,
+                        },
+                    ],
+                },
+                lucid_sv::ModuleName {
+                    lucid_module: "mac_pipe".to_owned(),
+                    lucid_file: "source/mac_pipe.luc".to_owned(),
+                    sv_module: "mac_pipe".to_owned(),
+                    sv_file: "mac_pipe.sv".to_owned(),
+                    signals: vec![lucid_sv::SignalName {
+                        lucid_name: "y".to_owned(),
+                        sv_name: "y".to_owned(),
+                        kind: "Output".to_owned(),
+                        start: 88,
+                        end: 89,
+                    }],
+                },
+            ],
+        };
+
+        // 1. Vivado hierarchical HLS register path (`dp/V_prod/out_reg[15]/C` -> `dp/V_acc/out_reg[31]/D`)
+        let vivado_report = "\
+Slack (VIOLATED) :        -0.420ns
+  Source:                 dp/V_prod/out_reg[15]/C
+  Destination:            dp/V_acc/out_reg[31]/D
+  Data Path Delay:        10.420ns
+  Logic Levels:           6
+";
+        let mut vivado_timing = parse_vivado_timing(vivado_report);
+        super::resolve_timing_with_name_map(&mut vivado_timing, &name_map);
+        let vpath = vivado_timing.worst_path.unwrap();
+        let vsrc = vpath.lucid_source.expect("mapped vivado source");
+        assert_eq!(vsrc.display, "dp.prod");
+        assert_eq!(vsrc.module, "dot_product");
+        assert_eq!(vsrc.signal.as_deref(), Some("prod"));
+        assert_eq!(vsrc.file.as_deref(), Some("source/dot_product.luc"));
+        assert_eq!(vsrc.byte_start, Some(175));
+        let vdst = vpath.lucid_destination.expect("mapped vivado destination");
+        assert_eq!(vdst.display, "dp.acc");
+        assert_eq!(vdst.byte_start, Some(140));
+
+        // 2. nextpnr-ice40 path with monomorphized module name and `_SB_DFF` suffix
+        let nextpnr_src =
+            super::map_timing_endpoint("dot_product__LEN_64.V_acc.out_SB_DFF_Q[15]", &name_map)
+                .expect("mapped nextpnr endpoint");
+        assert_eq!(nextpnr_src.display, "dot_product.acc");
+        assert_eq!(nextpnr_src.module, "dot_product");
+        assert_eq!(nextpnr_src.signal.as_deref(), Some("acc"));
+
+        // 3. Streaming `hls pipeline` skid-buffer register endpoint (`pipe/_skid_y_reg[31]/C`)
+        let skid_ep = super::map_timing_endpoint("pipe/_skid_y_reg[31]/C", &name_map)
+            .expect("mapped skid buffer endpoint");
+        assert_eq!(skid_ep.display, "pipe.y");
+        assert_eq!(skid_ep.module, "mac_pipe");
+        assert_eq!(skid_ep.signal.as_deref(), Some("y"));
+        assert_eq!(skid_ep.byte_start, Some(88));
     }
 }

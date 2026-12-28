@@ -1,23 +1,27 @@
-mod expr;
+pub(crate) mod expr;
 mod globals;
+mod hls;
 mod instances;
 mod module;
 mod stmt;
 mod types;
+mod wrapper;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use lucid_analysis::{
-    Db, ModuleRef, ModuleTypes, Project, SourceFile, global_scope, module_types, parse_file,
-    project_index,
-    value::{StructType, Width},
+    Db, ModuleRef, ModuleTypes, ParamEnv, Project, SourceFile, global_scope, module_types,
+    module_types_in, parse_file, project_index,
+    value::{StructType, Value, Width},
 };
 use lucid_syntax::ast;
 use text_size::TextRange;
 
 use crate::{
-    ModuleName, SvFile, TranslateOptions, Translation,
+    ModuleName, PreviewModule, PreviewTranslation, SignalName, SvFile, TranslateOptions,
+    Translation,
+    monomorphize::{self, ModuleTranslationKind, MonomorphizationPlan},
     names::{legal_name, module_name, parameter_name},
 };
 
@@ -33,6 +37,178 @@ pub fn translate(db: &dyn Db, project: Project) -> Translation {
 }
 
 pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions) -> Translation {
+    let plan = monomorphize::build_plan(db, project, options);
+    translate_with_plan(db, project, options, &plan)
+}
+
+/// Translates the Lucid modules declared in `file` as a detached standalone
+/// unit independent of `project.top` and errors in unrelated project files.
+pub fn translate_file_detached(
+    db: &dyn Db,
+    project: Project,
+    file: SourceFile,
+    options: &TranslateOptions,
+) -> Translation {
+    let preview = monomorphize::build_preview_plan(db, project, file, &HashMap::new());
+    translate_with_plan(db, project, options, &preview.plan)
+}
+
+/// Translates the Lucid modules (and globals) declared in `file` as a detached
+/// live preview independent of `project.top` and external SV callers, applying
+/// any user-supplied parameter overrides for monomorphized modules.
+pub fn translate_file_preview(
+    db: &dyn Db,
+    project: Project,
+    file: SourceFile,
+    param_overrides: &HashMap<String, Vec<(String, String)>>,
+    options: &TranslateOptions,
+) -> PreviewTranslation {
+    let preview = monomorphize::build_preview_plan(db, project, file, param_overrides);
+
+    // Collect semantic errors from `check_module` on concrete preview specializations
+    // (including transitive child specializations) so parameter overrides that trigger
+    // negative slice widths, division by zero, or child constraint failures are reported
+    // instead of silently emitting invalid SystemVerilog.
+    let mut spec_errors: Vec<Vec<Diagnostic>> =
+        Vec::with_capacity(preview.plan.specializations.len());
+    for spec in &preview.plan.specializations {
+        let diags: Vec<Diagnostic> =
+            lucid_analysis::module_diagnostics_in(db, project, spec.module_id, spec.env)
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+        spec_errors.push(diags);
+    }
+
+    let spec_index_by_sv_name: HashMap<&str, usize> = preview
+        .plan
+        .specializations
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.sv_name.as_str(), i))
+        .collect();
+
+    let collect_tree_errors = |root_idx: usize| -> Vec<Diagnostic> {
+        let mut visited = HashSet::new();
+        let mut stack = vec![root_idx];
+        let mut out = Vec::new();
+        while let Some(idx) = stack.pop() {
+            if !visited.insert(idx) {
+                continue;
+            }
+            out.extend(spec_errors[idx].iter().cloned());
+            for child_sv in preview.plan.specializations[idx].child_specs.values() {
+                if let Some(&child_idx) = spec_index_by_sv_name.get(child_sv.as_str()) {
+                    stack.push(child_idx);
+                }
+            }
+        }
+        out
+    };
+
+    let translation = translate_with_plan(db, project, options, &preview.plan);
+    let mut all_diagnostics = translation.diagnostics;
+    for diags in &spec_errors {
+        for d in diags {
+            if !all_diagnostics.iter().any(|existing| {
+                existing.file == d.file
+                    && existing.range == d.range
+                    && existing.message == d.message
+            }) {
+                all_diagnostics.push(d.clone());
+            }
+        }
+    }
+
+    let sv_files_by_name: HashMap<&str, &str> = translation
+        .files
+        .iter()
+        .map(|sv_file| (sv_file.name.as_str(), sv_file.text.as_str()))
+        .collect();
+
+    let mut modules = Vec::with_capacity(preview.entries.len() + usize::from(preview.has_globals));
+    for entry in preview.entries {
+        if let Some(spec_idx) = entry.root_spec_idx {
+            let spec = &preview.plan.specializations[spec_idx];
+            let has_user_override = param_overrides
+                .get(&entry.lucid_name)
+                .is_some_and(|pairs| !pairs.is_empty());
+            let tree_errs = collect_tree_errors(spec_idx);
+            if has_user_override && !tree_errs.is_empty() {
+                let mut param_errors: Vec<String> = Vec::new();
+                for err in tree_errs {
+                    if !param_errors.contains(&err.message) {
+                        param_errors.push(err.message);
+                    }
+                }
+                let sv_file_name = format!("{}.sv", spec.sv_name);
+                modules.push(PreviewModule {
+                    lucid_name: entry.lucid_name,
+                    sv_name: spec.sv_name.clone(),
+                    sv_file_name,
+                    text: String::new(),
+                    monomorphized: entry.monomorphized,
+                    inlined_params: entry.inlined_params,
+                    param_errors,
+                });
+            } else {
+                let sv_file_name = format!("{}.sv", spec.sv_name);
+                let text = sv_files_by_name
+                    .get(sv_file_name.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned();
+                modules.push(PreviewModule {
+                    lucid_name: entry.lucid_name,
+                    sv_name: spec.sv_name.clone(),
+                    sv_file_name,
+                    text,
+                    monomorphized: entry.monomorphized,
+                    inlined_params: entry.inlined_params,
+                    param_errors: Vec::new(),
+                });
+            }
+        } else {
+            let sv_name = module_name(&entry.lucid_name);
+            let sv_file_name = format!("{sv_name}.sv");
+            modules.push(PreviewModule {
+                lucid_name: entry.lucid_name,
+                sv_name,
+                sv_file_name,
+                text: String::new(),
+                monomorphized: entry.monomorphized,
+                inlined_params: entry.inlined_params,
+                param_errors: entry.param_errors,
+            });
+        }
+    }
+
+    if preview.has_globals
+        && let Some(text) = sv_files_by_name.get("lucid_globals.sv")
+    {
+        modules.push(PreviewModule {
+            lucid_name: "lucid_globals".to_owned(),
+            sv_name: "lucid_globals".to_owned(),
+            sv_file_name: "lucid_globals.sv".to_owned(),
+            text: (*text).to_owned(),
+            monomorphized: false,
+            inlined_params: Vec::new(),
+            param_errors: Vec::new(),
+        });
+    }
+
+    PreviewTranslation {
+        modules,
+        diagnostics: all_diagnostics,
+    }
+}
+
+fn translate_with_plan(
+    db: &dyn Db,
+    project: Project,
+    options: &TranslateOptions,
+    plan: &MonomorphizationPlan<'_>,
+) -> Translation {
     let index = project_index(db, project);
     let module_names = index
         .modules
@@ -56,7 +232,7 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         .map(|structure| (structure.id, structure))
         .collect::<HashMap<_, _>>();
     let mut result = Translation::default();
-    let globals = globals::translate_globals(db, project, &index.globals, &global_names, *options);
+    let globals = globals::translate_globals(db, project, &index.globals, &global_names, options);
     if let Some(global_file) = globals.file {
         result.files.push(global_file);
     }
@@ -67,28 +243,55 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         project,
         modules: &index.modules,
         module_names,
+        module_kinds: &plan.kinds,
         global_names,
         struct_layouts,
         global_struct_types: globals.struct_types,
         global_enum_widths: globals.enum_widths,
         global_const_radices: globals.const_radices,
-        options: *options,
+        options: options.clone(),
     };
 
-    let extern_files = project.extern_files(db);
-    for (name, module_ref) in ctx.modules {
-        let ModuleRef::Lucid(module) = module_ref else {
+    let mut hls_ir_modules = Vec::new();
+    let mut hls_meta: BTreeMap<
+        String,
+        (
+            String,
+            String,
+            alchitry_diagnostics::FileId,
+            TextRange,
+            &ModuleTypes,
+        ),
+    > = BTreeMap::new();
+
+    for spec in &plan.specializations {
+        let source = spec.module_id.file(db);
+        let Some(ast_module) = find_ast_module(db, source, &spec.lucid_name) else {
+            if let Some(ast_hls) = find_ast_hls_module(db, source, &spec.lucid_name) {
+                let facts = module_types_in(db, project, spec.module_id, spec.env);
+                let (ir, diags) = hls::lower_hls_specialization(&ctx, spec, &ast_hls, facts);
+                result.diagnostics.extend(diags);
+                if let Some(ir) = ir {
+                    hls_meta.insert(
+                        spec.sv_name.clone(),
+                        (
+                            spec.lucid_name.clone(),
+                            source.path(db).display().to_string(),
+                            source.id(db),
+                            ast_hls.syntax().text_range(),
+                            facts,
+                        ),
+                    );
+                    hls_ir_modules.push(ir);
+                }
+            }
             continue;
         };
-        let source = module.file(db);
-        // Header-only stubs describe modules implemented elsewhere (IP cores, Verilog).
-        if extern_files.contains(&source) {
-            continue;
-        }
-        let Some(ast_module) = find_ast_module(db, source, name) else {
-            continue;
+        let facts = if spec.monomorphized {
+            module_types_in(db, project, spec.module_id, spec.env)
+        } else {
+            module_types(db, project, spec.module_id)
         };
-        let facts = module_types(db, project, *module);
         let file_id = source.id(db);
         let param_names: HashSet<String> = ast_module
             .param_list()
@@ -143,31 +346,25 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
             &struct_types,
             &ctx.global_names,
         );
-        let sv_module = ctx
-            .module_names
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| module_name(name));
-        let mut state = ModuleState::new(file_id, sv_module, facts);
+        let mut state = ModuleState::new(file_id, spec.sv_name.clone(), facts);
+        state.monomorphized = spec.monomorphized;
         state.param_names = param_names;
         state.param_map = param_map;
+        state.param_values = spec.param_values.iter().cloned().collect();
+        state.child_specs = spec.child_specs.clone();
+        state.child_envs = spec.child_envs.clone();
         state.struct_types = struct_types;
         state.enum_widths = enum_widths;
         state.instance_types = instance_types;
         let mut translator = Translator { ctx: &ctx, state };
         let text = translator.module(&ast_module);
         result.diagnostics.extend(translator.state.diagnostics);
-        let sv_name = format!("{}.sv", module_name(name));
+        let sv_name = format!("{}.sv", spec.sv_name);
         let file_name = source.path(db).display().to_string();
         result.name_map.modules.push(ModuleName {
-            lucid_module: name.clone(),
+            lucid_module: spec.lucid_name.clone(),
             lucid_file: file_name,
-            sv_module: module_name(
-                &ast_module
-                    .name()
-                    .map(|name| name.text())
-                    .unwrap_or_default(),
-            ),
+            sv_module: spec.sv_name.clone(),
             sv_file: sv_name.clone(),
             signals: module_signals(facts),
         });
@@ -176,11 +373,115 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
             text,
         });
     }
+
+    if !hls_ir_modules.is_empty() {
+        let compile_opts = lucid_calyx::CompileOptions {
+            target: options.target_family,
+            clock_period_ns: options.clock_period_ns,
+            optimize: true,
+            disable_sharing: false,
+        };
+        let program = lucid_calyx::hir::HlsProgram {
+            modules: hls_ir_modules,
+        };
+        match lucid_calyx::compile_hls_program(&program, &compile_opts) {
+            Ok(compiled) => {
+                if !compiled.primitives_sv.is_empty() {
+                    result.files.push(SvFile {
+                        name: "alchitry_hls_primitives.sv".to_owned(),
+                        text: compiled.primitives_sv,
+                    });
+                }
+                for compiled_mod in compiled.modules {
+                    let sv_file = format!("{}.sv", compiled_mod.name);
+                    if let Some((lucid_module, lucid_file, _, _, facts)) =
+                        hls_meta.get(&compiled_mod.name)
+                    {
+                        let signals = compiled
+                            .signal_maps
+                            .get(&compiled_mod.name)
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .map(|(lucid_name, sv_name, kind)| {
+                                        let decl = facts
+                                            .declarations
+                                            .iter()
+                                            .find(|d| d.name == *lucid_name);
+                                        SignalName {
+                                            lucid_name: lucid_name.clone(),
+                                            sv_name: sv_name.clone(),
+                                            kind: kind.clone(),
+                                            start: decl.map_or(0, |d| d.start),
+                                            end: decl.map_or(0, |d| d.end),
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        result.name_map.modules.push(ModuleName {
+                            lucid_module: lucid_module.clone(),
+                            lucid_file: lucid_file.clone(),
+                            sv_module: compiled_mod.name.clone(),
+                            sv_file: sv_file.clone(),
+                            signals,
+                        });
+                    }
+                    result.files.push(SvFile {
+                        name: sv_file,
+                        text: compiled_mod.sv,
+                    });
+                }
+                result.hls_reports = compiled.reports;
+            }
+            Err(err) => {
+                let (file, range) = hls_meta
+                    .values()
+                    .next()
+                    .map(|(_, _, file, range, _)| (*file, *range))
+                    .unwrap_or_else(|| {
+                        (alchitry_diagnostics::FileId(0), TextRange::empty(0.into()))
+                    });
+                result.diagnostics.push(Diagnostic {
+                    origin: Origin::Translator,
+                    severity: Severity::Error,
+                    code: UNSUPPORTED,
+                    file,
+                    range,
+                    message: format!("HLS compilation failed: {err}"),
+                    labels: Vec::new(),
+                    notes: Vec::new(),
+                });
+            }
+        }
+    }
+
+    for (lucid_name, spec_indices) in &plan.sv_wrappers {
+        let Some(first_idx) = spec_indices.first().copied() else {
+            continue;
+        };
+        let module_id = plan.specializations[first_idx].module_id;
+        let specs: Vec<_> = spec_indices
+            .iter()
+            .map(|&idx| &plan.specializations[idx])
+            .collect();
+        if let Some(wrapper_text) = wrapper::emit_sv_wrapper(&ctx, module_id, lucid_name, &specs) {
+            let wrapper_sv_name = module_name(lucid_name);
+            result.files.push(SvFile {
+                name: format!("{wrapper_sv_name}.sv"),
+                text: wrapper_text,
+            });
+        }
+    }
+
     result.files.sort_by(|left, right| {
-        let left_globals = left.name == "lucid_globals.sv";
-        let right_globals = right.name == "lucid_globals.sv";
-        right_globals
-            .cmp(&left_globals)
+        let rank = |name: &str| match name {
+            "lucid_globals.sv" => 0u8,
+            "alchitry_hls_primitives.sv" => 1u8,
+            _ => 2u8,
+        };
+        rank(&left.name)
+            .cmp(&rank(&right.name))
             .then_with(|| left.name.cmp(&right.name))
     });
     result
@@ -191,6 +492,7 @@ pub(super) struct ProjectContext<'a> {
     pub(super) project: Project,
     pub(super) modules: &'a [(String, ModuleRef<'a>)],
     pub(super) module_names: HashMap<String, String>,
+    pub(super) module_kinds: &'a HashMap<String, ModuleTranslationKind>,
     pub(super) global_names: HashSet<String>,
     pub(super) struct_layouts: HashMap<u32, StructType>,
     pub(super) global_struct_types: HashMap<String, String>,
@@ -203,9 +505,16 @@ pub(super) struct ModuleState<'a> {
     pub(super) file_id: alchitry_diagnostics::FileId,
     pub(super) sv_module: String,
     pub(super) types: &'a ModuleTypes,
+    pub(super) monomorphized: bool,
     pub(super) param_names: HashSet<String>,
     /// Lucid parameter name to the SystemVerilog name used in this context.
     pub(super) param_map: HashMap<String, String>,
+    /// Concrete parameter values when `monomorphized` is true.
+    pub(super) param_values: HashMap<String, Value>,
+    /// Resolved target SV module names for monomorphized child instantiations: `(inst_start, elem_idx) -> sv_name`.
+    pub(super) child_specs: HashMap<(u32, usize), String>,
+    /// Resolved concrete `ParamEnv`s for monomorphized child instantiations: `(inst_start, elem_idx) -> env`.
+    pub(super) child_envs: HashMap<(u32, usize), ParamEnv<'a>>,
     pub(super) struct_types: HashMap<String, String>,
     pub(super) enum_widths: HashMap<String, u32>,
     pub(super) const_radices: HashMap<String, LiteralRadix>,
@@ -218,6 +527,7 @@ pub(super) struct ModuleState<'a> {
     /// Repeat variables and always-block signals currently in scope.
     pub(super) local_names: Vec<(String, String)>,
     pub(super) always_locals: HashMap<u32, String>,
+    pub(super) local_signed: HashMap<String, bool>,
     pub(super) bound_inouts: HashSet<String>,
     pub(super) sequential: Vec<SequentialDff>,
     pub(super) diagnostics: Vec<Diagnostic>,
@@ -237,8 +547,12 @@ impl<'a> ModuleState<'a> {
             file_id,
             sv_module,
             types,
+            monomorphized: false,
             param_names: HashSet::new(),
             param_map: HashMap::new(),
+            param_values: HashMap::new(),
+            child_specs: HashMap::new(),
+            child_envs: HashMap::new(),
             struct_types: HashMap::new(),
             enum_widths: HashMap::new(),
             const_radices: HashMap::new(),
@@ -250,6 +564,7 @@ impl<'a> ModuleState<'a> {
             local_enums: HashSet::new(),
             local_names: Vec::new(),
             always_locals: HashMap::new(),
+            local_signed: HashMap::new(),
             bound_inouts: HashSet::new(),
             sequential: Vec::new(),
             diagnostics: Vec::new(),
@@ -307,7 +622,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
     }
 }
 
-pub(super) fn find_ast_module(db: &dyn Db, file: SourceFile, name: &str) -> Option<ast::Module> {
+pub(crate) fn find_ast_module(db: &dyn Db, file: SourceFile, name: &str) -> Option<ast::Module> {
     let parsed = parse_file(db, file);
     parsed.tree().items().find_map(|item| match item {
         ast::Item::Module(ast_module)
@@ -319,6 +634,26 @@ pub(super) fn find_ast_module(db: &dyn Db, file: SourceFile, name: &str) -> Opti
         }
         _ => None,
     })
+}
+
+pub(super) fn find_ast_hls_module(
+    db: &dyn Db,
+    source: SourceFile,
+    name: &str,
+) -> Option<ast::HlsModule> {
+    parse_file(db, source)
+        .tree()
+        .items()
+        .find_map(|item| match item {
+            ast::Item::HlsModule(ast_module)
+                if ast_module
+                    .name()
+                    .is_some_and(|module_name| module_name.text() == name) =>
+            {
+                Some(ast_module)
+            }
+            _ => None,
+        })
 }
 
 pub(super) fn resolve_struct_sv_type(
@@ -391,7 +726,7 @@ pub(super) fn enum_bit_width(variants: usize) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
+    use std::{collections::HashMap, path::PathBuf};
 
     use alchitry_diagnostics::{FileId, Severity};
     use lucid_analysis::{
@@ -448,17 +783,48 @@ mod tests {
             translated.diagnostics
         );
         assert_eq!(translated.files.len(), 1);
-        assert!(translated.files[0].text.contains("module counter #("));
-        assert!(translated.files[0].text.contains("parameter WIDTH = "));
-        assert!(translated.files[0].text.contains("parameter DEPTH = "));
+        // Dependent parameter default (`DEPTH = WIDTH + 1`) triggers clean monomorphization.
+        assert!(translated.files[0].text.contains("module counter ("));
+        assert!(!translated.files[0].text.contains("$bits("));
         assert!(
-            translated.files[0].text.contains("$bits(WIDTH)"),
+            translated.files[0]
+                .text
+                .contains("input logic [(8)-1:0] data")
+        );
+        assert!(translated.files[0].text.contains("always_comb"));
+        assert!(
+            translated.files[0].text.contains("(next + 5'b01001)"),
             "{}",
             translated.files[0].text
         );
-        assert!(translated.files[0].text.contains("WIDTH + 1'd1"));
-        assert!(translated.files[0].text.contains("always_comb"));
-        assert!(translated.files[0].text.contains("(next + DEPTH)"));
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn keeps_trivial_parameterized_module_generic() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(5),
+            PathBuf::from("src/id_tag.luc"),
+            "module id_tag #(ID = 8h42, WIDTH = 8) (input clk, input data[WIDTH], output out[WIDTH], output tag[8]) {\n    dff q[WIDTH] (.clk(clk))\n    always {\n        q.d = data\n        out = q.q\n        tag = ID\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+
+        let translated = translate(&db, project);
+
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        assert_eq!(translated.files.len(), 1);
+        let text = &translated.files[0].text;
+        assert!(text.contains("module id_tag #("), "{text}");
+        assert!(text.contains("parameter ID = "), "{text}");
+        assert!(text.contains("parameter WIDTH = "), "{text}");
+        assert!(text.contains("input logic [(WIDTH)-1:0] data"), "{text}");
+        assert!(text.contains("tag = ID;"), "{text}");
         assert_sv_clean(&translated.files);
     }
 
@@ -541,8 +907,8 @@ mod tests {
             .unwrap();
         for expected in [
             "genvar idx_0_arrayed;",
-            "for (idx_0_arrayed = 0; idx_0_arrayed < COUNT; idx_0_arrayed = idx_0_arrayed + 1)",
-            "logic [(COUNT * 4)-1:0] M_arrayed_a;",
+            "for (idx_0_arrayed = 0; idx_0_arrayed < 4; idx_0_arrayed = idx_0_arrayed + 1)",
+            "logic [(4 * 4)-1:0] M_arrayed_a;",
             "assign M_arrayed_a = many;",
             ".a(M_arrayed_a[(idx_0_arrayed) * (4) +: (4)])",
             "assign outs = M_arrayed_out;",
@@ -824,14 +1190,21 @@ mod tests {
         let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
 
         let build = translate(&db, project);
-        let simulation = translate_with(&db, project, &TranslateOptions { simulation: true });
+        let simulation = translate_with(
+            &db,
+            project,
+            &TranslateOptions {
+                simulation: true,
+                ..Default::default()
+            },
+        );
 
         assert!(build.files[0].text.contains("sim = 1'b0"));
         assert!(simulation.files[0].text.contains("sim = 1'b1"));
     }
 
     #[test]
-    fn reverse_uses_packed_array_shape_and_symbolic_dimensions() {
+    fn reverse_uses_packed_array_shape_and_concrete_dimensions() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -850,13 +1223,14 @@ mod tests {
         );
         let text = &translated.files[0].text;
         assert!(text.contains("reversed = _R_reverse_0(data)"), "{text}");
-        assert!(text.contains("(COUNT) * (WIDTH)"), "{text}");
-        assert!(text.contains("i < (COUNT)"), "{text}");
+        assert!(text.contains("(3) * (8)"), "{text}");
+        assert!(text.contains("i < (3)"), "{text}");
         assert!(!text.contains("{<<"), "{text}");
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
-    fn two_arg_width_uses_symbolic_dimension_size() {
+    fn two_arg_width_folds_in_monomorphized_module() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -874,12 +1248,13 @@ mod tests {
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("size = $unsigned("), "{text}");
+        assert!(text.contains("size = 2'b11;"), "{text}");
         assert!(!text.contains("$size(data"), "{text}");
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
-    fn dynamic_signed_index_wraps_negative_offsets_with_symbolic_size() {
+    fn dynamic_signed_index_wraps_negative_offsets_with_concrete_size() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -897,8 +1272,9 @@ mod tests {
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("(COUNT) + ($signed(index))"), "{text}");
+        assert!(text.contains("(3) + ($signed(index))"), "{text}");
         assert!(!text.contains("$size(data"), "{text}");
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
@@ -935,7 +1311,8 @@ mod tests {
             .as_str();
         assert!(text.contains("$signed(index)"), "{text}");
         assert!(text.contains("(6) + 2) +: (4)]"), "{text}");
-        assert!(text.contains("logic [(COUNT * 6)-1:0] data"), "{text}");
+        assert!(text.contains("logic [(18)-1:0] data"), "{text}");
+        assert_sv_clean(&translated.files);
     }
 
     #[test]
@@ -975,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn nonconstant_cdiv_pow_and_fixed_point_lower_to_valid_sv() {
+    fn cdiv_pow_and_fixed_point_fold_in_monomorphized_module() {
         let db = AnalysisDatabase::default();
         let source = SourceFile::new(
             &db,
@@ -992,11 +1369,13 @@ mod tests {
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("% (D) != 0"), "{text}");
-        assert!(text.contains("< 0) == (($signed(D)) < 0)"), "{text}");
-        assert!(text.contains("** (D)"), "{text}");
-        assert!(text.contains("$rtoi($floor("), "{text}");
-        assert!(text.contains("$rtoi($ceil("), "{text}");
+        assert!(text.contains("u_cdiv = 3'b100;"), "{text}");
+        assert!(text.contains("s_cdiv = 2'sb01;"), "{text}");
+        assert!(text.contains("p = 6'b110001;"), "{text}");
+        assert!(text.contains("fp = 8'b00011000;"), "{text}");
+        assert!(text.contains("cfp = 8'b00010100;"), "{text}");
+        assert!(text.contains("ffp = 8'b00011100;"), "{text}");
+        assert!(!text.contains("$rtoi("), "{text}");
         assert_sv_clean(&translated.files);
     }
 
@@ -1167,10 +1546,15 @@ mod tests {
             "{}",
             top.text
         );
+        assert!(top.text.contains("leaf__A_4__B_5 grid ("), "{}", top.text);
         assert!(
-            top.text.contains("localparam _MP_grid_B =")
-                && top.text.contains("(_MP_grid_A + 1'd1)"),
+            top.text.contains("logic [(2 * 3 * 5)-1:0] M_grid_y;"),
             "{}",
+            top.text
+        );
+        assert!(
+            !top.text.contains("_MP_grid_"),
+            "monomorphized child should not emit _MP_ localparams:\n{}",
             top.text
         );
         assert!(
@@ -1180,6 +1564,101 @@ mod tests {
         );
         assert!(top.text.contains("M_grid_unused_out"), "{}", top.text);
         assert!(top.text.contains(".clk(clk)"), "{}", top.text);
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn folds_constant_param_if_branches_in_monomorphized_module() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(98),
+            PathBuf::from("src/branch_fold.luc"),
+            "module mode_sel #(MODE = 0) (input a[8], output y[8]) {\n    always {\n        if (MODE == 0) {\n            y = a\n        } else if (MODE == 1) {\n            y = ~a\n        } else {\n            y = 8hFF\n        }\n    }\n}\nmodule top (input a[8], output y0[8], output y1[8]) {\n    mode_sel m0 (#MODE(0), .a(a), .y(y0))\n    mode_sel m1 (#MODE(1), .a(a), .y(y1))\n}\n".to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![source],
+            Vec::new(),
+            Vec::new(),
+            Some("top".to_owned()),
+        );
+
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let m0 = translated
+            .files
+            .iter()
+            .find(|f| f.name == "mode_sel__MODE_0.sv")
+            .expect("mode_sel__MODE_0.sv");
+        let m1 = translated
+            .files
+            .iter()
+            .find(|f| f.name == "mode_sel__MODE_1.sv")
+            .expect("mode_sel__MODE_1.sv");
+        assert!(m0.text.contains("y = a;"), "{}", m0.text);
+        assert!(!m0.text.contains("~a"), "{}", m0.text);
+        assert!(!m0.text.contains("if ("), "{}", m0.text);
+        assert!(m1.text.contains("y = ~(a);"), "{}", m1.text);
+        assert!(!m1.text.contains("if ("), "{}", m1.text);
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn emits_sv_dispatch_wrapper_for_external_sv_instantiations() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(99),
+            PathBuf::from("src/scale.luc"),
+            "module scale #(WIDTH = 4, DOUBLE = WIDTH * 2) (input x[WIDTH], output y[DOUBLE]) {\n    always {\n        y = x\n    }\n}\n".to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+        let options = TranslateOptions {
+            simulation: false,
+            external_instances: vec![
+                crate::ExternalLucidInstance {
+                    module: "scale".to_owned(),
+                    params: vec![(
+                        "WIDTH".to_owned(),
+                        Value::Bits(BitList::from_bigint(&BigInt::from(6), 3, false)),
+                    )],
+                },
+                crate::ExternalLucidInstance {
+                    module: "scale".to_owned(),
+                    params: vec![],
+                },
+            ],
+            ..Default::default()
+        };
+
+        let translated = translate_with(&db, project, &options);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let wrapper = translated
+            .files
+            .iter()
+            .find(|f| f.name == "scale.sv")
+            .expect("scale.sv dispatch wrapper");
+        assert!(wrapper.text.contains("module scale #("), "{}", wrapper.text);
+        assert!(wrapper.text.contains("generate"), "{}", wrapper.text);
+        assert!(
+            wrapper.text.contains("scale__WIDTH_6__DOUBLE_12 u_mono"),
+            "{}",
+            wrapper.text
+        );
+        assert!(
+            wrapper.text.contains("scale__WIDTH_4__DOUBLE_8 u_mono"),
+            "{}",
+            wrapper.text
+        );
         assert_sv_clean(&translated.files);
     }
 
@@ -1402,5 +1881,714 @@ mod tests {
         assert!(module.text.contains("d = 9'h030;"), "{}", module.text);
         assert!(module.text.contains("e = 8'h0F;"), "{}", module.text);
         assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn detached_file_preview_exposes_only_monomorphized_params_and_applies_overrides() {
+        let db = AnalysisDatabase::default();
+        let top = SourceFile::new(
+            &db,
+            FileId(201),
+            PathBuf::from("src/alchitry_top.luc"),
+            "module alchitry_top (input clk, output led) {\n    always { led = clk }\n}\n"
+                .to_owned(),
+        );
+        let generic_file = SourceFile::new(
+            &db,
+            FileId(202),
+            PathBuf::from("src/generic_reg.luc"),
+            "module generic_reg #(WIDTH = 8) (input d[WIDTH], output q[WIDTH]) {\n    always { q = d }\n}\n"
+                .to_owned(),
+        );
+        let mono_file = SourceFile::new(
+            &db,
+            FileId(203),
+            PathBuf::from("src/mono_pad.luc"),
+            "module mono_pad #(WIDTH ~ 4 : WIDTH > 0, EXTRA = 2) (input a[WIDTH], output y[WIDTH + EXTRA]) {\n    always { y = c{EXTRAx{1b0}, a} }\n}\n"
+                .to_owned(),
+        );
+        let req_file = SourceFile::new(
+            &db,
+            FileId(204),
+            PathBuf::from("src/req_mono.luc"),
+            "module req_mono #(N : N > 0) (input a[N], output y[N + 1]) {\n    always {\n        if (N > 1) {\n            y = c{1b0, a}\n        } else {\n            y = c{1b1, a}\n        }\n    }\n}\n"
+                .to_owned(),
+        );
+        let hls_file = SourceFile::new(
+            &db,
+            FileId(205),
+            PathBuf::from("src/hls_scale.luc"),
+            "hls module hls_scale #(WIDTH = 8) (input x[WIDTH], output y[WIDTH]) {\n    y = x + 1\n}\n"
+                .to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![top, generic_file, mono_file, req_file, hls_file],
+            Vec::new(),
+            Vec::new(),
+            Some("alchitry_top".to_owned()),
+        );
+        let opts = TranslateOptions::default();
+
+        // Generic module stays generic and exposes no inlined params, even when uninstantiated by top.
+        let generic_preview =
+            super::translate_file_preview(&db, project, generic_file, &HashMap::new(), &opts);
+        assert!(generic_preview.diagnostics.is_empty());
+        assert_eq!(generic_preview.modules.len(), 1);
+        let g = &generic_preview.modules[0];
+        assert_eq!(g.lucid_name, "generic_reg");
+        assert!(!g.monomorphized);
+        assert!(g.inlined_params.is_empty());
+        assert!(g.text.contains("parameter WIDTH = 8"), "{}", g.text);
+
+        // Monomorphized module auto-uses test (~) and default (=) values with clean base module name.
+        let mono_preview =
+            super::translate_file_preview(&db, project, mono_file, &HashMap::new(), &opts);
+        assert!(mono_preview.diagnostics.is_empty());
+        assert_eq!(mono_preview.modules.len(), 1);
+        let m = &mono_preview.modules[0];
+        assert_eq!(m.lucid_name, "mono_pad");
+        assert_eq!(m.sv_name, "mono_pad");
+        assert!(m.monomorphized);
+        assert!(m.param_errors.is_empty());
+        assert_eq!(m.inlined_params.len(), 2);
+        assert_eq!(m.inlined_params[0].name, "WIDTH");
+        assert_eq!(m.inlined_params[0].default_expr.as_deref(), Some("4"));
+        assert!(m.inlined_params[0].test_only);
+        assert_eq!(m.inlined_params[0].constraint.as_deref(), Some("WIDTH > 0"));
+        assert_eq!(m.inlined_params[1].name, "EXTRA");
+        assert_eq!(m.inlined_params[1].default_expr.as_deref(), Some("2"));
+        assert!(!m.inlined_params[1].test_only);
+        assert!(m.text.contains("module mono_pad"), "{}", m.text);
+        assert!(m.text.contains("[(4)-1:0] a"), "{}", m.text);
+        assert!(m.text.contains("[(6)-1:0] y"), "{}", m.text);
+
+        // Overriding WIDTH = 8 updates specialized widths cleanly.
+        let mut overrides = HashMap::new();
+        overrides.insert(
+            "mono_pad".to_owned(),
+            vec![("WIDTH".to_owned(), "8".to_owned())],
+        );
+        let mono_override =
+            super::translate_file_preview(&db, project, mono_file, &overrides, &opts);
+        let m8 = &mono_override.modules[0];
+        assert!(m8.param_errors.is_empty(), "{:?}", m8.param_errors);
+        assert!(m8.text.contains("[(8)-1:0] a"), "{}", m8.text);
+        assert!(m8.text.contains("[(10)-1:0] y"), "{}", m8.text);
+
+        // Constraint violation reports a parameter error while keeping inlined_params populated.
+        let mut bad_constraint = HashMap::new();
+        bad_constraint.insert(
+            "mono_pad".to_owned(),
+            vec![("WIDTH".to_owned(), "0".to_owned())],
+        );
+        let mono_bad =
+            super::translate_file_preview(&db, project, mono_file, &bad_constraint, &opts);
+        assert_eq!(mono_bad.modules[0].inlined_params.len(), 2);
+        assert!(
+            mono_bad.modules[0]
+                .param_errors
+                .iter()
+                .any(|e| e.contains("WIDTH > 0")),
+            "{:?}",
+            mono_bad.modules[0].param_errors
+        );
+
+        // Required parameter without default/test value prompts for a value, then succeeds once set.
+        let req_empty =
+            super::translate_file_preview(&db, project, req_file, &HashMap::new(), &opts);
+        assert_eq!(req_empty.modules[0].inlined_params.len(), 1);
+        assert!(
+            req_empty.modules[0].inlined_params[0]
+                .default_expr
+                .is_none()
+        );
+        assert!(!req_empty.modules[0].param_errors.is_empty());
+
+        let mut req_set = HashMap::new();
+        req_set.insert(
+            "req_mono".to_owned(),
+            vec![("N".to_owned(), "6".to_owned())],
+        );
+        let req_ok = super::translate_file_preview(&db, project, req_file, &req_set, &opts);
+        assert!(req_ok.modules[0].param_errors.is_empty());
+        assert!(
+            req_ok.modules[0].text.contains("[(6)-1:0] a"),
+            "{}",
+            req_ok.modules[0].text
+        );
+        assert!(
+            req_ok.modules[0].text.contains("[(7)-1:0] y"),
+            "{}",
+            req_ok.modules[0].text
+        );
+
+        // Parameterized HLS module exposes its inlined parameter and re-translates on override.
+        let hls_default =
+            super::translate_file_preview(&db, project, hls_file, &HashMap::new(), &opts);
+        assert!(
+            hls_default.diagnostics.is_empty(),
+            "{:?}",
+            hls_default.diagnostics
+        );
+        assert_eq!(hls_default.modules.len(), 1);
+        assert!(hls_default.modules[0].monomorphized);
+        assert_eq!(hls_default.modules[0].inlined_params.len(), 1);
+        assert!(
+            hls_default.modules[0].text.contains("[7:0] x"),
+            "{}",
+            hls_default.modules[0].text
+        );
+
+        let mut hls_override = HashMap::new();
+        hls_override.insert(
+            "hls_scale".to_owned(),
+            vec![("WIDTH".to_owned(), "16".to_owned())],
+        );
+        let hls_16 = super::translate_file_preview(&db, project, hls_file, &hls_override, &opts);
+        assert!(hls_16.modules[0].param_errors.is_empty());
+        assert!(
+            hls_16.modules[0].text.contains("[15:0] x"),
+            "{}",
+            hls_16.modules[0].text
+        );
+    }
+
+    #[test]
+    fn width_cast_elision_removes_redundant_casts_and_preserves_semantic_casts() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(210),
+            PathBuf::from("src/cast_elide.luc"),
+            r#"
+module cast_elide (
+    input a8[8],
+    input b8[8],
+    input c8[8],
+    input a4[4],
+    input b4[4],
+    input c3[3],
+    output sum8[8],
+    output sum9[9],
+    output inv8[8],
+    output chain8[8],
+    output wide_inv[16],
+    output wide_sub[16],
+    output shift_sum[10],
+    output cat_sum[12],
+    output mixed_narrow[8]
+) {
+    always {
+        sum8 = a8 + b8
+        sum9 = a8 + b8
+        inv8 = ~a8
+        chain8 = (a8 + b8) + c8
+        wide_inv = ~a8
+        wide_sub = a8 - b8
+        shift_sum = (a8 + b8) >> 1
+        cat_sum = c{a8 + b8, c3}
+        mixed_narrow = (a4 - b4) + c8
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let sv = translated
+            .files
+            .iter()
+            .find(|f| f.name == "cast_elide.sv")
+            .unwrap();
+        // Provably redundant casts are elided.
+        assert!(sv.text.contains("sum8 = (a8 + b8);"), "{}", sv.text);
+        assert!(sv.text.contains("sum9 = (a8 + b8);"), "{}", sv.text);
+        assert!(sv.text.contains("inv8 = ~(a8);"), "{}", sv.text);
+        assert!(
+            sv.text.contains("chain8 = (((a8 + b8)) + c8);"),
+            "{}",
+            sv.text
+        );
+        // Semantically significant casts are preserved.
+        assert!(sv.text.contains("wide_inv = 8'(~(a8));"), "{}", sv.text);
+        assert!(sv.text.contains("wide_sub = 9'((a8 - b8));"), "{}", sv.text);
+        assert!(
+            sv.text
+                .contains("shift_sum = 9'(((9'((a8 + b8))) >> 1'd1));"),
+            "{}",
+            sv.text
+        );
+        assert!(
+            sv.text.contains("cat_sum = {9'((a8 + b8)), c3};"),
+            "{}",
+            sv.text
+        );
+        assert!(
+            sv.text.contains("mixed_narrow = ((5'((a4 - b4))) + c8);"),
+            "{}",
+            sv.text
+        );
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn generic_counter_with_param_arithmetic_widths_and_slices_stays_generic() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(211),
+            PathBuf::from("src/counter.luc"),
+            r#"
+module counter #(
+    SIZE ~ 8 : SIZE > 0,
+    DIV = 2 : DIV >= 0,
+    TOP = 0 : TOP >= 0
+) (
+    input clk,
+    input rst,
+    output value[SIZE]
+) {
+    .clk(clk), .rst(rst) {
+        dff ctr[SIZE + DIV]
+    }
+    always {
+        value = ctr.q[SIZE + DIV - 1 -: SIZE]
+        ctr.d = ctr.q + 1
+        if (TOP != 0 && ctr.q == TOP) {
+            ctr.d = 0
+        }
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+        let preview = super::translate_file_preview(
+            &db,
+            project,
+            source,
+            &HashMap::new(),
+            &TranslateOptions::default(),
+        );
+        assert!(preview.diagnostics.is_empty(), "{:?}", preview.diagnostics);
+        assert_eq!(preview.modules.len(), 1);
+        let m = &preview.modules[0];
+        assert!(!m.monomorphized, "counter should stay generic:\n{}", m.text);
+        assert!(m.inlined_params.is_empty());
+        assert!(m.text.contains("parameter SIZE = 8,"), "{}", m.text);
+        assert!(m.text.contains("parameter DIV = 2,"), "{}", m.text);
+        assert!(m.text.contains("parameter TOP = 0"), "{}", m.text);
+        assert!(
+            m.text.contains("D_ctr_q[((SIZE + DIV) - 1)-:SIZE]"),
+            "{}",
+            m.text
+        );
+        assert!(
+            m.text.contains("D_ctr_d = (D_ctr_q + 1'b1);")
+                || m.text.contains("D_ctr_d = (D_ctr_q + 1'd1);"),
+            "{}",
+            m.text
+        );
+        assert_sv_clean(&[crate::SvFile {
+            name: m.sv_file_name.clone(),
+            text: m.text.clone(),
+        }]);
+    }
+
+    fn run_iverilog_sim(sv_files: &[crate::SvFile], tb_sv: &str) -> Option<String> {
+        if !std::process::Command::new("iverilog")
+            .arg("-V")
+            .output()
+            .is_ok_and(|o| o.status.success())
+        {
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "lucid_sv_bug_reg_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut paths = Vec::new();
+        for f in sv_files {
+            let p = dir.join(&f.name);
+            std::fs::write(&p, &f.text).unwrap();
+            paths.push(p);
+        }
+        let tb_path = dir.join("tb.sv");
+        std::fs::write(&tb_path, tb_sv).unwrap();
+        paths.push(tb_path);
+        let out_bin = dir.join("sim.vvp");
+        let comp = std::process::Command::new("iverilog")
+            .args(["-g2012", "-s", "tb", "-o"])
+            .arg(&out_bin)
+            .args(&paths)
+            .output()
+            .unwrap();
+        assert!(
+            comp.status.success(),
+            "iverilog failed:\n{}\n{}",
+            String::from_utf8_lossy(&comp.stdout),
+            String::from_utf8_lossy(&comp.stderr)
+        );
+        let run = std::process::Command::new("vvp")
+            .arg(&out_bin)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            run.status.success(),
+            "vvp failed:\n{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        Some(String::from_utf8_lossy(&run.stdout).into_owned())
+    }
+
+    #[test]
+    fn generic_params_preserve_unsigned_semantics_32bit_arith_and_concat_widths() {
+        let db = AnalysisDatabase::default();
+        let src = SourceFile::new(
+            &db,
+            FileId(220),
+            PathBuf::from("src/param_semantics.luc"),
+            r#"
+module cmp_param #(LIMIT = 5) (
+    signed input x[4],
+    output hit
+) {
+    always {
+        hit = x < LIMIT
+    }
+}
+
+module slice_sum #(SIZE = 8, DIV = 8) (
+    input bus[20],
+    input q4[4],
+    output picked,
+    output eq_sum
+) {
+    always {
+        picked = bus[SIZE + DIV]
+        eq_sum = q4 == (SIZE + DIV)
+    }
+}
+
+module tagger #(TAG = 5) (
+    input data[4],
+    output pkt[7]
+) {
+    always {
+        pkt = c{data, TAG}
+    }
+}
+
+module top_param_check (
+    signed input x[4],
+    input bus[20],
+    input q4[4],
+    input data[4],
+    output hit_default,
+    output hit_inst,
+    output picked,
+    output eq_sum,
+    output pkt[7]
+) {
+    cmp_param u_def(.x(x))
+    cmp_param u_inst(#LIMIT(5), .x(x))
+    slice_sum u_sl(#SIZE(8), #DIV(8), .bus(bus), .q4(q4))
+    tagger u_tag(#TAG(5), .data(data))
+    always {
+        hit_default = u_def.hit
+        hit_inst = u_inst.hit
+        picked = u_sl.picked
+        eq_sum = u_sl.eq_sum
+        pkt = u_tag.pkt
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![src],
+            Vec::new(),
+            Vec::new(),
+            Some("top_param_check".to_owned()),
+        );
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        assert_sv_clean(&translated.files);
+
+        // `tagger` uses `TAG` inside `c{data, TAG}` so it must be monomorphized to preserve 3-bit TAG.
+        assert!(
+            translated
+                .files
+                .iter()
+                .any(|f| f.name.starts_with("tagger__")),
+            "tagger should monomorphize so c{{data, TAG}} uses 3-bit TAG: {:?}",
+            translated.files.iter().map(|f| &f.name).collect::<Vec<_>>()
+        );
+
+        let tb = r#"
+module tb;
+    logic signed [3:0] x;
+    logic [19:0] bus;
+    logic [3:0] q4;
+    logic [3:0] data;
+    logic hit_default, hit_inst, picked, eq_sum;
+    logic [6:0] pkt;
+
+    top_param_check dut (
+        .x(x), .bus(bus), .q4(q4), .data(data),
+        .hit_default(hit_default), .hit_inst(hit_inst),
+        .picked(picked), .eq_sum(eq_sum), .pkt(pkt)
+    );
+
+    initial begin
+        x = -4'sd1; // 4'b1111 (unsigned 15): unsigned 15 < 5 must be 0
+        bus = 20'h1_0000; // bit 16 == 1, bit 0 == 0
+        q4 = 4'd0; // 0 == 16 must be 0 (must not wrap 8+8 to 0 in 4 bits!)
+        data = 4'b1010; // c{4'b1010, 3'b101} == 7'b1010_101 == 7'h55
+        #1;
+        $display("RES %0d %0d %0d %0d %02x", hit_default, hit_inst, picked, eq_sum, pkt);
+        $finish;
+    end
+endmodule
+"#;
+        if let Some(out) = run_iverilog_sim(&translated.files, tb) {
+            assert!(
+                out.contains("RES 0 0 1 0 55"),
+                "unexpected simulation output: {out}\nSV:\n{:#?}",
+                translated.files
+            );
+        }
+    }
+
+    #[test]
+    fn right_shift_cast_elision_and_scoped_local_sigs_match_lucid_semantics() {
+        let db = AnalysisDatabase::default();
+        let src = SourceFile::new(
+            &db,
+            FileId(221),
+            PathBuf::from("src/shift_and_scope.luc"),
+            r#"
+module shift_and_scope (
+    signed input s4[4],
+    input amt[2],
+    input u4[4],
+    signed input c8[8],
+    input sel,
+    input a4[4],
+    output arith_plus_u[4],
+    signed output log_plus_s[8],
+    output scoped_y8[8],
+    output scoped_y4[4]
+) {
+    always {
+        arith_plus_u = (s4 >>> amt) + u4
+        log_plus_s = (s4 >> amt) + c8
+        scoped_y8 = 0
+        scoped_y4 = 0
+        if (sel) {
+            sig tmp[8] = ~a4
+            scoped_y8 = tmp
+        } else {
+            sig tmp[4] = a4
+            scoped_y4 = tmp
+        }
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(&db, vec![src], Vec::new(), Vec::new(), None);
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        assert_sv_clean(&translated.files);
+        assert!(
+            !translated.files[0].text.contains("$unsigned("),
+            "logical shift on signed LHS should match SV without $unsigned wrapper:\n{}",
+            translated.files[0].text
+        );
+
+        let tb = r#"
+module tb;
+    logic signed [3:0] s4;
+    logic [1:0] amt;
+    logic [3:0] u4;
+    logic signed [7:0] c8;
+    logic sel;
+    logic [3:0] a4;
+    logic [3:0] arith_plus_u;
+    logic signed [7:0] log_plus_s;
+    logic [7:0] scoped_y8;
+    logic [3:0] scoped_y4;
+
+    shift_and_scope dut (.*);
+
+    initial begin
+        // s4 = -8 (4'b1000), amt = 1:
+        //   s4 >>> 1 = -4 (4'b1100), + 0 = 4'hc
+        //   s4 >> 1  = +4 (4'sb0100), + 0 = 8'h04
+        // sel = 1, a4 = 4'h0:
+        //   ~a4 in Lucid has width 4 (4'hf), zero-extended into 8-bit `sig tmp[8]` -> 8'h0f
+        s4 = -4'sd8;
+        amt = 2'd1;
+        u4 = 4'd0;
+        c8 = 8'sd0;
+        sel = 1'b1;
+        a4 = 4'h0;
+        #1;
+        $display("RES1 %01x %02x %02x", arith_plus_u, log_plus_s, scoped_y8);
+        // amt = 0: s4 >> 0 = 4'sb1000 (-8, stays signed per SV), sign-extended + 0 = 8'hf8
+        amt = 2'd0;
+        #1;
+        $display("RES0 %01x %02x", arith_plus_u, log_plus_s);
+        $finish;
+    end
+endmodule
+"#;
+        if let Some(out) = run_iverilog_sim(&translated.files, tb) {
+            assert!(
+                out.contains("RES1 c 04 0f") && out.contains("RES0 8 f8"),
+                "unexpected simulation output: {out}\nSV:\n{}",
+                translated.files[0].text
+            );
+        }
+    }
+
+    #[test]
+    fn generic_classifier_handles_required_params_module_sigs_arrays_1bit_and_signed_ternary() {
+        let db = AnalysisDatabase::default();
+        // 1. Required parameter without default (`#(SIZE : SIZE > 0)`) must monomorphize in preview
+        //    so the parameter toolbar is shown instead of emitting `parameter SIZE = 0`.
+        let req_src = SourceFile::new(
+            &db,
+            FileId(222),
+            PathBuf::from("src/req_mod.luc"),
+            "module req_mod #(SIZE : SIZE > 0) (output value[SIZE]) {\n    always { value = 0 }\n}\n"
+                .to_owned(),
+        );
+        // 2. Module-level `sig` initializer + 1-bit port elide casts cleanly without `$bits(...)`.
+        let mod_sig_src = SourceFile::new(
+            &db,
+            FileId(223),
+            PathBuf::from("src/mod_sig.luc"),
+            "module mod_sig #(WIDTH = 8) (input bit_in, input data[WIDTH], output out[WIDTH], output lsb) {\n    sig next[WIDTH] = data + 1\n    always {\n        out = next\n        lsb = bit_in + data\n    }\n}\n"
+                .to_owned(),
+        );
+        // 3. Mixed-width array literal `[a, 2b10] == [2b01, b]` and signed ternary must monomorphize
+        //    instead of leaking `$bits(...)` or skipping array element padding.
+        let arr_src = SourceFile::new(
+            &db,
+            FileId(224),
+            PathBuf::from("src/arr_pad.luc"),
+            r#"
+module arr_pad #(WIDTH = 4) (
+    input a[WIDTH],
+    input b[WIDTH],
+    input sel,
+    signed input s[WIDTH],
+    output eq_arr,
+    signed output tern_out[WIDTH]
+) {
+    always {
+        eq_arr = {a, 2b10} == {2b01, b}
+        tern_out = sel ? s : -2d1
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![req_src, mod_sig_src, arr_src],
+            Vec::new(),
+            Vec::new(),
+            None,
+        );
+        for f in [mod_sig_src, arr_src] {
+            let errs: Vec<_> = lucid_analysis::file_diagnostics(&db, project, f)
+                .into_iter()
+                .filter(|d| d.severity == Severity::Error)
+                .collect();
+            assert!(errs.is_empty(), "{errs:#?}");
+        }
+        let opts = TranslateOptions::default();
+
+        let req_preview =
+            super::translate_file_preview(&db, project, req_src, &HashMap::new(), &opts);
+        assert!(req_preview.modules[0].monomorphized);
+        assert_eq!(req_preview.modules[0].inlined_params.len(), 1);
+        assert!(!req_preview.modules[0].param_errors.is_empty());
+
+        let mod_sig_preview =
+            super::translate_file_preview(&db, project, mod_sig_src, &HashMap::new(), &opts);
+        assert!(
+            !mod_sig_preview.modules[0].monomorphized,
+            "{}",
+            mod_sig_preview.modules[0].text
+        );
+        assert!(
+            !mod_sig_preview.modules[0].text.contains("$bits("),
+            "module-level sig and 1-bit port casts must elide cleanly:\n{}",
+            mod_sig_preview.modules[0].text
+        );
+        assert_sv_clean(&[crate::SvFile {
+            name: mod_sig_preview.modules[0].sv_file_name.clone(),
+            text: mod_sig_preview.modules[0].text.clone(),
+        }]);
+
+        let arr_preview =
+            super::translate_file_preview(&db, project, arr_src, &HashMap::new(), &opts);
+        assert!(arr_preview.modules[0].monomorphized);
+        assert!(!arr_preview.modules[0].text.contains("$bits("));
+        let arr_sv = crate::SvFile {
+            name: arr_preview.modules[0].sv_file_name.clone(),
+            text: arr_preview.modules[0].text.clone(),
+        };
+        assert_sv_clean(std::slice::from_ref(&arr_sv));
+        let tb = r#"
+module tb;
+    logic [3:0] a, b;
+    logic sel;
+    logic signed [3:0] s, tern_out;
+    logic eq_arr;
+    arr_pad dut (.*);
+    initial begin
+        // In Lucid `{a, 2b10}` with WIDTH=4 pads `2b10` to `4'b0010`:
+        // {4'd1, 4'd2} == {4'd1, 4'd2} -> 1 when a=1, b=2!
+        //Wait: {4'd2, 2b10} == {2b01, 4'd2}? No: a=4'd1, 2b10->4'd2 => {4'd1, 4'd2};
+        // {2b01->4'd1, b=4'd2} => {4'd1, 4'd2}! Without padding: {4'b0001, 2'b10}=6'b000110 vs {2'b01, 4'b0010}=6'b010010 (unequal!).
+        a = 4'd1;
+        b = 4'd2;
+        sel = 1'b0;
+        s = 4'sd3;
+        #1;
+        $display("ARR %0d %0d", eq_arr, tern_out);
+        $finish;
+    end
+endmodule
+"#;
+        if let Some(out) = run_iverilog_sim(&[arr_sv], tb) {
+            assert!(out.contains("ARR 1 -1"), "unexpected output: {out}");
+        }
     }
 }

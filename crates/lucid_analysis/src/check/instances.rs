@@ -37,6 +37,7 @@ struct ConnectionEntry {
 struct ParameterEntry {
     name: String,
     default: Option<ExprInfo>,
+    default_expr: Option<String>,
     test_only: bool,
     constraint: Option<String>,
 }
@@ -113,6 +114,7 @@ impl CheckContext<'_> {
                         .map(|param| ParameterEntry {
                             name: param.name.clone(),
                             default: param.default.clone(),
+                            default_expr: param.default_expr.clone(),
                             test_only: param.test_only,
                             constraint: param.constraint.clone(),
                         })
@@ -132,6 +134,7 @@ impl CheckContext<'_> {
                                 .default
                                 .clone()
                                 .map(|value| ExprInfo::new(value, Constness::Constant)),
+                            default_expr: None,
                             test_only: false,
                             constraint: None,
                         })
@@ -221,8 +224,13 @@ impl CheckContext<'_> {
             values.push((parameter.name.clone(), value));
         }
 
-        let instance_params =
-            instance_parameter_envs(&values, &parameters, &param_connections, &array_sizes);
+        let instance_params = instance_parameter_envs(
+            &values,
+            &parameters,
+            &param_connections,
+            &array_sizes,
+            self.scope.globals(),
+        );
 
         for parameter in &parameters {
             let Some(constraint) = &parameter.constraint else {
@@ -753,46 +761,74 @@ fn instance_parameter_envs(
     parameters: &[ParameterEntry],
     connections: &HashMap<String, ConnectionEntry>,
     array_sizes: &[u32],
+    globals: &crate::GlobalScope,
 ) -> Vec<Vec<(String, ExprInfo)>> {
-    if array_sizes.is_empty() {
-        return vec![values.to_vec()];
-    }
-    let split_values: HashMap<_, _> = parameters
-        .iter()
-        .filter_map(|parameter| {
-            let connection = connections.get(&parameter.name)?;
-            if connection.inherited {
-                return None;
-            }
-            let value = values
-                .iter()
-                .find(|(name, _)| name == &parameter.name)?
-                .1
-                .clone();
-            Some((
-                parameter.name.clone(),
-                split_instance_parameter(&value, array_sizes)?,
-            ))
-        })
-        .collect();
-    let Some(instance_count) = split_values.values().next().map(Vec::len) else {
-        return vec![values.to_vec()];
-    };
-    (0..instance_count)
-        .map(|index| {
-            values
-                .iter()
-                .map(|(name, value)| {
-                    let value = split_values
-                        .get(name)
-                        .and_then(|values| values.get(index))
-                        .cloned()
-                        .unwrap_or_else(|| value.clone());
-                    (name.clone(), value)
+    let mut envs = if array_sizes.is_empty() {
+        vec![values.to_vec()]
+    } else {
+        let split_values: HashMap<_, _> = parameters
+            .iter()
+            .filter_map(|parameter| {
+                let connection = connections.get(&parameter.name)?;
+                if connection.inherited {
+                    return None;
+                }
+                let value = values
+                    .iter()
+                    .find(|(name, _)| name == &parameter.name)?
+                    .1
+                    .clone();
+                Some((
+                    parameter.name.clone(),
+                    split_instance_parameter(&value, array_sizes)?,
+                ))
+            })
+            .collect();
+        if let Some(instance_count) = split_values.values().next().map(Vec::len) {
+            (0..instance_count)
+                .map(|index| {
+                    values
+                        .iter()
+                        .map(|(name, value)| {
+                            let value = split_values
+                                .get(name)
+                                .and_then(|values| values.get(index))
+                                .cloned()
+                                .unwrap_or_else(|| value.clone());
+                            (name.clone(), value)
+                        })
+                        .collect::<Vec<_>>()
                 })
-                .collect::<Vec<_>>()
-        })
-        .collect()
+                .collect()
+        } else {
+            vec![values.to_vec()]
+        }
+    };
+
+    // Re-evaluate omitted parameter defaults against earlier parameters in each
+    // instance environment so dependent defaults (e.g. `DEPTH = WIDTH * 2`) use
+    // the instance's overridden parameter values rather than the child's defaults.
+    let has_overridden = !connections.is_empty();
+    if has_overridden {
+        for env in &mut envs {
+            let mut scope = Scope::new(globals.clone());
+            for (parameter, (_, value)) in parameters.iter().zip(env.iter_mut()) {
+                if !connections.contains_key(&parameter.name)
+                    && let Some(expr_text) = &parameter.default_expr
+                    && let Some(expression) = parse_expression(expr_text)
+                {
+                    let mut diagnostics = Vec::new();
+                    let evaluated = crate::eval::evaluate(&expression, &scope, &mut diagnostics);
+                    if !evaluated.is_poisoned() {
+                        *value = evaluated;
+                    }
+                }
+                scope.add_param(parameter.name.clone(), value.clone());
+            }
+        }
+    }
+
+    envs
 }
 
 fn split_instance_parameter(value: &ExprInfo, array_sizes: &[u32]) -> Option<Vec<ExprInfo>> {

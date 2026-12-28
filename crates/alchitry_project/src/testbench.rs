@@ -104,7 +104,7 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                         ports,
                     })
                 }
-                ast::Item::Global(_) => None,
+                ast::Item::Global(_) | ast::Item::HlsModule(_) => None,
             })
             .collect(),
         Language::SystemVerilog => {

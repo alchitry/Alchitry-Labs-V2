@@ -76,9 +76,27 @@ impl<'tokens> Parser<'tokens> {
     }
 
     pub fn nth_skip_nls(&self, n: usize) -> Option<SyntaxKind> {
-        self.lookahead()
-            .filter(|kind| *kind != SyntaxKind::NEWLINE)
-            .nth(n)
+        self.nth_skip_nls_index(n)
+            .map(|index| self.tokens[index].kind)
+    }
+
+    pub fn nth_text_skip_nls(&self, n: usize) -> Option<&'tokens str> {
+        let index = self.nth_skip_nls_index(n)?;
+        let start = u32::from(self.offsets[index]) as usize;
+        let end = u32::from(self.offsets[index + 1]) as usize;
+        self.text.get(start..end)
+    }
+
+    pub fn at_contextual_kw(&self, kw: &str) -> bool {
+        self.nth_is_contextual_kw(0, kw)
+    }
+
+    pub fn nth_is_contextual_kw(&self, n: usize, kw: &str) -> bool {
+        self.nth(n) == Some(SyntaxKind::TYPE_ID) && self.nth_text(n) == Some(kw)
+    }
+
+    pub fn nth_skip_nls_is_contextual_kw(&self, n: usize, kw: &str) -> bool {
+        self.nth_skip_nls(n) == Some(SyntaxKind::TYPE_ID) && self.nth_text_skip_nls(n) == Some(kw)
     }
 
     pub fn lookahead(&self) -> impl Iterator<Item = SyntaxKind> + '_ {
@@ -124,11 +142,40 @@ impl<'tokens> Parser<'tokens> {
         Some(kind)
     }
 
+    pub fn bump_remap(&mut self, remap: SyntaxKind) -> Option<SyntaxKind> {
+        let index = self.nth_index(0)?;
+        self.events.push(Event::TokenRemap(index, remap));
+        self.pos = index + 1;
+        self.last_end = Some(self.offsets[index + 1]);
+        Some(remap)
+    }
+
     pub fn eat(&mut self, kind: SyntaxKind) -> bool {
         if self.at(kind) {
             self.bump();
             true
         } else {
+            false
+        }
+    }
+
+    pub fn eat_contextual_kw(&mut self, kw: &str, kind: SyntaxKind) -> bool {
+        if self.at_contextual_kw(kw) {
+            self.bump_remap(kind);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn expect_contextual_kw(&mut self, kw: &str, kind: SyntaxKind) -> bool {
+        if self.eat_contextual_kw(kw, kind) {
+            true
+        } else {
+            self.error(
+                format!("expected {}", kind.display_name()),
+                self.current_range(),
+            );
             false
         }
     }
@@ -297,6 +344,20 @@ impl<'tokens> Parser<'tokens> {
         let mut remaining = n;
         for (index, token) in self.tokens.iter().enumerate().skip(self.pos) {
             if token.kind.is_trivia() {
+                continue;
+            }
+            if remaining == 0 {
+                return Some(index);
+            }
+            remaining -= 1;
+        }
+        None
+    }
+
+    fn nth_skip_nls_index(&self, n: usize) -> Option<usize> {
+        let mut remaining = n;
+        for (index, token) in self.tokens.iter().enumerate().skip(self.pos) {
+            if token.kind.is_trivia() || token.kind == SyntaxKind::NEWLINE {
                 continue;
             }
             if remaining == 0 {

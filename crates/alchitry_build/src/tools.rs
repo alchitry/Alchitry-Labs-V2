@@ -474,6 +474,7 @@ mod tests {
                 files: Vec::new(),
                 name_map: lucid_sv::NameMap::default(),
                 diagnostics: Vec::new(),
+                hls_reports: Vec::new(),
             },
             started_at: SystemTime::UNIX_EPOCH,
         };

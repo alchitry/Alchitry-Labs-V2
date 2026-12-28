@@ -44,6 +44,9 @@ struct StructMemberWidth {
 struct StructMemberWidthExpr {
     struct_type: Option<Vec<String>>,
     dimensions: Vec<String>,
+    float: Option<crate::signature::HlsScalarType>,
+    fixed: Option<(String, String)>,
+    signed: bool,
 }
 
 #[derive(Clone)]
@@ -296,24 +299,49 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                     }],
                                 );
                             }
+                            let signed = member.is_signed() || member.float_type().is_some();
+                            let float = member
+                                .float_type()
+                                .and_then(|ft| ft.kind())
+                                .map(crate::signature::HlsScalarType::from_float_kind);
+                            let fixed = member.fixed_type().and_then(|ft| {
+                                Some((
+                                    ft.int_bits()?.syntax().text().to_string(),
+                                    ft.frac_bits()?.syntax().text().to_string(),
+                                ))
+                            });
+                            let initial_width = float
+                                .map(|s| Width::Bits(s.total_bits()))
+                                .unwrap_or(Width::Bits(1));
                             members.push(StructMember {
                                 name: member_text.clone(),
-                                width: Width::Bits(1),
-                                signed: member.is_signed(),
+                                width: initial_width,
+                                signed,
+                                scalar: float,
                             });
                             struct_member_widths.push(StructMemberWidth {
                                 global: global_name.clone(),
                                 struct_id: id,
                                 member: member_text,
-                                width: member.width().map(|width| StructMemberWidthExpr {
-                                    struct_type: width
-                                        .struct_type()
-                                        .map(|ty| ty.names().map(|name| name.text()).collect()),
-                                    dimensions: width
-                                        .array_sizes()
-                                        .filter_map(|size| size.expr())
-                                        .map(|expression| expression.syntax().text().to_string())
-                                        .collect(),
+                                width: Some(StructMemberWidthExpr {
+                                    struct_type: member.width().and_then(|w| {
+                                        w.struct_type()
+                                            .map(|ty| ty.names().map(|name| name.text()).collect())
+                                    }),
+                                    dimensions: member
+                                        .width()
+                                        .map(|w| {
+                                            w.array_sizes()
+                                                .filter_map(|size| size.expr())
+                                                .map(|expression| {
+                                                    expression.syntax().text().to_string()
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default(),
+                                    float,
+                                    fixed,
+                                    signed,
                                 }),
                             });
                         }
@@ -354,28 +382,63 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                 global: &member_width.global,
                 values: &result,
             };
-            let is_struct = width_expr.struct_type.is_some();
+            let has_explicit_base = width_expr.struct_type.is_some()
+                || width_expr.float.is_some()
+                || width_expr.fixed.is_some();
             let mut complete = true;
-            let mut width = match &width_expr.struct_type {
-                Some(path) => match scope.resolve_struct(path) {
-                    Some(struct_type) => Width::Struct(struct_type.id),
+            let (mut width, scalar) = if let Some(path) = &width_expr.struct_type {
+                match scope.resolve_struct(path) {
+                    Some(struct_type) => (Width::Struct(struct_type.id), None),
                     None => {
                         complete = false;
-                        Width::Unknown
+                        (Width::Unknown, None)
                     }
-                },
-                None => match width_expr.dimensions.last() {
+                }
+            } else if let Some(float_scalar) = width_expr.float {
+                (Width::Bits(float_scalar.total_bits()), Some(float_scalar))
+            } else if let Some((int_src, frac_src)) = &width_expr.fixed {
+                match (
+                    evaluate_global_nonneg(int_src, &scope),
+                    evaluate_global_nonneg(frac_src, &scope),
+                ) {
+                    (Some(i), Some(f)) if i.saturating_add(f) > 0 => (
+                        Width::Bits(i + f),
+                        Some(crate::signature::HlsScalarType::Fixed {
+                            int_bits: i,
+                            frac_bits: f,
+                            signed: width_expr.signed,
+                        }),
+                    ),
+                    _ => {
+                        complete = false;
+                        (Width::UnknownBits, None)
+                    }
+                }
+            } else {
+                match width_expr.dimensions.last() {
                     Some(packed_width) => match evaluate_global_dimension(packed_width, &scope) {
-                        Some(size) => Width::Bits(size),
+                        Some(size) => (
+                            Width::Bits(size),
+                            Some(crate::signature::HlsScalarType::Int {
+                                width: size,
+                                signed: width_expr.signed,
+                            }),
+                        ),
                         None => {
                             complete = false;
-                            Width::UnknownBits
+                            (Width::UnknownBits, None)
                         }
                     },
-                    None => Width::Bits(1),
-                },
+                    None => (
+                        Width::Bits(1),
+                        Some(crate::signature::HlsScalarType::Int {
+                            width: 1,
+                            signed: width_expr.signed,
+                        }),
+                    ),
+                }
             };
-            let array_dimensions = if is_struct {
+            let array_dimensions = if has_explicit_base {
                 width_expr.dimensions.as_slice()
             } else {
                 &width_expr.dimensions[..width_expr.dimensions.len().saturating_sub(1)]
@@ -397,9 +460,10 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                     .members
                     .iter_mut()
                     .find(|member| member.name == member_width.member)
-                && member.width != width
+                && (member.width != width || member.scalar != scalar)
             {
                 member.width = width;
+                member.scalar = scalar;
                 changed = true;
             }
             if !complete {
@@ -463,6 +527,10 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
 }
 
 fn evaluate_global_dimension(source: &str, scope: &GlobalEvalScope<'_>) -> Option<u32> {
+    evaluate_global_nonneg(source, scope).filter(|size| *size > 0)
+}
+
+fn evaluate_global_nonneg(source: &str, scope: &GlobalEvalScope<'_>) -> Option<u32> {
     let expression = parse_global_expression(source)?;
     let mut diagnostics = Vec::new();
     let value = evaluate(&expression, scope, &mut diagnostics);
@@ -472,7 +540,6 @@ fn evaluate_global_dimension(source: &str, scope: &GlobalEvalScope<'_>) -> Optio
         .then(|| value.value.integer())
         .flatten()
         .and_then(|value| value.to_u32())
-        .filter(|size| *size > 0)
 }
 
 impl EvalScope for GlobalScope {

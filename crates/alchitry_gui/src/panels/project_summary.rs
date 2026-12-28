@@ -387,12 +387,57 @@ impl Render for ProjectSummaryPanel {
                 ));
             }
             let path_line = timing.worst_path.as_ref().and_then(|path| {
-                let endpoints = match (&path.source, &path.destination) {
-                    (Some(src), Some(dst)) => format!("{src} → {dst}"),
-                    (Some(src), None) => src.clone(),
-                    (None, Some(dst)) => dst.clone(),
+                let documents = self.shared.documents.borrow();
+                let root = self
+                    .shared
+                    .session
+                    .borrow()
+                    .as_ref()
+                    .and_then(|session| session.info.path.parent().map(Path::to_path_buf));
+                let format_endpoint =
+                    |mapped: Option<&alchitry_build::MappedTimingEndpoint>,
+                     raw: Option<&String>|
+                     -> Option<(String, Option<(FileId, usize)>)> {
+                        if let Some(ep) = mapped {
+                            let jump = ep.file.as_deref().and_then(|file_path| {
+                                let target = Path::new(file_path);
+                                documents
+                                    .iter()
+                                    .find(|doc| {
+                                        doc.path == target
+                                            || root
+                                                .as_deref()
+                                                .is_some_and(|r| r.join(target) == doc.path)
+                                            || doc.path.ends_with(target)
+                                    })
+                                    .map(|doc| {
+                                        let offset = ep.byte_start.unwrap_or(0) as usize;
+                                        let (line, _) = line_column(&doc.text, offset);
+                                        let short_file =
+                                            format_summary_path(&doc.path, root.as_deref());
+                                        (doc.id, offset, short_file, line)
+                                    })
+                            });
+                            let label = if let Some((_, _, short_file, line)) = &jump {
+                                format!("{} ({short_file}:{line})", ep.display)
+                            } else {
+                                ep.display.clone()
+                            };
+                            Some((label, jump.map(|(id, offset, _, _)| (id, offset))))
+                        } else {
+                            raw.map(|r| (r.clone(), None))
+                        }
+                    };
+                let src = format_endpoint(path.lucid_source.as_ref(), path.source.as_ref());
+                let dst =
+                    format_endpoint(path.lucid_destination.as_ref(), path.destination.as_ref());
+                let (endpoints, jump_target) = match (src, dst) {
+                    (Some((s, sj)), Some((d, dj))) => (format!("{s} → {d}"), sj.or(dj)),
+                    (Some((s, sj)), None) => (s, sj),
+                    (None, Some((d, dj))) => (d, dj),
                     (None, None) => return None,
                 };
+                drop(documents);
                 let mut detail = format!("Critical path: {endpoints}");
                 if let Some(delay) = path.data_path_delay_ns {
                     detail.push_str(&format!(" · {delay:.2} ns"));
@@ -403,19 +448,38 @@ impl Render for ProjectSummaryPanel {
                         if levels == 1 { "" } else { "s" }
                     ));
                 }
-                Some(
-                    div()
-                        .id("summary-timing-path")
-                        .test_support()
-                        .aria_label(detail.clone())
-                        .text_xs()
-                        .text_color(if timing.constraints_met {
-                            muted
-                        } else {
-                            theme.danger
-                        })
-                        .child(detail),
-                )
+                let mut row = div()
+                    .id("summary-timing-path")
+                    .test_support()
+                    .aria_label(detail.clone())
+                    .text_xs()
+                    .text_color(if timing.constraints_met {
+                        muted
+                    } else {
+                        theme.danger
+                    })
+                    .child(detail);
+                if let Some((file, offset)) = jump_target {
+                    let shell = self.shell.clone();
+                    let shared = self.shared.clone();
+                    row = row.cursor_pointer().on_click(move |_, window, cx| {
+                        let shell = shell.clone();
+                        let shared = shared.clone();
+                        window.defer(cx, move |window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                *shared.active_file.borrow_mut() = Some(file);
+                                if let Some(panel) = shell.open_file(file, window, cx) {
+                                    let editor = panel.read(cx).editor.clone();
+                                    editor.update(cx, |state, cx| {
+                                        let offset = offset.min(state.text().len());
+                                        state.set_selected_range(offset..offset, cx);
+                                    });
+                                }
+                            });
+                        });
+                    });
+                }
+                Some(row)
             });
             (
                 Some(

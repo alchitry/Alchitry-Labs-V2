@@ -214,6 +214,7 @@ mod tests {
                 name: "data".to_owned(),
                 width: Width::Bits(8),
                 signed: false,
+                scalar: None,
             }],
         };
         globals.structs.push(global_struct.clone());
@@ -225,6 +226,7 @@ mod tests {
                 name: "flag".to_owned(),
                 width: Width::Bits(1),
                 signed: false,
+                scalar: None,
             }],
         };
         scope.add_struct(local_struct.clone());

@@ -140,6 +140,20 @@ fn lucid_names_and_uses(text: &str) -> (Vec<String>, HashSet<String>) {
                     }
                 }
             }
+            ast::Item::HlsModule(module) => {
+                if let Some(name) = module.name() {
+                    declarations.push(name.text());
+                }
+                for instance in module
+                    .syntax()
+                    .descendants()
+                    .filter_map(ast::ModuleInst::cast)
+                {
+                    if let Some(name) = instance.module_name() {
+                        uses.insert(name.text());
+                    }
+                }
+            }
         }
     }
 

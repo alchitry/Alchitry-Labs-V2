@@ -57,8 +57,32 @@
       "match": "\\$[A-Za-z_][A-Za-z0-9_]*"
     },
     "keywords": {
-      "name": "keyword.control.lucid",
-      "match": "\\b(?:global|module|input|output|inout|signed|sig|dff|const|enum|struct|fun|always|if|else|case|default|repeat)(?:\\b|(?=x\\{))"
+      "patterns": [
+        {
+          "name": "keyword.control.hls.lucid",
+          "match": "\\bhls\\s+(?:module|pipeline)\\b"
+        },
+        {
+          "name": "keyword.control.hls.lucid",
+          "match": "\\bpipeline\\s+for\\b"
+        },
+        {
+          "name": "storage.type.fixed.lucid",
+          "match": "\\bfixed(?=\\s*<)"
+        },
+        {
+          "name": "storage.type.float.lucid",
+          "match": "\\b(?:float32|float16|bfloat16)(?=\\s+(?:input\\b|output\\b|inout\\b|stream\\b|var\\b|sig\\b|mem\\b|(?!else\\b|default\\b)[a-z][A-Za-z0-9_]*\\b))"
+        },
+        {
+          "name": "storage.modifier.stream.lucid",
+          "match": "\\bstream(?=\\s+(?:input|output)\\b)"
+        },
+        {
+          "name": "keyword.control.lucid",
+          "match": "\\b(?:global|module|input|output|inout|signed|sig|dff|var|mem|const|enum|struct|fun|always|if|else|case|default|repeat|while|for|par)(?:\\b|(?=x\\{))"
+        }
+      ]
     },
     "numbers": {
       "patterns": [
@@ -76,7 +100,7 @@
         },
         {
           "name": "constant.numeric.real.lucid",
-          "match": "-?[0-9]+\\.[0-9]+"
+          "match": "(?:(?:\\b[0-9][0-9_]*\\.[0-9][0-9_]*|\\B\\.[0-9][0-9_]*|\\b[0-9][0-9_]*\\.)(?:[eE][+-]?[0-9][0-9_]*)?(?![A-Za-z0-9_])|\\b[0-9][0-9_]*[eE][+-]?[0-9][0-9_]*\\b)"
         },
         {
           "name": "constant.numeric.integer.lucid",

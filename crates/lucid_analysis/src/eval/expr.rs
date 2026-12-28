@@ -32,6 +32,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             ast::Expr::Literal(literal) => self.eval_literal(literal),
             ast::Expr::StructConst(struct_const) => self.eval_struct_const(struct_const),
             ast::Expr::FunctionCall(call) => self.eval_function(call),
+            ast::Expr::Call(call) => call
+                .name()
+                .and_then(|name| self.scope.resolve_call(&name.text()))
+                .unwrap_or_else(ExprInfo::poison),
             ast::Expr::Group(group) => group
                 .expr()
                 .as_ref()
@@ -177,7 +181,17 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let range = token.text_range();
         match token.kind() {
             SyntaxKind::STRING => self.eval_string(text, range),
-            SyntaxKind::REAL => ExprInfo::poison(),
+            SyntaxKind::REAL => {
+                if !self.scope.is_hls() {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        INVALID_CONSTANT,
+                        "Floating-point literals are only supported in HLS modules or $fixed_point()",
+                    );
+                }
+                ExprInfo::poison()
+            }
             SyntaxKind::INT => {
                 let clean = text.replace('_', "");
                 let Some(value) = BigInt::parse_bytes(clean.as_bytes(), 10) else {
@@ -386,6 +400,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             let evaluated = self.evaluate(&expression);
             constness = constness.combine(evaluated.constness);
             if evaluated.is_poisoned() {
+                member_values.push((name, Value::Undefined(definition.width.clone())));
                 continue;
             }
             let actual_width = evaluated.width();

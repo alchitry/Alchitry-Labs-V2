@@ -470,6 +470,38 @@ fn shift_checks_negative_overflow_and_dynamic_vs_constant_width() {
     let (const_shift, diagnostics) = number("4d3 << 2");
     assert!(diagnostics.is_empty(), "{diagnostics:#?}");
     assert_eq!(const_shift.width(), Width::Bits(6));
+
+    scope.signals.insert(
+        vec!["s4".to_owned()],
+        ExprInfo::new(
+            Value::Bits(BitList::new(vec![Bit::Bx; 4], true)),
+            Constness::Dynamic,
+        ),
+    );
+    scope.signals.insert(
+        vec!["u4".to_owned()],
+        ExprInfo::new(
+            Value::Bits(BitList::new(vec![Bit::Bx; 4], false)),
+            Constness::Dynamic,
+        ),
+    );
+    for op in ["<<", ">>", "<<<", ">>>"] {
+        let (signed_res, diagnostics) = evaluate(&format!("s4 {op} amt"), &scope);
+        assert!(diagnostics.is_empty(), "{op}: {diagnostics:#?}");
+        assert!(
+            matches!(signed_res.value, Value::Bits(ref b) if b.signed),
+            "expected `s4 {op} amt` to stay signed, got {:?}",
+            signed_res.value
+        );
+
+        let (unsigned_res, diagnostics) = evaluate(&format!("u4 {op} amt"), &scope);
+        assert!(diagnostics.is_empty(), "{op}: {diagnostics:#?}");
+        assert!(
+            matches!(unsigned_res.value, Value::Bits(ref b) if !b.signed),
+            "expected `u4 {op} amt` to stay unsigned, got {:?}",
+            unsigned_res.value
+        );
+    }
 }
 
 #[test]
@@ -497,11 +529,13 @@ fn bitwise_and_equality_work_on_arrays_and_structs() {
                     name: "a".to_owned(),
                     width: Width::Bits(4),
                     signed: false,
+                    scalar: None,
                 },
                 StructMember {
                     name: "b".to_owned(),
                     width: Width::Bits(4),
                     signed: false,
+                    scalar: None,
                 },
             ],
         },
@@ -545,6 +579,7 @@ fn struct_const_and_member_selection_report_errors_and_truncation() {
                 name: "a".to_owned(),
                 width: Width::Bits(4),
                 signed: false,
+                scalar: None,
             }],
         },
     );
@@ -637,6 +672,7 @@ fn builtin_error_paths_report_expected_diagnostics() {
                 name: "a".to_owned(),
                 width: Width::Bits(4),
                 signed: false,
+                scalar: None,
             }],
         },
     );

@@ -1042,6 +1042,7 @@ impl WorkspaceShell {
         for entry in &self.editor_panels {
             entry.panel.update(cx, |panel, cx| {
                 panel.apply_diagnostics(&event.diagnostics, cx);
+                panel.refresh_inlay_hints_if_hls(cx);
             });
         }
         for panel in &self.sv_preview_panels {
