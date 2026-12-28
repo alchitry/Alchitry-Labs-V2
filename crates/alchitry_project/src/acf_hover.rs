@@ -176,7 +176,7 @@ fn hover_attribute(attribute: &ast::Attribute, board: Option<Board>) -> Option<W
         "DIFF_TERM" => {
             let std_note = match active_standard {
                 Some(standard) if standard.diff_term => format!(
-                    "The active STANDARD {} supports DIFF_TERM (requires bank VCCO {}).",
+                    "The active STANDARD {} supports DIFF_TERM (requires bank VCCO {}V).",
                     standard.name, standard.vcco
                 ),
                 Some(standard) => format!(
@@ -394,7 +394,7 @@ fn format_io_standard_summary(standard: &IoStandard) -> String {
         .join("/");
 
     let mut specs = vec![
-        format!("VCCO {}", standard.vcco),
+        format!("VCCO {}V", standard.vcco),
         format!("directions {directions}"),
     ];
     if let Some(drives) = standard.drive {
@@ -420,7 +420,7 @@ fn format_io_standard_summary(standard: &IoStandard) -> String {
         specs.push("supports DIFF_TERM".to_owned());
     }
     if let Some(vref) = standard.vref {
-        specs.push(format!("VREF {vref}"));
+        specs.push(format!("VREF {vref}V"));
     }
     if standard.input_any_vcco {
         specs.push("inputs allow any bank VCCO (without DIFF_TERM)".to_owned());
@@ -470,9 +470,9 @@ mod tests {
 PINOUT(V2), SIDE(TOP) {
     STANDARD(LVCMOS33) {
         pin clk P14 FREQUENCY(100MHz);
-        pin btn A2 PULL(UP), UNTIMED;
-        pin out A3 DRIVE(12), SLEW(FAST);
-        pin ft_d A4 INPUT_DELAY(ft_clk, min=3.3ns, max=7.2ns), OUTPUT_DELAY(ft_clk, min=-4.5ns, max=1.5ns);
+        pin btn A2 PULL(UP) UNTIMED;
+        pin out A3 DRIVE(12) SLEW(FAST);
+        pin ft_d A4 INPUT_DELAY(ft_clk, min=3.3ns, max=7.2ns) OUTPUT_DELAY(ft_clk, min=-4.5ns, max=1.5ns);
     }
     STANDARD(LVDS_25) {
         pin rx_p B2 DIFF_TERM(TRUE);
