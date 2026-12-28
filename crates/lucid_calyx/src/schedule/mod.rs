@@ -67,6 +67,11 @@ pub struct ScheduleReport {
     pub achieved_ii: u32,
     pub stage_count: u32,
     pub total_latency: Option<u64>,
+    /// `(min_cycles, max_cycles)`:
+    /// - `(n, Some(n))` for an exact static latency
+    /// - `(lo, Some(hi))` for a bounded branch range
+    /// - `(lo, None)` for a dynamic latency with lower bound `lo`
+    pub latency_range: Option<(u64, Option<u64>)>,
     pub effective_clock_ns: f64,
     pub combinational_budget_ns: f64,
     pub timing_cuts: u32,
@@ -84,6 +89,14 @@ impl fmt::Display for ScheduleReport {
         )?;
         if let Some(lat) = self.total_latency {
             write!(f, ", latency = {lat} cycles")?;
+        } else if let Some((min, Some(max))) = self.latency_range {
+            write!(f, ", latency = {min}-{max} cycles")?;
+        } else if let Some((min, None)) = self.latency_range {
+            if min > 0 {
+                write!(f, ", latency = dynamic (min {min} cycles)")?;
+            } else {
+                write!(f, ", latency = dynamic")?;
+            }
         }
         if let Some(first) = self.bottlenecks.first() {
             write!(f, " ({})", first.message)?;

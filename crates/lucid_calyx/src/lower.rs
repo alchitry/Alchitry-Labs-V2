@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use calyx_ir::{self as ir, Assignment, Builder, Cell, Control, Guard, Nothing, Port, RRC};
 
 use crate::compile::{
-    CompileError, CompileOptions, CompiledHls, CompiledModule, compile_context, new_hls_component,
-    new_ir_context,
+    CompileError, CompileOptions, CompiledHls, CompiledModule, TargetFamily, compile_context,
+    new_hls_component, new_ir_context,
 };
 use crate::hir::{
     HlsBinOp, HlsExpr, HlsLValue, HlsMem, HlsModuleIr, HlsModuleKind, HlsPort, HlsProgram, HlsStmt,
@@ -254,6 +254,7 @@ fn compile_component_group(
 ) -> Result<CompiledHls, CompileError> {
     let mut ctx = new_ir_context(options.target)?;
     let mut component_sigs: HashMap<String, (String, Vec<ir::PortDef<u64>>)> = HashMap::new();
+    let mut module_latencies: HashMap<String, (u64, Option<u64>)> = HashMap::new();
 
     for &module in order {
         let calyx_name = calyx_component_name(module);
@@ -270,7 +271,9 @@ fn compile_component_group(
             lowerer.lower_module()?;
             let map = lowerer.collect_signal_map();
             signal_maps.insert(module.name.clone(), map);
-            reports.extend(lowerer.collect_reports());
+            let (mod_reports, mod_latency) = lowerer.collect_reports(&module_latencies);
+            module_latencies.insert(module.name.clone(), mod_latency);
+            reports.extend(mod_reports);
         }
         ctx.entrypoint = comp.name;
         ctx.components.push(comp);
@@ -399,6 +402,7 @@ struct ModuleLowerer<'a> {
     storage: HashMap<String, Storage>,
     local_mems: HashMap<String, (RRC<Cell>, HlsMem)>,
     sub_instances: HashMap<String, RRC<Cell>>,
+    target: TargetFamily,
     timing: TimingModel,
     effective_clock_ns: f64,
     budget_ns: f64,
@@ -506,6 +510,7 @@ impl<'a> ModuleLowerer<'a> {
             storage,
             local_mems,
             sub_instances,
+            target: options.target,
             timing,
             effective_clock_ns,
             budget_ns,
@@ -515,8 +520,12 @@ impl<'a> ModuleLowerer<'a> {
         }
     }
 
-    fn collect_reports(&self) -> Vec<ScheduleReport> {
+    fn collect_reports(
+        &self,
+        module_latencies: &HashMap<String, (u64, Option<u64>)>,
+    ) -> (Vec<ScheduleReport>, (u64, Option<u64>)) {
         let mut out = self.loop_reports.clone();
+        let (est_min, est_max) = self.estimate_module_latency(module_latencies);
         match self.module.kind {
             HlsModuleKind::Pipeline { backpressure } => {
                 let min_cycles = estimate_core_min_cycles(&self.module.body)
@@ -545,12 +554,15 @@ impl<'a> ModuleLowerer<'a> {
                         ),
                     });
                 }
+                let lat_min = est_min.max(u64::from(min_cycles));
+                let lat_max = est_max.map(|hi| hi.max(lat_min));
                 out.push(ScheduleReport {
                     module_name: self.module.name.clone(),
                     kind: ScheduleKind::Pipeline { backpressure },
                     achieved_ii: min_cycles,
                     stage_count: min_cycles,
-                    total_latency: Some(u64::from(min_cycles)),
+                    total_latency: (lat_max == Some(lat_min)).then_some(lat_min),
+                    latency_range: Some((lat_min, lat_max)),
                     effective_clock_ns: self.effective_clock_ns,
                     combinational_budget_ns: self.budget_ns,
                     timing_cuts: self.comb_timing_cuts,
@@ -558,20 +570,12 @@ impl<'a> ModuleLowerer<'a> {
                     rec_mii: 1,
                     bottlenecks,
                 });
+                (out, (lat_min, lat_max))
             }
-            HlsModuleKind::Module if self.comb_timing_cuts > 0 => {
-                out.push(ScheduleReport {
-                    module_name: self.module.name.clone(),
-                    kind: ScheduleKind::Module,
-                    achieved_ii: 1,
-                    stage_count: self.comb_timing_cuts + 1,
-                    total_latency: None,
-                    effective_clock_ns: self.effective_clock_ns,
-                    combinational_budget_ns: self.budget_ns,
-                    timing_cuts: self.comb_timing_cuts,
-                    res_mii: 1,
-                    rec_mii: 1,
-                    bottlenecks: vec![Bottleneck {
+            HlsModuleKind::Module => {
+                let mut bottlenecks = Vec::new();
+                if self.comb_timing_cuts > 0 {
+                    bottlenecks.push(Bottleneck {
                         kind: BottleneckKind::TimingCut {
                             cuts: self.comb_timing_cuts,
                         },
@@ -579,12 +583,56 @@ impl<'a> ModuleLowerer<'a> {
                             "{} timing-driven combinational cut(s) inserted for {:.1} ns budget",
                             self.comb_timing_cuts, self.budget_ns
                         ),
-                    }],
+                    });
+                }
+                let exact_latency = (est_max == Some(est_min)).then_some(est_min);
+                out.push(ScheduleReport {
+                    module_name: self.module.name.clone(),
+                    kind: ScheduleKind::Module,
+                    achieved_ii: 1,
+                    stage_count: self.comb_timing_cuts + 1,
+                    total_latency: exact_latency,
+                    latency_range: Some((est_min, est_max)),
+                    effective_clock_ns: self.effective_clock_ns,
+                    combinational_budget_ns: self.budget_ns,
+                    timing_cuts: self.comb_timing_cuts,
+                    res_mii: 1,
+                    rec_mii: 1,
+                    bottlenecks,
                 });
+                (out, (est_min, est_max))
             }
-            HlsModuleKind::Module => {}
         }
-        out
+    }
+
+    fn estimate_module_latency(
+        &self,
+        module_latencies: &HashMap<String, (u64, Option<u64>)>,
+    ) -> (u64, Option<u64>) {
+        let mut loop_latencies: HashMap<&str, u64> = HashMap::new();
+        for report in &self.loop_reports {
+            if let ScheduleKind::PipelineFor { loop_var } = &report.kind
+                && let Some(lat) = report.total_latency
+            {
+                loop_latencies.insert(loop_var.as_str(), lat);
+            }
+        }
+        let mut sub_inst_latencies: HashMap<&str, (u64, Option<u64>)> = HashMap::new();
+        for inst in &self.module.instances {
+            if let Some(&lat) = module_latencies.get(&inst.module_name) {
+                sub_inst_latencies.insert(inst.instance_name.as_str(), lat);
+            }
+        }
+        let (min_c, max_c) = estimate_stmts_latency(
+            &self.module.body,
+            self.target,
+            &loop_latencies,
+            &sub_inst_latencies,
+        );
+        let cuts = u64::from(self.comb_timing_cuts);
+        let min_total = min_c.saturating_add(cuts).max(1);
+        let max_total = max_c.map(|hi| hi.saturating_add(cuts).max(min_total));
+        (min_total, max_total)
     }
 
     fn collect_signal_map(&self) -> Vec<(String, String, String)> {
@@ -2856,6 +2904,193 @@ fn estimate_core_min_cycles(stmts: &[HlsStmt]) -> u32 {
         });
     }
     total.max(2)
+}
+
+fn add_latency(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> (u64, Option<u64>) {
+    (
+        a.0.saturating_add(b.0),
+        a.1.zip(b.1).map(|(x, y)| x.saturating_add(y)),
+    )
+}
+
+fn max_latency(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> (u64, Option<u64>) {
+    (a.0.max(b.0), a.1.zip(b.1).map(|(x, y)| x.max(y)))
+}
+
+fn branch_latency(a: (u64, Option<u64>), b: (u64, Option<u64>)) -> (u64, Option<u64>) {
+    (a.0.min(b.0), a.1.zip(b.1).map(|(x, y)| x.max(y)))
+}
+
+fn estimate_expr_latency(
+    expr: &HlsExpr,
+    target: TargetFamily,
+    sub_inst_latencies: &HashMap<&str, (u64, Option<u64>)>,
+) -> (u64, Option<u64>) {
+    match expr {
+        HlsExpr::Const { .. } | HlsExpr::Var { .. } => (0, Some(0)),
+        HlsExpr::MemRead { index, .. } => add_latency(
+            estimate_expr_latency(index, target, sub_inst_latencies),
+            (2, Some(2)),
+        ),
+        HlsExpr::Slice { expr, .. }
+        | HlsExpr::Cast { expr, .. }
+        | HlsExpr::Bitcast { expr, .. } => estimate_expr_latency(expr, target, sub_inst_latencies),
+        HlsExpr::DynSlice { expr, offset, .. } => add_latency(
+            estimate_expr_latency(expr, target, sub_inst_latencies),
+            estimate_expr_latency(offset, target, sub_inst_latencies),
+        ),
+        HlsExpr::Concat { parts, .. } => parts.iter().fold((0, Some(0)), |acc, part| {
+            add_latency(acc, estimate_expr_latency(part, target, sub_inst_latencies))
+        }),
+        HlsExpr::Unary { op, expr, ty } => {
+            let self_c = if *op == HlsUnaryOp::Sqrt {
+                ty.float_format()
+                    .map_or(27, |fmt| u64::from(fmt.mant_bits()) + 4)
+            } else {
+                0
+            };
+            add_latency(
+                estimate_expr_latency(expr, target, sub_inst_latencies),
+                (self_c, Some(self_c)),
+            )
+        }
+        HlsExpr::Binary { op, lhs, rhs, ty } => {
+            let self_c: u64 = match op {
+                HlsBinOp::Div | HlsBinOp::Mod => {
+                    if let Some(fmt) = ty.float_format() {
+                        u64::from(fmt.mant_bits()) + 4
+                    } else {
+                        u64::from(ty.total_bits().max(1)) + 1
+                    }
+                }
+                HlsBinOp::Mul => {
+                    if ty.is_float() || target != TargetFamily::Ice40 {
+                        3
+                    } else {
+                        u64::from(ty.total_bits().max(1)) + 1
+                    }
+                }
+                HlsBinOp::Add | HlsBinOp::Sub if ty.is_float() => 3,
+                _ => 0,
+            };
+            let operands = add_latency(
+                estimate_expr_latency(lhs, target, sub_inst_latencies),
+                estimate_expr_latency(rhs, target, sub_inst_latencies),
+            );
+            add_latency(operands, (self_c, Some(self_c)))
+        }
+        HlsExpr::Ternary { cond, tru, fal, .. } => {
+            let c = estimate_expr_latency(cond, target, sub_inst_latencies);
+            let t = estimate_expr_latency(tru, target, sub_inst_latencies);
+            let f = estimate_expr_latency(fal, target, sub_inst_latencies);
+            add_latency(c, add_latency(t, f))
+        }
+        HlsExpr::Call { instance, args, .. } => {
+            let args_lat = args.iter().fold((0, Some(0)), |acc, (_, arg)| {
+                add_latency(acc, estimate_expr_latency(arg, target, sub_inst_latencies))
+            });
+            let callee = sub_inst_latencies
+                .get(instance.as_str())
+                .copied()
+                .unwrap_or((1, None));
+            add_latency(args_lat, callee)
+        }
+    }
+}
+
+fn estimate_stmts_latency(
+    stmts: &[HlsStmt],
+    target: TargetFamily,
+    loop_latencies: &HashMap<&str, u64>,
+    sub_inst_latencies: &HashMap<&str, (u64, Option<u64>)>,
+) -> (u64, Option<u64>) {
+    let mut total = (0u64, Some(0u64));
+    for stmt in stmts {
+        let step = match stmt {
+            HlsStmt::Assign { target: lhs, value } => {
+                let target_lat = match lhs {
+                    HlsLValue::Mem { index, .. } => add_latency(
+                        estimate_expr_latency(index, target, sub_inst_latencies),
+                        (1, Some(1)),
+                    ),
+                    _ => (1, Some(1)),
+                };
+                add_latency(
+                    estimate_expr_latency(value, target, sub_inst_latencies),
+                    target_lat,
+                )
+            }
+            HlsStmt::Seq(seq) => {
+                estimate_stmts_latency(seq, target, loop_latencies, sub_inst_latencies)
+            }
+            HlsStmt::Par(branches) => branches.iter().fold((0u64, Some(0u64)), |acc, branch| {
+                max_latency(
+                    acc,
+                    estimate_stmts_latency(
+                        std::slice::from_ref(branch),
+                        target,
+                        loop_latencies,
+                        sub_inst_latencies,
+                    ),
+                )
+            }),
+            HlsStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let cond_lat = estimate_expr_latency(cond, target, sub_inst_latencies);
+                let then_lat =
+                    estimate_stmts_latency(then_body, target, loop_latencies, sub_inst_latencies);
+                let else_lat =
+                    estimate_stmts_latency(else_body, target, loop_latencies, sub_inst_latencies);
+                add_latency(cond_lat, branch_latency(then_lat, else_lat))
+            }
+            HlsStmt::While { cond, .. } => {
+                let cond_lat = estimate_expr_latency(cond, target, sub_inst_latencies);
+                (cond_lat.0, None)
+            }
+            HlsStmt::For {
+                var,
+                const_count,
+                pipelined,
+                body,
+                ..
+            } => {
+                if *const_count == Some(0) {
+                    (0, Some(0))
+                } else if *pipelined && let Some(&lat) = loop_latencies.get(var.as_str()) {
+                    (lat, Some(lat))
+                } else if let Some(trips) = *const_count {
+                    let body_lat =
+                        estimate_stmts_latency(body, target, loop_latencies, sub_inst_latencies);
+                    let iter_lat = add_latency(body_lat, (1, Some(1)));
+                    let init_lat = (1u64, Some(1u64));
+                    add_latency(
+                        init_lat,
+                        (
+                            iter_lat.0.saturating_mul(trips),
+                            iter_lat.1.map(|hi| hi.saturating_mul(trips)),
+                        ),
+                    )
+                } else {
+                    (1, None)
+                }
+            }
+            HlsStmt::Call { instance, args, .. } => {
+                let args_lat = args.iter().fold((0, Some(0)), |acc, (_, arg)| {
+                    add_latency(acc, estimate_expr_latency(arg, target, sub_inst_latencies))
+                });
+                let callee = sub_inst_latencies
+                    .get(instance.as_str())
+                    .copied()
+                    .unwrap_or((1, None));
+                add_latency(args_lat, callee)
+            }
+        };
+        total = add_latency(total, step);
+    }
+    total
 }
 
 fn expr_mems_disjoint(a: &HlsExpr, b: &HlsExpr) -> bool {

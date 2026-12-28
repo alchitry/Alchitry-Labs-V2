@@ -412,19 +412,23 @@ fn build_module_header_hint(
         ScheduleKind::Pipeline { backpressure } => {
             format_pipeline_inlay_label(primary, backpressure, reports.len())
         }
-        ScheduleKind::Module => {
-            if primary.timing_cuts == 0 && primary.bottlenecks.is_empty() {
-                return None;
-            }
-            format_module_inlay_label(primary, reports.len())
-        }
+        ScheduleKind::Module => format_module_inlay_label(primary, reports.len()),
         ScheduleKind::PipelineFor { .. } => return None,
     };
 
     let anchor = module
-        .body()
-        .map(|b| b.syntax().text_range().start())
-        .or_else(|| module.port_list().map(|p| p.syntax().text_range().end()))
+        .syntax()
+        .children_with_tokens()
+        .filter_map(|element| element.into_token())
+        .find(|token| {
+            matches!(
+                token.kind(),
+                lucid_syntax::SyntaxKind::HLS_KW
+                    | lucid_syntax::SyntaxKind::MODULE_KW
+                    | lucid_syntax::SyntaxKind::PIPELINE_KW
+            )
+        })
+        .map(|token| token.text_range().end())
         .or_else(|| module.name().map(|n| n.syntax().text_range().end()))?;
     let offset = line_end_offset(text, anchor);
 
@@ -460,16 +464,44 @@ fn build_loop_header_hint(
 }
 
 fn select_primary_report<'a>(reports: &[&'a ScheduleReport]) -> Option<&'a ScheduleReport> {
-    // Prefer the highest-II (worst-case) or deepest-stage specialization so
+    // Prefer the highest-II (worst-case) or deepest-stage/latency specialization so
     // bottlenecks are never hidden when multiple parameterizations exist.
     reports.iter().copied().max_by_key(|r| {
+        let (min_lat, max_lat) = r
+            .latency_range
+            .map(|(lo, hi)| (lo, hi.unwrap_or(u64::MAX)))
+            .unwrap_or_else(|| {
+                let lat = r.total_latency.unwrap_or(0);
+                (lat, lat)
+            });
         (
             r.achieved_ii,
             r.stage_count,
             r.timing_cuts,
-            r.total_latency.unwrap_or(0),
+            max_lat,
+            min_lat,
         )
     })
+}
+
+fn format_cycle_count(cycles: u64) -> String {
+    if cycles == 1 {
+        "1 cycle".to_owned()
+    } else {
+        format!("{cycles} cycles")
+    }
+}
+
+fn format_latency_value(report: &ScheduleReport) -> Option<String> {
+    if let Some((min, max)) = report.latency_range {
+        return Some(match max {
+            Some(hi) if hi == min => format_cycle_count(min),
+            Some(hi) => format!("{min}–{hi} cycles"),
+            None if min > 0 => format!("dynamic (min {})", format_cycle_count(min)),
+            None => "dynamic".to_owned(),
+        });
+    }
+    report.total_latency.map(format_cycle_count)
 }
 
 fn format_pipeline_inlay_label(
@@ -485,8 +517,8 @@ fn format_pipeline_inlay_label(
             if report.stage_count == 1 { "" } else { "s" }
         ),
     ];
-    if let Some(lat) = report.total_latency {
-        parts.push(format!("latency = {lat} cycles"));
+    if let Some(lat) = format_latency_value(report) {
+        parts.push(format!("latency = {lat}"));
     }
     if backpressure {
         parts.push("skid buffer".to_owned());
@@ -501,8 +533,8 @@ fn format_pipeline_inlay_label(
 
 fn format_loop_inlay_label(report: &ScheduleReport, spec_count: usize) -> String {
     let mut parts = vec![format!("II = {}", report.achieved_ii)];
-    if let Some(lat) = report.total_latency {
-        parts.push(format!("latency = {lat} cycles"));
+    if let Some(lat) = format_latency_value(report) {
+        parts.push(format!("latency = {lat}"));
     } else {
         parts.push(format!(
             "{} stage{}",
@@ -519,20 +551,26 @@ fn format_loop_inlay_label(report: &ScheduleReport, spec_count: usize) -> String
 }
 
 fn format_module_inlay_label(report: &ScheduleReport, spec_count: usize) -> String {
-    let freq_mhz = if report.effective_clock_ns > 0.0 {
-        1000.0 / report.effective_clock_ns
-    } else {
-        0.0
-    };
-    let mut out = if report.timing_cuts > 0 {
-        format!(
-            "HLS: {freq_mhz:.0} MHz budget, {} timing cut{}",
+    let mut parts = Vec::new();
+    if let Some(lat) = format_latency_value(report) {
+        parts.push(format!("latency = {lat}"));
+    }
+    if report.timing_cuts > 0 {
+        parts.push(format!(
+            "{} timing cut{}",
             report.timing_cuts,
             if report.timing_cuts == 1 { "" } else { "s" }
-        )
-    } else {
-        format!("HLS: {freq_mhz:.0} MHz budget")
-    };
+        ));
+    }
+    if parts.is_empty() {
+        let freq_mhz = if report.effective_clock_ns > 0.0 {
+            1000.0 / report.effective_clock_ns
+        } else {
+            0.0
+        };
+        parts.push(format!("{freq_mhz:.0} MHz budget"));
+    }
+    let mut out = format!("HLS: {}", parts.join(", "));
     append_bottleneck_suffix(&mut out, &report.bottlenecks);
     if spec_count > 1 {
         out.push_str(&format!(" [{spec_count} specializations]"));
@@ -555,6 +593,7 @@ pub fn format_schedule_markdown(reports: &[&ScheduleReport]) -> String {
                 && existing.achieved_ii == report.achieved_ii
                 && existing.stage_count == report.stage_count
                 && existing.total_latency == report.total_latency
+                && existing.latency_range == report.latency_range
                 && existing.timing_cuts == report.timing_cuts
                 && existing.bottlenecks == report.bottlenecks
         }) {
@@ -574,7 +613,7 @@ pub fn format_schedule_markdown(reports: &[&ScheduleReport]) -> String {
             ScheduleKind::PipelineFor { loop_var } => {
                 format!("HLS Modulo Loop Schedule (pipeline for {loop_var})")
             }
-            ScheduleKind::Module => "HLS Module Timing Schedule".to_owned(),
+            ScheduleKind::Module => "HLS Module Schedule".to_owned(),
         };
 
         let freq_mhz = if report.effective_clock_ns > 0.0 {
@@ -591,14 +630,16 @@ pub fn format_schedule_markdown(reports: &[&ScheduleReport]) -> String {
                 report.res_mii,
                 report.rec_mii
             ));
-            if let Some(lat) = report.total_latency {
-                lines.push(format!("Total Latency: {lat} cycles"));
+            if let Some(lat) = format_latency_value(report) {
+                lines.push(format!("Total Latency: {lat}"));
             }
             lines.push(format!(
                 "Pipeline Depth: {} stage{}",
                 report.stage_count,
                 if report.stage_count == 1 { "" } else { "s" }
             ));
+        } else if let Some(lat) = format_latency_value(report) {
+            lines.push(format!("Latency: {lat}"));
         }
         lines.push(format!(
             "Clock Budget: {:.1} MHz ({:.2} ns period, {:.2} ns comb budget)",
