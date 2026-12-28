@@ -258,6 +258,14 @@ pub struct ResolvedLucidLocation {
     pub confidence: ResolvedEndpointConfidence,
 }
 
+impl ResolvedLucidLocation {
+    /// Returns `true` when resolution identified a specific Lucid signal rather than
+    /// falling back to only a module/instance name or opaque IP core.
+    pub fn has_meaningful_name(&self) -> bool {
+        self.confidence == ResolvedEndpointConfidence::Exact && !self.display.is_empty()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TimingHopKind {
@@ -290,6 +298,27 @@ pub struct TimingHop {
     pub incr_delay_ns: Option<f64>,
     pub cumulative_ns: Option<f64>,
     pub lucid: Option<ResolvedLucidLocation>,
+}
+
+impl TimingHop {
+    pub fn raw_label(&self) -> &str {
+        if !self.resource.is_empty() {
+            self.resource.as_str()
+        } else {
+            self.cell_type.as_deref().unwrap_or("—")
+        }
+    }
+
+    pub fn translated_name(&self) -> Option<&str> {
+        self.lucid
+            .as_ref()
+            .filter(|loc| loc.has_meaningful_name())
+            .map(|loc| loc.display.as_str())
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.translated_name().unwrap_or_else(|| self.raw_label())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,19 +372,26 @@ impl TimingPath {
         self.slack_ns.is_some_and(|s| s < 0.0)
     }
 
-    pub fn display_source(&self) -> &str {
+    pub fn translated_source(&self) -> Option<&str> {
         self.source_lucid
             .as_ref()
-            .filter(|loc| !loc.display.is_empty())
+            .filter(|loc| loc.has_meaningful_name())
             .map(|loc| loc.display.as_str())
-            .unwrap_or(self.source.as_str())
+    }
+
+    pub fn translated_destination(&self) -> Option<&str> {
+        self.destination_lucid
+            .as_ref()
+            .filter(|loc| loc.has_meaningful_name())
+            .map(|loc| loc.display.as_str())
+    }
+
+    pub fn display_source(&self) -> &str {
+        self.translated_source().unwrap_or(self.source.as_str())
     }
 
     pub fn display_destination(&self) -> &str {
-        self.destination_lucid
-            .as_ref()
-            .filter(|loc| !loc.display.is_empty())
-            .map(|loc| loc.display.as_str())
+        self.translated_destination()
             .unwrap_or(self.destination.as_str())
     }
 

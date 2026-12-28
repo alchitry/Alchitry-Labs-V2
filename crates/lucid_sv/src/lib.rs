@@ -23,12 +23,40 @@ pub struct SvFile {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SignalShape {
+    Bits { width: u32 },
+    Array { len: u32, elem: Box<SignalShape> },
+    Struct { fields: Vec<StructFieldShape> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StructFieldShape {
+    pub name: String,
+    pub shape: SignalShape,
+}
+
+impl SignalShape {
+    pub fn bit_width(&self) -> Option<u32> {
+        match self {
+            Self::Bits { width } => Some(*width),
+            Self::Array { len, elem } => elem.bit_width()?.checked_mul(*len),
+            Self::Struct { fields } => fields.iter().try_fold(0u32, |total, field| {
+                total.checked_add(field.shape.bit_width()?)
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalName {
     pub lucid_name: String,
     pub sv_name: String,
     pub kind: String,
     pub start: u32,
     pub end: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape: Option<SignalShape>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

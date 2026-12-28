@@ -146,7 +146,7 @@ pub fn diagnose_path(
         .hops
         .iter()
         .filter(|hop| hop.kind != crate::timing_model::TimingHopKind::Clock)
-        .filter_map(|hop| hop.fanout.map(|fo| (fo, hop.resource.as_str())))
+        .filter_map(|hop| hop.fanout.map(|fo| (fo, hop.display_name())))
         .max_by_key(|(fo, _)| *fo)
         .filter(|(fo, _)| *fo >= fanout_threshold)
     {

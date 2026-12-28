@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use lucid_sv::{InstanceName, ModuleName, NameMap, SignalName};
+use lucid_sv::{InstanceName, ModuleName, NameMap, SignalName, SignalShape};
 
 use crate::timing_model::{
     ModuleTimingHotspot, ResolvedEndpointConfidence, ResolvedLucidLocation, TimingSummary,
@@ -162,6 +162,29 @@ impl<'a> NameMapResolver<'a> {
             idx += 1;
         }
 
+        // Before falling back to ModuleOnly, try fuzzy matching the leaf segment inside `current_module`
+        // (e.g. Vivado `proj/D_acc_q_reg[0]_i_2/O` or Yosys `$abc$...$D_acc_q[0]`).
+        let fuzzy_target = if instance_path.is_empty() {
+            trimmed
+        } else {
+            segments.last().map(String::as_str).unwrap_or(trimmed)
+        };
+        if let Some((signal, bit_index)) = fuzzy_match_signal(current_module, fuzzy_target) {
+            let display =
+                format_lucid_display(&instance_path, &signal.lucid_name, bit_index.as_deref());
+            return Some(ResolvedLucidLocation {
+                display,
+                module: Some(current_module.lucid_module.clone()),
+                instance_path,
+                signal: Some(signal.lucid_name.clone()),
+                bit_index,
+                file: Some(current_module.lucid_file.clone()),
+                start: Some(signal.start),
+                end: Some(signal.end),
+                confidence: ResolvedEndpointConfidence::Exact,
+            });
+        }
+
         // We walked into at least one Lucid submodule instance, even if the leaf cell was a synthesized LUT/carry.
         if !instance_path.is_empty() {
             let (file, start, end) = if !current_module.lucid_file.is_empty() {
@@ -185,24 +208,6 @@ impl<'a> NameMapResolver<'a> {
                 start,
                 end,
                 confidence: ResolvedEndpointConfidence::ModuleOnly,
-            });
-        }
-
-        // Fallback: if we have a top-level Lucid module, check if the raw string embeds any known signal name
-        // (e.g. Vivado `D_acc_q_reg[0]_i_2/O` or Yosys `$abc$...$D_acc_q[0]`).
-        if let Some((signal, bit_index)) = fuzzy_match_signal(current_module, trimmed) {
-            let display =
-                format_lucid_display(&instance_path, &signal.lucid_name, bit_index.as_deref());
-            return Some(ResolvedLucidLocation {
-                display,
-                module: Some(current_module.lucid_module.clone()),
-                instance_path,
-                signal: Some(signal.lucid_name.clone()),
-                bit_index,
-                file: Some(current_module.lucid_file.clone()),
-                start: Some(signal.start),
-                end: Some(signal.end),
-                confidence: ResolvedEndpointConfidence::Exact,
             });
         }
 
@@ -474,6 +479,130 @@ fn strip_brackets(token: &str) -> (&str, Option<&str>) {
     (token, None)
 }
 
+fn parse_bracket_tokens(raw_bracket: &str) -> Option<Vec<&str>> {
+    let mut tokens = Vec::new();
+    let mut rest = raw_bracket;
+    while !rest.is_empty() {
+        let after_open = rest.strip_prefix('[')?;
+        let close = after_open.find(']')?;
+        let inner = after_open[..close].trim();
+        if inner.is_empty() {
+            return None;
+        }
+        tokens.push(inner);
+        rest = &after_open[close + 1..];
+    }
+    (!tokens.is_empty()).then_some(tokens)
+}
+
+/// Decodes a single flat bit index (0 = LSB) within a packed Lucid `SignalShape`.
+/// Matches SystemVerilog `typedef struct packed` / `lucid_sv` packing where the last
+/// struct field starts at bit 0 and the first struct field occupies the highest bits.
+fn resolve_flat_bit(shape: &SignalShape, bit: u32) -> Option<String> {
+    match shape {
+        SignalShape::Bits { width } => {
+            if bit >= *width {
+                return None;
+            }
+            if *width <= 1 {
+                Some(String::new())
+            } else {
+                Some(format!("[{bit}]"))
+            }
+        }
+        SignalShape::Array { len, elem } => {
+            let elem_bits = elem.bit_width()?;
+            if elem_bits == 0 {
+                return None;
+            }
+            let idx = bit / elem_bits;
+            let rem = bit % elem_bits;
+            if idx >= *len {
+                return None;
+            }
+            let tail = resolve_flat_bit(elem, rem)?;
+            Some(format!("[{idx}]{tail}"))
+        }
+        SignalShape::Struct { fields } => {
+            let mut offset = 0u32;
+            for field in fields.iter().rev() {
+                let fw = field.shape.bit_width()?;
+                if bit >= offset && bit < offset.checked_add(fw)? {
+                    let tail = resolve_flat_bit(&field.shape, bit - offset)?;
+                    return Some(format!(".{}{tail}", field.name));
+                }
+                offset = offset.checked_add(fw)?;
+            }
+            None
+        }
+    }
+}
+
+/// Maps one or more netlist bracket tokens (e.g. `["31", "0"]`, `["42"]`, `["d", "y", "0"]`)
+/// back onto Lucid array indices and struct member accesses using `SignalShape`.
+fn resolve_brackets_with_shape(shape: &SignalShape, tokens: &[&str]) -> Option<String> {
+    if tokens.is_empty() {
+        return Some(String::new());
+    }
+    let head = tokens[0];
+    let rest = &tokens[1..];
+
+    // Named struct member bracket (e.g. Vivado `D_dmin_q_reg[d][y][0]`).
+    let Ok(index) = head.parse::<u32>() else {
+        if let SignalShape::Struct { fields } = shape
+            && let Some(field) = fields.iter().find(|f| f.name == head)
+        {
+            let tail = resolve_brackets_with_shape(&field.shape, rest)?;
+            return Some(format!(".{}{tail}", field.name));
+        }
+        return None;
+    };
+
+    match shape {
+        SignalShape::Bits { width } => {
+            if !rest.is_empty() || index >= *width {
+                return None;
+            }
+            if *width <= 1 {
+                Some(String::new())
+            } else {
+                Some(format!("[{index}]"))
+            }
+        }
+        SignalShape::Array { len, elem } => {
+            if !rest.is_empty() {
+                if index >= *len {
+                    return None;
+                }
+                let tail = resolve_brackets_with_shape(elem, rest)?;
+                Some(format!("[{index}]{tail}"))
+            } else {
+                // Single numeric bracket on a flattened array/struct-array register:
+                // decode as a flat bit index across the full packed shape.
+                resolve_flat_bit(shape, index)
+            }
+        }
+        SignalShape::Struct { .. } => {
+            if rest.is_empty() {
+                resolve_flat_bit(shape, index)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn resolve_signal_suffix(signal: &SignalName, raw_bracket: Option<&str>) -> Option<String> {
+    let raw = raw_bracket?;
+    if let Some(shape) = &signal.shape
+        && let Some(tokens) = parse_bracket_tokens(raw)
+        && let Some(resolved) = resolve_brackets_with_shape(shape, &tokens)
+    {
+        return (!resolved.is_empty()).then_some(resolved);
+    }
+    Some(raw.to_owned())
+}
+
 fn match_signal_in_module<'a>(
     module: &'a ModuleName,
     segment: &str,
@@ -484,7 +613,6 @@ fn match_signal_in_module<'a>(
     // Strip any `$...` Yosys suffix first (e.g. `D_cnt_q[0]$_DFF_P_` -> `D_cnt_q[0]`).
     let before_dollar = segment.split('$').next().unwrap_or(segment);
     let (raw_base, raw_bracket) = strip_brackets(before_dollar);
-    let bit_index = raw_bracket.map(str::to_owned);
 
     for candidate in demangle_leaf_candidates(raw_base) {
         if let Some(signal) = module
@@ -492,7 +620,8 @@ fn match_signal_in_module<'a>(
             .iter()
             .find(|s| s.sv_name == candidate || s.lucid_name == candidate)
         {
-            return Some((signal, bit_index));
+            let suffix = resolve_signal_suffix(signal, raw_bracket);
+            return Some((signal, suffix));
         }
     }
     None
@@ -520,16 +649,13 @@ fn fuzzy_match_signal<'a>(
                 || after.starts_with('/')
                 || after.starts_with('.');
             if boundary_before && boundary_after {
-                let bit = if after.starts_with('[') {
-                    strip_brackets(after).1.map(str::to_owned)
-                } else {
-                    None
-                };
+                let raw_bracket = strip_brackets(after).1;
+                let suffix = resolve_signal_suffix(signal, raw_bracket);
                 if best
                     .as_ref()
                     .is_none_or(|(prev, _)| signal.sv_name.len() > prev.sv_name.len())
                 {
-                    best = Some((signal, bit));
+                    best = Some((signal, suffix));
                 }
             }
         }
@@ -549,7 +675,7 @@ fn demangle_leaf_candidates(raw_base: &str) -> Vec<String> {
 
     // Strip Vivado / Synplify / Yosys suffixes iteratively.
     let mut current = raw_base.to_owned();
-    for _ in 0..4 {
+    for _ in 0..6 {
         let next = strip_one_tool_suffix(&current);
         if next == current {
             break;
@@ -585,6 +711,13 @@ fn demangle_leaf_candidates(raw_base: &str) -> Vec<String> {
 }
 
 fn strip_one_tool_suffix(s: &str) -> String {
+    // Strip trailing `_n_<digits>_` or `_n_<digits>` (Vivado internal register net suffix, e.g. `foo_reg_n_0_`)
+    if let Some(idx) = s.rfind("_n_") {
+        let tail = s[idx + 3..].trim_end_matches('_');
+        if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
+            return s[..idx].to_owned();
+        }
+    }
     // Strip trailing `_i_<digits>` (Vivado combinational cell suffix)
     if let Some(idx) = s.rfind("_i_")
         && s[idx + 3..].chars().all(|c| c.is_ascii_digit())
@@ -592,8 +725,22 @@ fn strip_one_tool_suffix(s: &str) -> String {
     {
         return s[..idx].to_owned();
     }
-    // Strip trailing `_rep<digits>` or `_replica<digits>` (Vivado fanout replication)
-    for marker in ["_replica", "_rep"] {
+    // Strip trailing `__<digits>` (Vivado duplicate register suffix, e.g. `foo_reg__0`)
+    if let Some(idx) = s.rfind("__")
+        && !s[idx + 2..].is_empty()
+        && s[idx + 2..].chars().all(|c| c.is_ascii_digit())
+    {
+        return s[..idx].to_owned();
+    }
+    // Strip trailing `_srl<digits>` (Vivado shift-register LUT suffix)
+    if let Some(idx) = s.rfind("_srl")
+        && !s[idx + 4..].is_empty()
+        && s[idx + 4..].chars().all(|c| c.is_ascii_digit())
+    {
+        return s[..idx].to_owned();
+    }
+    // Strip trailing `_rep<digits>`, `_repN`, `_repN_<digits>`, or `_replica<digits>` (Vivado fanout replication)
+    for marker in ["_replica", "_repN", "_rep"] {
         if let Some(idx) = s.rfind(marker) {
             let tail = &s[idx + marker.len()..];
             if tail.is_empty() || tail.chars().all(|c| c.is_ascii_digit() || c == '_') {
@@ -609,6 +756,7 @@ fn strip_one_tool_suffix(s: &str) -> String {
         return s[..idx].to_owned();
     }
     for suffix in [
+        "_inferred",
         "_reg",
         "_IBUF_BUFG_inst",
         "_IBUF_inst",
@@ -630,10 +778,10 @@ fn strip_one_tool_suffix(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use lucid_sv::{InstanceName, ModuleName, NameMap, SignalName};
+    use lucid_sv::{InstanceName, ModuleName, NameMap, SignalName, SignalShape, StructFieldShape};
 
     use super::{NameMapResolver, apply_name_map_to_timing};
-    use crate::timing_model::{ResolvedEndpointConfidence, TimingPath, TimingSummary};
+    use crate::timing_model::{ResolvedEndpointConfidence, TimingHop, TimingPath, TimingSummary};
 
     fn sample_name_map() -> NameMap {
         NameMap {
@@ -650,6 +798,7 @@ mod tests {
                             kind: "Input".to_owned(),
                             start: 20,
                             end: 23,
+                            shape: None,
                         },
                         SignalName {
                             lucid_name: "cnt.q".to_owned(),
@@ -657,6 +806,7 @@ mod tests {
                             kind: "DffQ".to_owned(),
                             start: 50,
                             end: 53,
+                            shape: None,
                         },
                     ],
                     instances: vec![
@@ -702,6 +852,7 @@ mod tests {
                             kind: "DffQ".to_owned(),
                             start: 30,
                             end: 33,
+                            shape: None,
                         },
                         SignalName {
                             lucid_name: "res.q".to_owned(),
@@ -709,6 +860,7 @@ mod tests {
                             kind: "DffQ".to_owned(),
                             start: 45,
                             end: 48,
+                            shape: None,
                         },
                     ],
                     instances: Vec::new(),
@@ -807,6 +959,7 @@ mod tests {
                         kind: "DffQ".to_owned(),
                         start: 45,
                         end: 48,
+                        shape: None,
                     }],
                     instances: Vec::new(),
                     timing_constraints: Vec::new(),
@@ -823,6 +976,7 @@ mod tests {
                             kind: "Input".to_owned(),
                             start: 12,
                             end: 14,
+                            shape: None,
                         },
                         SignalName {
                             lucid_name: "out".to_owned(),
@@ -830,6 +984,7 @@ mod tests {
                             kind: "Output".to_owned(),
                             start: 20,
                             end: 23,
+                            shape: None,
                         },
                     ],
                     instances: Vec::new(),
@@ -847,6 +1002,7 @@ mod tests {
                             kind: "DffQ".to_owned(),
                             start: 50,
                             end: 55,
+                            shape: None,
                         },
                         SignalName {
                             lucid_name: "out".to_owned(),
@@ -854,6 +1010,7 @@ mod tests {
                             kind: "Output".to_owned(),
                             start: 60,
                             end: 63,
+                            shape: None,
                         },
                     ],
                     instances: vec![
@@ -942,5 +1099,152 @@ mod tests {
         assert_eq!(mod_only.confidence, ResolvedEndpointConfidence::ModuleOnly);
         assert_eq!(mod_only.start, None);
         assert_eq!(mod_only.end, None);
+        assert!(!mod_only.has_meaningful_name());
+    }
+
+    #[test]
+    fn resolves_struct_and_array_bit_indices_and_keeps_raw_for_module_only() {
+        let p2d_shape = SignalShape::Struct {
+            fields: vec![
+                StructFieldShape {
+                    name: "x".to_owned(),
+                    shape: SignalShape::Bits { width: 16 },
+                },
+                StructFieldShape {
+                    name: "y".to_owned(),
+                    shape: SignalShape::Bits { width: 16 },
+                },
+            ],
+        };
+        let nested_array_shape = SignalShape::Array {
+            len: 32,
+            elem: Box::new(SignalShape::Struct {
+                fields: vec![StructFieldShape {
+                    name: "d".to_owned(),
+                    shape: p2d_shape.clone(),
+                }],
+            }),
+        };
+
+        let map = NameMap {
+            modules: vec![
+                ModuleName {
+                    lucid_module: "alchitry_top".to_owned(),
+                    lucid_file: "source/alchitry_top.luc".to_owned(),
+                    sv_module: "alchitry_top".to_owned(),
+                    sv_file: "alchitry_top.sv".to_owned(),
+                    signals: Vec::new(),
+                    instances: vec![
+                        InstanceName {
+                            lucid_name: "proj".to_owned(),
+                            sv_name: "proj".to_owned(),
+                            lucid_module: "projector".to_owned(),
+                            sv_module: "projector".to_owned(),
+                            array_dims: 0,
+                            start: 10,
+                            end: 14,
+                        },
+                        InstanceName {
+                            lucid_name: "mig".to_owned(),
+                            sv_name: "mig".to_owned(),
+                            lucid_module: "mig_7series_0".to_owned(),
+                            sv_module: "mig_7series_0".to_owned(),
+                            array_dims: 0,
+                            start: 20,
+                            end: 23,
+                        },
+                    ],
+                    timing_constraints: Vec::new(),
+                },
+                ModuleName {
+                    lucid_module: "projector".to_owned(),
+                    lucid_file: "source/projector.luc".to_owned(),
+                    sv_module: "projector".to_owned(),
+                    sv_file: "projector.sv".to_owned(),
+                    signals: vec![
+                        SignalName {
+                            lucid_name: "dmin.q".to_owned(),
+                            sv_name: "D_dmin_q".to_owned(),
+                            kind: "DffQ".to_owned(),
+                            start: 30,
+                            end: 34,
+                            shape: Some(nested_array_shape),
+                        },
+                        SignalName {
+                            lucid_name: "pmin.q".to_owned(),
+                            sv_name: "D_pmin_q".to_owned(),
+                            kind: "DffQ".to_owned(),
+                            start: 40,
+                            end: 44,
+                            shape: Some(p2d_shape),
+                        },
+                    ],
+                    instances: Vec::new(),
+                    timing_constraints: Vec::new(),
+                },
+            ],
+        };
+
+        let resolver = NameMapResolver::new(&map, Some("alchitry_top"));
+
+        // Array-of-struct multi-dim bracket `[31][0]` -> `[31].d.y[0]` (last struct field is LSB)
+        let arr_struct = resolver
+            .resolve("proj/D_dmin_q_reg[31][0]/Q")
+            .expect("should resolve array of structs");
+        assert_eq!(arr_struct.display, "proj.dmin.q[31].d.y[0]");
+        assert!(arr_struct.has_meaningful_name());
+
+        // Flattened bit index across array of structs (`32` -> elem 1, bit 0 -> `[1].d.y[0]`)
+        let flat_arr = resolver
+            .resolve("proj/D_dmin_q_reg_n_0_[32]")
+            .expect("should resolve flattened array of structs");
+        assert_eq!(flat_arr.display, "proj.dmin.q[1].d.y[0]");
+
+        // Scalar struct flat bit indices (`p2d`: `y` in bits 0..15, `x` in bits 16..31)
+        let pmin_y0 = resolver
+            .resolve("proj/D_pmin_q_reg[0]/Q")
+            .expect("should resolve pmin bit 0");
+        assert_eq!(pmin_y0.display, "proj.pmin.q.y[0]");
+
+        let pmin_x15 = resolver
+            .resolve("proj/D_pmin_q_reg_repN[31]/Q")
+            .expect("should resolve pmin bit 31 with _repN");
+        assert_eq!(pmin_x15.display, "proj.pmin.q.x[15]");
+
+        // Named struct field brackets
+        let named = resolver
+            .resolve("proj/D_pmin_q_reg[y][3]/D")
+            .expect("should resolve named struct bracket");
+        assert_eq!(named.display, "proj.pmin.q.y[3]");
+
+        // ModuleOnly and IpCore must NOT override raw display names on TimingPath / TimingHop
+        let mut summary = TimingSummary {
+            paths: vec![TimingPath {
+                source: "proj/p_0_in_reg_i_1/O".to_owned(),
+                destination: "mig/u_ddr/rst_reg/D".to_owned(),
+                hops: vec![
+                    TimingHop {
+                        resource: "proj/D_pmin_q_reg[16]/Q".to_owned(),
+                        ..TimingHop::default()
+                    },
+                    TimingHop {
+                        resource: "proj/synth_lut_42/O".to_owned(),
+                        ..TimingHop::default()
+                    },
+                ],
+                ..TimingPath::default()
+            }],
+            ..TimingSummary::default()
+        };
+        apply_name_map_to_timing(&mut summary, &map, Some("alchitry_top"));
+        let path = &summary.paths[0];
+        assert_eq!(path.translated_source(), None);
+        assert_eq!(path.display_source(), "proj/p_0_in_reg_i_1/O");
+        assert_eq!(path.translated_destination(), None);
+        assert_eq!(path.display_destination(), "mig/u_ddr/rst_reg/D");
+        assert_eq!(path.hops[0].translated_name(), Some("proj.pmin.q.x[0]"));
+        assert_eq!(path.hops[0].display_name(), "proj.pmin.q.x[0]");
+        assert_eq!(path.hops[1].translated_name(), None);
+        assert_eq!(path.hops[1].display_name(), "proj/synth_lut_42/O");
     }
 }

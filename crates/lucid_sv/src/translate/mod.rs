@@ -44,14 +44,12 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         .iter()
         .map(|(name, _)| name.clone())
         .collect::<HashSet<_>>();
-    let struct_layouts = index
-        .globals
-        .first()
-        .map(|(_, global)| global_scope(db, project, *global).structs.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|structure| (structure.id, structure))
-        .collect::<HashMap<_, _>>();
+    let mut struct_layouts = HashMap::new();
+    for (_, global) in &index.globals {
+        for structure in &global_scope(db, project, *global).structs {
+            struct_layouts.insert(structure.id, structure.clone());
+        }
+    }
     let mut result = Translation::default();
     let (global_file, global_struct_types, global_enum_widths, global_diagnostics) =
         globals::translate_globals(db, project, &index.globals, &global_names, *options);
@@ -154,6 +152,11 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         let mut translator = Translator { ctx: &ctx, state };
         let text = translator.module(&ast_module);
         result.diagnostics.extend(translator.state.diagnostics);
+        let mut all_structs: HashMap<u32, &StructType> =
+            ctx.struct_layouts.iter().map(|(&id, s)| (id, s)).collect();
+        for structure in &facts.structs {
+            all_structs.insert(structure.id, structure);
+        }
         let sv_name = format!("{}.sv", module_name(name));
         let file_name = source.path(db).display().to_string();
         result.name_map.modules.push(ModuleName {
@@ -166,7 +169,7 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
                     .unwrap_or_default(),
             ),
             sv_file: sv_name.clone(),
-            signals: module_signals(facts),
+            signals: module_signals(facts, &translator.state.signal_widths, &all_structs),
             instances: module::module_instances(&ast_module, &ctx.module_names),
             timing_constraints: module::module_timing_constraints(&ast_module),
         });

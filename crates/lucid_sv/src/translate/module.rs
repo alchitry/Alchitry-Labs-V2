@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
-use lucid_analysis::{Db, ModuleRef, ModuleTypes, value::Width};
+use lucid_analysis::{
+    Db, ModuleRef, ModuleTypes,
+    value::{StructType, Width},
+};
 use lucid_syntax::ast;
 use num_traits::ToPrimitive;
 
 use crate::{
-    InstanceName, ModuleTimingConstraint, SignalName, TimingEndpoint,
+    InstanceName, ModuleTimingConstraint, SignalName, SignalShape, StructFieldShape,
+    TimingEndpoint,
     names::{dff_name, instance_port_name, signal_name},
 };
 
@@ -33,32 +37,94 @@ pub(super) struct ModuleSections {
     pub(super) always: String,
 }
 
-pub(super) fn module_signals(types: &ModuleTypes) -> Vec<SignalName> {
+fn width_to_signal_shape(
+    width: &Width,
+    structs: &HashMap<u32, &StructType>,
+    visiting: &mut HashSet<u32>,
+) -> Option<SignalShape> {
+    match width {
+        Width::Bits(bits) => Some(SignalShape::Bits { width: *bits }),
+        Width::Array(len, elem) => {
+            let elem_shape = width_to_signal_shape(elem, structs, visiting)?;
+            Some(SignalShape::Array {
+                len: *len,
+                elem: Box::new(elem_shape),
+            })
+        }
+        Width::Struct(id) => {
+            if !visiting.insert(*id) {
+                return None;
+            }
+            let structure = structs.get(id)?;
+            let fields = structure
+                .members
+                .iter()
+                .map(|member| {
+                    let shape = width_to_signal_shape(&member.width, structs, visiting)?;
+                    Some(StructFieldShape {
+                        name: member.name.clone(),
+                        shape,
+                    })
+                })
+                .collect::<Option<Vec<_>>>();
+            visiting.remove(id);
+            Some(SignalShape::Struct { fields: fields? })
+        }
+        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+    }
+}
+
+fn has_struct_or_array(shape: &SignalShape) -> bool {
+    matches!(
+        shape,
+        SignalShape::Struct { .. } | SignalShape::Array { .. }
+    )
+}
+
+pub(super) fn module_signals(
+    types: &ModuleTypes,
+    signal_widths: &HashMap<String, Width>,
+    structs: &HashMap<u32, &StructType>,
+) -> Vec<SignalName> {
     use lucid_analysis::SignalKind;
     let mut result = types
         .declarations
         .iter()
-        .map(|declaration| SignalName {
-            lucid_name: declaration.name.clone(),
-            sv_name: match (declaration.kind, declaration.name.split_once('.')) {
-                (SignalKind::DffD | SignalKind::DffQ, Some((dff, field))) => dff_name(dff, field),
-                (
-                    SignalKind::InstanceInput
-                    | SignalKind::InstanceOutput
-                    | SignalKind::InstanceInOut,
-                    Some((instance, port)),
-                ) => instance_port_name(instance, port),
-                _ => signal_name(
-                    &declaration
-                        .name
-                        .split('.')
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>(),
-                ),
-            },
-            kind: format!("{:?}", declaration.kind),
-            start: declaration.start,
-            end: declaration.end,
+        .map(|declaration| {
+            let mut visiting = HashSet::new();
+            let shape = signal_widths
+                .get(&declaration.name)
+                .and_then(|w| width_to_signal_shape(w, structs, &mut visiting))
+                .or_else(|| {
+                    visiting.clear();
+                    width_to_signal_shape(&declaration.width, structs, &mut visiting)
+                })
+                .filter(has_struct_or_array);
+            SignalName {
+                lucid_name: declaration.name.clone(),
+                sv_name: match (declaration.kind, declaration.name.split_once('.')) {
+                    (SignalKind::DffD | SignalKind::DffQ, Some((dff, field))) => {
+                        dff_name(dff, field)
+                    }
+                    (
+                        SignalKind::InstanceInput
+                        | SignalKind::InstanceOutput
+                        | SignalKind::InstanceInOut,
+                        Some((instance, port)),
+                    ) => instance_port_name(instance, port),
+                    _ => signal_name(
+                        &declaration
+                            .name
+                            .split('.')
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>(),
+                    ),
+                },
+                kind: format!("{:?}", declaration.kind),
+                start: declaration.start,
+                end: declaration.end,
+                shape,
+            }
         })
         .collect::<Vec<_>>();
     result.sort_by_key(|signal| (signal.start, signal.end, signal.lucid_name.clone()));

@@ -166,7 +166,6 @@ pub(crate) struct TimingPanel {
     failing_only: bool,
     clock_filter: Option<String>,
     sort_by: PathSort,
-    show_raw_names: bool,
     show_all_clock_pairs: bool,
     highlight_in_editor: bool,
     selected_path_index: Option<usize>,
@@ -302,7 +301,6 @@ impl TimingPanel {
             failing_only: false,
             clock_filter: None,
             sort_by: PathSort::Slack,
-            show_raw_names: false,
             show_all_clock_pairs: false,
             highlight_in_editor: false,
             selected_path_index: None,
@@ -1318,8 +1316,8 @@ impl TimingPanel {
                 path.index,
                 path.check_type.label(),
                 fmt_slack(path.slack_ns),
-                path_source(path, self.show_raw_names),
-                path_dest(path, self.show_raw_names),
+                path.display_source(),
+                path.display_destination(),
             ));
         }
         cx.write_to_clipboard(ClipboardItem::new_string(out));
@@ -2284,14 +2282,6 @@ impl TimingPanel {
                     })),
             )
             .child(
-                toggle_button("timing-toggle-raw-names", "Raw Names", self.show_raw_names)
-                    .small()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_raw_names = !this.show_raw_names;
-                        cx.notify();
-                    })),
-            )
-            .child(
                 div()
                     .flex()
                     .items_center()
@@ -2318,7 +2308,6 @@ impl TimingPanel {
         } else {
             let timing_for_list = timing.clone();
             let indices_for_list = filtered_indices.clone();
-            let show_raw = self.show_raw_names;
             let list = uniform_list(
                 "timing-paths-list",
                 row_count,
@@ -2344,11 +2333,33 @@ impl TimingPanel {
                         let p_idx = path.index;
                         let is_selected = selected_path_number == Some(p_idx);
                         let s_color = slack_color(path.slack_ns, theme);
-                        let src_label = path_source(path, show_raw);
-                        let dst_label = path_dest(path, show_raw);
+                        let src_label = path.display_source();
+                        let dst_label = path.display_destination();
                         let full_route = format!("{src_label} → {dst_label}");
                         let display_route = condense_path_pair(src_label, dst_label, 40);
-                        let route_tooltip = (display_route != full_route).then_some(full_route);
+                        let has_raw_diff = (path.translated_source().is_some()
+                            && !path.source.is_empty()
+                            && src_label != path.source)
+                            || (path.translated_destination().is_some()
+                                && !path.destination.is_empty()
+                                && dst_label != path.destination);
+                        let route_tooltip = if has_raw_diff {
+                            let raw_src = if path.source.is_empty() {
+                                src_label
+                            } else {
+                                path.source.as_str()
+                            };
+                            let raw_dst = if path.destination.is_empty() {
+                                dst_label
+                            } else {
+                                path.destination.as_str()
+                            };
+                            Some(format!("{full_route}\nRaw: {raw_src} → {raw_dst}"))
+                        } else if display_route != full_route {
+                            Some(full_route)
+                        } else {
+                            None
+                        };
                         let meta = format!(
                             "{} · {} levels · route {}",
                             path.check_type.label(),
@@ -2491,13 +2502,30 @@ impl TimingPanel {
         let border = theme.border;
         let muted = theme.muted;
         let muted_fg = theme.muted_foreground;
+        let fg = theme.foreground;
         let mono = theme.mono_font_family.clone();
         let hover_bg = theme.muted;
 
         let src_loc = path.source_lucid.clone();
         let dst_loc = path.destination_lucid.clone();
-        let src_text = path_source(path, self.show_raw_names).to_owned();
-        let dst_text = path_dest(path, self.show_raw_names).to_owned();
+        let src_translated = path
+            .translated_source()
+            .filter(|t| !path.source.is_empty() && *t != path.source)
+            .map(str::to_owned);
+        let src_raw = if !path.source.is_empty() {
+            path.source.clone()
+        } else {
+            path.display_source().to_owned()
+        };
+        let dst_translated = path
+            .translated_destination()
+            .filter(|t| !path.destination.is_empty() && *t != path.destination)
+            .map(str::to_owned);
+        let dst_raw = if !path.destination.is_empty() {
+            path.destination.clone()
+        } else {
+            path.display_destination().to_owned()
+        };
 
         // Waterfall delay bar
         let ratio_split = match (path.logic_percent(), path.route_percent()) {
@@ -2760,18 +2788,14 @@ impl TimingPanel {
                                 TimingHopKind::Clock => theme.info,
                                 TimingHopKind::Unknown => muted_fg,
                             };
-                            let raw_label = if !hop.resource.is_empty() {
-                                hop.resource.clone()
-                            } else {
-                                hop.cell_type.clone().unwrap_or_else(|| "—".to_owned())
-                            };
-                            let display_name = if !self.show_raw_names {
-                                hop.lucid
-                                    .as_ref()
-                                    .map(|l| l.display.clone())
-                                    .unwrap_or(raw_label)
-                            } else {
-                                raw_label
+                            let raw_label = hop.raw_label().to_owned();
+                            let translated_label = hop
+                                .translated_name()
+                                .filter(|t| *t != raw_label)
+                                .map(str::to_owned);
+                            let hop_tooltip = match &translated_label {
+                                Some(translated) => Some(format!("{translated}\nRaw: {raw_label}")),
+                                None => (raw_label.chars().count() > 45).then(|| raw_label.clone()),
                             };
                             let clickable = hop_loc.is_some();
                             let mut row = div()
@@ -2784,6 +2808,11 @@ impl TimingPanel {
                                 .border_color(border.alpha(0.5))
                                 .text_xs()
                                 .font_family(mono.clone());
+                            if let Some(tip) = hop_tooltip {
+                                row = row.tooltip(move |window, cx| {
+                                    Tooltip::new(tip.clone()).build(window, cx)
+                                });
+                            }
                             if let Some(loc) = hop_loc {
                                 row = row
                                     .cursor_pointer()
@@ -2792,6 +2821,44 @@ impl TimingPanel {
                                         this.jump_to_lucid_location(&loc, window, cx);
                                     }));
                             }
+                            let name_color = if clickable { theme.primary } else { fg };
+                            let signal_cell = if let Some(translated) = translated_label {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_color(name_color)
+                                            .child(translated),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_color(muted_fg)
+                                            .child(raw_label),
+                                    )
+                            } else {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_color(name_color)
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(raw_label)
+                            };
                             row.child(
                                 div()
                                     .w(px(32.))
@@ -2806,20 +2873,7 @@ impl TimingPanel {
                                     .text_color(kind_color)
                                     .child(kind_label),
                             )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(if clickable {
-                                        theme.primary
-                                    } else {
-                                        theme.foreground
-                                    })
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(display_name),
-                            )
+                            .child(signal_cell)
                             .child(
                                 div().w(px(52.)).flex_shrink_0().text_color(muted_fg).child(
                                     hop.fanout
@@ -2831,11 +2885,30 @@ impl TimingPanel {
                                 div()
                                     .w(px(72.))
                                     .flex_shrink_0()
-                                    .text_color(theme.foreground)
+                                    .text_color(fg)
                                     .child(fmt_ns(hop.incr_delay_ns)),
                             )
                         })),
                 )
+        };
+
+        let from_content = if let Some(translated) = src_translated {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .font_family(mono.clone())
+                .child(div().text_color(fg).child(translated))
+                .child(div().text_color(muted_fg).child(src_raw))
+        } else {
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .font_family(mono.clone())
+                .text_color(fg)
+                .child(src_raw)
         };
 
         let from_scroll_box = div()
@@ -2853,16 +2926,29 @@ impl TimingPanel {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .pb_1()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .font_family(mono.clone())
-                            .child(src_text),
-                    )
+                    .child(from_content)
                     .smooth_scroll(&self.path_from_scroll),
             )
             .horizontal_scrollbar(self.path_from_scroll.scroll_handle());
+
+        let to_content = if let Some(translated) = dst_translated {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .font_family(mono.clone())
+                .child(div().text_color(fg).child(translated))
+                .child(div().text_color(muted_fg).child(dst_raw))
+        } else {
+            div()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .font_family(mono.clone())
+                .text_color(fg)
+                .child(dst_raw)
+        };
 
         let to_scroll_box = div()
             .flex_1()
@@ -2879,13 +2965,7 @@ impl TimingPanel {
                     .overflow_x_scroll()
                     .restrict_scroll_to_axis()
                     .pb_1()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
-                            .font_family(mono.clone())
-                            .child(dst_text),
-                    )
+                    .child(to_content)
                     .smooth_scroll(&self.path_to_scroll),
             )
             .horizontal_scrollbar(self.path_to_scroll.scroll_handle());
@@ -3488,22 +3568,6 @@ fn fmt_ns(value: Option<f64>) -> String {
     value
         .map(|v| format!("{v:.3} ns"))
         .unwrap_or_else(|| "—".to_owned())
-}
-
-fn path_source(path: &TimingPath, raw: bool) -> &str {
-    if raw && !path.source.is_empty() {
-        path.source.as_str()
-    } else {
-        path.display_source()
-    }
-}
-
-fn path_dest(path: &TimingPath, raw: bool) -> &str {
-    if raw && !path.destination.is_empty() {
-        path.destination.as_str()
-    } else {
-        path.display_destination()
-    }
 }
 
 fn slack_color(slack: Option<f64>, theme: &gpui_kit::component::Theme) -> Hsla {
