@@ -362,11 +362,15 @@ impl Render for ProjectSummaryPanel {
             .text_color(build_status_color)
             .child(format!("Build · {build_status}"));
         let (timing_line, timing_marginal_line, timing_path_line) = if let Some(timing) = timing {
-            let is_marginal = timing.status == alchitry_build::TimingStatus::MetWithWarning;
+            let is_failed = timing.is_failed();
+            let is_marginal = timing.is_marginal();
+            let is_unconstrained = !is_failed && !timing.constraints_met;
             let mut label = format!(
                 "Timing {}",
-                if !timing.constraints_met {
+                if is_failed {
                     "not met"
+                } else if is_unconstrained {
+                    "unconstrained"
                 } else if is_marginal {
                     "met (marginal)"
                 } else {
@@ -390,8 +394,10 @@ impl Render for ProjectSummaryPanel {
                     if failing_count == 1 { "" } else { "s" }
                 ));
             }
-            let timing_color = if !timing.constraints_met {
+            let timing_color = if is_failed {
                 theme.danger
+            } else if is_unconstrained {
+                muted
             } else if is_marginal {
                 theme.warning
             } else {
@@ -443,11 +449,7 @@ impl Render for ProjectSummaryPanel {
                         .test_support()
                         .aria_label(detail.clone())
                         .text_xs()
-                        .text_color(if timing.constraints_met {
-                            muted
-                        } else {
-                            theme.danger
-                        })
+                        .text_color(if is_failed { theme.danger } else { muted })
                         .cursor_pointer()
                         .hover(move |row| row.bg(hover_bg))
                         .rounded_sm()

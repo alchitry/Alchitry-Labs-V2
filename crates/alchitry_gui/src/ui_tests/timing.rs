@@ -535,9 +535,28 @@ fn unconstrained_combinational_build_does_not_trigger_failed_timing_load_dialog(
                 timing: Some(unconstrained),
                 utilization: None,
             });
+            shell.summary_panel.update(cx, |_, cx| cx.notify());
             cx.notify();
         });
         window.render_frame(cx);
+        let summary_label = window
+            .find("summary-timing")
+            .label()
+            .expect("summary-timing label")
+            .to_owned();
+        assert!(
+            summary_label.contains("Timing unconstrained"),
+            "expected 'Timing unconstrained' in ProjectSummaryPanel, got: {summary_label}"
+        );
+        let pill_label = window
+            .find("status-bar-timing-pill")
+            .label()
+            .expect("status-bar-timing-pill label")
+            .to_owned();
+        assert!(
+            pill_label.contains("Unconstrained"),
+            "expected 'Unconstrained' in status bar pill, got: {pill_label}"
+        );
         window.click("load-ram", cx);
     })
     .unwrap();
