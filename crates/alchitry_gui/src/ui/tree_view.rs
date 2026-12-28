@@ -480,9 +480,7 @@ impl<V: 'static> TreeView<V> {
             .items_center()
             .gap_1p5()
             .w_full()
-            .pl(px(
-                depth as f32 * self.indent_step + if has_children { 6. } else { 22. }
-            ))
+            .pl(px(depth as f32 * self.indent_step + 6.))
             .pr_2()
             .when(self.compact, |this| this.py_0p5())
             .when(!self.compact, |this| this.py_1())
@@ -526,10 +524,15 @@ impl<V: 'static> TreeView<V> {
             } else {
                 row = row.child(chevron_icon);
             }
+        } else {
+            // Reserve the same disclosure slot width as `Icon::small()` (`size_3p5`)
+            // so sibling leaves and branches align across all UI scales.
+            row = row.child(div().size_3p5().flex_none());
         }
         if let Some(badge) = &item.leading_badge {
             row = row.child(
                 div()
+                    .id((self.id.clone(), format!("tree-leading-badge-{}", item.key)))
                     .flex_none()
                     .min_w(px(26.0))
                     .flex()
@@ -543,6 +546,7 @@ impl<V: 'static> TreeView<V> {
                     .text_color(badge.text_color)
                     .text_size(px(10.0))
                     .font_semibold()
+                    .test_support()
                     .child(badge.label.clone()),
             );
         } else if let Some(icon) = row_icon {
@@ -608,7 +612,10 @@ impl<V: 'static> TreeView<V> {
         }
         let has_secondary = item.secondary_label.is_some();
         let has_badge = item.badge.is_some();
-        let label_div = div().child(item.label.clone());
+        let label_div = div()
+            .id((self.id.clone(), format!("tree-label-{}", item.key)))
+            .test_support()
+            .child(item.label.clone());
         row = row.child(if has_secondary {
             label_div.flex_none()
         } else if has_badge {

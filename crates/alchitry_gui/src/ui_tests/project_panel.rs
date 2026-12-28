@@ -999,3 +999,120 @@ fn project_panel_outline_displays_symbols_and_jumps_cursor_on_click(cx: &mut Tes
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn hierarchy_tree_aligns_sibling_leaf_and_parent_badges_and_labels(cx: &mut TestAppContext) {
+    use gpui_kit::ElementId;
+
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    std::fs::write(
+        &top_path,
+        r#"module alchitry_top (
+    input clk,
+    input rst_n,
+    output led[8],
+    input usb_rx,
+    output usb_tx
+) {
+    leaf_mod leaf_child
+    parent_mod parent_child
+    always {
+        led = 8h00
+        usb_tx = usb_rx
+    }
+}
+"#,
+    )
+    .unwrap();
+    create_project_file(
+        &project_path,
+        "source/leaf_mod.luc",
+        NewFileKind::Lucid,
+        "module leaf_mod () {\n    always {}\n}\n",
+    )
+    .unwrap();
+    create_project_file(
+        &project_path,
+        "source/parent_mod.luc",
+        NewFileKind::Lucid,
+        "module parent_mod () {\n    grandchild_mod grandchild\n    always {}\n}\n",
+    )
+    .unwrap();
+    create_project_file(
+        &project_path,
+        "source/grandchild_mod.luc",
+        NewFileKind::Lucid,
+        "module grandchild_mod () {\n    always {}\n}\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        window.click("project-mode-hierarchy", cx);
+        window.render_frame(cx);
+
+        let assert_aligned = |window: &gpui_kit::Window, context: &str| {
+            let tree_id = ElementId::from("hierarchy-tree");
+            let leaf_badge = window
+                .find((
+                    tree_id.clone(),
+                    "tree-leading-badge-hierarchy:alchitry_top/leaf_child".to_owned(),
+                ))
+                .bounds();
+            let parent_badge = window
+                .find((
+                    tree_id.clone(),
+                    "tree-leading-badge-hierarchy:alchitry_top/parent_child".to_owned(),
+                ))
+                .bounds();
+            let grandchild_badge = window
+                .find((
+                    tree_id.clone(),
+                    "tree-leading-badge-hierarchy:alchitry_top/parent_child/grandchild".to_owned(),
+                ))
+                .bounds();
+            let leaf_label = window
+                .find((
+                    tree_id.clone(),
+                    "tree-label-hierarchy:alchitry_top/leaf_child".to_owned(),
+                ))
+                .bounds();
+            let parent_label = window
+                .find((
+                    tree_id,
+                    "tree-label-hierarchy:alchitry_top/parent_child".to_owned(),
+                ))
+                .bounds();
+
+            assert!(
+                (leaf_badge.origin.x - parent_badge.origin.x).abs() <= px(0.5),
+                "{context}: sibling leaf and parent badges should align: leaf={leaf_badge:?}, parent={parent_badge:?}"
+            );
+            assert!(
+                (leaf_label.origin.x - parent_label.origin.x).abs() <= px(0.5),
+                "{context}: sibling leaf and parent labels should align: leaf={leaf_label:?}, parent={parent_label:?}"
+            );
+            assert!(
+                ((grandchild_badge.origin.x - parent_badge.origin.x) - px(14.0)).abs() <= px(0.5),
+                "{context}: child badge should be indented by one indent_step (14px): parent={parent_badge:?}, grandchild={grandchild_badge:?}"
+            );
+        };
+
+        assert_aligned(window, "default scale");
+
+        // Re-check at a scaled rem size (1.25x UI scale) to ensure the spacer
+        // tracks the chevron's rem-based width and flex gap.
+        window.set_rem_size(px(22.5));
+        window.render_frame(cx);
+        assert_aligned(window, "scaled rem size (22.5px)");
+    })
+    .unwrap();
+}
