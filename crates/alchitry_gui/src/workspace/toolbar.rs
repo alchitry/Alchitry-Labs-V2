@@ -6,8 +6,7 @@ use super::{
         NewLucidFile, NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
         NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenPinPlanner, OpenProject,
         OpenSettings, OpenTimingAnalyzer, PreviewGeneratedSystemVerilog, QuickOpen,
-        ReplaceInProject, RunSimulation, RunTimingCheck, SaveFiles, SaveProjectCopy,
-        SwitchToLoader,
+        ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy, SwitchToLoader,
     },
     shell::WorkspaceShell,
 };
@@ -321,7 +320,6 @@ impl WorkspaceShell {
                                                 "Timing Analyzer",
                                                 Box::new(OpenTimingAnalyzer),
                                             )
-                                            .menu("Run Timing Check", Box::new(RunTimingCheck))
                                             .menu("Build (High Effort)", Box::new(BuildHighEffort))
                                         })
                                         .separator()

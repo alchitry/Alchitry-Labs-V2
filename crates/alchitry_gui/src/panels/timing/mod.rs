@@ -879,7 +879,6 @@ impl TimingPanel {
         });
         let raw_report = timing.and_then(|t| t.raw_report_paths.first()).cloned();
 
-        let shell_for_check = self.shell.clone();
         let shell_for_high = self.shell.clone();
         let shell_for_seed = self.shell.clone();
         let shell_for_vivado = self.shell.clone();
@@ -980,23 +979,6 @@ impl TimingPanel {
                                 }),
                         )
                     })
-                    .child(
-                        Button::new("timing-run-check")
-                            .small()
-                            .outline()
-                            .label("Timing Check")
-                            .tooltip(
-                                "Run place & route timing check without generating a bitstream",
-                            )
-                            .on_click(move |_, window, cx| {
-                                let shell = shell_for_check.clone();
-                                window.defer(cx, move |window, cx| {
-                                    let _ = shell.update(cx, |shell, cx| {
-                                        shell.start_timing_check(window, cx);
-                                    });
-                                });
-                            }),
-                    )
                     .child(
                         Button::new("timing-retry-high-effort")
                             .small()
@@ -2604,18 +2586,18 @@ impl Render for TimingPanel {
                             div()
                                 .text_xs()
                                 .text_color(muted_fg)
-                                .child("Build the project or run a fast Timing Check to inspect clocks, critical paths, and module hotspots."),
+                                .child("Build the project to inspect clocks, critical paths, and module hotspots."),
                         )
                         .child(
-                            Button::new("timing-empty-run-check")
+                            Button::new("timing-empty-build")
                                 .primary()
                                 .small()
-                                .label("Run Timing Check")
+                                .label("Build Project")
                                 .on_click(move |_, window, cx| {
                                     let shell = shell_build.clone();
                                     window.defer(cx, move |window, cx| {
                                         let _ = shell.update(cx, |shell, cx| {
-                                            shell.start_timing_check(window, cx);
+                                            shell.start_build(window, cx);
                                         });
                                     });
                                 }),

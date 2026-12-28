@@ -92,9 +92,6 @@ pub(crate) fn parse_build_args(args: &[OsString]) -> Result<BuildArgs, Box<dyn E
             Some("--save-dcp") => {
                 config.always_save_vivado_checkpoint = true;
             }
-            Some("--no-bitstream") => {
-                config.skip_bitstream = true;
-            }
             Some("--seed") => {
                 let value = next_arg_str(args, &mut index, usage_error)?;
                 let seed = value.parse::<u64>().map_err(|_| usage_error())?;

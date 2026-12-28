@@ -92,7 +92,6 @@ pub struct BuildConfig {
     pub jobs: usize,
     pub timing_strategy: BuildTimingStrategy,
     pub always_save_vivado_checkpoint: bool,
-    pub skip_bitstream: bool,
     pub nextpnr_seed: Option<u64>,
 }
 
@@ -107,7 +106,6 @@ impl Default for BuildConfig {
             jobs: std::thread::available_parallelism().map_or(1, usize::from),
             timing_strategy: BuildTimingStrategy::Default,
             always_save_vivado_checkpoint: false,
-            skip_bitstream: false,
             nextpnr_seed: None,
         }
     }

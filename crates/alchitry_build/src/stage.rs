@@ -125,7 +125,6 @@ pub(crate) fn prepare_with_config(
             jobs: Some(cfg.jobs.max(1)),
             strategy: cfg.timing_strategy,
             always_save_checkpoint: cfg.always_save_vivado_checkpoint,
-            skip_bitstream: cfg.skip_bitstream,
         },
         None => scripts::VivadoScriptOptions::default(),
     };

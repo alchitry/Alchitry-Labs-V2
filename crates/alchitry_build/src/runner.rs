@@ -295,37 +295,33 @@ pub(crate) fn run_prepared(
         FpgaFamily::Ice40 => config.ice40_backend == Ice40Backend::OpenSource,
         FpgaFamily::Artix7 => config.artix7_backend == Artix7Backend::OpenSource,
     };
-    let bitstream = if config.skip_bitstream {
-        None
-    } else {
-        find_bitstream(
-            &prepared,
-            &board_bitstream_destination,
-            allow_direct_oss_output,
-        )
-        .map(|bitstream| {
-            if bitstream
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case(expected_extension))
-            {
-                if bitstream != board_bitstream_destination {
-                    fs::copy(&bitstream, &board_bitstream_destination)?;
-                }
-                write_build_meta_with_timing(
-                    &prepared.directory,
-                    prepared.board,
-                    &board_bitstream_destination,
-                    prepared.started_at,
-                    reports.timing.as_ref(),
-                );
-                Ok::<PathBuf, BuildError>(board_bitstream_destination)
-            } else {
-                Ok::<PathBuf, BuildError>(bitstream)
+    let bitstream = find_bitstream(
+        &prepared,
+        &board_bitstream_destination,
+        allow_direct_oss_output,
+    )
+    .map(|bitstream| {
+        if bitstream
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case(expected_extension))
+        {
+            if bitstream != board_bitstream_destination {
+                fs::copy(&bitstream, &board_bitstream_destination)?;
             }
-        })
-        .transpose()?
-    };
+            write_build_meta_with_timing(
+                &prepared.directory,
+                prepared.board,
+                &board_bitstream_destination,
+                prepared.started_at,
+                reports.timing.as_ref(),
+            );
+            Ok::<PathBuf, BuildError>(board_bitstream_destination)
+        } else {
+            Ok::<PathBuf, BuildError>(bitstream)
+        }
+    })
+    .transpose()?;
     Ok(BuildResult {
         prepared,
         status,

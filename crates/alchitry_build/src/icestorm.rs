@@ -101,10 +101,6 @@ pub(crate) fn build(
     )?;
     ensure_success(status, "nextpnr-ice40")?;
 
-    if config.skip_bitstream {
-        return Ok(status);
-    }
-
     output("Starting icepack...");
     let mut icepack = toolchain.command(Tool::Icepack);
     icepack

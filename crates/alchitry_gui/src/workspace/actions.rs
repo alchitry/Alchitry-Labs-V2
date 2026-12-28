@@ -25,7 +25,6 @@ actions!(
         ImportSourceFiles,
         ImportConstraintFiles,
         BuildProject,
-        RunTimingCheck,
         BuildHighEffort,
         LoadToRam,
         LoadToFlash,
@@ -109,7 +108,6 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "file.import_files"
             | "app.open_settings"
             | "build.build_project"
-            | "build.run_timing_check"
             | "build.build_high_effort"
             | "build.load_ram"
             | "build.load_flash"
@@ -159,7 +157,6 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_create_module_testbench))
             .on_action(cx.listener(Self::on_create_system_verilog_testbench))
             .on_action(cx.listener(Self::on_build_project))
-            .on_action(cx.listener(Self::on_run_timing_check))
             .on_action(cx.listener(Self::on_build_high_effort))
             .on_action(cx.listener(Self::on_load_to_ram))
             .on_action(cx.listener(Self::on_load_to_flash))
@@ -218,7 +215,6 @@ impl WorkspaceShell {
             "file.import_files" => self.begin_import_files(None, window, cx),
             "app.open_settings" => self.open_settings(window, cx),
             "build.build_project" => self.start_build(window, cx),
-            "build.run_timing_check" => self.start_timing_check(window, cx),
             "build.build_high_effort" => self.start_high_effort_build(window, cx),
             "build.load_ram" => self.start_load(LoadTarget::Ram, window, cx),
             "build.load_flash" => self.start_load(LoadTarget::Flash, window, cx),
@@ -511,15 +507,6 @@ impl WorkspaceShell {
         self.open_timing_panel(window, cx);
     }
 
-    fn on_run_timing_check(
-        &mut self,
-        _: &RunTimingCheck,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_timing_check(window, cx);
-    }
-
     fn on_build_high_effort(
         &mut self,
         _: &BuildHighEffort,
@@ -621,7 +608,6 @@ pub(super) fn register_menus(cx: &mut App) {
             PreviewGeneratedSystemVerilog,
         ),
         MenuItem::action("Build Project", BuildProject),
-        MenuItem::action("Run Timing Check", RunTimingCheck),
         MenuItem::action("Build Project (High Effort)", BuildHighEffort),
         MenuItem::action("Run Simulation", RunSimulation),
         MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),

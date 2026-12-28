@@ -51,23 +51,14 @@ impl WorkspaceShell {
         focus_handle.focus(window, cx);
     }
 
-    pub(in crate::workspace) fn start_build(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.start_build_with_options(None, None, false, None, window, cx);
-    }
-
-    pub(crate) fn start_timing_check(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.start_build_with_options(None, None, true, None, window, cx);
+    pub(crate) fn start_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_build_with_options(None, None, None, window, cx);
     }
 
     pub(crate) fn start_high_effort_build(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.start_build_with_options(
             None,
             Some(BuildTimingStrategy::HighEffort),
-            false,
             None,
             window,
             cx,
@@ -83,7 +74,7 @@ impl WorkspaceShell {
             .wrapping_add(self.nextpnr_seed_counter))
             % 999_999
             + 1;
-        self.start_build_with_options(None, None, false, Some(seed), window, cx);
+        self.start_build_with_options(None, None, Some(seed), window, cx);
     }
 
     pub(crate) fn open_vivado_checkpoint(&mut self, checkpoint: &Path, cx: &mut Context<Self>) {
@@ -159,7 +150,6 @@ impl WorkspaceShell {
         &mut self,
         load_after: Option<LoadTarget>,
         strategy_override: Option<BuildTimingStrategy>,
-        skip_bitstream: bool,
         nextpnr_seed: Option<u64>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -196,7 +186,6 @@ impl WorkspaceShell {
                 if let Some(strategy) = strategy_override {
                     config.timing_strategy = strategy;
                 }
-                config.skip_bitstream = skip_bitstream;
                 config.nextpnr_seed = nextpnr_seed;
                 let library = shell.settings_store.settings().component_library();
                 let board_name = board.map_or("Unknown", Board::name);
@@ -223,9 +212,7 @@ impl WorkspaceShell {
                 };
                 #[cfg(not(test))]
                 let job = JobHandle::build(project, config, library);
-                let job_title = if skip_bitstream {
-                    "Running timing check"
-                } else if strategy_override == Some(BuildTimingStrategy::HighEffort) {
+                let job_title = if strategy_override == Some(BuildTimingStrategy::HighEffort) {
                     "Building project (High Effort)"
                 } else if let Some(seed) = nextpnr_seed {
                     let _ = seed;
@@ -244,7 +231,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_build_with_options(Some(target), None, false, None, window, cx);
+        self.start_build_with_options(Some(target), None, None, window, cx);
     }
 
     pub(in crate::workspace) fn start_simulation(

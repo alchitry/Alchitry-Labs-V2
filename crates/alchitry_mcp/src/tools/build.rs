@@ -38,8 +38,6 @@ struct BuildStartArgs {
     strategy: Option<String>,
     #[serde(default)]
     save_dcp: bool,
-    #[serde(default)]
-    skip_bitstream: bool,
     seed: Option<u64>,
 }
 
@@ -79,7 +77,6 @@ pub fn build_start(state: &mut ServerState, args: Value) -> ToolOutcome {
         };
     }
     config.always_save_vivado_checkpoint = args.save_dcp;
-    config.skip_bitstream = args.skip_bitstream;
     config.nextpnr_seed = args.seed;
 
     let workspace = state.workspace_mut();

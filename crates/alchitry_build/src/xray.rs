@@ -150,10 +150,6 @@ pub(crate) fn build(
     )?;
     ensure_success(status, "nextpnr-xilinx")?;
 
-    if config.skip_bitstream {
-        return Ok(status);
-    }
-
     output("Starting fasm2frames...");
     let mut fasm2frames = toolchain.command(Tool::Fasm2Frames);
     fasm2frames

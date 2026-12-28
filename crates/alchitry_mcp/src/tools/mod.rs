@@ -450,11 +450,6 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                         "default": false,
                         "description": "Always save Vivado routed.dcp checkpoint even when timing passes (always saved on failure)."
                     },
-                    "skipBitstream": {
-                        "type": "boolean",
-                        "default": false,
-                        "description": "Run synthesis, placement, routing, and timing analysis without writing the final bitstream."
-                    },
                     "seed": {
                         "type": "integer",
                         "minimum": 0,

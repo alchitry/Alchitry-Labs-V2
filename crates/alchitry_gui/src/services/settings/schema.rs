@@ -340,7 +340,6 @@ impl ToolSettings {
             jobs: std::thread::available_parallelism().map_or(1, usize::from),
             timing_strategy: self.build_timing_strategy,
             always_save_vivado_checkpoint: self.always_save_vivado_checkpoint,
-            skip_bitstream: false,
             nextpnr_seed: None,
         }
     }

@@ -19,7 +19,6 @@ pub(super) struct VivadoScriptOptions {
     pub(super) jobs: Option<usize>,
     pub(super) strategy: crate::BuildTimingStrategy,
     pub(super) always_save_checkpoint: bool,
-    pub(super) skip_bitstream: bool,
 }
 
 #[cfg(test)]
@@ -207,9 +206,7 @@ pub(super) fn vivado_script_with_options(
         ));
     }
 
-    if !options.skip_bitstream {
-        script.push_str(&format!("write_bitstream -force {bit_file}\n"));
-    }
+    script.push_str(&format!("write_bitstream -force {bit_file}\n"));
     script
 }
 
@@ -678,7 +675,7 @@ mod tests {
         );
         assert!(default_tcl.contains("write_bitstream -force {/build/alchitry.bit}"));
 
-        // Always-save checkpoint + HighEffort + skip_bitstream.
+        // Always-save checkpoint + HighEffort.
         let high_effort_tcl = vivado_script_with_options(
             Board::Au,
             "M_top",
@@ -689,7 +686,6 @@ mod tests {
                 jobs: Some(4),
                 strategy: BuildTimingStrategy::HighEffort,
                 always_save_checkpoint: true,
-                skip_bitstream: true,
             },
         );
         assert!(high_effort_tcl.contains("set_param general.maxThreads 4"));
@@ -703,7 +699,7 @@ mod tests {
                 .count(),
             2
         );
-        assert!(!high_effort_tcl.contains("write_bitstream"));
+        assert!(high_effort_tcl.contains("write_bitstream -force {/build/alchitry.bit}"));
 
         // Non-finite Vivado SLACK values such as `inf` on unconstrained paths must be serialized as `null`.
         assert!(
