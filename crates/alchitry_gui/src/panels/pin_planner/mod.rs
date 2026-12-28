@@ -27,7 +27,8 @@ use crate::{
     panels::board_simulation::geometry::BoardVisualSpec,
     theme::embedded_asset_bytes,
     ui::{
-        SmoothScrollExt, SmoothScrollHandle, card, fading_tab_close_button, sash_handle_appearance,
+        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, card, fading_tab_close_button,
+        multi_slider_compact, sash_handle_appearance,
         svg_image::{SvgSource, svg_image},
         tab_close_button, toggle_button,
     },
@@ -1393,9 +1394,14 @@ impl PinPlannerPanel {
         chip.into_any_element()
     }
 
-    fn render_right_pane(&self, snap: &PinPlannerSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn render_right_pane(
+        &self,
+        snap: &PinPlannerSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let inspector = self.render_pin_inspector(snap, cx);
-        let filter_bar = self.render_filter_bar(snap, cx);
+        let filter_bar = self.render_filter_bar(snap, window, cx);
         let query = self.search_input.read(cx).value().to_string();
         let rows = snap.filtered_rows(self.filter, &query);
         let free_pins: Vec<String> = snap
@@ -1746,7 +1752,12 @@ impl PinPlannerPanel {
             .into_any_element()
     }
 
-    fn render_filter_bar(&self, snap: &PinPlannerSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn render_filter_bar(
+        &self,
+        snap: &PinPlannerSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let total = snap.port_rows.len();
         let assigned = snap
             .port_rows
@@ -1770,32 +1781,36 @@ impl PinPlannerPanel {
             .count();
 
         let border_color = cx.theme().border;
-        let chips = vec![
-            self.render_filter_chip(
-                "pin-filter-all",
-                format!("All ({total})"),
-                PinFilter::All,
-                cx,
-            ),
-            self.render_filter_chip(
-                "pin-filter-assigned",
-                format!("Assigned ({assigned})"),
-                PinFilter::Assigned,
-                cx,
-            ),
-            self.render_filter_chip(
-                "pin-filter-unassigned",
-                format!("Unassigned ({unassigned})"),
-                PinFilter::Unassigned,
-                cx,
-            ),
-            self.render_filter_chip(
-                "pin-filter-conflicts",
-                format!("Conflicts ({conflicts})"),
-                PinFilter::Conflicts,
-                cx,
-            ),
-        ];
+        let danger = cx.theme().danger;
+        let panel = cx.weak_entity();
+        let filter_slider = multi_slider_compact(
+            "pin-filter-slider",
+            vec![
+                MultiSliderOption::new(PinFilter::All, format!("All ({total})"), "pin-filter-all"),
+                MultiSliderOption::new(
+                    PinFilter::Assigned,
+                    format!("Assigned ({assigned})"),
+                    "pin-filter-assigned",
+                ),
+                MultiSliderOption::new(
+                    PinFilter::Unassigned,
+                    format!("Unassigned ({unassigned})"),
+                    "pin-filter-unassigned",
+                ),
+                MultiSliderOption::new(
+                    PinFilter::Conflicts,
+                    format!("Conflicts ({conflicts})"),
+                    "pin-filter-conflicts",
+                )
+                .inactive_color((conflicts > 0).then_some(danger)),
+            ],
+            self.filter,
+            window,
+            cx,
+            move |filter, _window, cx| {
+                let _ = panel.update(cx, |this, cx| this.set_filter(filter, cx));
+            },
+        );
 
         div()
             .flex()
@@ -1813,30 +1828,7 @@ impl PinPlannerPanel {
                     .flex_shrink_0()
                     .child(Input::new(&self.search_input).xsmall().cleanable(true)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .children(chips),
-            )
-            .into_any_element()
-    }
-
-    fn render_filter_chip(
-        &self,
-        id: &'static str,
-        label: String,
-        target: PinFilter,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = self.filter == target;
-        toggle_button(id, label, active)
-            .xsmall()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_filter(target, cx);
-            }))
+            .child(filter_slider)
             .into_any_element()
     }
 
@@ -2185,7 +2177,7 @@ impl PinPlannerPanel {
 }
 
 impl Render for PinPlannerPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.snapshot();
 
         if snap.board.is_none() {
@@ -2217,7 +2209,7 @@ impl Render for PinPlannerPanel {
 
         let header = self.render_header(&snap, cx);
         let left_pane = self.render_board_map_pane(&snap, cx);
-        let right_pane = self.render_right_pane(&snap, cx);
+        let right_pane = self.render_right_pane(&snap, window, cx);
         let bg = cx.theme().background;
 
         div()

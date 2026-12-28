@@ -697,20 +697,10 @@ impl TimingPanel {
             multi_slider_compact(
                 SharedString::from(format!("timing-clock-rel-slider-{i}")),
                 vec![
-                    MultiSliderOption {
-                        value: false,
-                        label: "Timed".into(),
-                        tooltip: Some("Analyze timing paths between these two clocks".into()),
-                        id: ElementId::Name(format!("timing-clock-rel-timed-{i}").into()),
-                    },
-                    MultiSliderOption {
-                        value: true,
-                        label: "Async".into(),
-                        tooltip: Some(
-                            "Mark these clocks asynchronous (`clock_group async` in ACF)".into(),
-                        ),
-                        id: ElementId::Name(format!("timing-clock-rel-async-{i}").into()),
-                    },
+                    MultiSliderOption::new(false, "Timed", format!("timing-clock-rel-timed-{i}"))
+                        .tooltip("Analyze timing paths between these two clocks"),
+                    MultiSliderOption::new(true, "Async", format!("timing-clock-rel-async-{i}"))
+                        .tooltip("Mark these clocks asynchronous (`clock_group async` in ACF)"),
                 ],
                 is_async,
                 window,
@@ -1540,30 +1530,26 @@ impl TimingPanel {
         let panel = cx.weak_entity();
 
         let options = vec![
-            MultiSliderOption {
-                value: TimingTab::Overview,
-                label: "Overview".into(),
-                tooltip: Some("Overview, clocks, and clock relationships".into()),
-                id: ElementId::Name("timing-tab-overview".into()),
-            },
-            MultiSliderOption {
-                value: TimingTab::Paths,
-                label: format!("Paths ({path_count})").into(),
-                tooltip: Some("Inspect failing and critical timing paths".into()),
-                id: ElementId::Name("timing-tab-paths".into()),
-            },
-            MultiSliderOption {
-                value: TimingTab::Hotspots,
-                label: format!("Hotspots ({hotspot_count})").into(),
-                tooltip: Some("Modules contributing the most negative slack".into()),
-                id: ElementId::Name("timing-tab-hotspots".into()),
-            },
-            MultiSliderOption {
-                value: TimingTab::History,
-                label: format!("History ({history_count})").into(),
-                tooltip: Some("Compare timing across recent builds".into()),
-                id: ElementId::Name("timing-tab-history".into()),
-            },
+            MultiSliderOption::new(TimingTab::Overview, "Overview", "timing-tab-overview")
+                .tooltip("Overview, clocks, and clock relationships"),
+            MultiSliderOption::new(
+                TimingTab::Paths,
+                format!("Paths ({path_count})"),
+                "timing-tab-paths",
+            )
+            .tooltip("Inspect failing and critical timing paths"),
+            MultiSliderOption::new(
+                TimingTab::Hotspots,
+                format!("Hotspots ({hotspot_count})"),
+                "timing-tab-hotspots",
+            )
+            .tooltip("Modules contributing the most negative slack"),
+            MultiSliderOption::new(
+                TimingTab::History,
+                format!("History ({history_count})"),
+                "timing-tab-history",
+            )
+            .tooltip("Compare timing across recent builds"),
         ];
 
         let slider = multi_slider(
@@ -2304,30 +2290,18 @@ impl TimingPanel {
         let check_filter_slider = multi_slider_compact(
             "timing-filter-check-slider",
             vec![
-                MultiSliderOption {
-                    value: CheckFilter::All,
-                    label: "All".into(),
-                    tooltip: Some("Show all timing check types".into()),
-                    id: ElementId::Name("timing-filter-all".into()),
-                },
-                MultiSliderOption {
-                    value: CheckFilter::Setup,
-                    label: "Setup".into(),
-                    tooltip: Some("Show setup / max-delay timing paths".into()),
-                    id: ElementId::Name("timing-filter-setup".into()),
-                },
-                MultiSliderOption {
-                    value: CheckFilter::Hold,
-                    label: "Hold".into(),
-                    tooltip: Some("Show hold / min-delay timing paths".into()),
-                    id: ElementId::Name("timing-filter-hold".into()),
-                },
-                MultiSliderOption {
-                    value: CheckFilter::PulseWidth,
-                    label: "Pulse Width".into(),
-                    tooltip: Some("Show minimum pulse width / clock period checks".into()),
-                    id: ElementId::Name("timing-filter-pulse-width".into()),
-                },
+                MultiSliderOption::new(CheckFilter::All, "All", "timing-filter-all")
+                    .tooltip("Show all timing check types"),
+                MultiSliderOption::new(CheckFilter::Setup, "Setup", "timing-filter-setup")
+                    .tooltip("Show setup / max-delay timing paths"),
+                MultiSliderOption::new(CheckFilter::Hold, "Hold", "timing-filter-hold")
+                    .tooltip("Show hold / min-delay timing paths"),
+                MultiSliderOption::new(
+                    CheckFilter::PulseWidth,
+                    "Pulse Width",
+                    "timing-filter-pulse-width",
+                )
+                .tooltip("Show minimum pulse width / clock period checks"),
             ],
             self.check_filter,
             window,
@@ -2349,30 +2323,14 @@ impl TimingPanel {
         let sort_slider = multi_slider_compact(
             "timing-sort-slider",
             vec![
-                MultiSliderOption {
-                    value: PathSort::Slack,
-                    label: "Slack".into(),
-                    tooltip: Some("Sort by worst slack first".into()),
-                    id: ElementId::Name("timing-sort-slack".into()),
-                },
-                MultiSliderOption {
-                    value: PathSort::Delay,
-                    label: "Delay".into(),
-                    tooltip: Some("Sort by largest total path delay first".into()),
-                    id: ElementId::Name("timing-sort-delay".into()),
-                },
-                MultiSliderOption {
-                    value: PathSort::Levels,
-                    label: "Levels".into(),
-                    tooltip: Some("Sort by deepest logic levels first".into()),
-                    id: ElementId::Name("timing-sort-levels".into()),
-                },
-                MultiSliderOption {
-                    value: PathSort::RoutePct,
-                    label: "Route %".into(),
-                    tooltip: Some("Sort by highest routing-delay share first".into()),
-                    id: ElementId::Name("timing-sort-route".into()),
-                },
+                MultiSliderOption::new(PathSort::Slack, "Slack", "timing-sort-slack")
+                    .tooltip("Sort by worst slack first"),
+                MultiSliderOption::new(PathSort::Delay, "Delay", "timing-sort-delay")
+                    .tooltip("Sort by largest total path delay first"),
+                MultiSliderOption::new(PathSort::Levels, "Levels", "timing-sort-levels")
+                    .tooltip("Sort by deepest logic levels first"),
+                MultiSliderOption::new(PathSort::RoutePct, "Route %", "timing-sort-route")
+                    .tooltip("Sort by highest routing-delay share first"),
             ],
             self.sort_by,
             window,

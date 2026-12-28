@@ -12,7 +12,7 @@ use gpui_kit::{
 
 use crate::{
     services::settings::KeymapPreset,
-    ui::{section_description, toggle_button},
+    ui::{MultiSliderOption, multi_slider, section_description},
     workspace::shortcuts::{
         SHORTCUTS, ShortcutCategory, ShortcutSpec, effective_bindings, effective_keystrokes,
         find_conflicts, is_modified,
@@ -22,7 +22,11 @@ use crate::{
 use super::SettingsWindow;
 
 impl SettingsWindow {
-    pub(super) fn render_shortcuts_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_shortcuts_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let os = cx.platform_info().os;
         let query = self
             .shortcut_search_input
@@ -35,6 +39,29 @@ impl SettingsWindow {
             .iter()
             .any(|spec| is_modified(spec, self.keymap, &self.shortcuts, os));
 
+        let settings = cx.weak_entity();
+        let preset_slider = multi_slider(
+            "settings-shortcuts-preset-slider",
+            KeymapPreset::ALL
+                .iter()
+                .copied()
+                .map(|preset| {
+                    MultiSliderOption::new(
+                        preset,
+                        preset.label(),
+                        format!("settings-shortcuts-preset-{}", preset.id()),
+                    )
+                    .tooltip(preset.description())
+                })
+                .collect(),
+            self.keymap,
+            window,
+            cx,
+            move |preset, _window, cx| {
+                let _ = settings.update(cx, |this, cx| this.select_keymap_preset(preset, cx));
+            },
+        );
+
         let keymap_selector = div()
             .id("settings-shortcuts-keymap-selector")
             .test_support()
@@ -45,7 +72,7 @@ impl SettingsWindow {
             .rounded(cx.theme().radius)
             .border_1()
             .border_color(cx.theme().border)
-            .bg(cx.theme().muted)
+            .bg(cx.theme().muted.alpha(0.35))
             .child(
                 div()
                     .flex()
@@ -63,20 +90,7 @@ impl SettingsWindow {
                             .child(self.keymap.description()),
                     ),
             )
-            .child(div().flex().flex_wrap().items_center().gap_1p5().children(
-                KeymapPreset::ALL.iter().copied().map(|preset| {
-                    let active = self.keymap == preset;
-                    toggle_button(
-                        format!("settings-shortcuts-preset-{}", preset.id()),
-                        preset.label(),
-                        active,
-                    )
-                    .small()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_keymap_preset(preset, cx);
-                    }))
-                }),
-            ))
+            .child(div().flex().items_center().child(preset_slider))
             .child(
                 div()
                     .text_xs()

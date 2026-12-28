@@ -31,9 +31,9 @@ use crate::{
     language::highlighter_factory,
     panels::{code_editor_style, code_gutter_style},
     ui::{
-        AlchitryDialogOptions, EditorChrome, SmoothEditorScroll, SmoothScrollEditor,
-        SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
-        form_error, smooth_vertical_scroll_region,
+        AlchitryDialogOptions, EditorChrome, MultiSliderOption, SmoothEditorScroll,
+        SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState,
+        dialog_footer, form_error, multi_slider_compact, smooth_vertical_scroll_region,
     },
     workspace::WorkspaceShell,
 };
@@ -343,12 +343,12 @@ impl ComponentLibraryWindow {
         cx.notify();
     }
 
-    fn render_details(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_details(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let component = self
             .selected
             .as_deref()
             .and_then(|path| self.catalog.iter().find(|component| component.file == path));
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
 
         let Some(component) = component else {
             return div()
@@ -401,27 +401,20 @@ impl ComponentLibraryWindow {
             component.file.clone()
         };
 
-        let overview_btn = Button::new("component-tab-overview")
-            .small()
-            .icon(IconName::Info)
-            .label("Overview")
-            .on_click(cx.listener(|this, _, _, cx| this.set_active_tab(DetailTab::Overview, cx)));
-        let overview_btn = if self.active_tab == DetailTab::Overview {
-            overview_btn.primary()
-        } else {
-            overview_btn.ghost()
-        };
-
-        let source_btn = Button::new("component-tab-source")
-            .small()
-            .icon(IconName::File)
-            .label("Source")
-            .on_click(cx.listener(|this, _, _, cx| this.set_active_tab(DetailTab::Source, cx)));
-        let source_btn = if self.active_tab == DetailTab::Source {
-            source_btn.primary()
-        } else {
-            source_btn.ghost()
-        };
+        let view = cx.weak_entity();
+        let tab_slider = multi_slider_compact(
+            "component-tab-slider",
+            vec![
+                MultiSliderOption::new(DetailTab::Overview, "Overview", "component-tab-overview"),
+                MultiSliderOption::new(DetailTab::Source, "Source", "component-tab-source"),
+            ],
+            self.active_tab,
+            window,
+            cx,
+            move |tab, _window, cx| {
+                let _ = view.update(cx, |this, cx| this.set_active_tab(tab, cx));
+            },
+        );
 
         let header = div()
             .flex()
@@ -453,14 +446,7 @@ impl ComponentLibraryWindow {
                     .text_color(theme.muted_foreground)
                     .child(path_subtitle),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(overview_btn)
-                    .child(source_btn),
-            );
+            .child(div().flex().items_center().child(tab_slider));
 
         let body = match self.active_tab {
             DetailTab::Overview => {
@@ -1077,7 +1063,7 @@ impl Render for ComponentLibraryWindow {
         let match_count = filtered.len();
         let total_count = self.catalog.len();
 
-        let details = self.render_details(cx);
+        let details = self.render_details(window, cx);
 
         let mut search_field = Input::new(&self.search_input)
             .id("component-library-search-input")

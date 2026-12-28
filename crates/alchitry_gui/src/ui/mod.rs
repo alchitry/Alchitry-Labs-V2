@@ -50,7 +50,7 @@ pub(crate) use editor::{
     horizontal_only_scrollbar_renderer,
 };
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};
-pub(crate) use multi_slider::{MultiSliderOption, multi_slider, multi_slider_compact};
+pub(crate) use multi_slider::{MultiSlider, MultiSliderOption, multi_slider, multi_slider_compact};
 pub(crate) use panel_toolbar::PanelToolbar;
 pub(crate) use smooth_scroll::{
     SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,

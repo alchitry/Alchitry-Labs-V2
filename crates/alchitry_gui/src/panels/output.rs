@@ -24,8 +24,8 @@ use crate::{
     panels::editor::minimal_text_edit,
     services::settings::ScrollbarStyle,
     ui::{
-        EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll, SmoothScrollEditor,
-        horizontal_only_scrollbar_renderer,
+        EditorSearchBar, Minimap, MinimapState, MultiSliderOption, SmoothEditorScroll,
+        SmoothScrollEditor, horizontal_only_scrollbar_renderer, multi_slider_compact,
     },
     workspace::{BuildState, SharedWorkspace, WorkspaceShell, actions::ToggleBuildLogLineWrap},
 };
@@ -505,14 +505,15 @@ impl OutputPanel {
         self.last_job_text = job_text;
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn render_toolbar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme();
         let border = theme.border;
         let bg = theme.background;
         let muted_fg = theme.muted_foreground;
-        let hover_bg = theme.muted;
-        let active_bg = theme.accent;
-        let active_fg = theme.accent_foreground;
         let danger = theme.danger;
         let warning = theme.warning;
         let success = theme.success;
@@ -536,41 +537,6 @@ impl OutputPanel {
         };
         let warnings_plus_count = warning_count + error_count;
 
-        let filter_pill = |id: &'static str,
-                           label: String,
-                           aria: &'static str,
-                           target: LogSeverityFilter,
-                           accent: Option<Hsla>,
-                           cx: &mut Context<Self>| {
-            let active = self.severity_filter == target;
-            let text_color = if active {
-                active_fg
-            } else {
-                accent.unwrap_or(muted_fg)
-            };
-            div()
-                .id(id)
-                .test_support()
-                .aria_label(aria)
-                .flex()
-                .items_center()
-                .h(rems(1.5))
-                .px_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(if active { primary } else { border })
-                .bg(if active { active_bg } else { bg })
-                .text_xs()
-                .text_color(text_color)
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .when(!active, |pill| pill.hover(move |pill| pill.bg(hover_bg)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_severity_filter(target, cx);
-                }))
-                .child(label)
-        };
-
         let all_label = if total_lines > 0 {
             format!("All ({total_lines})")
         } else {
@@ -587,35 +553,34 @@ impl OutputPanel {
             "Errors".to_owned()
         };
 
-        let filter_group = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(filter_pill(
-                "output-filter-all",
-                all_label,
-                "Filter build log: All",
-                LogSeverityFilter::All,
-                None,
-                cx,
-            ))
-            .child(filter_pill(
-                "output-filter-warnings",
-                warn_label,
-                "Filter build log: Warnings+",
-                LogSeverityFilter::WarningsAndErrors,
-                (warnings_plus_count > 0).then_some(warning),
-                cx,
-            ))
-            .child(filter_pill(
-                "output-filter-errors",
-                err_label,
-                "Filter build log: Errors",
-                LogSeverityFilter::Errors,
-                (error_count > 0).then_some(danger),
-                cx,
-            ));
+        let panel = cx.weak_entity();
+        let filter_group = multi_slider_compact(
+            "output-filter-slider",
+            vec![
+                MultiSliderOption::new(LogSeverityFilter::All, all_label, "output-filter-all")
+                    .aria_label("Filter build log: All"),
+                MultiSliderOption::new(
+                    LogSeverityFilter::WarningsAndErrors,
+                    warn_label,
+                    "output-filter-warnings",
+                )
+                .aria_label("Filter build log: Warnings+")
+                .inactive_color((warnings_plus_count > 0).then_some(warning)),
+                MultiSliderOption::new(
+                    LogSeverityFilter::Errors,
+                    err_label,
+                    "output-filter-errors",
+                )
+                .aria_label("Filter build log: Errors")
+                .inactive_color((error_count > 0).then_some(danger)),
+            ],
+            self.severity_filter,
+            window,
+            cx,
+            move |filter, _window, cx| {
+                let _ = panel.update(cx, |this, cx| this.set_severity_filter(filter, cx));
+            },
+        );
 
         let stage_bar = stage_progress.map(|progress| {
             let aria = progress.aria_label();
@@ -883,7 +848,7 @@ impl Render for OutputPanel {
                     .child(minimap),
             );
         }
-        let toolbar = self.render_toolbar(cx);
+        let toolbar = self.render_toolbar(window, cx);
         div()
             .id("output-region")
             .flex()

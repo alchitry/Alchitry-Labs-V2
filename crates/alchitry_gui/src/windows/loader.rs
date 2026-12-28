@@ -17,7 +17,7 @@ use alchitry_interface::{
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Colorize, Icon, Sizable, TitleBar,
+        ActiveTheme, Colorize, Icon, TitleBar,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -37,8 +37,9 @@ use crate::{
     },
     theme::LabsTheme,
     ui::{
-        AlchitryDialogOptions, SmoothScrollHandle, card, modal_backdrop, open_alchitry_dialog,
-        path_input_state, smooth_vertical_scroll_region,
+        AlchitryDialogOptions, MultiSlider, MultiSliderOption, SmoothScrollHandle, card,
+        modal_backdrop, multi_slider_compact, open_alchitry_dialog, path_input_state,
+        smooth_vertical_scroll_region,
         svg_image::{SvgSource, svg_image},
         titlebar_close_button, toolbar_action_button, toolbar_icon_button,
     },
@@ -628,15 +629,17 @@ impl LoaderWindow {
         .detach();
     }
 
-    fn toggle_usb_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_job.is_some() {
+    fn set_usb_backend(&mut self, next: UsbBackend, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_job.is_some() || self.usb_backend == next {
             return;
         }
-        let next = match self.usb_backend {
-            UsbBackend::D2xx if has_libusb() => UsbBackend::LibUsb,
-            UsbBackend::LibUsb if has_d2xx() => UsbBackend::D2xx,
-            _ => return,
+        let supported = match next {
+            UsbBackend::D2xx => has_d2xx(),
+            UsbBackend::LibUsb => has_libusb(),
         };
+        if !supported {
+            return;
+        }
         self.usb_backend = next;
         self.status_message = format!("Switched USB backend to {}.", backend_label(next));
         self.scan_boards(window, cx);
@@ -1550,8 +1553,12 @@ impl LoaderWindow {
             })
     }
 
-    fn render_progress_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_progress_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
         let mono_font = theme.mono_font_family.clone();
 
         let (accent, title, meta_text, elapsed_text, has_logs) = match &self.load_status {
@@ -1941,16 +1948,29 @@ impl LoaderWindow {
                                 )
                             })
                             .when(has_logs, |row| {
-                                row.child(
-                                    Button::new("loader-toggle-log")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if self.show_log { "Stages" } else { "Log" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_log = !this.show_log;
-                                            cx.notify();
-                                        })),
-                                )
+                                let view = cx.weak_entity();
+                                row.child(multi_slider_compact(
+                                    "loader-view-slider",
+                                    vec![
+                                        MultiSliderOption::new(
+                                            false,
+                                            "Stages",
+                                            "loader-view-stages",
+                                        ),
+                                        MultiSliderOption::new(true, "Log", "loader-view-log"),
+                                    ],
+                                    self.show_log,
+                                    window,
+                                    cx,
+                                    move |show_log, _window, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            if this.show_log != show_log {
+                                                this.show_log = show_log;
+                                                cx.notify();
+                                            }
+                                        });
+                                    },
+                                ))
                             }),
                     ),
             )
@@ -1974,12 +1994,40 @@ impl LoaderWindow {
             )
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_status_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
         let busy = self.active_job.is_some();
         let can_switch_backend = has_d2xx() && has_libusb();
-        let backend_text = format!("USB: {}", backend_label(self.usb_backend));
         let status_text = self.status_message.replace(['\n', '\r'], " ");
+        let view = cx.weak_entity();
+        let backend_slider = MultiSlider::new(
+            "loader-usb-backend",
+            vec![
+                MultiSliderOption::new(UsbBackend::D2xx, "D2XX", "loader-usb-backend-d2xx")
+                    .tooltip(if can_switch_backend {
+                        "Use FTDI D2XX USB backend"
+                    } else {
+                        "Active USB backend"
+                    }),
+                MultiSliderOption::new(UsbBackend::LibUsb, "libusb", "loader-usb-backend-libusb")
+                    .tooltip(if can_switch_backend {
+                        "Use libusb USB backend"
+                    } else {
+                        "Active USB backend"
+                    }),
+            ],
+            self.usb_backend,
+            move |backend, window, cx| {
+                let _ = view.update(cx, |this, cx| this.set_usb_backend(backend, window, cx));
+            },
+        )
+        .compact()
+        .disabled(busy || !can_switch_backend)
+        .render(window, cx);
 
         div()
             .id("loader-status-bar")
@@ -2009,19 +2057,18 @@ impl LoaderWindow {
                     .child(status_text),
             )
             .child(
-                Button::new("loader-usb-backend")
-                    .ghost()
-                    .xsmall()
-                    .label(backend_text)
-                    .disabled(busy || !can_switch_backend)
-                    .tooltip(if can_switch_backend {
-                        "Click to switch between D2XX and libusb"
-                    } else {
-                        "Active USB backend"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_usb_backend(window, cx);
-                    })),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("USB:"),
+                    )
+                    .child(backend_slider),
             )
     }
 }
@@ -2045,6 +2092,8 @@ impl Render for LoaderWindow {
         };
         let radii = gpui_kit::component::window_corner_radii(window, cx);
         let dialog_modal_blocked = self.dialog_modal_blocked();
+        let progress_panel = self.render_progress_panel(window, cx);
+        let status_bar = self.render_status_bar(window, cx);
 
         div()
             .id("alchitry-loader-root")
@@ -2078,13 +2127,13 @@ impl Render for LoaderWindow {
                         .child(self.render_board_card(cx))
                         .child(self.render_bin_card(&validation, cx))
                         .child(self.render_action_row(bin_valid, cx))
-                        .child(self.render_progress_panel(cx)),
+                        .child(progress_panel),
                 )
                 .flex_1()
                 .min_h_0()
                 .w_full(),
             )
-            .child(self.render_status_bar(cx))
+            .child(status_bar)
             .when(dialog_modal_blocked, |this| {
                 this.child(modal_backdrop(
                     radii,

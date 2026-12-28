@@ -13,20 +13,22 @@ use alchitry_library::mig_project;
 use alchitry_project::{FileRole, HierarchyLocation, Language};
 use alchitry_sim::TestStatus;
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::TestSupportExt,
     component::{
         ActiveTheme, IconName,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         menu::ContextMenuExt,
         scroll::ScrollableElement,
     },
-    prelude::FluentBuilder as _,
     *,
 };
 
 use crate::{
     services::{document::ExternalFileState, jobs::SimulationJobConfig},
-    ui::{SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState},
+    ui::{
+        MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView,
+        TreeViewState,
+    },
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
@@ -596,38 +598,30 @@ impl ProjectPanel {
         &mut self.hierarchy_tree_state
     }
 
-    fn render_mode_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_mode_switcher(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let active_mode = self.mode;
-        let segment = |id: &'static str, label: &'static str, mode: SidebarMode| {
-            let selected = active_mode == mode;
-            div()
-                .id(id)
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .px_2()
-                .py_1()
-                .rounded_sm()
-                .text_xs()
-                .cursor_pointer()
-                .when(selected, |this| {
-                    this.bg(theme.tab_active)
-                        .text_color(theme.foreground)
-                        .font_semibold()
-                })
-                .when(!selected, |this| {
-                    this.text_color(theme.muted_foreground)
-                        .hover(|style| style.text_color(theme.foreground))
-                })
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_mode(mode, cx);
-                }))
-                .test_support()
-                .child(label)
-        };
+        let border = theme.border;
+        let bg = theme.tab_active;
+        let panel = cx.weak_entity();
+        let slider = MultiSlider::new(
+            "project-mode-slider",
+            vec![
+                MultiSliderOption::new(SidebarMode::Files, "Files", "project-mode-files"),
+                MultiSliderOption::new(
+                    SidebarMode::Hierarchy,
+                    "Hierarchy",
+                    "project-mode-hierarchy",
+                ),
+            ],
+            self.mode,
+            move |mode, _window, cx| {
+                let _ = panel.update(cx, |this, cx| this.set_mode(mode, cx));
+            },
+        )
+        .compact()
+        .full_width()
+        .stop_mouse_down_propagation()
+        .render(window, cx);
 
         div()
             .flex_none()
@@ -635,23 +629,9 @@ impl ProjectPanel {
             .px_2()
             .py_1p5()
             .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.tab_active)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
-                    .p_0p5()
-                    .rounded_sm()
-                    .bg(theme.muted)
-                    .child(segment("project-mode-files", "Files", SidebarMode::Files))
-                    .child(segment(
-                        "project-mode-hierarchy",
-                        "Hierarchy",
-                        SidebarMode::Hierarchy,
-                    )),
-            )
+            .border_color(border)
+            .bg(bg)
+            .child(slider)
             .into_any_element()
     }
 
@@ -799,7 +779,7 @@ impl Render for ProjectPanel {
         }
         let active_file = *self.shared.active_file.borrow();
 
-        let mode_switcher = self.render_mode_switcher(cx);
+        let mode_switcher = self.render_mode_switcher(window, cx);
         let primary_pane = match self.mode {
             SidebarMode::Files => self.render_files_pane(&file_severities, active_file, window, cx),
             SidebarMode::Hierarchy => {

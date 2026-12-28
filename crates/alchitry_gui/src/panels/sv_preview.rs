@@ -33,9 +33,10 @@ use crate::{
         settings::ScrollbarStyle,
     },
     ui::{
-        EditorChrome, EditorSearchBar, Minimap, MinimapState, SmoothEditorScroll,
-        SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button,
-        horizontal_only_scrollbar_renderer, tab_close_button,
+        EditorChrome, EditorSearchBar, Minimap, MinimapState, MultiSliderOption,
+        SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
+        fading_tab_close_button, horizontal_only_scrollbar_renderer, multi_slider_compact,
+        tab_close_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::ToggleEditorLineWrap},
 };
@@ -793,7 +794,7 @@ impl SvPreviewPanel {
         self.text_revision = self.text_revision.wrapping_add(1);
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_header(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let source_name = self
             .source_file_name()
@@ -821,50 +822,46 @@ impl SvPreviewPanel {
             .font_semibold()
             .child(status_label);
 
-        let selected_name = self.active_module().map(|module| module.lucid_name.clone());
+        let selected_index = self
+            .active_module()
+            .and_then(|active| {
+                self.modules
+                    .iter()
+                    .position(|module| module.lucid_name == active.lucid_name)
+            })
+            .unwrap_or(0);
         let module_selector = (self.modules.len() > 1).then(|| {
-            let buttons: Vec<AnyElement> = self
+            let options = self
                 .modules
                 .iter()
                 .enumerate()
                 .map(|(index, module)| {
-                    let is_selected = selected_name.as_deref() == Some(module.lucid_name.as_str());
-                    let module_name = module.lucid_name.clone();
-                    let variant = if is_selected {
-                        ButtonCustomVariant::new(cx)
-                            .color(theme.primary.alpha(0.18))
-                            .foreground(theme.primary)
-                            .hover(theme.primary.alpha(0.24))
-                            .hover_foreground(theme.primary)
-                            .active(theme.primary.alpha(0.30))
-                    } else {
-                        ButtonCustomVariant::new(cx)
-                            .color(theme.muted.alpha(0.45))
-                            .foreground(theme.muted_foreground)
-                            .hover(theme.muted)
-                            .hover_foreground(theme.foreground)
-                            .active(theme.border)
-                    };
-                    Button::new(("sv-preview-module", index))
-                        .custom(variant)
-                        .xsmall()
-                        .label(module.lucid_name.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_module(&module_name, window, cx);
-                        }))
-                        .into_any_element()
+                    MultiSliderOption::new(
+                        index,
+                        module.lucid_name.clone(),
+                        ("sv-preview-module", index),
+                    )
                 })
                 .collect();
-
-            div()
-                .id("sv-preview-module-selector")
-                .test_support()
-                .flex_none()
-                .flex()
-                .flex_nowrap()
-                .items_center()
-                .gap_1()
-                .children(buttons)
+            let panel = cx.weak_entity();
+            multi_slider_compact(
+                "sv-preview-module-selector",
+                options,
+                selected_index,
+                window,
+                cx,
+                move |index, window, cx| {
+                    let _ = panel.update(cx, |this, cx| {
+                        if let Some(name) = this
+                            .modules
+                            .get(index)
+                            .map(|module| module.lucid_name.clone())
+                        {
+                            this.select_module(&name, window, cx);
+                        }
+                    });
+                },
+            )
         });
 
         let follow_variant = if self.follow_active {
@@ -1240,7 +1237,7 @@ impl Render for SvPreviewPanel {
         let menu_editor = self.editor.downgrade();
         let line_wrap = self.shared.editor_line_wrap.clone();
 
-        let header = self.render_header(cx);
+        let header = self.render_header(window, cx);
         let param_bar = self.render_param_bar(cx);
         let error_banner = self.render_error_banner(cx);
 

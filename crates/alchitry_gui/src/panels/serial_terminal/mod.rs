@@ -36,8 +36,8 @@ use crate::ui::spawn_board_scan;
 use crate::{
     panels::editor::minimal_text_edit,
     ui::{
-        BoardConnectionControls, BoardConnectionState, EditorSearchBar, fading_tab_close_button,
-        tab_close_button, toggle_button,
+        BoardConnectionControls, BoardConnectionState, EditorSearchBar, MultiSliderOption,
+        fading_tab_close_button, multi_slider_compact, tab_close_button, toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -922,39 +922,36 @@ impl Render for SerialTerminalPanel {
                     .py_1()
                     .border_b_1()
                     .border_color(border_color)
-                    .child(
-                        toggle_button(
-                            "serial-mode-ascii",
-                            DisplayMode::Ascii.label(),
-                            display_mode == DisplayMode::Ascii,
+                    .child({
+                        let panel = cx.weak_entity();
+                        multi_slider_compact(
+                            "serial-mode-slider",
+                            vec![
+                                MultiSliderOption::new(
+                                    DisplayMode::Ascii,
+                                    DisplayMode::Ascii.label(),
+                                    "serial-mode-ascii",
+                                ),
+                                MultiSliderOption::new(
+                                    DisplayMode::Hex,
+                                    DisplayMode::Hex.label(),
+                                    "serial-mode-hex",
+                                ),
+                                MultiSliderOption::new(
+                                    DisplayMode::HexAscii,
+                                    DisplayMode::HexAscii.label(),
+                                    "serial-mode-hex-ascii",
+                                ),
+                            ],
+                            display_mode,
+                            window,
+                            cx,
+                            move |mode, _window, cx| {
+                                let _ = panel
+                                    .update(cx, |panel, cx| panel.set_display_mode(mode, cx));
+                            },
                         )
-                        .small()
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.set_display_mode(DisplayMode::Ascii, cx);
-                        })),
-                    )
-                    .child(
-                        toggle_button(
-                            "serial-mode-hex",
-                            DisplayMode::Hex.label(),
-                            display_mode == DisplayMode::Hex,
-                        )
-                        .small()
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.set_display_mode(DisplayMode::Hex, cx);
-                        })),
-                    )
-                    .child(
-                        toggle_button(
-                            "serial-mode-hex-ascii",
-                            DisplayMode::HexAscii.label(),
-                            display_mode == DisplayMode::HexAscii,
-                        )
-                        .small()
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.set_display_mode(DisplayMode::HexAscii, cx);
-                        })),
-                    )
+                    })
                     .child(div().w(px(1.)).h(px(16.)).mx_1().bg(border_color))
                     .child(
                         toggle_button(

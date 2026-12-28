@@ -1845,11 +1845,13 @@ fn radix_selector(
     let title_color = cx.theme().foreground;
     let options = Radix::ALL
         .into_iter()
-        .map(|radix| MultiSliderOption {
-            value: radix,
-            label: radix.prefix().into(),
-            tooltip: Some(radix.name().into()),
-            id: ElementId::Name(format!("{id_prefix}-radix-{}", radix.prefix()).into()),
+        .map(|radix| {
+            MultiSliderOption::new(
+                radix,
+                radix.prefix(),
+                format!("{id_prefix}-radix-{}", radix.prefix()),
+            )
+            .tooltip(radix.name())
         })
         .collect();
     div()

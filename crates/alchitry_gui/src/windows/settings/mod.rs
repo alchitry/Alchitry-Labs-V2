@@ -1289,7 +1289,7 @@ impl Render for SettingsWindow {
                                     "settings-scroll-region",
                                     "settings-form-scroll",
                                     &self.content_scroll,
-                                    self.render_settings_form(cx),
+                                    self.render_settings_form(window, cx),
                                 )
                                 .flex_1()
                                 .min_h_0()
