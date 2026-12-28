@@ -25,7 +25,7 @@ use alchitry_interface::debugger::{
 };
 use alchitry_project::{
     DebugConfig, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice, DebugTransportChoice,
-    HierarchyNode, OutlineItem, OutlineKind, extract_file_outline,
+    DesignHierarchy, HierarchyNode, OutlineItem, OutlineKind, extract_file_outline,
 };
 use alchitry_waveform::ValueRadix;
 use gpui_kit::{
@@ -588,7 +588,7 @@ impl HardwareDebuggerPanel {
             return;
         };
         let documents = self.shared.documents.borrow();
-        self.cached_signal_tree = build_signal_tree(root, "", 0, &documents);
+        self.cached_signal_tree = build_signal_tree(root, "", 0, &documents, &hierarchy);
     }
 
     fn refresh_devices(&mut self, cx: &mut Context<Self>) {
@@ -1983,14 +1983,22 @@ impl HardwareDebuggerPanel {
                                 )
                                 .child(
                                     div()
+                                        .flex()
+                                        .items_center()
                                         .font_family(theme.mono_font_family.clone())
                                         .text_xs()
-                                        .text_color(if checked {
-                                            theme.primary
-                                        } else {
-                                            theme.foreground
-                                        })
-                                        .child(local_name),
+                                        .child(
+                                            div()
+                                                .text_color(if checked {
+                                                    theme.primary
+                                                } else {
+                                                    theme.foreground
+                                                })
+                                                .child(local_name),
+                                        )
+                                        .children(width_hint.map(|w| {
+                                            div().text_color(theme.muted_foreground).child(w)
+                                        })),
                                 )
                                 .child(
                                     div()
@@ -2000,10 +2008,7 @@ impl HardwareDebuggerPanel {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .child(kind_label),
-                                )
-                                .children(width_hint.map(|w| {
-                                    div().text_xs().text_color(theme.muted_foreground).child(w)
-                                })),
+                                ),
                         );
                     }
                 }
@@ -2112,6 +2117,7 @@ fn build_signal_tree(
     prefix: &str,
     depth: usize,
     documents: &crate::services::document::DocumentStore,
+    hierarchy: &DesignHierarchy,
 ) -> Option<SignalTreeNode> {
     if node.is_cycle || depth > MAX_HIERARCHY_DEPTH {
         return None;
@@ -2128,7 +2134,13 @@ fn build_signal_tree(
             .find(|item| item.kind == OutlineKind::Module && item.name == node.module_name)
             .or_else(|| outline.iter().find(|item| item.kind == OutlineKind::Module));
         if let Some(module_item) = module_item {
-            collect_outline_leaves(&module_item.children, prefix, &mut seen_local, &mut signals);
+            collect_outline_leaves(
+                &module_item.children,
+                prefix,
+                hierarchy,
+                &mut seen_local,
+                &mut signals,
+            );
         }
     }
 
@@ -2144,7 +2156,9 @@ fn build_signal_tree(
         } else {
             format!("{prefix}.{seg}")
         };
-        if let Some(child_node) = build_signal_tree(child, &next_prefix, depth + 1, documents) {
+        if let Some(child_node) =
+            build_signal_tree(child, &next_prefix, depth + 1, documents, hierarchy)
+        {
             children.push(child_node);
         }
     }
@@ -2173,6 +2187,7 @@ fn build_signal_tree(
 fn collect_outline_leaves(
     items: &[OutlineItem],
     prefix: &str,
+    hierarchy: &DesignHierarchy,
     seen: &mut HashSet<String>,
     out: &mut Vec<SignalTreeLeaf>,
 ) {
@@ -2184,7 +2199,6 @@ fn collect_outline_leaves(
             OutlineKind::Port => ("port", ""),
             OutlineKind::Signal => ("sig", ""),
             OutlineKind::Dff => ("dff", ".q"),
-            OutlineKind::Fsm => ("fsm", ".q"),
             _ => continue,
         };
         let local_name = format!("{}{suffix}", item.name);
@@ -2193,12 +2207,21 @@ fn collect_outline_leaves(
         } else {
             format!("{prefix}.{local_name}")
         };
+        let resolved = hierarchy.resolved_signal_width(prefix, &local_name);
+        let width_hint = match (resolved, item.detail.as_deref()) {
+            // Keep scalar 1-bit declarations (e.g. `input clk`, `sig rst`) uncluttered.
+            (Some("[1]"), None) => None,
+            // Always prefer elaborated widths (including `[1]` when parameterized, e.g. `out[OUT_SIZE]` with OUT_SIZE = 1).
+            (Some(w), _) => Some(w.to_owned()),
+            // Fall back to syntactic detail if elaboration could not resolve this instance.
+            (None, raw) => raw.map(str::to_owned),
+        };
         if seen.insert(full_path.clone()) {
             out.push(SignalTreeLeaf {
                 local_name,
                 full_path,
                 kind_label,
-                width_hint: item.detail.clone(),
+                width_hint,
             });
         }
     }
@@ -2288,6 +2311,97 @@ fn flatten_visible_signal_tree(
             expanded_nodes,
             selected_paths,
             out,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::HashSet, path::Path};
+
+    use alchitry_project::{FileRole, Language, OutlineKind, Workspace, extract_file_outline};
+
+    use super::{SignalTreeLeaf, collect_outline_leaves};
+
+    #[test]
+    fn signal_tree_uses_resolved_widths_per_instance() {
+        let child_src = r#"
+module child #(
+    OUT_SIZE = 4 : OUT_SIZE > 0
+)(
+    input clk,
+    output out[OUT_SIZE]
+) {
+    .clk(clk) {
+        dff cnt[OUT_SIZE]
+    }
+    always {
+        cnt.d = cnt.q + 1
+        out = cnt.q
+    }
+}
+"#;
+        let top_src = r#"
+module top (
+    input clk,
+    output led[8]
+) {
+    .clk(clk) {
+        child c8(#OUT_SIZE(8))
+        child c1(#OUT_SIZE(1))
+    }
+    always {
+        led = c8.out ^ {7b0, c1.out[0]}
+    }
+}
+"#;
+        let mut ws = Workspace::new_empty();
+        ws.upsert_file("source/child.luc", child_src, FileRole::Source)
+            .unwrap();
+        ws.upsert_file("source/top.luc", top_src, FileRole::Source)
+            .unwrap();
+        ws.set_top(Some("top".to_owned()));
+
+        let hierarchy = ws.design_hierarchy_with_resolved_widths();
+        let outline =
+            extract_file_outline(Language::Lucid, Path::new("source/child.luc"), child_src);
+        let module = outline
+            .iter()
+            .find(|item| item.kind == OutlineKind::Module && item.name == "child")
+            .expect("child module outline");
+
+        let mut seen_c8 = HashSet::new();
+        let mut leaves_c8: Vec<SignalTreeLeaf> = Vec::new();
+        collect_outline_leaves(
+            &module.children,
+            "c8",
+            &hierarchy,
+            &mut seen_c8,
+            &mut leaves_c8,
+        );
+        assert_eq!(
+            leaves_c8
+                .iter()
+                .map(|l| (l.local_name.as_str(), l.width_hint.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("clk", None), ("out", Some("[8]")), ("cnt.q", Some("[8]")),]
+        );
+
+        let mut seen_c1 = HashSet::new();
+        let mut leaves_c1: Vec<SignalTreeLeaf> = Vec::new();
+        collect_outline_leaves(
+            &module.children,
+            "c1",
+            &hierarchy,
+            &mut seen_c1,
+            &mut leaves_c1,
+        );
+        assert_eq!(
+            leaves_c1
+                .iter()
+                .map(|l| (l.local_name.as_str(), l.width_hint.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("clk", None), ("out", Some("[1]")), ("cnt.q", Some("[1]")),]
         );
     }
 }

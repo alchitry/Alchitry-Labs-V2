@@ -1,7 +1,12 @@
 use std::collections::{HashMap, HashSet};
 
 use alchitry_diagnostics::FileId;
-use lucid_analysis::parse_file;
+use lucid_analysis::{
+    GlobalScope, InstanceNode, ModuleRef, Scope, SignalKind, elaborate,
+    eval::Evaluator,
+    global_scope, module_interface, module_types_in, parse_file, project_index,
+    value::{ExprInfo, StructType, Width},
+};
 use lucid_syntax::ast;
 use text_size::TextRange;
 
@@ -41,6 +46,22 @@ pub struct DesignHierarchy {
     pub top_module: Option<String>,
     pub root: Option<HierarchyNode>,
     pub unreferenced: Vec<HierarchyNode>,
+    /// Elaborated signal widths keyed by instance path relative to the top
+    /// module (`""` for the top module itself, `"u_sub"` or `"arr[0]"` for
+    /// child instances) -> local signal name (e.g. `"out"`, `"cnt.q"`) ->
+    /// formatted resolved width (e.g. `"[8]"`, `"[4][8]"`, `"[4]<Packet>"`).
+    pub resolved_signal_widths: HashMap<String, HashMap<String, String>>,
+}
+
+impl DesignHierarchy {
+    /// Looks up the elaborated width label for `signal_name` inside the
+    /// instance at `instance_path` (`""` for the top module).
+    pub fn resolved_signal_width(&self, instance_path: &str, signal_name: &str) -> Option<&str> {
+        self.resolved_signal_widths
+            .get(instance_path)
+            .and_then(|signals| signals.get(signal_name))
+            .map(String::as_str)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -328,8 +349,231 @@ impl Workspace {
             top_module,
             root,
             unreferenced,
+            resolved_signal_widths: HashMap::new(),
         }
     }
+
+    /// Computes [`Self::design_hierarchy`] enriched with fully elaborated signal
+    /// widths for each reachable module instance in its instantiated parameter
+    /// context (e.g. `out[OUT_SIZE]` resolves to `[8]` when `#OUT_SIZE(8)`).
+    pub fn design_hierarchy_with_resolved_widths(&mut self) -> DesignHierarchy {
+        self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
+
+        let mut hierarchy = self.design_hierarchy();
+        let Some(root_node) = hierarchy.root.as_ref() else {
+            return hierarchy;
+        };
+        let Some(elab) = elaborate(&self.db, self.project) else {
+            return hierarchy;
+        };
+        let index = project_index(&self.db, self.project);
+        let global_structs: Vec<StructType> = index
+            .globals
+            .first()
+            .map(|(_, global)| {
+                global_scope(&self.db, self.project, *global)
+                    .structs
+                    .clone()
+            })
+            .unwrap_or_default();
+
+        collect_resolved_signal_widths(
+            &self.db,
+            self.project,
+            root_node,
+            &elab.root,
+            "",
+            &global_structs,
+            &mut hierarchy.resolved_signal_widths,
+        );
+        hierarchy
+    }
+}
+
+fn collect_resolved_signal_widths<'db>(
+    db: &'db dyn lucid_analysis::Db,
+    project: lucid_analysis::Project,
+    h_node: &HierarchyNode,
+    elab_node: &InstanceNode<'db>,
+    prefix: &str,
+    global_structs: &[StructType],
+    out: &mut HashMap<String, HashMap<String, String>>,
+) {
+    if h_node.is_cycle {
+        return;
+    }
+
+    let mut widths = HashMap::new();
+    match elab_node.module {
+        ModuleRef::Lucid(module_id) => {
+            if project.extern_files(db).contains(&module_id.file(db)) {
+                let interface =
+                    module_interface(db, project, ModuleRef::Lucid(module_id), elab_node.env);
+                for port in &interface.ports {
+                    if let Some(formatted) = format_resolved_width(&port.width, &[], global_structs)
+                    {
+                        widths.insert(port.name.clone(), formatted);
+                    }
+                }
+            } else {
+                let types = module_types_in(db, project, module_id, elab_node.env);
+                for decl in &types.declarations {
+                    if !matches!(
+                        decl.kind,
+                        SignalKind::Input
+                            | SignalKind::Output
+                            | SignalKind::InOut
+                            | SignalKind::Sig
+                            | SignalKind::DffQ
+                    ) {
+                        continue;
+                    }
+                    if let Some(formatted) =
+                        format_resolved_width(&decl.width, &types.structs, global_structs)
+                    {
+                        widths.insert(decl.name.clone(), formatted);
+                    }
+                }
+            }
+        }
+        ModuleRef::External(external) => {
+            let interface = external.interface(db);
+            let env_values = elab_node.env.values(db);
+            for port in &interface.ports {
+                let resolved = if let Some(sv_dims) = &port.sv_dims {
+                    format_resolved_sv_dims(sv_dims, env_values)
+                        .or_else(|| format_resolved_width(&port.width, &[], global_structs))
+                } else {
+                    format_resolved_width(&port.width, &[], global_structs)
+                };
+                if let Some(formatted) = resolved {
+                    widths.insert(port.name.clone(), formatted);
+                }
+            }
+        }
+    }
+
+    if !widths.is_empty() {
+        out.insert(prefix.to_owned(), widths);
+    }
+
+    for h_child in &h_node.children {
+        let seg = if h_child.array_dims.is_empty() {
+            h_child.instance_name.clone()
+        } else {
+            format!("{}[0]", h_child.instance_name)
+        };
+        let next_prefix = if prefix.is_empty() {
+            seg.clone()
+        } else {
+            format!("{prefix}.{seg}")
+        };
+        let elab_child = elab_node
+            .children
+            .iter()
+            .find(|child| last_path_segment(&child.path) == seg)
+            .or_else(|| {
+                (!h_child.array_dims.is_empty()).then(|| {
+                    elab_node
+                        .children
+                        .iter()
+                        .find(|child| last_path_segment(&child.path) == h_child.instance_name)
+                })?
+            });
+        if let Some(elab_child) = elab_child {
+            collect_resolved_signal_widths(
+                db,
+                project,
+                h_child,
+                elab_child,
+                &next_prefix,
+                global_structs,
+                out,
+            );
+        }
+    }
+}
+
+fn last_path_segment(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+fn format_resolved_width(
+    width: &Width,
+    local_structs: &[StructType],
+    global_structs: &[StructType],
+) -> Option<String> {
+    let mut out = String::new();
+    let mut current = width;
+    loop {
+        match current {
+            Width::Bits(bits) => {
+                out.push_str(&format!("[{bits}]"));
+                return Some(out);
+            }
+            Width::Array(size, element) => {
+                out.push_str(&format!("[{size}]"));
+                current = element;
+            }
+            Width::Struct(id) => {
+                let st = local_structs
+                    .iter()
+                    .chain(global_structs.iter())
+                    .find(|s| s.id == *id)?;
+                out.push_str(&format!("<{}>", st.name));
+                return Some(out);
+            }
+            Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => return None,
+        }
+    }
+}
+
+fn format_resolved_sv_dims(dims: &[String], env: &[(String, ExprInfo)]) -> Option<String> {
+    if dims.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for dim_expr in dims {
+        let size = evaluate_sv_dim_expr(dim_expr, env)?;
+        out.push_str(&format!("[{size}]"));
+    }
+    Some(out)
+}
+
+fn evaluate_sv_dim_expr(expr_text: &str, env: &[(String, ExprInfo)]) -> Option<u32> {
+    let wrapped = format!("module eval () {{\n    const X = {expr_text}\n}}\n");
+    let parsed = lucid_syntax::parse(&wrapped);
+    if !parsed.errors().is_empty() {
+        return None;
+    }
+    let expr = parsed
+        .tree()
+        .items()
+        .find_map(|item| match item {
+            ast::Item::Module(module) => module.body(),
+            _ => None,
+        })
+        .and_then(|body| {
+            body.stats().find_map(|stat| match stat {
+                ast::Stat::Const(c) => c.value(),
+                _ => None,
+            })
+        })?;
+    let mut scope = Scope::new(GlobalScope::default());
+    for (name, info) in env {
+        scope.add_param(name.clone(), info.clone());
+    }
+    let mut diagnostics = Vec::new();
+    let mut evaluator = Evaluator::new(&scope, &mut diagnostics);
+    let info = evaluator.evaluate(&expr);
+    if !info.constness.is_known() {
+        return None;
+    }
+    u32::try_from(info.value.integer()?)
+        .ok()
+        .filter(|&size| size > 0)
 }
 
 fn insert_module_def(defs: &mut HashMap<String, ModuleDef>, def: ModuleDef) {
@@ -601,5 +845,121 @@ module b () {
             assert!(!inst.children[1].is_cycle);
         }
         assert!(hierarchy.unreferenced.is_empty());
+    }
+
+    #[test]
+    fn resolves_parameterized_signal_widths_per_instance() {
+        let mut ws = Workspace::new_empty();
+        ws.upsert_file(
+            "source/child.luc",
+            r#"
+module child #(
+    OUT_SIZE = 4 : OUT_SIZE > 0,
+    ROWS = 2 : ROWS > 0
+)(
+    input clk,
+    output out[OUT_SIZE]
+) {
+    .clk(clk) {
+        dff cnt[OUT_SIZE]
+    }
+    sig mat[ROWS][OUT_SIZE]
+    always {
+        cnt.d = cnt.q + 1
+        mat = ROWS x {{cnt.q}}
+        out = cnt.q
+    }
+}
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.upsert_file(
+            "source/sv_buf.sv",
+            r#"
+module sv_buf #(
+    parameter WIDTH = 8
+)(
+    input logic clk,
+    input logic [WIDTH-1:0] din,
+    output logic [WIDTH-1:0] dout
+);
+    always_ff @(posedge clk) dout <= din;
+endmodule
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.upsert_file(
+            "source/top.luc",
+            r#"
+module top (
+    input clk,
+    output led[8]
+) {
+    const BASE_W = 8
+    sig wide[BASE_W + 4]
+    .clk(clk) {
+        dff log_cnt[$clog2(16)]
+        child c8(#OUT_SIZE(8))
+        child c16(#OUT_SIZE(16))
+        child c1(#OUT_SIZE(1))
+        child uarr[2](#OUT_SIZE(6))
+        child arr[2](#OUT_SIZE({4, 12}))
+        sv_buf u_sv(#WIDTH(12))
+    }
+    always {
+        wide = 0
+        log_cnt.d = log_cnt.q + 1
+        u_sv.din = wide
+        led = c8.out ^ c16.out[7:0] ^ {7b0, c1.out[0]} ^ {2b0, uarr.out[0]} ^ {4b0, arr.out[0]} ^ u_sv.dout[7:0]
+    }
+}
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.set_top(Some("top".to_owned()));
+
+        let hierarchy = ws.design_hierarchy_with_resolved_widths();
+        assert_eq!(hierarchy.resolved_signal_width("", "clk"), Some("[1]"));
+        assert_eq!(hierarchy.resolved_signal_width("", "led"), Some("[8]"));
+        assert_eq!(hierarchy.resolved_signal_width("", "wide"), Some("[12]"));
+        assert_eq!(
+            hierarchy.resolved_signal_width("", "log_cnt.q"),
+            Some("[4]")
+        );
+
+        assert_eq!(hierarchy.resolved_signal_width("c8", "out"), Some("[8]"));
+        assert_eq!(hierarchy.resolved_signal_width("c8", "cnt.q"), Some("[8]"));
+        assert_eq!(hierarchy.resolved_signal_width("c8", "mat"), Some("[2][8]"));
+
+        assert_eq!(hierarchy.resolved_signal_width("c16", "out"), Some("[16]"));
+        assert_eq!(
+            hierarchy.resolved_signal_width("c16", "cnt.q"),
+            Some("[16]")
+        );
+        assert_eq!(
+            hierarchy.resolved_signal_width("c16", "mat"),
+            Some("[2][16]")
+        );
+
+        assert_eq!(hierarchy.resolved_signal_width("c1", "out"), Some("[1]"));
+        assert_eq!(
+            hierarchy.resolved_signal_width("uarr[0]", "out"),
+            Some("[6]")
+        );
+        // Lucid array literals are MSB-first, so `{4, 12}` gives index 0 = 12.
+        assert_eq!(
+            hierarchy.resolved_signal_width("arr[0]", "out"),
+            Some("[12]")
+        );
+
+        assert_eq!(hierarchy.resolved_signal_width("u_sv", "clk"), Some("[1]"));
+        assert_eq!(hierarchy.resolved_signal_width("u_sv", "din"), Some("[12]"));
+        assert_eq!(
+            hierarchy.resolved_signal_width("u_sv", "dout"),
+            Some("[12]")
+        );
     }
 }

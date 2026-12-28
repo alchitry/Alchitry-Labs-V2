@@ -90,6 +90,11 @@ impl ProjectSession {
         } else {
             None
         };
+        let initial_hierarchy = if compute_initial_diagnostics {
+            workspace.design_hierarchy_with_resolved_widths()
+        } else {
+            workspace.design_hierarchy()
+        };
         let diagnostic_count = diagnostics.len();
         let documents = DocumentStore::from_project(&workspace, &info);
         if compute_initial_diagnostics {
@@ -100,6 +105,7 @@ impl ProjectSession {
             info.files.iter().map(|file| file.id),
             diagnostics,
             initial_top_ports,
+            initial_hierarchy,
         );
         Ok(Self {
             analysis,
