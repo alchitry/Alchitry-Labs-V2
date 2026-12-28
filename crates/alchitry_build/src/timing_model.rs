@@ -448,6 +448,12 @@ impl TimingSummary {
         estimate_fmax_mhz(self.period_ns?, self.wns_ns?)
     }
 
+    /// Returns `true` when more than one clock domain was reported, making a
+    /// single aggregate Fmax figure ambiguous.
+    pub fn has_multiple_clocks(&self) -> bool {
+        self.clocks.len() > 1
+    }
+
     pub fn is_marginal(&self) -> bool {
         self.status == TimingStatus::MetWithWarning || self.marginal_warning.is_some()
     }

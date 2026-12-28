@@ -65,7 +65,9 @@ pub(super) fn run_build(
             if let Some(whs) = timing.whs_ns() {
                 summary.push_str(&format!("\nWorst hold slack: {whs:.3} ns"));
             }
-            if let Some(fmax) = timing.estimated_fmax_mhz() {
+            if !timing.has_multiple_clocks()
+                && let Some(fmax) = timing.estimated_fmax_mhz()
+            {
                 summary.push_str(&format!("\nEstimated Fmax: {fmax:.1} MHz"));
             }
             if let Some(dcp) = &timing.checkpoint_path {

@@ -365,25 +365,44 @@ impl Render for ProjectSummaryPanel {
             let is_failed = timing.is_failed();
             let is_marginal = timing.is_marginal();
             let is_unconstrained = !is_failed && !timing.constraints_met;
-            let mut label = format!(
-                "Timing {}",
-                if is_failed {
-                    "not met"
-                } else if is_unconstrained {
-                    "unconstrained"
-                } else if is_marginal {
-                    "met (marginal)"
-                } else {
-                    "met"
-                }
-            );
+            let multi_clock = timing.has_multiple_clocks();
+            let mut label = if multi_clock {
+                format!(
+                    "Timing {}",
+                    if is_failed {
+                        "failed"
+                    } else if is_unconstrained {
+                        "unconstrained"
+                    } else if is_marginal {
+                        "passed (marginal)"
+                    } else {
+                        "passed"
+                    }
+                )
+            } else {
+                format!(
+                    "Timing {}",
+                    if is_failed {
+                        "not met"
+                    } else if is_unconstrained {
+                        "unconstrained"
+                    } else if is_marginal {
+                        "met (marginal)"
+                    } else {
+                        "met"
+                    }
+                )
+            };
+            if multi_clock {
+                label.push_str(&format!(" · {} clocks", timing.clocks.len()));
+            }
             if let Some(wns) = timing.wns_ns {
                 label.push_str(&format!(" · WNS {wns:.3} ns"));
             }
             if let Some(tns) = timing.tns_ns {
                 label.push_str(&format!(" · TNS {tns:.3} ns"));
             }
-            if let Some(fmax) = timing.estimated_fmax_mhz() {
+            if !multi_clock && let Some(fmax) = timing.estimated_fmax_mhz() {
                 label.push_str(&format!(" · Fmax {fmax:.1} MHz"));
             }
             let failing_count = timing.total_failing_endpoints();
@@ -486,9 +505,16 @@ impl Render for ProjectSummaryPanel {
                                 });
                             });
                         })
-                        .child(div().text_color(timing_color).child(label))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(timing_color)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
                                 .text_xs()
                                 .text_color(theme.primary)
                                 .child("Inspect Timing →"),

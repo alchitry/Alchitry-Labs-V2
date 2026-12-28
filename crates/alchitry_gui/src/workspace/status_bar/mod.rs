@@ -174,40 +174,79 @@ impl WorkspaceShell {
         }?;
         let theme = cx.theme();
         let hover_bg = theme.muted;
+        let multi_clock = timing.has_multiple_clocks();
+        let clock_count = timing.clocks.len();
         let (icon, accent, label, tooltip_text) = match timing.status {
             alchitry_build::TimingStatus::Failed => {
-                let wns = timing
-                    .wns_ns
-                    .map(|w| format!("{w:+.2} ns"))
-                    .unwrap_or_else(|| "Failed".to_owned());
                 let failing = timing.total_failing_endpoints();
-                let label = if failing > 0 {
-                    format!("WNS {wns} · {failing} failing")
+                let wns = timing.wns_ns.map(|w| format!("{w:+.2} ns"));
+                if multi_clock {
+                    let mut details = vec![format!("{clock_count} clock domains")];
+                    if let Some(wns) = wns {
+                        details.push(format!("WNS {wns}"));
+                    }
+                    if failing > 0 {
+                        details.push(format!("{failing} failing"));
+                    }
+                    let label = "Timing Failed".to_owned();
+                    let tip = format!(
+                        "Timing failed ({}) · Click to open Timing Analyzer",
+                        details.join(", ")
+                    );
+                    (IconName::CircleX, theme.danger, label, tip)
                 } else {
-                    format!("Timing Failed · {wns}")
-                };
-                let tip = format!("{label} · Click to open Timing Analyzer");
-                (IconName::CircleX, theme.danger, label, tip)
+                    let wns_str = wns.unwrap_or_else(|| "Failed".to_owned());
+                    let label = if failing > 0 {
+                        format!("WNS {wns_str} · {failing} failing")
+                    } else {
+                        format!("Timing Failed · {wns_str}")
+                    };
+                    let tip = format!("{label} · Click to open Timing Analyzer");
+                    (IconName::CircleX, theme.danger, label, tip)
+                }
             }
             alchitry_build::TimingStatus::MetWithWarning => {
-                let metric = timing
-                    .estimated_fmax_mhz()
-                    .map(|f| format!("{f:.1} MHz"))
-                    .or_else(|| timing.wns_ns.map(|w| format!("WNS {w:+.2} ns")))
-                    .unwrap_or_else(|| "Timing".to_owned());
-                let label = format!("{metric} · Marginal");
+                let label = if multi_clock {
+                    "Timing Marginal".to_owned()
+                } else {
+                    let metric = timing
+                        .estimated_fmax_mhz()
+                        .map(|f| format!("{f:.1} MHz"))
+                        .or_else(|| timing.wns_ns.map(|w| format!("WNS {w:+.2} ns")))
+                        .unwrap_or_else(|| "Timing".to_owned());
+                    format!("{metric} · Marginal")
+                };
                 let tip = timing.marginal_warning.clone().unwrap_or_else(|| {
-                    "Marginal timing · Click to open Timing Analyzer".to_owned()
+                    if multi_clock {
+                        format!(
+                            "Marginal timing across {clock_count} clock domains · Click to open Timing Analyzer"
+                        )
+                    } else {
+                        "Marginal timing · Click to open Timing Analyzer".to_owned()
+                    }
                 });
                 (IconName::TriangleAlert, theme.warning, label, tip)
             }
             _ if timing.is_failed() => {
-                let label = timing
-                    .wns_ns
-                    .map(|w| format!("WNS {w:+.2} ns"))
-                    .unwrap_or_else(|| "Timing Failed".to_owned());
-                let tip = format!("{label} · Click to open Timing Analyzer");
-                (IconName::CircleX, theme.danger, label, tip)
+                if multi_clock {
+                    let label = "Timing Failed".to_owned();
+                    let tip = match timing.wns_ns {
+                        Some(wns) => format!(
+                            "Timing failed ({clock_count} clock domains, WNS {wns:+.2} ns) · Click to open Timing Analyzer"
+                        ),
+                        None => format!(
+                            "Timing failed ({clock_count} clock domains) · Click to open Timing Analyzer"
+                        ),
+                    };
+                    (IconName::CircleX, theme.danger, label, tip)
+                } else {
+                    let label = timing
+                        .wns_ns
+                        .map(|w| format!("WNS {w:+.2} ns"))
+                        .unwrap_or_else(|| "Timing Failed".to_owned());
+                    let tip = format!("{label} · Click to open Timing Analyzer");
+                    (IconName::CircleX, theme.danger, label, tip)
+                }
             }
             alchitry_build::TimingStatus::Unknown if !timing.constraints_met => {
                 let label = "Unconstrained".to_owned();
@@ -216,14 +255,27 @@ impl WorkspaceShell {
                 (IconName::Info, theme.muted_foreground, label, tip)
             }
             _ => {
-                let label = match (timing.estimated_fmax_mhz(), timing.wns_ns) {
-                    (Some(fmax), Some(wns)) => format!("{fmax:.1} MHz ({wns:+.2} ns)"),
-                    (Some(fmax), None) => format!("{fmax:.1} MHz"),
-                    (None, Some(wns)) => format!("WNS {wns:+.2} ns"),
-                    (None, None) => "Timing Met".to_owned(),
-                };
-                let tip = format!("Timing met: {label} · Click to open Timing Analyzer");
-                (IconName::CircleCheck, theme.success, label, tip)
+                if multi_clock {
+                    let label = "Timing Passed".to_owned();
+                    let tip = match timing.wns_ns {
+                        Some(wns) => format!(
+                            "Timing passed across {clock_count} clock domains (WNS {wns:+.2} ns) · Click to open Timing Analyzer"
+                        ),
+                        None => format!(
+                            "Timing passed across {clock_count} clock domains · Click to open Timing Analyzer"
+                        ),
+                    };
+                    (IconName::CircleCheck, theme.success, label, tip)
+                } else {
+                    let label = match (timing.estimated_fmax_mhz(), timing.wns_ns) {
+                        (Some(fmax), Some(wns)) => format!("{fmax:.1} MHz ({wns:+.2} ns)"),
+                        (Some(fmax), None) => format!("{fmax:.1} MHz"),
+                        (None, Some(wns)) => format!("WNS {wns:+.2} ns"),
+                        (None, None) => "Timing Passed".to_owned(),
+                    };
+                    let tip = format!("Timing passed: {label} · Click to open Timing Analyzer");
+                    (IconName::CircleCheck, theme.success, label, tip)
+                }
             }
         };
 

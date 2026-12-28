@@ -1104,7 +1104,9 @@ impl TimingPanel {
         if let Some(whs) = timing.whs_ns() {
             out.push_str(&format!("WHS: {whs:+.3} ns\n"));
         }
-        if let Some(fmax) = timing.estimated_fmax_mhz() {
+        if timing.has_multiple_clocks() {
+            out.push_str(&format!("Clocks: {}\n", timing.clocks.len()));
+        } else if let Some(fmax) = timing.estimated_fmax_mhz() {
             out.push_str(&format!("Est. Fmax: {fmax:.1} MHz\n"));
         }
         for path in timing.paths.iter().take(5) {
@@ -1517,33 +1519,44 @@ impl TimingPanel {
                 pw_color,
                 "Worst Pulse Width Slack (— when toolchain does not report pulse width)",
             ))
-            .child(metric_card(
-                "timing-metric-fmax",
-                "Est. Fmax",
-                timing
-                    .estimated_fmax_mhz()
-                    .map(|f| format!("{f:.1} MHz"))
-                    .unwrap_or_else(|| "—".to_owned()),
-                timing
-                    .period_ns
-                    .filter(|p| *p > 0.0)
-                    .map(|p| 1000.0 / p)
-                    .or_else(|| {
-                        timing
-                            .clocks
-                            .iter()
-                            .min_by(|a, b| {
-                                a.wns_ns
-                                    .unwrap_or(f64::INFINITY)
-                                    .total_cmp(&b.wns_ns.unwrap_or(f64::INFINITY))
-                            })
-                            .and_then(|c| c.target_mhz())
-                    })
-                    .map(|t| format!("Target: {t:.1} MHz"))
-                    .unwrap_or_else(|| "Target: —".to_owned()),
-                theme.foreground,
-                "Estimated maximum operating frequency on the worst clock domain",
-            ))
+            .child(if timing.has_multiple_clocks() {
+                metric_card(
+                    "timing-metric-fmax",
+                    "Clock Domains",
+                    format!("{} clocks", timing.clocks.len()),
+                    "See per-clock Fmax below".to_owned(),
+                    theme.foreground,
+                    "Multiple clock domains detected; inspect per-clock Fmax in the Clock Domains table below",
+                )
+            } else {
+                metric_card(
+                    "timing-metric-fmax",
+                    "Est. Fmax",
+                    timing
+                        .estimated_fmax_mhz()
+                        .map(|f| format!("{f:.1} MHz"))
+                        .unwrap_or_else(|| "—".to_owned()),
+                    timing
+                        .period_ns
+                        .filter(|p| *p > 0.0)
+                        .map(|p| 1000.0 / p)
+                        .or_else(|| {
+                            timing
+                                .clocks
+                                .iter()
+                                .min_by(|a, b| {
+                                    a.wns_ns
+                                        .unwrap_or(f64::INFINITY)
+                                        .total_cmp(&b.wns_ns.unwrap_or(f64::INFINITY))
+                                })
+                                .and_then(|c| c.target_mhz())
+                        })
+                        .map(|t| format!("Target: {t:.1} MHz"))
+                        .unwrap_or_else(|| "Target: —".to_owned()),
+                    theme.foreground,
+                    "Estimated maximum operating frequency on the clock domain",
+                )
+            })
             .child(metric_card(
                 "timing-metric-failing",
                 "Failing Endpoints",
