@@ -5,7 +5,6 @@ mod diagnostics;
 mod hierarchy;
 mod hls_schedule;
 mod hover;
-mod outline;
 mod project_ops;
 mod python;
 mod symbols;
@@ -25,7 +24,6 @@ pub use hierarchy::{DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, H
 pub use hls_schedule::{WorkspaceInlayHint, format_schedule_markdown};
 pub use hover::{HoverDeclaration, WorkspaceHover};
 pub use lucid_sv::{PreviewModule, PreviewParam, PreviewTranslation};
-pub use outline::{OutlineItem, OutlineKind, extract_file_outline};
 pub use project_ops::{
     CONSTRAINT_DIR, CORES_DIR, ImportConflictPolicy, ImportFileCategory, ImportFileKind,
     ImportFileOptions, ImportPlan, ImportPlanEntry, ImportedFileDisposition, ImportedProjectFile,

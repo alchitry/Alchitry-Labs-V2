@@ -5,10 +5,7 @@ pub use discover::{
     LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvLucidInstantiation, SvRootOverride,
     discover_lucid_instantiations,
 };
-pub use structure::{
-    SvInstanceSummary, SvModuleSummary, SvOutlineKind, SvOutlineNode, extract_module_summaries,
-    extract_outline,
-};
+pub use structure::{SvInstanceSummary, SvModuleSummary, extract_module_summaries};
 
 use std::{
     collections::{HashMap, HashSet},

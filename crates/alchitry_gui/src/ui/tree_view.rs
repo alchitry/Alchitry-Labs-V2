@@ -400,6 +400,7 @@ impl<V: 'static> TreeView<V> {
         self
     }
 
+    #[allow(dead_code)]
     pub(crate) fn compact(mut self, compact: bool) -> Self {
         self.compact = compact;
         self

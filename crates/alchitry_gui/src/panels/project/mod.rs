@@ -1,5 +1,4 @@
 mod hierarchy;
-mod outline;
 mod tree;
 
 use std::{
@@ -16,10 +15,9 @@ use alchitry_sim::TestStatus;
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Icon, IconName, Sizable,
+        ActiveTheme, IconName,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         menu::ContextMenuExt,
-        resizable::{ResizableState, resizable_panel, v_resizable},
         scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
@@ -28,10 +26,7 @@ use gpui_kit::{
 
 use crate::{
     services::{document::ExternalFileState, jobs::SimulationJobConfig},
-    ui::{
-        SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState,
-        sash_handle_appearance,
-    },
+    ui::{SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState},
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::{
@@ -45,7 +40,6 @@ use crate::{
 };
 
 use hierarchy::{build_hierarchy_items, collect_default_collapsed_hierarchy_keys};
-use outline::{OutlineCache, build_outline_items};
 use tree::{CategoryKind, TreeNode, build_project_tree, collect_default_collapsed_keys};
 
 actions!(
@@ -80,14 +74,9 @@ pub(crate) struct ProjectPanel {
     pub(crate) shell: WeakEntity<WorkspaceShell>,
     pub(crate) scroll: SmoothScrollHandle,
     hierarchy_scroll: SmoothScrollHandle,
-    pub(crate) outline_scroll: SmoothScrollHandle,
     mode: SidebarMode,
     tree_state: TreeViewState,
     hierarchy_tree_state: TreeViewState,
-    outline_tree_state: TreeViewState,
-    outline_collapsed: bool,
-    outline_resizable: Entity<ResizableState>,
-    outline_cache: Option<OutlineCache>,
     context_target_file: Rc<Cell<Option<FileId>>>,
     context_target_ip_core: Rc<RefCell<Option<String>>>,
     pub(super) context_hierarchy_definition: Rc<Cell<Option<HierarchyLocation>>>,
@@ -108,14 +97,9 @@ impl ProjectPanel {
             shell,
             scroll: SmoothScrollHandle::default(),
             hierarchy_scroll: SmoothScrollHandle::default(),
-            outline_scroll: SmoothScrollHandle::default(),
             mode: SidebarMode::Files,
             tree_state: TreeViewState::default(),
             hierarchy_tree_state: TreeViewState::default(),
-            outline_tree_state: TreeViewState::default(),
-            outline_collapsed: false,
-            outline_resizable: cx.new(|_| ResizableState::default()),
-            outline_cache: None,
             context_target_file: Rc::new(Cell::new(None)),
             context_target_ip_core: Rc::new(RefCell::new(None)),
             context_hierarchy_definition: Rc::new(Cell::new(None)),
@@ -128,7 +112,6 @@ impl ProjectPanel {
     pub(crate) fn reset_scroll(&self) {
         self.scroll.reset_to_origin();
         self.hierarchy_scroll.reset_to_origin();
-        self.outline_scroll.reset_to_origin();
     }
 
     pub(crate) fn set_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
@@ -136,11 +119,6 @@ impl ProjectPanel {
             self.mode = mode;
             cx.notify();
         }
-    }
-
-    pub(crate) fn toggle_outline(&mut self, cx: &mut Context<Self>) {
-        self.outline_collapsed = !self.outline_collapsed;
-        cx.notify();
     }
 
     pub(crate) fn toggle_folder(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -174,11 +152,6 @@ impl ProjectPanel {
     #[cfg(test)]
     pub(crate) fn mode(&self) -> SidebarMode {
         self.mode
-    }
-
-    #[cfg(test)]
-    pub(crate) fn is_outline_collapsed(&self) -> bool {
-        self.outline_collapsed
     }
 
     #[cfg(test)]
@@ -622,10 +595,6 @@ impl ProjectPanel {
         &mut self.hierarchy_tree_state
     }
 
-    fn outline_tree_state_mut(&mut self) -> &mut TreeViewState {
-        &mut self.outline_tree_state
-    }
-
     fn render_mode_switcher(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let active_mode = self.mode;
@@ -807,144 +776,6 @@ impl ProjectPanel {
             .vertical_scrollbar(self.hierarchy_scroll.scroll_handle())
             .into_any_element()
     }
-
-    fn render_outline_section(
-        &mut self,
-        active_file: Option<FileId>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active_doc = active_file.and_then(|id| self.shared.documents.borrow().get(id).cloned());
-        let active_file_name = active_doc.as_ref().and_then(|doc| {
-            doc.path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-        });
-        let collapsed = self.outline_collapsed;
-        let chevron = if collapsed {
-            IconName::ChevronRight
-        } else {
-            IconName::ChevronDown
-        };
-        let theme = cx.theme();
-        let header = div()
-            .id("project-outline-toggle")
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .w_full()
-            .px_2()
-            .py_1()
-            .border_t_1()
-            .when(!collapsed, |this| this.border_b_1())
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .cursor_pointer()
-            .hover(|style| style.bg(theme.muted))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.toggle_outline(cx);
-            }))
-            .test_support()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_none()
-                    .child(
-                        Icon::new(chevron)
-                            .small()
-                            .text_color(theme.muted_foreground),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(theme.foreground)
-                            .child("Outline"),
-                    ),
-            )
-            .when_some(active_file_name, |this, file_name| {
-                this.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_right()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(file_name),
-                )
-            });
-
-        if collapsed {
-            return header.into_any_element();
-        }
-
-        let mut content = div().flex().flex_col().gap_0p5().p_1p5().text_sm();
-        if let Some(doc) = active_doc.as_ref() {
-            let outline_items = OutlineCache::get_or_update(&mut self.outline_cache, doc).to_vec();
-            if outline_items.is_empty() {
-                content = content.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child("No symbols in this file"),
-                );
-            } else {
-                let items = build_outline_items(doc.id, &outline_items, cx);
-                content = content.child(
-                    TreeView::new("outline-tree", items, Self::outline_tree_state_mut)
-                        .indent_step(12.0)
-                        .compact(true)
-                        .render(&self.outline_tree_state, window, cx),
-                );
-            }
-        } else {
-            content = content.child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Open a file to view outline"),
-            );
-        }
-
-        let scroll_area = div()
-            .id("outline-scroll-area")
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_y_scroll()
-            .restrict_scroll_to_axis()
-            .child(content.flex_none().w_full().h_auto().min_h_full());
-
-        div()
-            .id("project-outline-section")
-            .test_support()
-            .size_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(header)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .relative()
-                    .overflow_hidden()
-                    .child(scroll_area.smooth_scroll(&self.outline_scroll))
-                    .vertical_scrollbar(self.outline_scroll.scroll_handle()),
-            )
-            .into_any_element()
-    }
 }
 
 impl Render for ProjectPanel {
@@ -974,39 +805,13 @@ impl Render for ProjectPanel {
                 self.render_hierarchy_pane(&file_severities, active_file, window, cx)
             }
         };
-        let outline_section = self.render_outline_section(active_file, window, cx);
 
-        let body = if self.outline_collapsed {
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .flex()
-                .flex_col()
-                .overflow_hidden()
-                .child(div().flex_1().min_h_0().w_full().child(primary_pane))
-                .child(outline_section)
-                .into_any_element()
-        } else {
-            div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(
-                    v_resizable("project-panel-vertical")
-                        .with_state(&self.outline_resizable)
-                        .with_handle_appearance(sash_handle_appearance())
-                        .child(resizable_panel().child(primary_pane))
-                        .child(
-                            resizable_panel()
-                                .size(px(185.0))
-                                .size_range(px(80.0)..px(480.0))
-                                .child(outline_section),
-                        ),
-                )
-                .into_any_element()
-        };
+        let body = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .child(primary_pane);
 
         div()
             .id("project-region")
