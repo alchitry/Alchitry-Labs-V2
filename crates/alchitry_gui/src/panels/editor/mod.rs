@@ -23,11 +23,12 @@ use gpui_kit::{
         dock::PanelInfo,
         input::{
             Backspace, Cut, Delete, DeleteToBeginningOfLine, DeleteToEndOfLine,
-            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, Escape, GutterDecoration,
-            GutterDecorationCollection, Indent, IndentInline, Outdent, OutdentInline,
-            OverviewRulerDecoration, OverviewRulerDecorationCollection, OverviewRulerLane, Paste,
-            RangeDecoration, RangeDecorationCollection, RangeDecorationStyle, Redo, Replace,
-            RopeExt as _, Search, TextDecoration, TextDecorationCollection, Undo,
+            DeleteToNextWordEnd, DeleteToPreviousWordStart, Enter, Escape, GutterColumn,
+            GutterDecoration, GutterDecorationCollection, Indent, IndentInline, Outdent,
+            OutdentInline, OverviewRulerDecoration, OverviewRulerDecorationCollection,
+            OverviewRulerLane, Paste, RangeDecoration, RangeDecorationCollection,
+            RangeDecorationStyle, Redo, Replace, RopeExt as _, Search, TextDecoration,
+            TextDecorationCollection, Undo,
         },
     },
     component::{
@@ -323,6 +324,12 @@ impl EditorTabPanel {
                 .searchable(false)
                 .line_number(true)
                 .folding(true)
+                .gutter_order([
+                    GutterColumn::Decorations,
+                    GutterColumn::FoldIcons,
+                    GutterColumn::LineNumbers,
+                    GutterColumn::Icons,
+                ])
                 .indent_guides(true)
                 .soft_wrap(shared.editor_line_wrap.get())
                 .tab_size(TabSize {
