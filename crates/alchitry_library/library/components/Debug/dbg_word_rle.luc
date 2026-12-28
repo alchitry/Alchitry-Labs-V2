@@ -68,6 +68,8 @@ module dbg_word_rle #(
 
         // Stage 2: Fast RLE state machine and registered output
         dff run_cnt[RUN_BITS](#INIT(0))
+        dff run_is_max(#INIT(0))
+        dff run_nonzero(#INIT(0))
         dff out_valid_r(#INIT(0))
         dff out_word_r[DATA_WIDTH + TAG_WIDTH](#INIT(0))
         dff out_trig_r(#INIT(0))
@@ -119,39 +121,60 @@ module dbg_word_rle #(
         // Stage 2: Narrow chunk-diff NOR (1-2 LUT levels) drives RLE FSM and registered output
         same_word = (s1_chunk_diff.q == 0)
 
+        // Unconditional out_word_r mux (avoids high-fanout 80-bit CEN / global CE buffer on iCE40)
+        if (s1_valid.q) {
+            if (!s1_rle_en.q || !s1_have_prev.q) {
+                out_word_r.d = c{1b0, (RUN_BITS)x{1b0}, s1_data.q}
+            } else if (same_word && !s1_trig.q) {
+                out_word_r.d = c{1b1, run_cnt.q, (DATA_WIDTH)x{1b0}}
+            } else {
+                out_word_r.d = c{1b0, run_cnt.q, s1_data.q}
+            }
+        } else {
+            out_word_r.d = c{1b1, $resize(run_cnt.q - 1, RUN_BITS), (DATA_WIDTH)x{1b0}}
+        }
+
         out_valid_r.d = 0
         out_trig_r.d = 0
 
         if (clear) {
             run_cnt.d = 0
+            run_is_max.d = 0
+            run_nonzero.d = 0
         } else if (s1_valid.q) {
             if (!s1_rle_en.q || !s1_have_prev.q) {
                 out_valid_r.d = 1
-                out_word_r.d = c{1b0, (RUN_BITS)x{1b0}, s1_data.q}
                 out_trig_r.d = s1_trig.q
                 run_cnt.d = 0
+                run_is_max.d = 0
+                run_nonzero.d = 0
             } else if (same_word && !s1_trig.q) {
-                if (run_cnt.q == MAX_RUN_MINUS_1 || s1_flush.q) {
+                if (run_is_max.q || s1_flush.q) {
                     // Emit standalone marker (count = run_cnt.q + 1, including current word)
                     out_valid_r.d = 1
-                    out_word_r.d = c{1b1, run_cnt.q, (DATA_WIDTH)x{1b0}}
                     out_trig_r.d = 0
                     run_cnt.d = 0
+                    run_is_max.d = 0
+                    run_nonzero.d = 0
                 } else {
                     run_cnt.d = run_cnt.q + 1
+                    run_is_max.d = (run_cnt.q == (MAX_RUN_MINUS_1 - 1))
+                    run_nonzero.d = 1
                 }
             } else {
                 // Changed word (or trigger fired): emit inline preceding run + new data word in 1 cycle
                 out_valid_r.d = 1
-                out_word_r.d = c{1b0, run_cnt.q, s1_data.q}
                 out_trig_r.d = s1_trig.q
                 run_cnt.d = 0
+                run_is_max.d = 0
+                run_nonzero.d = 0
             }
-        } else if (s1_rle_en.q && s1_flush.q && run_cnt.q > 0) {
+        } else if (s1_rle_en.q && s1_flush.q && run_nonzero.q) {
             out_valid_r.d = 1
-            out_word_r.d = c{1b1, $resize(run_cnt.q - 1, RUN_BITS), (DATA_WIDTH)x{1b0}}
             out_trig_r.d = 0
             run_cnt.d = 0
+            run_is_max.d = 0
+            run_nonzero.d = 0
         }
 
         out_valid = out_valid_r.q

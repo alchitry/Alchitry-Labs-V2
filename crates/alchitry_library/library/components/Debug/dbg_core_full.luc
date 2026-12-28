@@ -109,6 +109,8 @@ module dbg_core_full #(
 
     .clk(clk), .rst(rst) {
         dff decim_cnt[24](#INIT(0))
+        dff decim_zero(#INIT(1))
+        dff eff_k_r[12](#INIT(CAPTURE_WIDTH))
         dff trig_wait_flush(#INIT(0))
         dff trig_idle_cnt[6](#INIT(0))
     }
@@ -116,7 +118,6 @@ module dbg_core_full #(
     sig capturing
     sig sample_ce
     sig pipe_clear
-    sig eff_k[12]
 
     always {
         regs.req = reg_req
@@ -137,17 +138,20 @@ module dbg_core_full #(
                     (mem.fsm_state == DbgDefs.STATE_POST_TRIGGER) ||
                     (mem.fsm_state == DbgDefs.STATE_STREAMING)
 
-        pipe_clear = regs.arm_pulse || regs.stop_pulse
+        pipe_clear = regs.clear_pulse
 
         sample_ce = 0
         if (pipe_clear || !capturing) {
             decim_cnt.d = 0
+            decim_zero.d = 1
         } else {
-            if (decim_cnt.q == 0) {
+            if (decim_zero.q) {
                 sample_ce = 1
                 decim_cnt.d = regs.decim_div
+                decim_zero.d = (regs.decim_div == 24d0)
             } else {
                 decim_cnt.d = decim_cnt.q - 1
+                decim_zero.d = (decim_cnt.q == 24d1)
             }
         }
 
@@ -169,7 +173,8 @@ module dbg_core_full #(
             }
         }
 
-        eff_k = (regs.k_active == 0) ? CAPTURE_WIDTH : regs.k_active
+        // Pre-register static k_active config (isolates register bank from framer/compactor timing)
+        eff_k_r.d = (regs.k_active == 0) ? CAPTURE_WIDTH : regs.k_active
 
         // Serial config chain: host -> compactor -> trigger_adv (term0, term1, qual)
         comp.clear = pipe_clear
@@ -189,7 +194,7 @@ module dbg_core_full #(
         comp.valid_in = trig.sample_ce_out
         comp.data_in = trig.data_out
         comp.trig_in = trig.triggered
-        comp.k_active = eff_k
+        comp.k_active = eff_k_r.q
 
         // Stage 2: Sample-level prefix-free Raw / RLE / Sparse-Byte Delta encoder
         // Note: adv_term_combine[7] enables Sparse-Byte Delta mode
@@ -197,7 +202,7 @@ module dbg_core_full #(
         framer.raw_bypass = regs.raw_bypass
         framer.rle_enable = regs.rle_enable
         framer.delta_enable = regs.adv_term_combine[7]
-        framer.k_active = eff_k
+        framer.k_active = eff_k_r.q
         framer.page_seq = packer.page_seq
         framer.sample_valid = comp.valid_out
         framer.sample_data = comp.data_out

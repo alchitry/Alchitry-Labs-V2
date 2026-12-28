@@ -76,6 +76,7 @@ module dbg_core_simple #(
 
     .clk(clk), .rst(rst) {
         dff decim_cnt[24](#INIT(0))
+        dff decim_zero(#INIT(1))
     }
 
     sig capturing
@@ -97,38 +98,41 @@ module dbg_core_simple #(
         regs.trig_pos_lo = mem.trig_pos_lo
         regs.dropped_total = mem.dropped_total
 
-        // Sample clock divider (decimation)
+        // Sample clock divider (decimation) with pre-registered zero flag
         capturing = (mem.fsm_state == DbgDefs.STATE_ARMED) ||
                     (mem.fsm_state == DbgDefs.STATE_POST_TRIGGER) ||
                     (mem.fsm_state == DbgDefs.STATE_STREAMING)
 
         sample_ce = 0
-        if (regs.arm_pulse || regs.stop_pulse || !capturing) {
+        if (regs.clear_pulse || !capturing) {
             decim_cnt.d = 0
+            decim_zero.d = 1
         } else {
-            if (decim_cnt.q == 0) {
+            if (decim_zero.q) {
                 sample_ce = 1
                 decim_cnt.d = regs.decim_div
+                decim_zero.d = (regs.decim_div == 24d0)
             } else {
                 decim_cnt.d = decim_cnt.q - 1
+                decim_zero.d = (decim_cnt.q == 24d1)
             }
         }
 
         // Trigger matcher connections
         trig.data_in = data
-        trig.armed = (mem.fsm_state == DbgDefs.STATE_ARMED) && !regs.arm_pulse
+        trig.armed = (mem.fsm_state == DbgDefs.STATE_ARMED) && !regs.clear_pulse
         trig.sample_ce = sample_ce
         trig.holdoff = regs.holdoff_count
         trig.cfg_shift_en = cfg_shift.en
         trig.cfg_shift_in = cfg_shift.data
 
-        // Memory controller connections
+        // Memory controller connections (dbg_mem_ctrl prioritizes stop_pulse/arm_pulse internally)
         mem.arm_pulse = regs.arm_pulse
         mem.force_pulse = regs.force_pulse
         mem.stop_pulse = regs.stop_pulse
         mem.stream_mode = regs.stream_mode
         mem.post_trigger_words = regs.post_trigger_words
-        mem.wr_valid = sample_ce
+        mem.wr_valid = trig.valid_out
         mem.wr_data = trig.data_out
         mem.trigger_fire = trig.triggered
         mem.stream_ready = stream_ready

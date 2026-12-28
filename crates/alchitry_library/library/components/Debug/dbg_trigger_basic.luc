@@ -39,8 +39,9 @@ module dbg_trigger_basic #(
     input holdoff[16],      // number of matches to skip before firing (0 = fire on first)
     input cfg_shift_en,     // serial config shift strobe
     input cfg_shift_in,     // serial config bit (LSB-first: bit 0 shifted first)
+    output valid_out,       // registered sample_ce aligned with data_out and triggered
     output data_out[WIDTH], // registered sample aligned with triggered
-    output triggered        // high on the sample that triggers capture
+    output triggered        // registered pulse high on the sample that triggers capture
 ) {
     const CFG_BITS = 3 * WIDTH
 
@@ -50,9 +51,20 @@ module dbg_trigger_basic #(
             dff prev_valid(#INIT(0))
             dff holdoff_cnt[16](#INIT(0))
             dff fired(#INIT(0))
+
+            // Stage 1 -> Stage 2 pipeline registers (breaks wide rule tree from holdoff/mem_ctrl)
+            dff s1_armed(#INIT(0))
+            dff s1_ce(#INIT(0))
+            dff s1_match(#INIT(0))
+
+            // Stage 2 registered outputs
+            dff out_valid_r(#INIT(0))
+            dff out_trig_r(#INIT(0))
         }
         dff data_reg[WIDTH]
         dff data_prev[WIDTH]
+        dff s1_data[WIDTH]
+        dff out_data_r[WIDTH]
     }
 
     sig rule[WIDTH][3]
@@ -63,8 +75,8 @@ module dbg_trigger_basic #(
             trig_cfg.d = c{cfg_shift_in, trig_cfg.q[CFG_BITS - 1:1]}
         }
 
+        // Stage 1: Capture sample & evaluate per-bit rule AND-reduction tree
         data_reg.d = data_in
-        data_out = data_reg.q
 
         if (sample_ce) {
             data_prev.d = data_reg.q
@@ -72,8 +84,6 @@ module dbg_trigger_basic #(
 
         if (!armed) {
             prev_valid.d = 0
-            holdoff_cnt.d = 0
-            fired.d = 0
         } else if (sample_ce) {
             prev_valid.d = 1
         }
@@ -93,14 +103,30 @@ module dbg_trigger_basic #(
             )
         }
 
-        triggered = 0
-        if (armed && !fired.q && sample_ce && match) {
+        s1_data.d = data_reg.q
+        s1_armed.d = armed
+        s1_ce.d = sample_ce
+        s1_match.d = match
+
+        // Stage 2: Holdoff counter & registered outputs aligned with data_out
+        out_data_r.d = s1_data.q
+        out_valid_r.d = s1_ce.q
+        out_trig_r.d = 0
+
+        if (!s1_armed.q) {
+            holdoff_cnt.d = 0
+            fired.d = 0
+        } else if (!fired.q && s1_ce.q && s1_match.q) {
             if (holdoff_cnt.q >= holdoff) {
-                triggered = 1
+                out_trig_r.d = 1
                 fired.d = 1
             } else {
                 holdoff_cnt.d = holdoff_cnt.q + 1
             }
         }
+
+        valid_out = out_valid_r.q
+        data_out = out_data_r.q
+        triggered = out_trig_r.q
     }
 }

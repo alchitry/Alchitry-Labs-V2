@@ -44,13 +44,16 @@ module wave #(
     output out[OUT_SIZE]  // LED output
 ) {
 
-    // counter
-    dff ctr[CTR_LEN](.clk(clk),.rst(rst));
+    // counter & registered PWM output (prevents glitches and closes 100 MHz timing when probed on iCE40)
+    .clk(clk), .rst(rst) {
+        dff ctr[CTR_LEN]
+        dff out_r[OUT_SIZE]
+    }
 
     always {
         // increment the counter
         ctr.d = ctr.q + 1
-        out = 0
+        out_r.d = 0
 
         // for each output
         repeat (i, 8) {
@@ -62,7 +65,9 @@ module wave #(
             sig acmp[RES] = result[-1] ? ~result[-2:0] : result[-2:0]
 
             // PWM output
-            out[i] = acmp > ctr.q[RES-1:0]
+            out_r.d[i] = acmp > ctr.q[RES-1:0]
         }
+
+        out = out_r.q
     }
 }

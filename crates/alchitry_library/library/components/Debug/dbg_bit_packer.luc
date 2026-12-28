@@ -54,6 +54,9 @@ module dbg_bit_packer #(
     output last_fill[8]
 ) {
     const PAGE_BITS = PAGE_WORDS * RAM_WIDTH
+    const PAGE_BIT_W = $clog2(PAGE_BITS + 1)
+    const PAGE_SUB_W = (PAGE_BIT_W >= 8) ? (PAGE_BIT_W + 1) : 9
+    const NEG_RAM_WIDTH = 1024 - RAM_WIDTH
     const SAMPLE_BITS = MAX_TOK_BITS - 20
     const KF_SUF_W = SAMPLE_BITS + 16
     const KF_SHIFTED_W = 2 * SAMPLE_BITS + 16
@@ -101,20 +104,23 @@ module dbg_bit_packer #(
         dff p_valid(#INIT(0))
         dff p_tok_bits[MAX_TOK_BITS](#INIT(0))
         dff p_tok_len[8](#INIT(0))
+        dff p_tok_len_m_rw[10](#INIT(NEG_RAM_WIDTH))
         dff p_tok_trig(#INIT(0))
         dff p_sample_bits[SAMPLE_BITS](#INIT(0))
         dff p_kf_len[8](#INIT(20))
         dff p_rle_len[8](#INIT(0))
+        dff p_rle_len_m_rw[10](#INIT(NEG_RAM_WIDTH))
         dff p_kf_use_prev(#INIT(0))
         dff p_kf_suf_shifted[KF_SHIFTED_W](#INIT(0))
         dff p_kf_total_len[10](#INIT(20))
-        dff p_page_left_kf[16](#INIT(PAGE_BITS))
-        dff p_page_left_kf_tot[16](#INIT(PAGE_BITS))
+        dff p_page_left_kf[PAGE_BIT_W](#INIT(PAGE_BITS))
+        dff p_page_left_kf_tot[PAGE_BIT_W](#INIT(PAGE_BITS))
 
         // Stage B1: Pure control/fill/page-framing FSM (zero wide acc dependency)
         dff fill[10](#INIT(0))
         dff page_word_idx[8](#INIT(0))
-        dff page_bits_left[16](#INIT(PAGE_BITS))
+        dff page_last_word(#INIT(0))
+        dff page_bits_left[PAGE_BIT_W](#INIT(PAGE_BITS))
         dff page_started(#INIT(0))
         dff page_seq_cnt[15](#INIT(0))
         dff trig_pending(#INIT(0))
@@ -136,8 +142,7 @@ module dbg_bit_packer #(
         dff b2_kf_suf_shifted[KF_SHIFTED_W](#INIT(0))
         dff b2_fit_rle(#INIT(0))
         dff b2_set_pad_eop(#INIT(0))
-        dff b2_pad_mask_cur[RAM_WIDTH](#INIT(0))
-        dff b2_pad_mask_rle[RAM_WIDTH](#INIT(0))
+        dff b2_pad_shift[PAD_W](#INIT(0))
 
         // Stage B2: Wide accumulator & registered outputs (byte-aligned shift only, no adders/comparators)
         dff acc[ACC_BITS](#INIT(0))
@@ -171,7 +176,11 @@ module dbg_bit_packer #(
     // Stage B1 combinational signals
     sig next_seq[15]
     sig sum_fill[10]
+    sig sum_fill_m_rw[10]
     sig rle_sum_fill[10]
+    sig rle_sum_m_rw[10]
+    sig fill_m_rw_cur[10]
+    sig page_sub[PAGE_SUB_W]
     sig page_overflow
     sig rle_fits
     sig do_start
@@ -179,11 +188,9 @@ module dbg_bit_packer #(
     sig fit_rle_in_old
     sig do_shift_emit
     sig do_flush
-    sig old_fill[10]
+    sig old_fill_ge_rw
     sig fill_mod_cur[10]
     sig fill_mod_rle[10]
-    sig pad_mask_cur[RAM_WIDTH]
-    sig pad_mask_rle[RAM_WIDTH]
 
     // Stage B2 combinational signals
     sig shifted_tok[ACC_BITS]
@@ -282,48 +289,54 @@ module dbg_bit_packer #(
             p_valid.d = 0
             p_tok_bits.d = 0
             p_tok_len.d = 0
+            p_tok_len_m_rw.d = NEG_RAM_WIDTH
             p_tok_trig.d = 0
             p_rle_len.d = 0
+            p_rle_len_m_rw.d = NEG_RAM_WIDTH
         } else {
             p_valid.d = 1
             p_tok_bits.d = a1_tok_bits.q
             p_tok_len.d = a1_tok_len.q
+            p_tok_len_m_rw.d = $resize(a1_tok_len.q, 10) + NEG_RAM_WIDTH
             p_tok_trig.d = a1_tok_trig.q
             p_sample_bits.d = a1_sample_bits.q
             p_kf_len.d = a1_kf_len.q
             p_rle_len.d = a1_rle_len.q
+            p_rle_len_m_rw.d = $resize(a1_rle_len.q, 10) + NEG_RAM_WIDTH
             p_kf_use_prev.d = a1_kf_use_prev.q
             p_kf_suf_shifted.d = $resize(a1_kf_suf.q, KF_SHIFTED_W) << a1_eff_k.q[EFF_K_W - 1:0]
             p_kf_total_len.d = a2_kf_tot
-            p_page_left_kf.d = PAGE_BITS - $resize(a1_kf_len.q, 16)
-            p_page_left_kf_tot.d = PAGE_BITS - $resize(a2_kf_tot, 16)
+            p_page_left_kf.d = PAGE_BITS - $resize(a1_kf_len.q, PAGE_BIT_W)
+            p_page_left_kf_tot.d = PAGE_BITS - $resize(a2_kf_tot, PAGE_BIT_W)
         }
 
         // =====================================================================
-        // Stage B1: Decoupled control/fill FSM, unconditional pad_masks, and 3-bit low shift
-        // Narrow 8-bit/4-bit page_bits_left comparisons avoid 16-bit CARRY4 chains!
+        // Stage B1: Decoupled control/fill FSM, compact fill_mod regs, and 3-bit low shift
+        // Single-adder sign-bit do_shift_emit & PAGE_SUB_W borrow page_overflow!
         // =====================================================================
         next_seq = page_seq_cnt.q + 15d1
         sum_fill = fill.q + $resize(p_tok_len.q, 10)
+        sum_fill_m_rw = fill.q + p_tok_len_m_rw.q
         rle_sum_fill = fill.q + $resize(p_rle_len.q, 10)
+        rle_sum_m_rw = fill.q + p_rle_len_m_rw.q
+        fill_m_rw_cur = fill.q + NEG_RAM_WIDTH
+        page_sub = $resize(page_bits_left.q, PAGE_SUB_W) - $resize(p_tok_len.q, PAGE_SUB_W)
 
-        page_overflow = (page_bits_left.q[15:8] == 8d0) && (p_tok_len.q > page_bits_left.q[7:0])
-        rle_fits = (p_rle_len.q[3:0] != 4d0) && ((page_bits_left.q[15:4] != 12d0) || (p_rle_len.q[3:0] <= page_bits_left.q[3:0]))
+        page_overflow = page_sub[PAGE_SUB_W - 1]
+        rle_fits = (p_rle_len.q[3:0] != 4d0) && ((page_bits_left.q[PAGE_BIT_W - 1:4] != 0) || (p_rle_len.q[3:0] <= page_bits_left.q[3:0]))
         do_start = paged_mode && !pad_eop_pending.q && p_valid.q && !page_started.q
         do_rollover = paged_mode && !pad_eop_pending.q && p_valid.q && page_started.q && page_overflow
         fit_rle_in_old = do_rollover && rle_fits
-        do_shift_emit = !do_start && !do_rollover && !(paged_mode && pad_eop_pending.q) && (sum_fill >= RAM_WIDTH)
+        do_shift_emit = !sum_fill_m_rw[9]
         // Independent of sum_fill/page_overflow because !p_valid.q guarantees do_start == do_rollover == 0
         do_flush = flush_partial && !a1_valid.q && !p_valid.q && !(paged_mode && pad_eop_pending.q)
-                   && (fill.q > 0) && (fill.q < RAM_WIDTH)
+                   && (fill.q > 0) && fill_m_rw_cur[9]
 
-        old_fill = fit_rle_in_old ? rle_sum_fill : fill.q
-        fill_mod_cur = (fill.q >= RAM_WIDTH) ? (fill.q - RAM_WIDTH) : fill.q
-        fill_mod_rle = (rle_sum_fill >= RAM_WIDTH) ? (rle_sum_fill - RAM_WIDTH) : rle_sum_fill
-        pad_mask_cur = (RAM_WIDTH)x{1b1} << fill_mod_cur[PAD_W - 1:0]
-        pad_mask_rle = (RAM_WIDTH)x{1b1} << fill_mod_rle[PAD_W - 1:0]
+        old_fill_ge_rw = fit_rle_in_old ? !rle_sum_m_rw[9] : !fill_m_rw_cur[9]
+        fill_mod_cur = (!fill_m_rw_cur[9]) ? fill_m_rw_cur : fill.q
+        fill_mod_rle = (!rle_sum_m_rw[9]) ? rle_sum_m_rw : rle_sum_fill
 
-        // Default pipeline pass-through to Stage B2 (pad masks registered unconditionally!)
+        // Default pipeline pass-through to Stage B2 (only compact PAD_W shift amounts registered)
         b2_clear.d = clear
         b2_p_valid.d = clear ? 1b0 : p_valid.q
         b2_shift_hi.d = fill.q[SHIFT_W - 1:3]
@@ -335,8 +348,7 @@ module dbg_bit_packer #(
         b2_kf_shift.d = 0
         b2_kf_seq.d = page_seq_cnt.q
         b2_kf_use_prev.d = p_kf_use_prev.q
-        b2_pad_mask_cur.d = pad_mask_cur
-        b2_pad_mask_rle.d = pad_mask_rle
+        b2_pad_shift.d = fit_rle_in_old ? fill_mod_rle[PAD_W - 1:0] : fill_mod_cur[PAD_W - 1:0]
         b2_acc_op.d = ACC_MERGE
         b2_out_op.d = OUT_NONE
         b2_out_trig.d = 0
@@ -344,6 +356,7 @@ module dbg_bit_packer #(
         if (clear) {
             fill.d = 0
             page_word_idx.d = 0
+            page_last_word.d = 0
             page_bits_left.d = PAGE_BITS
             page_started.d = 0
             page_seq_cnt.d = 0
@@ -358,7 +371,7 @@ module dbg_bit_packer #(
             pad_eop_pending.d = 0
             pad_eop_trig.d = 0
             fill.d = sum_fill
-            page_bits_left.d = page_bits_left.q - $resize(p_tok_len.q, 16)
+            page_bits_left.d = page_sub[PAGE_BIT_W - 1:0]
             if (p_valid.q) {
                 trig_pending.d = trig_pending.q | p_tok_trig.q
             }
@@ -368,6 +381,7 @@ module dbg_bit_packer #(
             b2_kf_seq.d = page_seq_cnt.q
             b2_kf_use_prev.d = p_kf_use_prev.q
             page_bits_left.d = p_page_left_kf_tot.q
+            page_last_word.d = 0
             if (p_kf_total_len.q >= RAM_WIDTH) {
                 b2_kf_shift.d = 1
                 b2_out_op.d = OUT_START_LO
@@ -388,15 +402,16 @@ module dbg_bit_packer #(
             b2_kf_use_prev.d = fit_rle_in_old ? 1b0 : p_kf_use_prev.q
             b2_kf_shift.d = 0
             b2_fit_rle.d = fit_rle_in_old
-            b2_out_op.d = (old_fill >= RAM_WIDTH) ? OUT_ROLL_GE : OUT_ROLL_LT
+            b2_out_op.d = old_fill_ge_rw ? OUT_ROLL_GE : OUT_ROLL_LT
             b2_out_trig.d = trig_pending.q
-            if (page_word_idx.q < (PAGE_WORDS - 1)) {
+            if (!page_last_word.q) {
                 pad_eop_pending.d = 1
                 pad_eop_trig.d = 0
                 b2_set_pad_eop.d = 1
             }
             fill.d = fit_rle_in_old ? $resize(p_kf_len.q, 10) : p_kf_total_len.q
             page_word_idx.d = 0
+            page_last_word.d = 0
             page_bits_left.d = fit_rle_in_old ? p_page_left_kf.q : p_page_left_kf_tot.q
             page_seq_cnt.d = next_seq
             trig_pending.d = p_tok_trig.q
@@ -404,17 +419,19 @@ module dbg_bit_packer #(
             b2_acc_op.d = ACC_SHIFT
             b2_out_op.d = OUT_MERGED_LO
             b2_out_trig.d = trig_pending.q | (p_valid.q & p_tok_trig.q)
-            fill.d = sum_fill - RAM_WIDTH
+            fill.d = sum_fill_m_rw
             trig_pending.d = 0
             if (paged_mode) {
-                if (page_word_idx.q == (PAGE_WORDS - 1)) {
+                if (page_last_word.q) {
                     page_word_idx.d = 0
+                    page_last_word.d = 0
                     page_bits_left.d = PAGE_BITS
                     page_started.d = 0
                     page_seq_cnt.d = next_seq
                 } else {
                     page_word_idx.d = page_word_idx.q + 8d1
-                    page_bits_left.d = page_bits_left.q - $resize(p_tok_len.q, 16)
+                    page_last_word.d = (page_word_idx.q == (PAGE_WORDS - 2))
+                    page_bits_left.d = page_sub[PAGE_BIT_W - 1:0]
                 }
             }
         } else if (do_flush) {
@@ -426,6 +443,7 @@ module dbg_bit_packer #(
             if (paged_mode) {
                 page_started.d = 0
                 page_word_idx.d = 0
+                page_last_word.d = 0
                 page_bits_left.d = PAGE_BITS
             }
         } else {
@@ -433,7 +451,7 @@ module dbg_bit_packer #(
             b2_out_op.d = OUT_NONE
             fill.d = sum_fill
             if (paged_mode) {
-                page_bits_left.d = page_bits_left.q - $resize(p_tok_len.q, 16)
+                page_bits_left.d = page_sub[PAGE_BIT_W - 1:0]
             }
             if (p_valid.q) {
                 trig_pending.d = trig_pending.q | p_tok_trig.q
@@ -441,7 +459,7 @@ module dbg_bit_packer #(
         }
 
         // =====================================================================
-        // Stage B2: Pure byte-aligned shift & flat 4-way acc.d mux (~4-5 LUTs)
+        // Stage B2: Pure byte-aligned shift, single pad_mask shifter & flat acc.d mux
         // =====================================================================
         shifted_tok = $resize(b2_tok_lo.q, ACC_BITS) << c{b2_shift_hi.q, 3b0}
         merged_acc = acc.q | shifted_tok
@@ -455,7 +473,7 @@ module dbg_bit_packer #(
 
         old_acc_lo = b2_fit_rle.q ? merged_acc[RAM_WIDTH - 1:0] : acc.q[RAM_WIDTH - 1:0]
         old_acc_hi = b2_fit_rle.q ? merged_shifted[RAM_WIDTH - 1:0] : acc.q[2 * RAM_WIDTH - 1:RAM_WIDTH]
-        b2_pad_mask_sel = b2_fit_rle.q ? b2_pad_mask_rle.q : b2_pad_mask_cur.q
+        b2_pad_mask_sel = (RAM_WIDTH)x{1b1} << b2_pad_shift.q
 
         // Flat 4-way acc.d mux driven solely by registered b2_acc_op.q
         case (b2_acc_op.q) {
@@ -486,7 +504,7 @@ module dbg_bit_packer #(
             OUT_ROLL_LT:   out_word_data.d = old_acc_lo | b2_pad_mask_sel
             OUT_MERGED_LO: out_word_data.d = merged_acc[RAM_WIDTH - 1:0]
             OUT_FLUSH_RAW: out_word_data.d = acc.q[RAM_WIDTH - 1:0]
-            OUT_FLUSH_PAD: out_word_data.d = acc.q[RAM_WIDTH - 1:0] | b2_pad_mask_cur.q
+            OUT_FLUSH_PAD: out_word_data.d = acc.q[RAM_WIDTH - 1:0] | b2_pad_mask_sel
             default:       out_word_data.d = out_word_data.q
         }
 

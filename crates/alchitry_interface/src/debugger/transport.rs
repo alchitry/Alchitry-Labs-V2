@@ -339,7 +339,7 @@ impl<T: DebugTransport> DebugClient<T> {
         let status_byte = self.transport.status()?;
         if (status_byte & 0x0F) != STATUS_ALIVE_NIBBLE {
             return Err(InterfaceError::Mpsse(format!(
-                "debugger JTAG bridge not detected (status byte 0x{status_byte:02X}, expected low nibble 0x{STATUS_ALIVE_NIBBLE:X})"
+                "debugger bridge not detected (status byte 0x{status_byte:02X}, expected low nibble 0x{STATUS_ALIVE_NIBBLE:X})"
             )));
         }
 
