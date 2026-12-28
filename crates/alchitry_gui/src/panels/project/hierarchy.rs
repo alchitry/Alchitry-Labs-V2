@@ -31,10 +31,50 @@ pub(super) fn collect_default_collapsed_hierarchy_keys(
     hierarchy: &DesignHierarchy,
     keys: &mut HashSet<String>,
 ) {
-    // Keep the unreferenced modules group collapsed by default when a top root exists
-    // so the active design hierarchy stays focused.
-    if hierarchy.root.is_some() && !hierarchy.unreferenced.is_empty() {
+    // Keep the top-level root expanded and collapse every branch underneath it
+    // (as well as the unreferenced modules group and any branches inside it).
+    if let Some(root) = &hierarchy.root {
+        collect_collapsed_descendant_keys(root, &root.instance_name, false, keys);
+    }
+    if !hierarchy.unreferenced.is_empty() {
         keys.insert("hierarchy:unreferenced".to_owned());
+        let mut seen_names: HashMap<&str, usize> = HashMap::new();
+        for node in &hierarchy.unreferenced {
+            let count = seen_names.entry(node.module_name.as_str()).or_insert(0);
+            let segment = if *count == 0 {
+                node.module_name.clone()
+            } else {
+                format!("{}#{}", node.module_name, *count)
+            };
+            *count += 1;
+            let path = format!("unreferenced/{segment}");
+            collect_collapsed_descendant_keys(node, &path, true, keys);
+        }
+    }
+}
+
+fn collect_collapsed_descendant_keys(
+    node: &HierarchyNode,
+    path_key: &str,
+    collapse_self: bool,
+    keys: &mut HashSet<String>,
+) {
+    if collapse_self && !node.children.is_empty() {
+        keys.insert(format!("hierarchy:{path_key}"));
+    }
+    let mut seen_children: HashMap<&str, usize> = HashMap::new();
+    for child in &node.children {
+        let count = seen_children
+            .entry(child.instance_name.as_str())
+            .or_insert(0);
+        let segment = if *count == 0 {
+            child.instance_name.clone()
+        } else {
+            format!("{}#{}", child.instance_name, *count)
+        };
+        *count += 1;
+        let child_path = format!("{path_key}/{segment}");
+        collect_collapsed_descendant_keys(child, &child_path, true, keys);
     }
 }
 
@@ -270,13 +310,15 @@ fn build_hierarchy_node(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
 
     use alchitry_diagnostics::{FileId, Severity};
-    use alchitry_project::{HierarchyLocation, HierarchyModuleOrigin, HierarchyNode};
+    use alchitry_project::{
+        DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode,
+    };
     use text_size::{TextRange, TextSize};
 
-    use super::propagated_severity;
+    use super::{collect_default_collapsed_hierarchy_keys, propagated_severity};
 
     fn loc(file: u32) -> HierarchyLocation {
         HierarchyLocation {
@@ -330,5 +372,83 @@ mod tests {
             propagated_severity(&root, &severities),
             Some(Severity::Error)
         );
+    }
+
+    #[test]
+    fn default_collapsed_keys_expand_only_top_level_root() {
+        let grandchild = HierarchyNode {
+            instance_name: "u_grand".to_owned(),
+            module_name: "grand".to_owned(),
+            array_dims: Vec::new(),
+            definition: Some(loc(4)),
+            instantiation: Some(loc(3)),
+            origin: HierarchyModuleOrigin::Source,
+            is_cycle: false,
+            children: Vec::new(),
+        };
+        let mid = HierarchyNode {
+            instance_name: "u_mid".to_owned(),
+            module_name: "mid".to_owned(),
+            array_dims: Vec::new(),
+            definition: Some(loc(3)),
+            instantiation: Some(loc(1)),
+            origin: HierarchyModuleOrigin::Source,
+            is_cycle: false,
+            children: vec![grandchild],
+        };
+        let leaf = HierarchyNode {
+            instance_name: "u_leaf".to_owned(),
+            module_name: "leaf".to_owned(),
+            array_dims: Vec::new(),
+            definition: Some(loc(2)),
+            instantiation: Some(loc(1)),
+            origin: HierarchyModuleOrigin::Source,
+            is_cycle: false,
+            children: Vec::new(),
+        };
+        let root = HierarchyNode {
+            instance_name: "top".to_owned(),
+            module_name: "top".to_owned(),
+            array_dims: Vec::new(),
+            definition: Some(loc(1)),
+            instantiation: None,
+            origin: HierarchyModuleOrigin::Source,
+            is_cycle: false,
+            children: vec![leaf, mid],
+        };
+        let orphan_child = HierarchyNode {
+            instance_name: "u_sub".to_owned(),
+            module_name: "sub".to_owned(),
+            array_dims: Vec::new(),
+            definition: Some(loc(6)),
+            instantiation: Some(loc(5)),
+            origin: HierarchyModuleOrigin::Source,
+            is_cycle: false,
+            children: Vec::new(),
+        };
+        let orphan = HierarchyNode {
+            instance_name: "orphan".to_owned(),
+            module_name: "orphan".to_owned(),
+            array_dims: Vec::new(),
+            definition: Some(loc(5)),
+            instantiation: None,
+            origin: HierarchyModuleOrigin::Source,
+            is_cycle: false,
+            children: vec![orphan_child],
+        };
+        let hierarchy = DesignHierarchy {
+            top_module: Some("top".to_owned()),
+            root: Some(root),
+            unreferenced: vec![orphan],
+        };
+
+        let mut keys = HashSet::new();
+        collect_default_collapsed_hierarchy_keys(&hierarchy, &mut keys);
+
+        assert!(!keys.contains("hierarchy:top"));
+        assert!(!keys.contains("hierarchy:top/u_leaf"));
+        assert!(keys.contains("hierarchy:top/u_mid"));
+        assert!(keys.contains("hierarchy:unreferenced"));
+        assert!(keys.contains("hierarchy:unreferenced/orphan"));
     }
 }

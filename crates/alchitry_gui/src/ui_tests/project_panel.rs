@@ -902,6 +902,26 @@ fn hierarchy_tree_aligns_sibling_leaf_and_parent_badges_and_labels(cx: &mut Test
         window.click("project-mode-hierarchy", cx);
         window.render_frame(cx);
 
+        // Non-top hierarchy branches start collapsed by default.
+        assert!(
+            window
+                .try_find("hierarchy-node-alchitry_top/parent_child")
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find("hierarchy-node-alchitry_top/parent_child/grandchild")
+                .is_none()
+        );
+
+        // Expand `parent_child` so we can verify grandchild indentation alignment.
+        shell.update(cx, |shell, cx| {
+            shell.project_panel.update(cx, |panel, cx| {
+                panel.toggle_hierarchy_node("hierarchy:alchitry_top/parent_child", cx);
+            });
+        });
+        window.render_frame(cx);
+
         let assert_aligned = |window: &gpui_kit::Window, context: &str| {
             let tree_id = ElementId::from("hierarchy-tree");
             let leaf_badge = window

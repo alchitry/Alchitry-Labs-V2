@@ -264,7 +264,7 @@ impl WorkspaceShell {
                 project_board,
             );
             self.project_panel
-                .update(cx, |panel, _| panel.reset_scroll());
+                .update(cx, |panel, _| panel.reset_for_project());
         } else {
             self.settings_store.update_recent_project_metadata(
                 &project_path,

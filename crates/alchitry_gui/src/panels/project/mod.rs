@@ -109,9 +109,10 @@ impl ProjectPanel {
         }
     }
 
-    pub(crate) fn reset_scroll(&self) {
+    pub(crate) fn reset_for_project(&mut self) {
         self.scroll.reset_to_origin();
         self.hierarchy_scroll.reset_to_origin();
+        self.hierarchy_tree_state = TreeViewState::default();
     }
 
     pub(crate) fn set_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
@@ -126,7 +127,7 @@ impl ProjectPanel {
         cx.notify();
     }
 
-    pub(super) fn toggle_hierarchy_node(&mut self, key: &str, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_hierarchy_node(&mut self, key: &str, cx: &mut Context<Self>) {
         self.hierarchy_tree_state.toggle(key);
         cx.notify();
     }
