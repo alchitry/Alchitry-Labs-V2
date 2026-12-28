@@ -578,6 +578,10 @@ impl EnumDec {
 }
 
 impl ModuleInst {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
     pub fn module_name(&self) -> Option<Name> {
         support::children(self.syntax()).next()
     }

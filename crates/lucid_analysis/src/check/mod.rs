@@ -116,6 +116,7 @@ pub struct SignalFact {
     pub start: u32,
     pub end: u32,
     pub connected: bool,
+    pub allow_unconnected: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, salsa::SalsaValue)]
@@ -581,12 +582,24 @@ impl<'db> CheckContext<'db> {
         range: TextRange,
         connected: bool,
     ) {
+        self.record_signal_with_allow(name, kind, range, connected, false);
+    }
+
+    pub(crate) fn record_signal_with_allow(
+        &mut self,
+        name: String,
+        kind: SignalKind,
+        range: TextRange,
+        connected: bool,
+        allow_unconnected: bool,
+    ) {
         self.facts.signals.push(SignalFact {
             name,
             kind,
             start: u32::from(range.start()),
             end: u32::from(range.end()),
             connected,
+            allow_unconnected,
         });
     }
 

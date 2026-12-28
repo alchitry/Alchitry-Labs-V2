@@ -1,7 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use alchitry_diagnostics::{Label, Severity};
 use lucid_syntax::{SyntaxKind, ast, parse};
+use text_size::TextRange;
 
 use crate::codes;
 use crate::db::{Direction, ModuleRef, ParamEnv};
@@ -84,6 +85,8 @@ impl CheckContext<'_> {
                 }],
             );
         }
+
+        let allowed_unconnected = self.parse_instance_allow_unconnected(&instance);
 
         let project_index = crate::index::project_index(self.db, self.project);
         let Some(module_ref) = project_index.module(&module_name) else {
@@ -331,12 +334,45 @@ impl CheckContext<'_> {
             }
         }
 
+        let mut allowed_output_ports = HashSet::new();
+        for (port_name, port_range) in &allowed_unconnected.ports {
+            match interface.ports.iter().find(|port| port.name == *port_name) {
+                None => {
+                    self.emit(
+                        *port_range,
+                        Severity::Warning,
+                        codes::INVALID_ATTRIBUTE,
+                        format!(
+                            "Unknown port '{port_name}' on module '{module_name}' in '#[allow(unconnected(...))]'"
+                        ),
+                        Vec::new(),
+                    );
+                }
+                Some(port) if port.direction != Direction::Output => {
+                    self.emit(
+                        *port_range,
+                        Severity::Warning,
+                        codes::INVALID_ATTRIBUTE,
+                        format!(
+                            "Port '{port_name}' on module '{module_name}' is not an output port"
+                        ),
+                        Vec::new(),
+                    );
+                }
+                Some(_) => {
+                    allowed_output_ports.insert(port_name.as_str());
+                }
+            }
+        }
+
         for port in &interface.ports {
             let width = instance_port_width(&array_sizes, &port.width);
             let port_key = format!("{instance_text}.{}", port.name);
             let connected = port_connections.contains_key(&port.name)
                 || self.wired_instance_ports.contains(&port_key);
-            self.record_signal(
+            let allow_unconnected = port.direction == Direction::Output
+                && (allowed_unconnected.all || allowed_output_ports.contains(port.name.as_str()));
+            self.record_signal_with_allow(
                 port_key.clone(),
                 match port.direction {
                     Direction::Input => SignalKind::InstanceInput,
@@ -347,6 +383,7 @@ impl CheckContext<'_> {
                     .get(&port.name)
                     .map_or(instance_range, |connection| connection.range),
                 connected,
+                allow_unconnected,
             );
             self.widths.insert(port_key.clone(), width.clone());
             self.signedness.insert(port_key.clone(), port.signed);
@@ -661,6 +698,131 @@ impl CheckContext<'_> {
         }
     }
 
+    fn parse_instance_allow_unconnected(&self, instance: &ast::ModuleInst) -> AllowUnconnected {
+        let mut parsed = AllowUnconnected::default();
+        for attr in instance.attributes() {
+            let Some(name_node) = attr.name() else {
+                continue;
+            };
+            let name = name_node.text();
+            let range = attr.syntax().text_range();
+            if name != "allow" {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    codes::INVALID_ATTRIBUTE,
+                    format!("Unknown instance attribute '#[{name}]'"),
+                    Vec::new(),
+                );
+                continue;
+            }
+            let args: Vec<_> = attr.args().collect();
+            if args.is_empty() {
+                self.emit(
+                    range,
+                    Severity::Error,
+                    codes::INVALID_ATTRIBUTE,
+                    "Attribute '#[allow(...)]' requires at least one lint argument (e.g. '#[allow(unconnected)]')",
+                    Vec::new(),
+                );
+                continue;
+            }
+            for arg in args {
+                let arg_range = arg.syntax().text_range();
+                if arg.name().is_some() {
+                    self.emit(
+                        arg_range,
+                        Severity::Error,
+                        codes::INVALID_ATTRIBUTE,
+                        "Attribute '#[allow(...)]' does not accept named arguments",
+                        Vec::new(),
+                    );
+                    continue;
+                }
+                match arg.value() {
+                    Some(ast::Expr::Signal(signal))
+                        if signal.bit_selection().is_none() && signal.names().count() == 1 =>
+                    {
+                        let lint = signal.name().map(|name| name.text()).unwrap_or_default();
+                        if lint == "unconnected" {
+                            parsed.all = true;
+                        } else {
+                            self.emit(
+                                arg_range,
+                                Severity::Error,
+                                codes::INVALID_ATTRIBUTE,
+                                format!(
+                                    "Unknown lint '{lint}' in '#[allow(...)]'; expected 'unconnected'"
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                    Some(ast::Expr::Call(call)) => {
+                        let lint = call.name().map(|name| name.text()).unwrap_or_default();
+                        if lint != "unconnected" {
+                            self.emit(
+                                arg_range,
+                                Severity::Error,
+                                codes::INVALID_ATTRIBUTE,
+                                format!(
+                                    "Unknown lint '{lint}' in '#[allow(...)]'; expected 'unconnected'"
+                                ),
+                                Vec::new(),
+                            );
+                            continue;
+                        }
+                        let port_args: Vec<_> = call.args().collect();
+                        if port_args.is_empty() {
+                            self.emit(
+                                call.syntax().text_range(),
+                                Severity::Error,
+                                codes::INVALID_ATTRIBUTE,
+                                "'unconnected(...)' requires at least one output port name",
+                                Vec::new(),
+                            );
+                            continue;
+                        }
+                        for port_arg in port_args {
+                            match &port_arg {
+                                ast::Expr::Signal(signal)
+                                    if signal.bit_selection().is_none()
+                                        && signal.names().count() == 1 =>
+                                {
+                                    if let Some(port_name) = signal.name() {
+                                        parsed.ports.push((
+                                            port_name.text(),
+                                            port_name.syntax().text_range(),
+                                        ));
+                                    }
+                                }
+                                _ => {
+                                    self.emit(
+                                        port_arg.syntax().text_range(),
+                                        Severity::Error,
+                                        codes::INVALID_ATTRIBUTE,
+                                        "Expected an output port name in '#[allow(unconnected(...))]'",
+                                        Vec::new(),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        self.emit(
+                            arg_range,
+                            Severity::Error,
+                            codes::INVALID_ATTRIBUTE,
+                            "Expected 'unconnected' or 'unconnected(port1, ...)' in '#[allow(...)]'",
+                            Vec::new(),
+                        );
+                    }
+                }
+            }
+        }
+        parsed
+    }
+
     fn resolve_instance_array(&mut self, instance: &ast::ModuleInst) -> Vec<u32> {
         instance
             .array_sizes()
@@ -682,6 +844,12 @@ fn parse_expression(source: &str) -> Option<ast::Expr> {
         ast::Stat::Const(constant) => constant.value(),
         _ => None,
     })
+}
+
+#[derive(Default)]
+struct AllowUnconnected {
+    all: bool,
+    ports: Vec<(String, TextRange)>,
 }
 
 fn module_name_range(instance: &ast::ModuleInst) -> text_size::TextRange {

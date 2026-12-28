@@ -1811,6 +1811,8 @@ enum AttributeCompletion {
         loop_only: bool,
         allow_backpressure: bool,
     },
+    InstanceName,
+    AllowArg,
     PipelineArg,
     ShareArg,
 }
@@ -1873,6 +1875,7 @@ fn attribute_completion_context(
                     return None;
                 }
                 return match attr_name {
+                    "allow" => Some(AttributeCompletion::AllowArg),
                     "pipeline" => Some(AttributeCompletion::PipelineArg),
                     "share" => Some(AttributeCompletion::ShareArg),
                     _ => None,
@@ -1886,6 +1889,15 @@ fn attribute_completion_context(
                 }
                 if !before[..index].ends_with('#') || !before[index + 1..].trim().is_empty() {
                     return None;
+                }
+                let in_module_body = node.ancestors().any(|ancestor| {
+                    matches!(
+                        ancestor.kind(),
+                        SyntaxKind::MODULE_BODY | SyntaxKind::ASSIGN_BLOCK
+                    )
+                });
+                if in_module_body {
+                    return Some(AttributeCompletion::InstanceName);
                 }
                 let loop_only = node.ancestors().any(|ancestor| {
                     matches!(ancestor.kind(), SyntaxKind::HLS_BODY | SyntaxKind::BLOCK)
@@ -1951,6 +1963,20 @@ fn attribute_completions(context: AttributeCompletion, prefix: &str) -> Vec<Luci
                 "share",
                 LucidCompletionKind::Keyword,
                 "#[share(false)] — Enable or disable resource sharing",
+            ));
+        }
+        AttributeCompletion::InstanceName => {
+            candidates.push(completion(
+                "allow",
+                LucidCompletionKind::Keyword,
+                "#[allow(unconnected)] — Suppress unconnected instance output warnings",
+            ));
+        }
+        AttributeCompletion::AllowArg => {
+            candidates.push(completion(
+                "unconnected",
+                LucidCompletionKind::Keyword,
+                "unconnected or unconnected(port1, ...) — Suppress unconnected output warnings (L0511)",
             ));
         }
         AttributeCompletion::PipelineArg => {

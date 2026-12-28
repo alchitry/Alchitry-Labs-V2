@@ -360,3 +360,58 @@ fn always_local_sig_checks_read_before_write_without_latch_or_partial_driver_err
         "{nested_and_same_named_locals:#?}"
     );
 }
+
+#[test]
+fn allow_unconnected_suppresses_instance_output_warnings() {
+    let base = "module child (input clk, output a, output b) {\n    always {\n        a = clk\n        b = ~clk\n    }\n}\n";
+
+    let unsuppressed = check(&format!(
+        "{base}module top (input clk) {{\n    child c (.clk(clk))\n}}\n"
+    ));
+    let l0511: Vec<_> = unsuppressed.iter().filter(|d| d.code == "L0511").collect();
+    assert_eq!(l0511.len(), 2, "{unsuppressed:#?}");
+
+    let allow_all = check(&format!(
+        "{base}module top (input clk) {{\n    #[allow(unconnected)]\n    child c (.clk(clk))\n}}\n"
+    ));
+    assert!(allow_all.is_empty(), "{allow_all:#?}");
+
+    let allow_one = check(&format!(
+        "{base}module top (input clk) {{\n    #[allow(unconnected(a))]\n    child c (.clk(clk))\n}}\n"
+    ));
+    let remaining: Vec<_> = allow_one.iter().filter(|d| d.code == "L0511").collect();
+    assert_eq!(remaining.len(), 1, "{allow_one:#?}");
+    assert!(remaining[0].message.contains("c.b"), "{remaining:#?}");
+
+    let allow_both_in_assign_block = check(&format!(
+        "{base}module top (input clk) {{\n    .clk(clk) {{\n        #[allow(unconnected(a, b))]\n        child c\n    }}\n}}\n"
+    ));
+    assert!(
+        allow_both_in_assign_block.is_empty(),
+        "{allow_both_in_assign_block:#?}"
+    );
+
+    let invalid_ports = check(&format!(
+        "{base}module top (input clk) {{\n    #[allow(unconnected(clk, missing))]\n    child c (.clk(clk))\n}}\n"
+    ));
+    let attr_diags: Vec<_> = invalid_ports.iter().filter(|d| d.code == "L0305").collect();
+    assert_eq!(attr_diags.len(), 2, "{invalid_ports:#?}");
+    assert!(
+        attr_diags
+            .iter()
+            .any(|d| d.message.contains("is not an output port")),
+        "{attr_diags:#?}"
+    );
+    assert!(
+        attr_diags
+            .iter()
+            .any(|d| d.message.contains("Unknown port 'missing'")),
+        "{attr_diags:#?}"
+    );
+
+    let invalid_attr = check(&format!(
+        "{base}module top (input clk) {{\n    #[bogus]\n    #[allow(unknown_lint)]\n    child c (.clk(clk))\n}}\n"
+    ));
+    let invalid_attr_diags: Vec<_> = invalid_attr.iter().filter(|d| d.code == "L0305").collect();
+    assert_eq!(invalid_attr_diags.len(), 2, "{invalid_attr:#?}");
+}

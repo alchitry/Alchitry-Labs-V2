@@ -180,7 +180,7 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 format!("DFF q signal '{}' is never read", signal.name),
                 Vec::new(),
             ),
-            SignalKind::InstanceOutput if !signal.connected => emit(
+            SignalKind::InstanceOutput if !signal.connected && !signal.allow_unconnected => emit(
                 db,
                 file,
                 range_of(signal),

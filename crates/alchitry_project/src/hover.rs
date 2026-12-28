@@ -609,6 +609,13 @@ const LUCID_ATTRIBUTES: &[AttributeInfo] = &[
         applies_to: "`hls module` and `hls pipeline`.",
     },
     AttributeInfo {
+        name: "allow",
+        signature: "#[allow(unconnected)] / #[allow(unconnected(port1, ...))]",
+        description: "Suppresses unconnected instance output warnings (`L0511`) on a module instance. Use `unconnected` to silence all unconnected outputs on the instance, or `unconnected(port1, port2)` to silence specific output ports.",
+        values: "`unconnected` or `unconnected(port1, port2, ...)` naming output ports of the instantiated module.",
+        applies_to: "module instance declarations.",
+    },
+    AttributeInfo {
         name: "share",
         signature: "#[share(enabled)]",
         description: "Enables or disables Calyx hardware resource sharing (`cell-share`). Disabling sharing can improve Fmax on timing-critical paths by reducing state-mux fan-in.",
@@ -656,6 +663,7 @@ fn attribute_token(
         }
     });
     if in_attr_arg_value
+        && name != "allow"
         && matches!(
             token.kind(),
             SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID

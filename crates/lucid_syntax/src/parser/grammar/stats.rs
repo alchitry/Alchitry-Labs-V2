@@ -2,7 +2,7 @@ use rowan::TextRange;
 
 use crate::{
     SyntaxKind,
-    parser::{Parser, TokenSet},
+    parser::{Marker, Parser, TokenSet},
 };
 
 use super::{expr::expr, items::skip_balanced_braces, types};
@@ -87,6 +87,7 @@ fn stat(parser: &mut Parser<'_>) {
         Some(SyntaxKind::ENUM_KW) => enum_dec(parser),
         Some(SyntaxKind::STRUCT_KW) => struct_dec(parser),
         Some(SyntaxKind::ALWAYS_KW) => super::always::always_block(parser),
+        Some(SyntaxKind::HASH) if super::hls::at_attribute(parser) => attributed_stat(parser),
         Some(SyntaxKind::HASH | SyntaxKind::DOT) => assign_block(parser),
         Some(SyntaxKind::TEST_KW | SyntaxKind::FUN_KW) => unsupported_test_or_fun(parser),
         Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => {
@@ -214,6 +215,10 @@ fn struct_member(parser: &mut Parser<'_>) {
 
 pub(crate) fn module_inst(parser: &mut Parser<'_>) {
     let marker = parser.start();
+    module_inst_with_marker(parser, marker);
+}
+
+fn module_inst_with_marker(parser: &mut Parser<'_>, marker: Marker) {
     types::name(parser);
     parser.eat_nls();
     types::name(parser);
@@ -227,6 +232,26 @@ pub(crate) fn module_inst(parser: &mut Parser<'_>) {
     }
     semi(parser);
     marker.complete(parser, SyntaxKind::MODULE_INST);
+}
+
+fn attributed_stat(parser: &mut Parser<'_>) {
+    let marker = parser.start();
+    while super::hls::at_attribute(parser) {
+        super::hls::attribute(parser);
+        parser.eat_nls();
+    }
+    if matches!(
+        parser.nth(0),
+        Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID)
+    ) {
+        module_inst_with_marker(parser, marker);
+    } else {
+        parser.error(
+            "attributes in a module body are only supported before module instances",
+            parser.current_range(),
+        );
+        marker.complete(parser, SyntaxKind::ERROR);
+    }
 }
 
 fn inst_cons(parser: &mut Parser<'_>) {
@@ -280,6 +305,7 @@ fn assign_block(parser: &mut Parser<'_>) {
             Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => {
                 module_inst(parser)
             }
+            Some(SyntaxKind::HASH) if super::hls::at_attribute(parser) => attributed_stat(parser),
             Some(SyntaxKind::HASH | SyntaxKind::DOT) => assign_block(parser),
             _ => parser.recover_balanced(
                 "unexpected token in assignment block",

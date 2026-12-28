@@ -56,7 +56,7 @@ pub(crate) fn hls_module(parser: &mut Parser<'_>) {
     marker.complete(parser, SyntaxKind::HLS_MODULE);
 }
 
-fn attribute(parser: &mut Parser<'_>) {
+pub(crate) fn attribute(parser: &mut Parser<'_>) {
     let marker = parser.start();
     parser.expect(SyntaxKind::HASH);
     parser.expect(SyntaxKind::L_BRACKET);

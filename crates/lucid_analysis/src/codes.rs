@@ -23,6 +23,7 @@ pub const DECLARATION_NAME_CASE: &str = "L0301";
 pub const DUPLICATE_BODY_NAME: &str = "L0302";
 pub const WRITE_READ_ONLY: &str = "L0303";
 pub const INVALID_STATEMENT: &str = "L0304";
+pub const INVALID_ATTRIBUTE: &str = "L0305";
 pub const DUPLICATE_CASE_VALUE: &str = "L0310";
 pub const CASE_JUNK: &str = "L0311";
 pub const INVALID_REPEAT_VARIABLE: &str = "L0312";
