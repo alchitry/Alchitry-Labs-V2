@@ -42,6 +42,13 @@ impl Workspace {
             });
         }
         let file_data = self.file(file)?;
+        if matches!(
+            file_data.language,
+            Language::Acf | Language::NativeConstraint(alchitry_constraints::ConstraintFormat::Acf)
+        ) && let Some(hover) = crate::acf_hover::acf_hover(&file_data.text, offset, self.board)
+        {
+            return Some(hover);
+        }
         if let Some((name, range)) = function_token(&file_data.text, file_data.language, offset)
             && let Some(info) = function_info(file_data.language, &name)
         {
