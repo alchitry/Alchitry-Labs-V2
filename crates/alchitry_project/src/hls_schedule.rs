@@ -20,6 +20,8 @@ pub struct WorkspaceInlayHint {
 #[derive(Clone, Debug)]
 pub(crate) struct CachedHlsSchedule {
     pub(crate) revision: u64,
+    /// Lucid module names explicitly requested for scheduling at `revision`.
+    pub(crate) requested_modules: HashSet<String>,
     /// Reports grouped by original Lucid module name (hiding monomorphization suffixes).
     pub(crate) by_lucid_module: HashMap<String, Vec<ScheduleReport>>,
 }
@@ -78,6 +80,7 @@ impl Workspace {
             return Vec::new();
         }
         let text = file_data.text.clone();
+        let file_source = file_data.source;
         let parsed = lucid_syntax::parse(&text);
         let tree = parsed.tree();
         let hls_modules: Vec<ast::HlsModule> = tree
@@ -97,9 +100,40 @@ impl Workspace {
             .collect();
         self.ensure_hls_schedule_cache(&module_names);
 
-        let Some(cache) = self.cached_hls_schedule.as_ref() else {
-            return Vec::new();
+        let needs_detached_fallback = {
+            let cache = self.cached_hls_schedule.as_ref();
+            module_names.iter().any(|name| {
+                cache
+                    .and_then(|c| c.by_lucid_module.get(name))
+                    .is_none_or(Vec::is_empty)
+            })
         };
+        let detached_reports = if needs_detached_fallback {
+            let file_has_errors = self
+                .diagnostics()
+                .iter()
+                .any(|diag| diag.severity == Severity::Error && diag.file == file);
+            if file_has_errors {
+                HashMap::new()
+            } else {
+                let options = TranslateOptions {
+                    target_family: self.hls_target_family(),
+                    clock_period_ns: self.hls_clock_period_ns(),
+                    ..TranslateOptions::default()
+                };
+                let translation = lucid_sv::translate_file_detached(
+                    &self.db,
+                    self.project,
+                    file_source,
+                    &options,
+                );
+                group_reports_by_lucid_module(&translation)
+            }
+        } else {
+            HashMap::new()
+        };
+
+        let cache = self.cached_hls_schedule.as_ref();
 
         let mut hints = Vec::new();
         for module in &hls_modules {
@@ -107,7 +141,11 @@ impl Workspace {
                 continue;
             };
             let lucid_name = name_node.text();
-            let Some(reports) = cache.by_lucid_module.get(&lucid_name) else {
+            let Some(reports) = cache
+                .and_then(|c| c.by_lucid_module.get(&lucid_name))
+                .filter(|reports| !reports.is_empty())
+                .or_else(|| detached_reports.get(&lucid_name))
+            else {
                 continue;
             };
 
@@ -320,13 +358,30 @@ impl Workspace {
     }
 
     fn ensure_hls_schedule_cache(&mut self, extra_hls_modules: &[String]) {
-        if self
+        let existing_same_revision = self
             .cached_hls_schedule
             .as_ref()
-            .is_some_and(|cache| cache.revision == self.hls_input_revision)
-        {
-            return;
-        }
+            .is_some_and(|cache| cache.revision == self.hls_input_revision);
+        let modules_to_request: Vec<String> = if existing_same_revision {
+            let cache = self
+                .cached_hls_schedule
+                .as_ref()
+                .expect("checked same-revision cache");
+            let missing: Vec<String> = extra_hls_modules
+                .iter()
+                .filter(|name| {
+                    !cache.requested_modules.contains(name.as_str())
+                        && !cache.by_lucid_module.contains_key(name.as_str())
+                })
+                .cloned()
+                .collect();
+            if missing.is_empty() {
+                return;
+            }
+            missing
+        } else {
+            extra_hls_modules.to_vec()
+        };
 
         // Run Salsa diagnostics first: this populates `constraint_cache` (so
         // `.acf` clock frequencies feed `hls_clock_period_ns()`) and tells us
@@ -351,7 +406,7 @@ impl Workspace {
             ..TranslateOptions::default()
         };
         let mut seen = HashSet::new();
-        for name in extra_hls_modules {
+        for name in &modules_to_request {
             if seen.insert(name.as_str()) {
                 options.external_instances.push(ExternalLucidInstance {
                     module: name.clone(),
@@ -361,28 +416,49 @@ impl Workspace {
         }
 
         let translation = self.translate_with(&options);
-        let sv_to_lucid: HashMap<&str, &str> = translation
-            .name_map
-            .modules
-            .iter()
-            .map(|m| (m.sv_module.as_str(), m.lucid_module.as_str()))
-            .collect();
+        let new_reports = group_reports_by_lucid_module(&translation);
 
-        let mut by_lucid_module: HashMap<String, Vec<ScheduleReport>> = HashMap::new();
-        for report in translation.hls_reports {
-            let lucid_name = sv_to_lucid
-                .get(report.module_name.as_str())
-                .copied()
-                .unwrap_or(report.module_name.as_str())
-                .to_owned();
-            by_lucid_module.entry(lucid_name).or_default().push(report);
+        if existing_same_revision && let Some(cache) = self.cached_hls_schedule.as_mut() {
+            for name in modules_to_request {
+                cache.requested_modules.insert(name);
+            }
+            for (lucid_name, reports) in new_reports {
+                cache.by_lucid_module.entry(lucid_name).or_insert(reports);
+            }
+        } else {
+            let requested_modules: HashSet<String> = modules_to_request.into_iter().collect();
+            self.cached_hls_schedule = Some(CachedHlsSchedule {
+                revision: self.hls_input_revision,
+                requested_modules,
+                by_lucid_module: new_reports,
+            });
         }
-
-        self.cached_hls_schedule = Some(CachedHlsSchedule {
-            revision: self.hls_input_revision,
-            by_lucid_module,
-        });
     }
+}
+
+fn group_reports_by_lucid_module(
+    translation: &lucid_sv::Translation,
+) -> HashMap<String, Vec<ScheduleReport>> {
+    let sv_to_lucid: HashMap<&str, &str> = translation
+        .name_map
+        .modules
+        .iter()
+        .map(|m| (m.sv_module.as_str(), m.lucid_module.as_str()))
+        .collect();
+
+    let mut by_lucid_module: HashMap<String, Vec<ScheduleReport>> = HashMap::new();
+    for report in &translation.hls_reports {
+        let lucid_name = sv_to_lucid
+            .get(report.module_name.as_str())
+            .copied()
+            .unwrap_or(report.module_name.as_str())
+            .to_owned();
+        by_lucid_module
+            .entry(lucid_name)
+            .or_default()
+            .push(report.clone());
+    }
+    by_lucid_module
 }
 
 fn for_loop_var_name(for_stat: &ast::ForStat) -> Option<String> {

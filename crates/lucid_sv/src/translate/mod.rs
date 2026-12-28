@@ -38,6 +38,18 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
     translate_with_plan(db, project, options, &plan)
 }
 
+/// Translates the Lucid modules declared in `file` as a detached standalone
+/// unit independent of `project.top` and errors in unrelated project files.
+pub fn translate_file_detached(
+    db: &dyn Db,
+    project: Project,
+    file: SourceFile,
+    options: &TranslateOptions,
+) -> Translation {
+    let preview = monomorphize::build_preview_plan(db, project, file, &HashMap::new());
+    translate_with_plan(db, project, options, &preview.plan)
+}
+
 /// Translates the Lucid modules (and globals) declared in `file` as a detached
 /// live preview independent of `project.top` and external SV callers, applying
 /// any user-supplied parameter overrides for monomorphized modules.

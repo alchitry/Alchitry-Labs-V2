@@ -1,14 +1,20 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
+    ops::Range as ByteRange,
     path::Path,
     rc::Rc,
     sync::OnceLock,
 };
 
+use alchitry_boards::Board;
 use alchitry_library::{ComponentLibrary, LibraryComponent};
-use alchitry_project::ProjectInfo;
+use alchitry_lsp::lsp_convert::{LineIndex, to_lsp_inlay_hint};
+use alchitry_project::{FileRole, ProjectInfo, Workspace};
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt},
+    base::{
+        Disableable, StyledExt, TestSupportExt,
+        input::{InlayHintProvider, Rope},
+    },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
@@ -18,6 +24,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+use lsp_types::InlayHint;
+use text_size::{TextRange, TextSize};
 
 use crate::{
     language::highlighter_factory,
@@ -89,12 +97,53 @@ pub(crate) struct ComponentLibraryWindow {
     error: Option<String>,
 }
 
+struct ComponentPreviewInlayHintProvider {
+    board: Option<Board>,
+}
+
+impl InlayHintProvider for ComponentPreviewInlayHintProvider {
+    fn inlay_hints(
+        &self,
+        text: &Rope,
+        range: ByteRange<usize>,
+        _: &mut Window,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<Vec<InlayHint>>> {
+        let text = text.to_string();
+        if !text.contains("hls") {
+            return Task::ready(Ok(Vec::new()));
+        }
+        let board = self.board;
+        let text_range = TextRange::new(
+            TextSize::from(range.start.min(u32::MAX as usize) as u32),
+            TextSize::from(range.end.min(u32::MAX as usize) as u32),
+        );
+        cx.background_executor().spawn(async move {
+            let mut workspace = Workspace::new_empty();
+            workspace.set_board(board);
+            let Ok(file_id) =
+                workspace.upsert_file("component.luc", text.clone(), FileRole::Library)
+            else {
+                return Ok(Vec::new());
+            };
+            let hints = workspace.inlay_hints(file_id, Some(text_range));
+            let index = LineIndex::new(&text);
+            Ok(hints
+                .iter()
+                .map(|hint| to_lsp_inlay_hint(&index, hint))
+                .collect())
+        })
+    }
+}
+
 impl ComponentLibraryWindow {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         shell: WeakEntity<WorkspaceShell>,
         main_window: AnyWindowHandle,
         catalog: Vec<LibraryComponent>,
         installed: HashSet<String>,
+        board: Option<Board>,
         project_open: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -132,9 +181,11 @@ impl ComponentLibraryWindow {
                     hard_tabs: false,
                 })
         });
+        let inlay_hint_provider = Rc::new(ComponentPreviewInlayHintProvider { board });
         source_editor.update(cx, |state, cx| {
             state.set_highlighter_factory(highlighter_factory(), cx);
             state.set_highlighter("lucid", cx);
+            state.lsp_mut().inlay_hint_provider = Some(inlay_hint_provider);
         });
         let source_scroll = SmoothEditorScroll::new(&source_editor);
 
@@ -1211,6 +1262,7 @@ impl WorkspaceShell {
                     main_window,
                     catalog,
                     installed,
+                    board,
                     project_open,
                     window,
                     cx,

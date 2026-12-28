@@ -698,6 +698,21 @@ impl EditorTabPanel {
         self.last_symbol_highlight_state = None;
     }
 
+    pub(crate) fn refresh_inlay_hints_if_hls(&mut self, cx: &mut App) {
+        let is_hls = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .is_some_and(|doc| doc.language == Language::Lucid && doc.text.contains("hls"));
+        if !is_hls {
+            return;
+        }
+        self.editor.update(cx, |state, cx| {
+            state.refresh(cx);
+        });
+    }
+
     pub(crate) fn sync_overview_ruler(&mut self, cx: &mut App) {
         let has_marks = !self.overview_marks.is_empty() || !self.git_overview_marks.is_empty();
         if self.shared.editor_scrollbar.get() == ScrollbarStyle::Minimal

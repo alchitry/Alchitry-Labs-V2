@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 pub use lucid_calyx::{Bottleneck, BottleneckKind, ScheduleKind, ScheduleReport, TargetFamily};
 pub use monomorphize::{ExternalLucidInstance, ExternalSvCall, external_sv_instantiations};
-pub use translate::{translate, translate_file_preview, translate_with};
+pub use translate::{translate, translate_file_detached, translate_file_preview, translate_with};
 
 pub fn sv_signal_name(lucid: &str) -> String {
     names::legal_name(lucid.to_owned())
