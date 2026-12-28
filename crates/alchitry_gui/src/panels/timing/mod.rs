@@ -17,7 +17,7 @@ use clock_relationships::{
     normalize_clock_name, set_clock_pair_async_in_acf, untimed_port_quickfix_target,
 };
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::{ElementExt, SelectableText, StyledExt, TestSupportExt, TextSelection},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
         button::{Button, ButtonVariants},
@@ -197,6 +197,7 @@ pub(crate) struct TimingPanel {
     path_from_scroll: SmoothScrollHandle,
     path_to_scroll: SmoothScrollHandle,
     status_notice: Option<String>,
+    ignore_next_panel_focus: bool,
 }
 
 impl EventEmitter<PanelEvent> for TimingPanel {}
@@ -340,6 +341,7 @@ impl TimingPanel {
             path_from_scroll: SmoothScrollHandle::default(),
             path_to_scroll: SmoothScrollHandle::default(),
             status_notice: None,
+            ignore_next_panel_focus: false,
         }
     }
 
@@ -754,12 +756,16 @@ impl TimingPanel {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
+                    .cursor_text()
                     .font_family(mono.clone())
                     .text_color(fg)
                     .when_some(pair_tooltip, |el, tip| {
                         el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     })
-                    .child(display_pair),
+                    .child(SelectableText::new(
+                        ("timing-clock-rel-pair-txt", i),
+                        display_pair,
+                    )),
             )
             .child(
                 div()
@@ -781,7 +787,11 @@ impl TimingPanel {
                             .text_color(badge_color)
                             .font_medium()
                             .whitespace_nowrap()
-                            .child(pair.state.label()),
+                            .cursor_text()
+                            .child(SelectableText::new(
+                                ("timing-clock-rel-state-txt", i),
+                                pair.state.label(),
+                            )),
                     ),
             )
             .child(
@@ -789,9 +799,13 @@ impl TimingPanel {
                     .w(px(85.))
                     .flex_shrink_0()
                     .whitespace_nowrap()
+                    .cursor_text()
                     .font_family(mono)
                     .text_color(wns_color)
-                    .child(fmt_slack(pair.interaction_wns_ns)),
+                    .child(SelectableText::new(
+                        ("timing-clock-rel-wns-txt", i),
+                        fmt_slack(pair.interaction_wns_ns),
+                    )),
             )
             .child(
                 div()
@@ -1117,12 +1131,6 @@ impl TimingPanel {
         cx.notify();
     }
 
-    fn copy_current_summary(&mut self, cx: &mut Context<Self>) {
-        if let Some(timing) = self.current_timing() {
-            self.copy_summary(&timing, cx);
-        }
-    }
-
     fn notify_shell(&self, cx: &mut Context<Self>) {
         let shell = self.shell.clone();
         cx.defer(move |cx| {
@@ -1324,47 +1332,6 @@ impl TimingPanel {
         }
     }
 
-    fn copy_summary(&mut self, timing: &TimingSummary, cx: &mut Context<Self>) {
-        let mut out = String::new();
-        out.push_str(&format!(
-            "Timing Status: {} ({} · {})\n",
-            timing.status.label(),
-            timing.toolchain.label(),
-            timing.report_stage.label()
-        ));
-        if let Some(warn) = &timing.marginal_warning {
-            out.push_str(&format!("Warning: {warn}\n"));
-        }
-        if let Some(wns) = timing.wns_ns {
-            out.push_str(&format!("WNS: {wns:+.3} ns"));
-            if let Some(tns) = timing.tns_ns {
-                out.push_str(&format!(" · TNS: {tns:+.3} ns"));
-            }
-            out.push('\n');
-        }
-        if let Some(whs) = timing.whs_ns() {
-            out.push_str(&format!("WHS: {whs:+.3} ns\n"));
-        }
-        if timing.has_multiple_clocks() {
-            out.push_str(&format!("Clocks: {}\n", timing.clocks.len()));
-        } else if let Some(fmax) = timing.estimated_fmax_mhz() {
-            out.push_str(&format!("Est. Fmax: {fmax:.1} MHz\n"));
-        }
-        for path in timing.paths.iter().take(5) {
-            out.push_str(&format!(
-                "Path #{} [{}] slack={} : {} -> {}\n",
-                path.index,
-                path.check_type.label(),
-                fmt_slack(path.slack_ns),
-                path.display_source(),
-                path.display_destination(),
-            ));
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(out));
-        self.status_notice = Some("Copied timing summary to clipboard.".to_owned());
-        cx.notify();
-    }
-
     fn render_header(&self, timing: Option<&TimingSummary>, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
@@ -1438,7 +1405,8 @@ impl TimingPanel {
                             .text_xs()
                             .font_semibold()
                             .text_color(badge_color)
-                            .child(badge_label),
+                            .cursor_text()
+                            .child(SelectableText::new("timing-panel-status-txt", badge_label)),
                     )
                     .children(subtitle.map(|text| {
                         div()
@@ -1446,7 +1414,8 @@ impl TimingPanel {
                             .test_support()
                             .text_xs()
                             .text_color(muted_fg)
-                            .child(text)
+                            .cursor_text()
+                            .child(SelectableText::new("timing-panel-toolchain-txt", text))
                     })),
             )
             .child(
@@ -1470,15 +1439,6 @@ impl TimingPanel {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_editor_highlight(cx);
                             })),
-                        )
-                        .child(
-                            Button::new("timing-copy-summary")
-                                .small()
-                                .outline()
-                                .label("Copy Summary")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.copy_current_summary(cx);
-                                })),
                         )
                     })
                     .when_some(raw_report, |bar, path| {
@@ -1674,6 +1634,7 @@ impl TimingPanel {
                         .flex()
                         .flex_col()
                         .gap_0p5()
+                        .cursor_text()
                         .child(
                             div()
                                 .w_full()
@@ -1681,9 +1642,10 @@ impl TimingPanel {
                                 .text_xs()
                                 .font_semibold()
                                 .text_color(theme.warning)
-                                .child(
+                                .child(SelectableText::new(
+                                    "timing-marginal-title-txt",
                                     "Marginal Timing — Post-Route Physical Optimization Required",
-                                ),
+                                )),
                         )
                         .child(
                             div()
@@ -1691,7 +1653,10 @@ impl TimingPanel {
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(warning.clone()),
+                                .child(SelectableText::new(
+                                    "timing-marginal-body-txt",
+                                    warning.clone(),
+                                )),
                         ),
                 )
                 .into_any_element(),
@@ -1730,6 +1695,7 @@ impl TimingPanel {
                 .flex()
                 .flex_col()
                 .gap_1()
+                .cursor_text()
                 .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
                 .child(
                     div()
@@ -1740,7 +1706,7 @@ impl TimingPanel {
                         .text_ellipsis()
                         .text_xs()
                         .text_color(muted_fg)
-                        .child(title),
+                        .child(SelectableText::new((id, 0usize), title)),
                 )
                 .child(
                     div()
@@ -1753,7 +1719,7 @@ impl TimingPanel {
                         .font_semibold()
                         .font_family(mono.clone())
                         .text_color(accent)
-                        .child(primary_val),
+                        .child(SelectableText::new((id, 1usize), primary_val)),
                 )
                 .child(
                     div()
@@ -1765,7 +1731,7 @@ impl TimingPanel {
                         .text_xs()
                         .font_family(mono.clone())
                         .text_color(muted_fg)
-                        .child(secondary_val),
+                        .child(SelectableText::new((id, 2usize), secondary_val)),
                 )
         };
 
@@ -1877,6 +1843,7 @@ impl TimingPanel {
                     .border_color(theme.border.alpha(0.5))
                     .text_xs()
                     .font_family(theme.mono_font_family.clone())
+                    .cursor_text()
                     .child(
                         div()
                             .id(("timing-clock-name", i))
@@ -1891,7 +1858,10 @@ impl TimingPanel {
                                     Tooltip::new(tip.clone()).build(window, cx)
                                 })
                             })
-                            .child(display_name),
+                            .child(SelectableText::new(
+                                ("timing-clk-name-txt", i),
+                                display_name,
+                            )),
                     )
                     .child(
                         div()
@@ -1899,11 +1869,12 @@ impl TimingPanel {
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_color(theme.muted_foreground)
-                            .child(
+                            .child(SelectableText::new(
+                                ("timing-clk-target-txt", i),
                                 clk.target_mhz()
                                     .map(|m| format!("{m:.1} MHz"))
                                     .unwrap_or_else(|| "—".to_owned()),
-                            ),
+                            )),
                     )
                     .child(
                         div()
@@ -1911,11 +1882,12 @@ impl TimingPanel {
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_color(theme.foreground)
-                            .child(
+                            .child(SelectableText::new(
+                                ("timing-clk-fmax-txt", i),
                                 clk.estimated_fmax_mhz()
                                     .map(|m| format!("{m:.1} MHz"))
                                     .unwrap_or_else(|| "—".to_owned()),
-                            ),
+                            )),
                     )
                     .child(
                         div()
@@ -1923,7 +1895,10 @@ impl TimingPanel {
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_color(row_color)
-                            .child(fmt_slack(clk.wns_ns)),
+                            .child(SelectableText::new(
+                                ("timing-clk-wns-txt", i),
+                                fmt_slack(clk.wns_ns),
+                            )),
                     )
                     .child(
                         div()
@@ -1931,7 +1906,10 @@ impl TimingPanel {
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_color(slack_color(clk.whs_ns, theme))
-                            .child(fmt_slack(clk.whs_ns)),
+                            .child(SelectableText::new(
+                                ("timing-clk-whs-txt", i),
+                                fmt_slack(clk.whs_ns),
+                            )),
                     )
                     .child(
                         div()
@@ -1939,11 +1917,12 @@ impl TimingPanel {
                             .flex_shrink_0()
                             .whitespace_nowrap()
                             .text_color(theme.muted_foreground)
-                            .child(
+                            .child(SelectableText::new(
+                                ("timing-clk-failing-txt", i),
                                 clk.failing_endpoints
                                     .map(|f| f.to_string())
                                     .unwrap_or_else(|| "—".to_owned()),
-                            ),
+                            )),
                     )
             };
 
@@ -2091,37 +2070,49 @@ impl TimingPanel {
                 .flex_col()
                 .gap_1p5()
                 .child(div().text_sm().font_semibold().child("Automated Diagnosis"))
-                .children(diag_items.iter().map(|(title, suggestion)| {
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .p_2p5()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(warning_color.alpha(0.45))
-                        .bg(warning_color.alpha(0.08))
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .child(
+                .children(
+                    diag_items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, (title, suggestion))| {
                             div()
                                 .w_full()
                                 .min_w_0()
-                                .text_xs()
-                                .font_semibold()
-                                .text_color(warning_color)
-                                .child(title.clone()),
-                        )
-                        .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(fg_color)
-                                .child(suggestion.clone()),
-                        )
-                }))
+                                .overflow_hidden()
+                                .p_2p5()
+                                .rounded_sm()
+                                .border_1()
+                                .border_color(warning_color.alpha(0.45))
+                                .bg(warning_color.alpha(0.08))
+                                .flex()
+                                .flex_col()
+                                .gap_0p5()
+                                .cursor_text()
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(warning_color)
+                                        .child(SelectableText::new(
+                                            ("timing-ov-diag-title", i),
+                                            title.clone(),
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_xs()
+                                        .text_color(fg_color)
+                                        .child(SelectableText::new(
+                                            ("timing-ov-diag-body", i),
+                                            suggestion.clone(),
+                                        )),
+                                )
+                        }),
+                )
         });
 
         // Clock interactions
@@ -2168,6 +2159,7 @@ impl TimingPanel {
                                     .when(i > 0, |r| r.border_t_1().border_color(border.alpha(0.5)))
                                     .text_xs()
                                     .font_family(mono.clone())
+                                    .cursor_text()
                                     .child(
                                         div()
                                             .id(("timing-clock-interaction-pair", i))
@@ -2181,7 +2173,10 @@ impl TimingPanel {
                                                     Tooltip::new(tip.clone()).build(window, cx)
                                                 })
                                             })
-                                            .child(display_pair),
+                                            .child(SelectableText::new(
+                                                ("timing-ci-pair-txt", i),
+                                                display_pair,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -2190,12 +2185,16 @@ impl TimingPanel {
                                             .items_center()
                                             .gap_3()
                                             .whitespace_nowrap()
-                                            .child(fmt_slack(ci.wns_ns))
-                                            .child(
-                                                div()
-                                                    .text_color(color)
-                                                    .child(ci.inter_clock_constraints.clone()),
-                                            ),
+                                            .child(SelectableText::new(
+                                                ("timing-ci-wns-txt", i),
+                                                fmt_slack(ci.wns_ns),
+                                            ))
+                                            .child(div().text_color(color).child(
+                                                SelectableText::new(
+                                                    ("timing-ci-constraint-txt", i),
+                                                    ci.inter_clock_constraints.clone(),
+                                                ),
+                                            )),
                                     )
                             }),
                     ),
@@ -2216,7 +2215,7 @@ impl TimingPanel {
                         .font_semibold()
                         .child("Constraint & Check-Timing Warnings"),
                 )
-                .children(timing.check_warnings.iter().map(|warn| {
+                .children(timing.check_warnings.iter().enumerate().map(|(i, warn)| {
                     div()
                         .w_full()
                         .min_w_0()
@@ -2232,19 +2231,21 @@ impl TimingPanel {
                         .border_color(warning_color.alpha(0.4))
                         .bg(warning_color.alpha(0.06))
                         .text_xs()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(format!("{}: {}", warn.kind, warn.summary)),
-                        )
+                        .cursor_text()
+                        .child(div().flex_1().min_w_0().child(SelectableText::new(
+                            ("timing-warn-msg-txt", i),
+                            format!("{}: {}", warn.kind, warn.summary),
+                        )))
                         .child(
                             div()
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .font_family(mono.clone())
                                 .text_color(warning_color)
-                                .child(warn.count.to_string()),
+                                .child(SelectableText::new(
+                                    ("timing-warn-count-txt", i),
+                                    warn.count.to_string(),
+                                )),
                         )
                 }))
         });
@@ -2406,6 +2407,12 @@ impl TimingPanel {
                 div()
                     .w(px(200.))
                     .flex_none()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, _| {
+                            this.ignore_next_panel_focus = true;
+                        }),
+                    )
                     .child(Input::new(&self.search_input).small().cleanable(true)),
             )
             .child(div().flex_none().child(check_filter_slider))
@@ -2715,6 +2722,7 @@ impl TimingPanel {
                 fmt_ns(path.route_delay_ns),
             ),
         };
+        let path_id = path.index;
         let delay_bar = div()
             .w_full()
             .min_w_0()
@@ -2733,11 +2741,18 @@ impl TimingPanel {
                     .gap_y_0p5()
                     .text_xs()
                     .text_color(muted_fg)
-                    .child(div().min_w_0().child(split_label))
-                    .child(div().min_w_0().child(format!(
-                        "Data Path: {} · Req: {}",
-                        fmt_ns(path.data_path_delay_ns),
-                        fmt_ns(path.requirement_ns)
+                    .cursor_text()
+                    .child(div().min_w_0().child(SelectableText::new(
+                        ("timing-path-split", path_id),
+                        split_label,
+                    )))
+                    .child(div().min_w_0().child(SelectableText::new(
+                        ("timing-path-req", path_id),
+                        format!(
+                            "Data Path: {} · Req: {}",
+                            fmt_ns(path.data_path_delay_ns),
+                            fmt_ns(path.requirement_ns)
+                        ),
                     ))),
             )
             .child(
@@ -2833,7 +2848,13 @@ impl TimingPanel {
                                         .text_xs()
                                         .font_semibold()
                                         .text_color(theme.warning)
-                                        .child(d.badge.clone()),
+                                        .cursor_text()
+                                        .child(SelectableText::new(
+                                            SharedString::from(format!(
+                                                "timing-p{path_id}-diag-badge-{diag_idx}"
+                                            )),
+                                            d.badge.clone(),
+                                        )),
                                 )
                                 .when_some(async_pair, |row, (clk_a, clk_b)| {
                                     let btn_id = if diag_idx == 0 {
@@ -2871,7 +2892,13 @@ impl TimingPanel {
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(theme.foreground)
-                                .child(d.message.clone()),
+                                .cursor_text()
+                                .child(SelectableText::new(
+                                    SharedString::from(format!(
+                                        "timing-p{path_id}-diag-msg-{diag_idx}"
+                                    )),
+                                    d.message.clone(),
+                                )),
                         )
                         .child(
                             div()
@@ -2879,7 +2906,13 @@ impl TimingPanel {
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(muted_fg)
-                                .child(format!("Suggestion: {}", d.suggestion)),
+                                .cursor_text()
+                                .child(SelectableText::new(
+                                    SharedString::from(format!(
+                                        "timing-p{path_id}-diag-sug-{diag_idx}"
+                                    )),
+                                    format!("Suggestion: {}", d.suggestion),
+                                )),
                         )
                 }))
         });
@@ -2906,8 +2939,12 @@ impl TimingPanel {
                         .min_w(px(180.))
                         .text_xs()
                         .text_color(muted_fg)
-                        .child(format!(
-                            "External I/O path involves top-level port `{port_name}`. If this pin is asynchronous (button, LED, reset, slow control), mark it untimed."
+                        .cursor_text()
+                        .child(SelectableText::new(
+                            ("timing-untimed-msg", path_id),
+                            format!(
+                                "External I/O path involves top-level port `{port_name}`. If this pin is asynchronous (button, LED, reset, slow control), mark it untimed."
+                            ),
                         )),
                 )
                 .child(
@@ -3051,8 +3088,13 @@ impl TimingPanel {
                                     .cursor_pointer()
                                     .hover(move |r| r.bg(hover_bg))
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !TextSelection::selected_text(window, cx).is_empty() {
+                                            return;
+                                        }
                                         this.jump_to_lucid_location(&loc, window, cx);
                                     }));
+                            } else {
+                                row = row.cursor_text();
                             }
                             let name_color = if clickable { theme.primary } else { fg };
                             let signal_cell = if let Some(translated) = translated_label {
@@ -3070,7 +3112,12 @@ impl TimingPanel {
                                             .whitespace_nowrap()
                                             .text_ellipsis()
                                             .text_color(name_color)
-                                            .child(translated),
+                                            .child(SelectableText::new(
+                                                SharedString::from(format!(
+                                                    "timing-p{path_id}-hop-trans-{i}"
+                                                )),
+                                                translated,
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -3080,7 +3127,12 @@ impl TimingPanel {
                                             .whitespace_nowrap()
                                             .text_ellipsis()
                                             .text_color(muted_fg)
-                                            .child(raw_label),
+                                            .child(SelectableText::new(
+                                                SharedString::from(format!(
+                                                    "timing-p{path_id}-hop-raw-{i}"
+                                                )),
+                                                raw_label,
+                                            )),
                                     )
                             } else {
                                 div()
@@ -3090,7 +3142,12 @@ impl TimingPanel {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(raw_label)
+                                    .child(SelectableText::new(
+                                        SharedString::from(format!(
+                                            "timing-p{path_id}-hop-raw-{i}"
+                                        )),
+                                        raw_label,
+                                    ))
                             };
                             row.child(
                                 div()
@@ -3098,7 +3155,12 @@ impl TimingPanel {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .text_color(muted_fg)
-                                    .child((i + 1).to_string()),
+                                    .child(SelectableText::new(
+                                        SharedString::from(format!(
+                                            "timing-p{path_id}-hop-idx-{i}"
+                                        )),
+                                        (i + 1).to_string(),
+                                    )),
                             )
                             .child(
                                 div()
@@ -3106,7 +3168,12 @@ impl TimingPanel {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .text_color(kind_color)
-                                    .child(kind_label),
+                                    .child(SelectableText::new(
+                                        SharedString::from(format!(
+                                            "timing-p{path_id}-hop-kind-{i}"
+                                        )),
+                                        kind_label,
+                                    )),
                             )
                             .child(signal_cell)
                             .child(
@@ -3115,11 +3182,14 @@ impl TimingPanel {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .text_color(muted_fg)
-                                    .child(
+                                    .child(SelectableText::new(
+                                        SharedString::from(format!(
+                                            "timing-p{path_id}-hop-fanout-{i}"
+                                        )),
                                         hop.fanout
                                             .map(|f| f.to_string())
                                             .unwrap_or_else(|| "—".to_owned()),
-                                    ),
+                                    )),
                             )
                             .child(
                                 div()
@@ -3127,7 +3197,12 @@ impl TimingPanel {
                                     .flex_shrink_0()
                                     .whitespace_nowrap()
                                     .text_color(fg)
-                                    .child(fmt_ns(hop.incr_delay_ns)),
+                                    .child(SelectableText::new(
+                                        SharedString::from(format!(
+                                            "timing-p{path_id}-hop-delay-{i}"
+                                        )),
+                                        fmt_ns(hop.incr_delay_ns),
+                                    )),
                             )
                         })),
                 ))
@@ -3141,15 +3216,26 @@ impl TimingPanel {
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .font_family(mono.clone())
-                .child(div().text_color(fg).child(translated))
-                .child(div().text_color(muted_fg).child(src_raw))
+                .cursor_text()
+                .child(div().text_color(fg).child(SelectableText::new(
+                    ("timing-path-from-trans", path_id),
+                    translated,
+                )))
+                .child(div().text_color(muted_fg).child(SelectableText::new(
+                    ("timing-path-from-raw", path_id),
+                    src_raw,
+                )))
         } else {
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .font_family(mono.clone())
                 .text_color(fg)
-                .child(src_raw)
+                .cursor_text()
+                .child(SelectableText::new(
+                    ("timing-path-from-raw", path_id),
+                    src_raw,
+                ))
         };
 
         let from_scroll_box = div()
@@ -3180,15 +3266,26 @@ impl TimingPanel {
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .font_family(mono.clone())
-                .child(div().text_color(fg).child(translated))
-                .child(div().text_color(muted_fg).child(dst_raw))
+                .cursor_text()
+                .child(div().text_color(fg).child(SelectableText::new(
+                    ("timing-path-to-trans", path_id),
+                    translated,
+                )))
+                .child(div().text_color(muted_fg).child(SelectableText::new(
+                    ("timing-path-to-raw", path_id),
+                    dst_raw,
+                )))
         } else {
             div()
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .font_family(mono.clone())
                 .text_color(fg)
-                .child(dst_raw)
+                .cursor_text()
+                .child(SelectableText::new(
+                    ("timing-path-to-raw", path_id),
+                    dst_raw,
+                ))
         };
 
         let to_scroll_box = div()
@@ -3232,6 +3329,7 @@ impl TimingPanel {
                         .justify_between()
                         .gap_x_3()
                         .gap_y_1()
+                        .cursor_text()
                         .child(
                             div()
                                 .min_w_0()
@@ -3241,11 +3339,14 @@ impl TimingPanel {
                                 .text_sm()
                                 .font_semibold()
                                 .text_color(slack_color(path.slack_ns, theme))
-                                .child(format!(
-                                    "Path #{} · {} · Slack {}",
-                                    path.index,
-                                    path.check_type.label(),
-                                    fmt_slack(path.slack_ns)
+                                .child(SelectableText::new(
+                                    ("timing-path-title", path_id),
+                                    format!(
+                                        "Path #{} · {} · Slack {}",
+                                        path.index,
+                                        path.check_type.label(),
+                                        fmt_slack(path.slack_ns)
+                                    ),
                                 )),
                         )
                         .child(
@@ -3257,10 +3358,13 @@ impl TimingPanel {
                                 .text_xs()
                                 .font_family(mono.clone())
                                 .text_color(muted_fg)
-                                .child(format!(
-                                    "{} → {}",
-                                    path.launch_clock.as_deref().unwrap_or("—"),
-                                    path.capture_clock.as_deref().unwrap_or("—"),
+                                .child(SelectableText::new(
+                                    ("timing-path-clocks", path_id),
+                                    format!(
+                                        "{} → {}",
+                                        path.launch_clock.as_deref().unwrap_or("—"),
+                                        path.capture_clock.as_deref().unwrap_or("—"),
+                                    ),
                                 )),
                         ),
                 )
@@ -3450,12 +3554,16 @@ impl TimingPanel {
                                         .text_xs()
                                         .font_semibold()
                                         .font_family(mono.clone())
+                                        .cursor_text()
                                         .when_some(title_tooltip, |el, tip| {
                                             el.tooltip(move |window, cx| {
                                                 Tooltip::new(tip.clone()).build(window, cx)
                                             })
                                         })
-                                        .child(display_title),
+                                        .child(SelectableText::new(
+                                            ("timing-hs-title-txt", i),
+                                            display_title,
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -3463,11 +3571,15 @@ impl TimingPanel {
                                         .min_w_0()
                                         .text_xs()
                                         .text_color(muted_fg)
-                                        .child(format!(
-                                            "{} failing / {} total paths · Worst slack: {}",
-                                            hs.failing_paths,
-                                            hs.total_paths,
-                                            fmt_slack(hs.worst_slack_ns)
+                                        .cursor_text()
+                                        .child(SelectableText::new(
+                                            ("timing-hs-meta-txt", i),
+                                            format!(
+                                                "{} failing / {} total paths · Worst slack: {}",
+                                                hs.failing_paths,
+                                                hs.total_paths,
+                                                fmt_slack(hs.worst_slack_ns)
+                                            ),
                                         )),
                                 ),
                         )
@@ -3486,7 +3598,11 @@ impl TimingPanel {
                                         .font_semibold()
                                         .font_family(mono.clone())
                                         .text_color(s_color)
-                                        .child(fmt_slack(hs.worst_slack_ns)),
+                                        .cursor_text()
+                                        .child(SelectableText::new(
+                                            ("timing-hs-slack-txt", i),
+                                            fmt_slack(hs.worst_slack_ns),
+                                        )),
                                 )
                                 .child(
                                     Button::new(("timing-hotspot-filter", i))
@@ -3695,7 +3811,10 @@ impl TimingPanel {
                                     })
                                     .cursor_pointer()
                                     .hover(move |r| r.bg(muted))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !TextSelection::selected_text(window, cx).is_empty() {
+                                            return;
+                                        }
                                         this.baseline_history_index = Some(idx);
                                         cx.notify();
                                     }))
@@ -3706,11 +3825,14 @@ impl TimingPanel {
                                             .w(px(55.))
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .child(if is_baseline {
-                                                format!("#{} *", idx + 1)
-                                            } else {
-                                                format!("#{}", idx + 1)
-                                            }),
+                                            .child(SelectableText::new(
+                                                ("timing-hist-run-txt", idx),
+                                                if is_baseline {
+                                                    format!("#{} *", idx + 1)
+                                                } else {
+                                                    format!("#{}", idx + 1)
+                                                },
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -3718,7 +3840,10 @@ impl TimingPanel {
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
                                             .text_color(muted_fg)
-                                            .child(entry.toolchain.label()),
+                                            .child(SelectableText::new(
+                                                ("timing-hist-tool-txt", idx),
+                                                entry.toolchain.label(),
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -3726,7 +3851,10 @@ impl TimingPanel {
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
                                             .text_color(status_color)
-                                            .child(entry.status.label()),
+                                            .child(SelectableText::new(
+                                                ("timing-hist-status-txt", idx),
+                                                entry.status.label(),
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -3734,7 +3862,10 @@ impl TimingPanel {
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
                                             .text_color(slack_color(entry.wns_ns, theme))
-                                            .child(fmt_slack(entry.wns_ns)),
+                                            .child(SelectableText::new(
+                                                ("timing-hist-wns-txt", idx),
+                                                fmt_slack(entry.wns_ns),
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -3742,25 +3873,29 @@ impl TimingPanel {
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
                                             .text_color(delta_color)
-                                            .child(if is_baseline {
-                                                "baseline".to_owned()
-                                            } else {
-                                                delta_wns
-                                                    .map(|d| format!("{d:+.3} ns"))
-                                                    .unwrap_or_else(|| "—".to_owned())
-                                            }),
+                                            .child(SelectableText::new(
+                                                ("timing-hist-delta-txt", idx),
+                                                if is_baseline {
+                                                    "baseline".to_owned()
+                                                } else {
+                                                    delta_wns
+                                                        .map(|d| format!("{d:+.3} ns"))
+                                                        .unwrap_or_else(|| "—".to_owned())
+                                                },
+                                            )),
                                     )
                                     .child(
                                         div()
                                             .w(px(90.))
                                             .flex_shrink_0()
                                             .whitespace_nowrap()
-                                            .child(
+                                            .child(SelectableText::new(
+                                                ("timing-hist-fmax-txt", idx),
                                                 entry
                                                     .fmax_mhz
                                                     .map(|f| format!("{f:.1} MHz"))
                                                     .unwrap_or_else(|| "—".to_owned()),
-                                            ),
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -3770,7 +3905,10 @@ impl TimingPanel {
                                             .whitespace_nowrap()
                                             .text_ellipsis()
                                             .text_color(muted_fg)
-                                            .child(entry.strategy.clone()),
+                                            .child(SelectableText::new(
+                                                ("timing-hist-strat-txt", idx),
+                                                entry.strategy.clone(),
+                                            )),
                                     )
                             })),
                     ))
@@ -3874,6 +4012,17 @@ impl Render for TimingPanel {
             .id("timing-analyzer-panel")
             .test_support()
             .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    if std::mem::take(&mut this.ignore_next_panel_focus) {
+                        return;
+                    }
+                    if !this.focus_handle.is_focused(window) {
+                        this.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
             .size_full()
             .min_w_0()
             .min_h_0()
@@ -3896,9 +4045,11 @@ impl Render for TimingPanel {
                     .border_color(border)
                     .text_xs()
                     .text_color(muted_fg)
-                    .child(notice)
+                    .cursor_text()
+                    .child(SelectableText::new("timing-status-notice-txt", notice))
             }))
             .child(body)
+            .contain_text_selection("timing-analyzer-selection")
     }
 }
 
