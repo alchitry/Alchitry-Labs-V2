@@ -100,4 +100,54 @@ class BuildingModeTests {
         tester.fullParse(ExprEvalMode.Testing)
         assert(tester.notationManager.hasNoIssues) { tester.notationManager.getReport() }
     }
+
+    @Test
+    fun paramExprAssignedToNestedStructAndArrayMembers() = runBlocking {
+        val tester = ProjectTester(
+            """
+            global BusDef {
+                struct inner_bus {
+                    active,
+                    count[8]
+                }
+                struct outer_bus {
+                    inner<inner_bus>,
+                    arr[2][8]
+                }
+            }
+
+            module param_nested_struct #(
+                MAX_COUNT = 100 : MAX_COUNT > 0,
+                SEL = 1 : SEL == 0 || SEL == 1
+            )(
+                input clk,
+                input a<BusDef.inner_bus>,
+                input b<BusDef.inner_bus>,
+                input arr_a[2][8],
+                input arr_b[2][8],
+                output out<BusDef.outer_bus>,
+                output buses[2]<BusDef.inner_bus>,
+                output eq
+            ) {
+                dff counter[8](.clk(clk))
+                sig out_sig<BusDef.outer_bus>
+                sig buses_sig[2]<BusDef.inner_bus>
+
+                always {
+                    counter.d = counter.q + 1
+                    out_sig.inner = SEL ? a : b
+                    out_sig.arr = SEL ? arr_a : arr_b
+                    buses_sig[0].active = counter.q < MAX_COUNT
+                    buses_sig[0].count = counter.q
+                    buses_sig[1] = SEL ? a : b
+                    eq = (out_sig.inner == buses_sig[0]) && buses_sig[0].active
+                    out = out_sig
+                    buses = buses_sig
+                }
+            }
+            """.trimIndent().toSourceFile()
+        )
+        tester.fullParse(ExprEvalMode.Building)
+        assert(tester.notationManager.hasNoIssues) { tester.notationManager.getReport() }
+    }
 }

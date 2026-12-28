@@ -88,17 +88,23 @@ data class UndefinedValue(
     }
 
     override infix fun and(other: Value): UndefinedValue {
-        require(other is SimpleValue || other is UndefinedValue) { "And can only be performed with Undefined or Simple values." }
+        require(width.isCompatibleWith(other.width) || (width.isSimple() && other.width.isSimple())) {
+            "And can only be performed with compatible values."
+        }
         return UndefinedValue(width)
     }
 
     override fun or(other: Value): UndefinedValue {
-        require(other is SimpleValue || other is UndefinedValue) { "Or can only be performed with Undefined or Simple values." }
+        require(width.isCompatibleWith(other.width) || (width.isSimple() && other.width.isSimple())) {
+            "Or can only be performed with compatible values."
+        }
         return UndefinedValue(width)
     }
 
     override fun xor(other: Value): UndefinedValue {
-        require(other is SimpleValue || other is UndefinedValue) { "Xor can only be performed with Undefined or Simple values." }
+        require(width.isCompatibleWith(other.width) || (width.isSimple() && other.width.isSimple())) {
+            "Xor can only be performed with compatible values."
+        }
         return UndefinedValue(width)
     }
 

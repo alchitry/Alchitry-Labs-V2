@@ -46,19 +46,25 @@ data class ArrayValue(
 
     override fun replaceBit(old: Bit, new: Bit) = copy(elements = map { it.replaceBit(old, new) })
 
-    override fun and(other: Value): ArrayValue {
+    override fun and(other: Value): Value {
+        if (other is UndefinedValue && width.isCompatibleWith(other.width))
+            return UndefinedValue(width)
         require(other is ArrayValue) { "ArrayValue can only be and'd with another ArrayValue!" }
         require(other.size == size) { "And operations on ArrayValues must have matching sizes!" }
         return ArrayValue(mapIndexed { index, value -> other[index] and value })
     }
 
-    override fun or(other: Value): ArrayValue {
+    override fun or(other: Value): Value {
+        if (other is UndefinedValue && width.isCompatibleWith(other.width))
+            return UndefinedValue(width)
         require(other is ArrayValue) { "ArrayValue can only be or'd with another ArrayValue!" }
         require(other.size == size) { "Or operations on ArrayValues must have matching sizes!" }
         return ArrayValue(mapIndexed { index, value -> other[index] or value })
     }
 
-    override fun xor(other: Value): ArrayValue {
+    override fun xor(other: Value): Value {
+        if (other is UndefinedValue && width.isCompatibleWith(other.width))
+            return UndefinedValue(width)
         require(other is ArrayValue) { "ArrayValue can only be xor'd with another ArrayValue!" }
         require(other.size == size) { "Xor operations on ArrayValues must have matching sizes!" }
         return ArrayValue(mapIndexed { index, value -> other[index] xor value })
@@ -87,20 +93,29 @@ data class ArrayValue(
         }
     }
 
-    override fun write(selection: List<SignalSelector>, newValue: Value): ArrayValue {
+    override fun write(selection: List<SignalSelector>, newValue: Value): Value {
         if (selection.isEmpty()) {
-            if (newValue !is ArrayValue || newValue.width != width) {
+            if (newValue is UndefinedValue) {
+                require(width.isCompatibleWith(newValue.width)) {
+                    "Incompatible newValue width!"
+                }
+                return UndefinedValue(width)
+            }
+            if (newValue !is ArrayValue || !width.isCompatibleWith(newValue.width)) {
                 error("Incompatible newValue width!")
             }
             return newValue
         }
         when (val selector = selection.first()) {
             is SignalSelector.Bits -> {
+                if (selector.undefined && selector.count(size) == null) {
+                    return UndefinedValue(width)
+                }
                 val last = if (selector.range.last >= 0) selector.range.last else size + selector.range.last
                 val first = if (selector.range.first >= 0) selector.range.first else size + selector.range.first
 
                 val selectedCt = last - first + 1
-                if (selectedCt == 1) {
+                if (selectedCt == 1 && (selector.single || selection.size > 1 || (newValue !is ArrayValue && newValue.width !is ArrayWidth))) {
                     return copy(elements = List(elements.size) {
                         if (it == first)
                             elements[it].write(selection.subList(1, selection.size), newValue)
@@ -108,13 +123,24 @@ data class ArrayValue(
                             elements[it]
                     })
                 } else {
+                    if (newValue is UndefinedValue) {
+                        require(newValue.width is ArrayWidth && width.next.isCompatibleWith(newValue.width.next)) {
+                            "Incompatible newValue width!"
+                        }
+                        return copy(elements = List(elements.size) {
+                            if ((first..last).contains(it))
+                                UndefinedValue(width.next)
+                            else
+                                elements[it]
+                        })
+                    }
                     if (newValue !is ArrayValue)
                         error("Selection is multiple elements but newValue is not an ArrayValue!")
                     if (newValue.elements.size != selectedCt)
                         error("The selection size doesn't match the newValue size!")
                     return copy(elements = List(elements.size) {
                         if ((first..last).contains(it))
-                            newValue.elements[it - selector.range.first]
+                            newValue.elements[it - first]
                         else
                             elements[it]
                     })

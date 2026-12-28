@@ -34,17 +34,23 @@ data class StructValue(
 
     override fun isTrue(): BitValue = BitListValue(values.map { it.isTrue() }, signed = false).isTrue()
 
-    override infix fun and(other: Value): StructValue {
+    override infix fun and(other: Value): Value {
+        if (other is UndefinedValue && width.isCompatibleWith(other.width))
+            return UndefinedValue(width)
         require(other is StructValue && other.type == type) { "And on a StructValue can only be performed between another StructValue of the same type!" }
         return copy(valueMap = mapValues { (k, v) -> v and (other[k]!!) })
     }
 
-    override infix fun or(other: Value): StructValue {
+    override infix fun or(other: Value): Value {
+        if (other is UndefinedValue && width.isCompatibleWith(other.width))
+            return UndefinedValue(width)
         require(other is StructValue && other.type == type) { "Or on a StructValue can only be performed between another StructValue of the same type!" }
         return copy(valueMap = mapValues { (k, v) -> v or (other[k]!!) })
     }
 
-    override infix fun xor(other: Value): StructValue {
+    override infix fun xor(other: Value): Value {
+        if (other is UndefinedValue && width.isCompatibleWith(other.width))
+            return UndefinedValue(width)
         require(other is StructValue && other.type == type) { "Xor on a StructValue can only be performed between another StructValue of the same type!" }
         return copy(valueMap = mapValues { (k, v) -> v xor (other[k]!!) })
     }
@@ -64,8 +70,14 @@ data class StructValue(
         )
     }
 
-    override fun write(selection: List<SignalSelector>, newValue: Value): StructValue {
+    override fun write(selection: List<SignalSelector>, newValue: Value): Value {
         if (selection.isEmpty()) {
+            if (newValue is UndefinedValue) {
+                require(width.isCompatibleWith(newValue.width)) {
+                    "Attempted to write an incompatible value to a StructValue!"
+                }
+                return UndefinedValue(width)
+            }
             require(newValue is StructValue && newValue.width == width) {
                 "Attempted to write an incompatible value to a StructValue!"
             }

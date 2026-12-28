@@ -2,6 +2,8 @@ package basic
 
 import com.alchitry.labs2.parsers.hdl.types.SelectionContext
 import com.alchitry.labs2.parsers.hdl.types.SignalSelector
+import com.alchitry.labs2.parsers.hdl.types.StructMember
+import com.alchitry.labs2.parsers.hdl.types.StructType
 import com.alchitry.labs2.parsers.hdl.values.*
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -43,5 +45,62 @@ class SignalWriteTests {
         assertFailsWith<IllegalArgumentException> {
             bit.write(emptyList(), UndefinedValue(BitListWidth(4)))
         }
+    }
+
+    @Test
+    fun structValueUndefinedMemberWriteTest() {
+        val structType = StructType(
+            "my_bus",
+            linkedMapOf(
+                "active" to StructMember("active", BitWidth, false),
+                "count" to StructMember("count", BitListWidth(8), false)
+            ),
+            null
+        )
+        val structValue = StructWidth(structType).filledWith(Bit.B0, false)
+
+        val updated = structValue.write(
+            listOf(SignalSelector.Struct("active")),
+            UndefinedValue(BitWidth)
+        )
+        assertEquals(
+            StructValue(
+                structType,
+                mapOf(
+                    "active" to UndefinedValue(BitWidth),
+                    "count" to BitListValue(0, 8, false)
+                )
+            ),
+            updated
+        )
+
+        val wholeUndefined = structValue.write(emptyList(), UndefinedValue(StructWidth(structType)))
+        assertEquals(UndefinedValue(StructWidth(structType)), wholeUndefined)
+    }
+
+    @Test
+    fun arrayValueUndefinedSliceWriteTest() {
+        val baseValue = BitListValue("0000", 2, 4, false)
+        val arrayValue = ArrayValue(listOf(baseValue, baseValue, baseValue, baseValue))
+        val sliceUndefined = UndefinedValue(DefinedArrayWidth(2, BitListWidth(4)))
+
+        val updated = arrayValue.write(
+            listOf(SignalSelector.Bits(1..2, SelectionContext.Constant)),
+            sliceUndefined
+        )
+        assertEquals(
+            ArrayValue(
+                listOf(
+                    baseValue,
+                    UndefinedValue(BitListWidth(4)),
+                    UndefinedValue(BitListWidth(4)),
+                    baseValue
+                )
+            ),
+            updated
+        )
+
+        val wholeUndefined = arrayValue.write(emptyList(), UndefinedValue(arrayValue.width))
+        assertEquals(UndefinedValue(arrayValue.width), wholeUndefined)
     }
 }
