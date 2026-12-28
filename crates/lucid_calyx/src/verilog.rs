@@ -237,14 +237,54 @@ fn emit_component(comp: &ir::Component, used_primitives: &mut BTreeSet<String>) 
         writeln!(out, "  end").unwrap();
     }
 
+    // Collect cell names actually referenced by any continuous assignment or FSM guard
+    // so dead placeholder cells left behind by Calyx lowering (e.g. `undef` from
+    // static-group early-reset lowering) are not emitted into the SystemVerilog.
+    let mut referenced_cells = BTreeSet::<String>::new();
+    let mut record_port = |port_ref: &RRC<ir::Port>| {
+        if let ir::PortParent::Cell(cell_weak) = &port_ref.borrow().parent {
+            let cell_rc = cell_weak.upgrade();
+            referenced_cells.insert(cell_rc.borrow().name().to_string());
+        }
+    };
+    for asgn in &comp.continuous_assignments {
+        record_port(&asgn.dst);
+        record_port(&asgn.src);
+        for port in asgn.guard.all_ports() {
+            record_port(&port);
+        }
+    }
+    for fsm in comp.fsms.iter() {
+        let fsm_b = fsm.borrow();
+        for trans in &fsm_b.transitions {
+            if let ir::Transition::Conditional(conds) = trans {
+                for (guard, _) in conds {
+                    for port in guard.all_ports() {
+                        record_port(&port);
+                    }
+                }
+            }
+        }
+    }
+
+    let should_emit_cell = |cell: &ir::Cell| -> bool {
+        match &cell.prototype {
+            ir::CellType::Primitive { name, .. } => {
+                if name == "undef" {
+                    return false;
+                }
+                referenced_cells.contains(cell.name().as_ref())
+            }
+            ir::CellType::Component { .. } => true,
+            ir::CellType::Constant { .. } | ir::CellType::ThisComponent => false,
+        }
+    };
+
     // Declare cell port wires (prefixed with `_c_` so they can never collide with
     // component port names such as `a_in` vs cell `a` port `in`).
     for cell_ref in comp.cells.iter() {
         let cell = cell_ref.borrow();
-        if !matches!(
-            cell.prototype,
-            ir::CellType::Primitive { .. } | ir::CellType::Component { .. }
-        ) {
+        if !should_emit_cell(&cell) {
             continue;
         }
         for port_ref in &cell.ports {
@@ -261,6 +301,9 @@ fn emit_component(comp: &ir::Component, used_primitives: &mut BTreeSet<String>) 
     // Instantiate cells.
     for cell_ref in comp.cells.iter() {
         let cell = cell_ref.borrow();
+        if !should_emit_cell(&cell) {
+            continue;
+        }
         match &cell.prototype {
             ir::CellType::Primitive {
                 name,
@@ -386,8 +429,11 @@ fn port_expr(port_ref: &RRC<ir::Port>, use_hls_go: bool) -> String {
         ir::PortParent::Cell(cell_weak) => {
             let cell_rc = cell_weak.upgrade();
             let cell = cell_rc.borrow();
-            match cell.prototype {
+            match &cell.prototype {
                 ir::CellType::Constant { val, width } => format!("{width}'d{val}"),
+                ir::CellType::Primitive { name, .. } if name == "undef" => {
+                    format!("{}'bx", port.width)
+                }
                 ir::CellType::ThisComponent => {
                     if use_hls_go && port.attributes.has(ir::NumAttr::Go) && port.name == "go" {
                         "_hls_go".to_owned()
