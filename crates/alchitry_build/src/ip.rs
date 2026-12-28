@@ -209,7 +209,6 @@ pub fn generate_mig_core(
     let vivado = resolve_vivado_executable(vivado_path)?;
     let cores_dir = absolute_path(cores_dir)?;
     fs::create_dir_all(&cores_dir)?;
-    ensure_valid_ip_project(board, &cores_dir, &vivado, cancelled, &mut output)?;
     let managed_directory = cores_dir.join("managed_ip_project");
     let mig_dir = cores_dir.join("mig_7series_0");
     let backup_dir = cores_dir.join(".mig_7series_0_backup");
@@ -224,6 +223,10 @@ pub fn generate_mig_core(
     };
 
     let result = (|| {
+        // Validate/rebuild managed_ip_project after backing up mig_7series_0 so
+        // open_project inside mig_ip.tcl does not fail with [IP_Flow 19-993] on
+        // a stale reference to the moved mig_7series_0.xci.
+        ensure_valid_ip_project(board, &cores_dir, &vivado, cancelled, &mut output)?;
         fs::create_dir_all(&managed_directory)?;
         fs::write(managed_directory.join("mig.prj"), mig_project)?;
         let script_path = cores_dir.join("mig_ip.tcl");
@@ -1141,5 +1144,61 @@ mod tests {
             fs::read_to_string(managed_dir.join("mig.prj")).unwrap(),
             "mig-config"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn generate_mig_core_rebuilds_managed_project_after_backing_up_existing_mig() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("mig-regen-order");
+        let cores = temp.path().join("cores");
+        let mig_dir = cores.join("mig_7series_0");
+        let clk_dir = cores.join("clk_wiz_0");
+        let managed_dir = cores.join("managed_ip_project");
+        fs::create_dir_all(&mig_dir).unwrap();
+        fs::create_dir_all(&clk_dir).unwrap();
+        fs::create_dir_all(&managed_dir).unwrap();
+
+        fs::write(mig_dir.join("mig_7series_0.xci"), "old-mig").unwrap();
+        fs::write(clk_dir.join("clk_wiz_0.xci"), "clk").unwrap();
+        fs::write(
+            managed_dir.join("managed_ip_project.xpr"),
+            r#"<Project><FileSet><File Path="$PPRDIR/../mig_7series_0/mig_7series_0.xci"/><File Path="$PPRDIR/../clk_wiz_0/clk_wiz_0.xci"/></FileSet></Project>"#,
+        )
+        .unwrap();
+
+        let mock_vivado = temp.path().join("vivado");
+        let log_file = temp.path().join("invocations.log");
+        fs::write(
+            &mock_vivado,
+            format!(
+                "#!/bin/sh\nset -e\nscript=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"-source\" ]; then shift; script=\"$1\"; fi\n  shift\ndone\nbase=\"$(basename \"$script\")\"\necho \"$base\" >> \"{}\"\nif [ \"$base\" = \"project.tcl\" ]; then\n  if grep -q \"mig_7series_0.xci\" \"$script\"; then echo \"project.tcl should not add missing mig\" >&2; exit 2; fi\n  grep -q \"clk_wiz_0.xci\" \"$script\"\n  printf '<Project/>' > \"{}/managed_ip_project.xpr\"\nelif [ \"$base\" = \"mig_ip.tcl\" ]; then\n  test -f \"{}/mig.prj\"\n  mkdir -p \"{}/mig_7series_0\"\n  printf 'new-mig' > \"{}/mig_7series_0/mig_7series_0.xci\"\nfi\n",
+                log_file.display(),
+                managed_dir.display(),
+                managed_dir.display(),
+                cores.display(),
+                cores.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&mock_vivado).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&mock_vivado, perms).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let status =
+            generate_mig_core(Board::PtV2T200, &cores, Some(&mock_vivado), &cancel, |_| {})
+                .unwrap();
+        assert!(status.success());
+
+        let log = fs::read_to_string(&log_file).unwrap();
+        let scripts: Vec<&str> = log.lines().collect();
+        assert_eq!(scripts, vec!["project.tcl", "mig_ip.tcl"]);
+        assert_eq!(
+            fs::read_to_string(mig_dir.join("mig_7series_0.xci")).unwrap(),
+            "new-mig"
+        );
+        assert!(!cores.join(".mig_7series_0_backup").exists());
     }
 }
