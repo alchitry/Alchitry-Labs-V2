@@ -4,7 +4,7 @@ expression: "translate_fixture(\"statements\")"
 ---
 // ---- lucid_globals.sv ----
 package lucid_globals;
-    localparam G_Codes_BASE = 8'b00001010;
+    localparam G_Codes_BASE = 8'd10;
     localparam logic [1:0] G_Codes_Mode_IDLE = 2'd0;
     localparam logic [1:0] G_Codes_Mode_RUN = 2'd1;
     localparam logic [1:0] G_Codes_Mode_STOP = 2'd2;
@@ -26,42 +26,42 @@ module statements import lucid_globals::*; (
 );
     logic [(8)-1:0] L_sum;
     always_comb begin
-        L_sum = 8'b00001010;
-        total = 1'b0;
+        L_sum = 8'd10;
+        total = 1'd0;
         begin : repeatBlock_i_368
             logic [31:0] R_i, RC_i_368;
-            for (RC_i_368 = 32'd0; RC_i_368 < 3'b100; RC_i_368 = RC_i_368 + 32'd1) begin
-                R_i = 32'(1'b1) + (RC_i_368 * 32'(2'b10));
+            for (RC_i_368 = 32'd0; RC_i_368 < 3'd4; RC_i_368 = RC_i_368 + 32'd1) begin
+                R_i = 32'(1'd1) + (RC_i_368 * 32'(2'd2));
                 L_sum = 9'((L_sum + bits[R_i]));
             end
         end
         begin : repeatBlock_loop_439
             logic [31:0] RC_loop_439;
-            for (RC_loop_439 = 32'd0; RC_loop_439 < 3'b100; RC_loop_439 = RC_loop_439 + 32'd1) begin
-                L_sum = 9'((L_sum + 1'b1));
+            for (RC_loop_439 = 32'd0; RC_loop_439 < 3'd4; RC_loop_439 = RC_loop_439 + 32'd1) begin
+                L_sum = 9'((L_sum + 1'd1));
             end
         end
         case (mode)
             2'b00: begin
-                total = 1'b0;
+                total = 1'd0;
             end
             2'b01: begin
                 total = L_sum;
             end
             default: begin
-                total = 8'b11111111;
+                total = 8'hFF;
             end
         endcase
-        if (bits[1'b0]) begin
+        if (bits[1'd0]) begin
             parity = ^(bits);
         end else begin
-            if (bits[1'b1]) begin
+            if (bits[1'd1]) begin
                 parity = |(bits);
             end else begin
                 parity = &(bits);
             end
         end
         reply = request;
-        reply[(0) +: (6)] = L_sum[3'b101:1'b0];
+        reply[(0) +: (6)] = L_sum[3'd5:1'd0];
     end
 endmodule

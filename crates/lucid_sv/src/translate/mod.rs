@@ -21,7 +21,10 @@ use crate::{
     names::{legal_name, module_name, parameter_name},
 };
 
-use self::module::{SequentialDff, instance_port_types, module_signals};
+use self::{
+    expr::LiteralRadix,
+    module::{SequentialDff, instance_port_types, module_signals},
+};
 
 pub(super) const UNSUPPORTED: &str = "T0001";
 
@@ -53,12 +56,11 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         .map(|structure| (structure.id, structure))
         .collect::<HashMap<_, _>>();
     let mut result = Translation::default();
-    let (global_file, global_struct_types, global_enum_widths, global_diagnostics) =
-        globals::translate_globals(db, project, &index.globals, &global_names, *options);
-    if let Some(global_file) = global_file {
+    let globals = globals::translate_globals(db, project, &index.globals, &global_names, *options);
+    if let Some(global_file) = globals.file {
         result.files.push(global_file);
     }
-    result.diagnostics.extend(global_diagnostics);
+    result.diagnostics.extend(globals.diagnostics);
 
     let ctx = ProjectContext {
         db,
@@ -67,8 +69,9 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
         module_names,
         global_names,
         struct_layouts,
-        global_struct_types,
-        global_enum_widths,
+        global_struct_types: globals.struct_types,
+        global_enum_widths: globals.enum_widths,
+        global_const_radices: globals.const_radices,
         options: *options,
     };
 
@@ -192,6 +195,7 @@ pub(super) struct ProjectContext<'a> {
     pub(super) struct_layouts: HashMap<u32, StructType>,
     pub(super) global_struct_types: HashMap<String, String>,
     pub(super) global_enum_widths: HashMap<String, u32>,
+    pub(super) global_const_radices: HashMap<String, LiteralRadix>,
     pub(super) options: TranslateOptions,
 }
 
@@ -204,6 +208,7 @@ pub(super) struct ModuleState<'a> {
     pub(super) param_map: HashMap<String, String>,
     pub(super) struct_types: HashMap<String, String>,
     pub(super) enum_widths: HashMap<String, u32>,
+    pub(super) const_radices: HashMap<String, LiteralRadix>,
     pub(super) signal_widths: HashMap<String, Width>,
     pub(super) instance_types: HashMap<String, String>,
     pub(super) current_global: Option<String>,
@@ -236,6 +241,7 @@ impl<'a> ModuleState<'a> {
             param_map: HashMap::new(),
             struct_types: HashMap::new(),
             enum_widths: HashMap::new(),
+            const_radices: HashMap::new(),
             signal_widths: HashMap::new(),
             instance_types: HashMap::new(),
             current_global: None,
@@ -731,7 +737,7 @@ mod tests {
             translated.diagnostics
         );
         let text = &translated.files[0].text;
-        assert!(text.contains("($signed(value) >> 1'b1)"), "{text}");
+        assert!(text.contains("($signed(value) >> 1'd1)"), "{text}");
         assert!(text.contains("result ="));
         assert!(!text.contains("$signed(result) ="));
     }
@@ -1221,7 +1227,7 @@ mod tests {
             sv.text
         );
         assert!(
-            sv.text.contains("D_reg1_q[((8) + (1'b0)) +:"),
+            sv.text.contains("D_reg1_q[((8) + (1'd0)) +:"),
             "{}",
             sv.text
         );
@@ -1289,12 +1295,112 @@ mod tests {
         // 2D flattened slice scales by element stride (8 bits)
         assert!(
             sv.text
-                .contains("slice = mat[((0) + (1'b1) * (8)) +: (((2'b10) - (1'b1) + 1) * (8))];"),
+                .contains("slice = mat[((0) + (1'd1) * (8)) +: (((2'd2) - (1'd1) + 1) * (8))];"),
             "{}",
             sv.text
         );
         // Repeat loop variable is not constant-folded away
         assert!(sv.text.contains("acc = R_i;"), "{}", sv.text);
+        assert_sv_clean(&translated.files);
+    }
+
+    #[test]
+    fn constants_preserve_source_radix() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(103),
+            PathBuf::from("src/radices.luc"),
+            concat!(
+                "global Consts {\n",
+                "    const DEC = 8d42\n",
+                "    const HEX = 8hA5\n",
+                "    const BIN = 8b1010_0101\n",
+                "    const PLAIN = 100\n",
+                "    const MIXED = {8hFF, 8d10, 8b11}\n",
+                "}\n",
+                "module radices (output a[8], output b[8], output c[8], output d[8], output e[8]) {\n",
+                "    const LOCAL_HEX = 8h10 + 8h20\n",
+                "    const LOCAL_DEC = 8d5 + 8d7\n",
+                "    const LOCAL_BIN = 4b1010\n",
+                "    always {\n",
+                "        a = Consts.DEC\n",
+                "        b = Consts.HEX\n",
+                "        c = Consts.BIN\n",
+                "        d = LOCAL_HEX\n",
+                "        e = 8h0F\n",
+                "    }\n",
+                "}\n",
+            )
+            .to_owned(),
+        );
+        let project = Project::new(&db, vec![source], Vec::new(), Vec::new(), None);
+        let translated = translate(&db, project);
+        assert!(
+            translated.diagnostics.is_empty(),
+            "{:#?}",
+            translated.diagnostics
+        );
+        let globals = translated
+            .files
+            .iter()
+            .find(|file| file.name == "lucid_globals.sv")
+            .unwrap();
+        assert!(
+            globals.text.contains("localparam G_Consts_DEC = 8'd42;"),
+            "{}",
+            globals.text
+        );
+        assert!(
+            globals.text.contains("localparam G_Consts_HEX = 8'hA5;"),
+            "{}",
+            globals.text
+        );
+        assert!(
+            globals
+                .text
+                .contains("localparam G_Consts_BIN = 8'b10100101;"),
+            "{}",
+            globals.text
+        );
+        assert!(
+            globals.text.contains("localparam G_Consts_PLAIN = 7'd100;"),
+            "{}",
+            globals.text
+        );
+        assert!(
+            globals.text.contains(
+                "localparam logic [2:0][7:0] G_Consts_MIXED = {8'hFF, 8'd10, 8'b00000011};"
+            ),
+            "{}",
+            globals.text
+        );
+
+        let module = translated
+            .files
+            .iter()
+            .find(|file| file.name == "radices.sv")
+            .unwrap();
+        assert!(
+            module.text.contains("localparam LOCAL_HEX = 9'h030;"),
+            "{}",
+            module.text
+        );
+        assert!(
+            module.text.contains("localparam LOCAL_DEC = 9'd12;"),
+            "{}",
+            module.text
+        );
+        assert!(
+            module.text.contains("localparam LOCAL_BIN = 4'b1010;"),
+            "{}",
+            module.text
+        );
+        assert!(module.text.contains("a = 8'd42;"), "{}", module.text);
+        assert!(module.text.contains("b = 8'hA5;"), "{}", module.text);
+        assert!(module.text.contains("c = 8'b10100101;"), "{}", module.text);
+        assert!(module.text.contains("d = 9'h030;"), "{}", module.text);
+        assert!(module.text.contains("e = 8'h0F;"), "{}", module.text);
         assert_sv_clean(&translated.files);
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use lucid_analysis::value::{Constness, Value, Width};
+use lucid_analysis::value::{Bit, BitList, Constness, Value, Width};
 use lucid_syntax::ast;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
@@ -101,7 +101,8 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             && !self.references_locals(expression)
             && let Some(info) = self.expression_info(expression)
             && matches!(info.info.constness, Constness::Constant | Constness::Known)
-            && let Some(literal) = constant_literal(&info.info.value)
+            && let Some(literal) =
+                self.constant_literal_for_expr(&info.info.value, Some(expression))
         {
             return literal;
         }
@@ -1462,18 +1463,234 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         let width = self.expression_info(expression)?.info.value.width();
         width_dimension_size(&width, dimension).map(|size| size.to_string())
     }
+    pub(super) fn expression_radix(&self, expression: &ast::Expr) -> Option<LiteralRadix> {
+        match expression {
+            ast::Expr::Literal(literal) => match literal.token()?.kind() {
+                lucid_syntax::SyntaxKind::BIN => Some(LiteralRadix::Bin),
+                lucid_syntax::SyntaxKind::DEC | lucid_syntax::SyntaxKind::INT => {
+                    Some(LiteralRadix::Dec)
+                }
+                lucid_syntax::SyntaxKind::HEX => Some(LiteralRadix::Hex),
+                _ => None,
+            },
+            ast::Expr::Group(group) => self.expression_radix(&group.expr()?),
+            ast::Expr::Prefix(prefix) => match prefix.op()? {
+                ast::PrefixOp::Negate | ast::PrefixOp::Invert => {
+                    self.expression_radix(&prefix.expr()?)
+                }
+                ast::PrefixOp::Not
+                | ast::PrefixOp::ReduceOr
+                | ast::PrefixOp::ReduceAnd
+                | ast::PrefixOp::ReduceXor => Some(LiteralRadix::Bin),
+            },
+            ast::Expr::Bin(binary) => match binary.op()? {
+                ast::BinOp::LessThan
+                | ast::BinOp::GreaterThan
+                | ast::BinOp::Equal
+                | ast::BinOp::NotEqual
+                | ast::BinOp::GreaterEqual
+                | ast::BinOp::LessEqual
+                | ast::BinOp::LogicalAnd
+                | ast::BinOp::LogicalOr => Some(LiteralRadix::Bin),
+                ast::BinOp::ShiftLeft
+                | ast::BinOp::ShiftRight
+                | ast::BinOp::ShiftLeftArithmetic
+                | ast::BinOp::ShiftRightArithmetic => self.expression_radix(&binary.lhs()?),
+                ast::BinOp::Multiply
+                | ast::BinOp::Divide
+                | ast::BinOp::Add
+                | ast::BinOp::Subtract
+                | ast::BinOp::BitAnd
+                | ast::BinOp::BitXor
+                | ast::BinOp::BitOr => {
+                    let left = binary.lhs().and_then(|expr| self.expression_radix(&expr));
+                    let right = binary.rhs().and_then(|expr| self.expression_radix(&expr));
+                    match (left, right) {
+                        (Some(l), Some(r)) if l == r => Some(l),
+                        (Some(l), None) => Some(l),
+                        (None, Some(r)) => Some(r),
+                        _ => None,
+                    }
+                }
+            },
+            ast::Expr::Ternary(ternary) => {
+                let then_radix = ternary
+                    .then_expr()
+                    .and_then(|expr| self.expression_radix(&expr));
+                let else_radix = ternary
+                    .else_expr()
+                    .and_then(|expr| self.expression_radix(&expr));
+                match (then_radix, else_radix) {
+                    (Some(l), Some(r)) if l == r => Some(l),
+                    (Some(l), None) => Some(l),
+                    (None, Some(r)) => Some(r),
+                    _ => None,
+                }
+            }
+            ast::Expr::Concat(concat) => {
+                let mut agreed: Option<LiteralRadix> = None;
+                for element in concat.elements() {
+                    let radix = self.expression_radix(&element)?;
+                    if !matches!(radix, LiteralRadix::Bin | LiteralRadix::Hex) {
+                        return None;
+                    }
+                    match agreed {
+                        None => agreed = Some(radix),
+                        Some(existing) if existing != radix => return None,
+                        Some(_) => {}
+                    }
+                }
+                agreed
+            }
+            ast::Expr::Dup(dup) => {
+                let rhs = dup.rhs()?;
+                let radix = self.expression_radix(&rhs)?;
+                match radix {
+                    LiteralRadix::Bin => Some(LiteralRadix::Bin),
+                    LiteralRadix::Hex => {
+                        let nibble_aligned = self
+                            .expression_info(&rhs)
+                            .and_then(|info| info.info.width().bit_count())
+                            .is_some_and(|width| width > 0 && width % 4 == 0);
+                        nibble_aligned.then_some(LiteralRadix::Hex)
+                    }
+                    LiteralRadix::Dec => None,
+                }
+            }
+            ast::Expr::Array(array) => {
+                let mut agreed: Option<LiteralRadix> = None;
+                for element in array.elements() {
+                    let radix = self.expression_radix(&element)?;
+                    match agreed {
+                        None => agreed = Some(radix),
+                        Some(existing) if existing != radix => return None,
+                        Some(_) => {}
+                    }
+                }
+                agreed
+            }
+            ast::Expr::FunctionCall(call) => {
+                let id = call.function_id()?;
+                match id.text() {
+                    "$signed" | "$unsigned" | "$resize" | "$reverse" | "$flatten" | "$build" => {
+                        self.expression_radix(&call.args().next()?)
+                    }
+                    _ => None,
+                }
+            }
+            ast::Expr::Signal(signal) => {
+                let names = signal.names().map(|name| name.text()).collect::<Vec<_>>();
+                match names.as_slice() {
+                    [name] => {
+                        if let Some(namespace) = &self.state.current_global {
+                            let qualified = format!("{namespace}.{name}");
+                            if let Some(&radix) = self
+                                .state
+                                .const_radices
+                                .get(&qualified)
+                                .or_else(|| self.ctx.global_const_radices.get(&qualified))
+                            {
+                                return Some(radix);
+                            }
+                        }
+                        self.state.const_radices.get(name).copied()
+                    }
+                    [namespace, name] if self.ctx.global_names.contains(namespace) => {
+                        let qualified = format!("{namespace}.{name}");
+                        self.state
+                            .const_radices
+                            .get(&qualified)
+                            .or_else(|| self.ctx.global_const_radices.get(&qualified))
+                            .copied()
+                    }
+                    _ => None,
+                }
+            }
+            ast::Expr::StructConst(_) => None,
+        }
+    }
+
+    pub(super) fn constant_literal_for_expr(
+        &self,
+        value: &Value,
+        expression: Option<&ast::Expr>,
+    ) -> Option<String> {
+        match value {
+            Value::Bits(_) => {
+                let radix = expression
+                    .and_then(|expr| self.expression_radix(expr))
+                    .unwrap_or(LiteralRadix::Bin);
+                value_literal_with_radix(value, radix)
+            }
+            Value::Array(values) => {
+                let element_exprs = expression.and_then(|expr| {
+                    if let ast::Expr::Array(array) = unwrap_groups(expr.clone()) {
+                        let elements = array.elements().collect::<Vec<_>>();
+                        if elements.len() == values.len() {
+                            return Some(elements);
+                        }
+                    }
+                    None
+                });
+                let fallback_radix = if element_exprs.is_none() {
+                    expression.and_then(|expr| self.expression_radix(expr))
+                } else {
+                    None
+                };
+                let items = match element_exprs {
+                    Some(elements) => values
+                        .iter()
+                        .rev()
+                        .zip(elements.iter())
+                        .map(|(val, elem)| self.constant_literal_for_expr(val, Some(elem)))
+                        .collect::<Option<Vec<_>>>()?,
+                    None => values
+                        .iter()
+                        .rev()
+                        .map(|val| match fallback_radix {
+                            Some(radix) => constant_literal_with_radix(val, radix),
+                            None => constant_literal(val),
+                        })
+                        .collect::<Option<Vec<_>>>()?,
+                };
+                Some(format!("{{{}}}", items.join(", ")))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiteralRadix {
+    Bin,
+    Dec,
+    Hex,
+}
+
+fn unwrap_groups(mut expression: ast::Expr) -> ast::Expr {
+    while let ast::Expr::Group(group) = &expression {
+        let Some(inner) = group.expr() else {
+            break;
+        };
+        expression = inner;
+    }
+    expression
 }
 
 /// Folds constant bits and arrays; arrays list their highest index first, as Labs does.
 pub(super) fn constant_literal(value: &Value) -> Option<String> {
+    constant_literal_with_radix(value, LiteralRadix::Bin)
+}
+
+pub(super) fn constant_literal_with_radix(value: &Value, radix: LiteralRadix) -> Option<String> {
     match value {
-        Value::Bits(_) => value_literal(value),
+        Value::Bits(_) => value_literal_with_radix(value, radix),
         Value::Array(values) => Some(format!(
             "{{{}}}",
             values
                 .iter()
                 .rev()
-                .map(constant_literal)
+                .map(|item| constant_literal_with_radix(item, radix))
                 .collect::<Option<Vec<_>>>()?
                 .join(", ")
         )),
@@ -1482,20 +1699,75 @@ pub(super) fn constant_literal(value: &Value) -> Option<String> {
 }
 
 pub(super) fn value_literal(value: &Value) -> Option<String> {
+    value_literal_with_radix(value, LiteralRadix::Bin)
+}
+
+pub(super) fn value_literal_with_radix(value: &Value, radix: LiteralRadix) -> Option<String> {
     let Value::Bits(bits) = value else {
         return None;
     };
+    let width = bits.width();
+    let sign = if bits.signed { "s" } else { "" };
+    match radix {
+        LiteralRadix::Bin => Some(format_binary_bits(bits, width, sign)),
+        LiteralRadix::Dec => {
+            if let Some(unsigned) = bits.to_bigint(false) {
+                Some(format!("{width}'{sign}d{unsigned}"))
+            } else if !bits.bits.is_empty() && bits.bits.iter().all(|bit| *bit == Bit::Bx) {
+                Some(format!("{width}'{sign}dx"))
+            } else if !bits.bits.is_empty() && bits.bits.iter().all(|bit| *bit == Bit::Bz) {
+                Some(format!("{width}'{sign}dz"))
+            } else {
+                Some(format_binary_bits(bits, width, sign))
+            }
+        }
+        LiteralRadix::Hex => {
+            if let Some(digits) = format_hex_digits(bits) {
+                Some(format!("{width}'{sign}h{digits}"))
+            } else {
+                Some(format_binary_bits(bits, width, sign))
+            }
+        }
+    }
+}
+
+fn format_binary_bits(bits: &BitList, width: u32, sign: &str) -> String {
     let digits = bits
         .bits
         .iter()
         .rev()
         .map(|bit| bit.as_char())
         .collect::<String>();
-    Some(format!(
-        "{}'{}b{digits}",
-        bits.width(),
-        if bits.signed { "s" } else { "" }
-    ))
+    format!("{width}'{sign}b{digits}")
+}
+
+fn format_hex_digits(bits: &BitList) -> Option<String> {
+    if bits.bits.is_empty() {
+        return None;
+    }
+    let mut digits = String::with_capacity(bits.bits.len().div_ceil(4));
+    for nibble in bits.bits.chunks(4).rev() {
+        if nibble.iter().all(|bit| matches!(bit, Bit::B0 | Bit::B1)) {
+            let mut value = 0u8;
+            for (index, bit) in nibble.iter().enumerate() {
+                if *bit == Bit::B1 {
+                    value |= 1 << index;
+                }
+            }
+            digits.push(
+                char::from_digit(u32::from(value), 16)
+                    .expect("nibble is in 0..=15")
+                    .to_ascii_uppercase(),
+            );
+        } else if nibble.iter().all(|bit| *bit == Bit::Bx) {
+            digits.push('x');
+        } else if nibble.iter().all(|bit| *bit == Bit::Bz) {
+            digits.push('z');
+        } else {
+            return None;
+        }
+    }
+    Some(digits)
 }
 
 pub(super) fn translate_literal(text: &str, kind: lucid_syntax::SyntaxKind) -> String {

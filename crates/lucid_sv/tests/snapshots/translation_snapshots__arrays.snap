@@ -23,17 +23,17 @@ typedef struct packed {
 
     T_point [1:0] points;
     always_comb begin
-        L_packed = {8'b00000001, 8'(2'b11), words[(pick) * (8) +: (8)]};
-        joined = {words, {8'b10101010}};
+        L_packed = {8'd1, 8'(2'b11), words[(pick) * (8) +: (8)]};
+        joined = {words, {8'hAA}};
         flat = words;
         rebuilt = flat;
         reversed = _R_reverse_0(words);
         text = {8'b01101000, 8'b01101001};
-        points[1'b0].x = words[(1'b0) * (8) +: (8)];
-        points[1'b0].y = words[(1'b1) * (8) +: (8)];
-        points[1'b1] = points[1'b0];
-        last = 9'((points[1'b1].x + words[(((4) - 1)) * (8) +: (8)]));
-        chosen = words[(1'b1) * (8) + ((($signed(offset)) < 0 ? (8) + ($signed(offset)) : ($signed(offset)))) * (1)];
+        points[1'd0].x = words[(1'd0) * (8) +: (8)];
+        points[1'd0].y = words[(1'd1) * (8) +: (8)];
+        points[1'd1] = points[1'd0];
+        last = 9'((points[1'd1].x + words[(((4) - 1)) * (8) +: (8)]));
+        chosen = words[(1'd1) * (8) + ((($signed(offset)) < 0 ? (8) + ($signed(offset)) : ($signed(offset)))) * (1)];
     end
     function automatic logic [((4) * (8))-1:0] _R_reverse_0(input logic [((4) * (8))-1:0] value);
         integer i;

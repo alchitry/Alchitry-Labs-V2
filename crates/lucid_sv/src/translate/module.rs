@@ -144,6 +144,29 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     self.state.local_enums.insert(name.text());
                 }
             }
+            let consts: Vec<_> = body
+                .stats()
+                .filter_map(|stat| match stat {
+                    ast::Stat::Const(constant) => {
+                        Some((constant.name()?.text(), constant.value()?))
+                    }
+                    _ => None,
+                })
+                .collect();
+            loop {
+                let mut changed = false;
+                for (name, value) in &consts {
+                    if !self.state.const_radices.contains_key(name)
+                        && let Some(radix) = self.expression_radix(value)
+                    {
+                        self.state.const_radices.insert(name.clone(), radix);
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
         }
         self.collect_symbolic_dimensions(module);
         self.collect_struct_widths(module);

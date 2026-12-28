@@ -7,16 +7,16 @@ use lucid_syntax::ast;
 use crate::{SvFile, TranslateOptions};
 
 use super::{
-    ModuleState, ProjectContext, Translator, enum_bit_width, expr::constant_literal,
-    push_localparam,
+    ModuleState, ProjectContext, Translator, enum_bit_width, expr::LiteralRadix, push_localparam,
 };
 
-pub(super) type GlobalTranslation = (
-    Option<SvFile>,
-    HashMap<String, String>,
-    HashMap<String, u32>,
-    Vec<Diagnostic>,
-);
+pub(super) struct GlobalTranslation {
+    pub(super) file: Option<SvFile>,
+    pub(super) struct_types: HashMap<String, String>,
+    pub(super) enum_widths: HashMap<String, u32>,
+    pub(super) const_radices: HashMap<String, LiteralRadix>,
+    pub(super) diagnostics: Vec<Diagnostic>,
+}
 
 pub(super) fn translate_globals(
     db: &dyn Db,
@@ -62,7 +62,13 @@ pub(super) fn translate_globals(
         entries.push((namespace.clone(), source, global, *global_id));
     }
     if entries.is_empty() {
-        return (None, struct_types, enum_widths, Vec::new());
+        return GlobalTranslation {
+            file: None,
+            struct_types,
+            enum_widths,
+            const_radices: HashMap::new(),
+            diagnostics: Vec::new(),
+        };
     }
     let empty_types = ModuleTypes::default();
     let ctx = ProjectContext {
@@ -74,6 +80,7 @@ pub(super) fn translate_globals(
         struct_layouts: HashMap::new(),
         global_struct_types: struct_types.clone(),
         global_enum_widths: enum_widths.clone(),
+        global_const_radices: HashMap::new(),
         options,
     };
     let mut state = ModuleState::new(
@@ -84,6 +91,38 @@ pub(super) fn translate_globals(
     state.struct_types = struct_types.clone();
     state.enum_widths = enum_widths.clone();
     let mut translator = Translator { ctx: &ctx, state };
+
+    let global_consts: Vec<_> = entries
+        .iter()
+        .flat_map(|(namespace, _, global, _)| {
+            global.stats().filter_map(move |stat| match stat {
+                ast::GlobalStat::Const(constant) => Some((
+                    namespace.clone(),
+                    constant.name()?.text(),
+                    constant.value()?,
+                )),
+                _ => None,
+            })
+        })
+        .collect();
+    loop {
+        let mut changed = false;
+        for (namespace, name, value) in &global_consts {
+            let qualified = format!("{namespace}.{name}");
+            if !translator.state.const_radices.contains_key(&qualified) {
+                translator.state.current_global = Some(namespace.clone());
+                if let Some(radix) = translator.expression_radix(value) {
+                    translator.state.const_radices.insert(qualified, radix);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let const_radices = translator.state.const_radices.clone();
+
     let mut output = String::from("package lucid_globals;\n");
     for (namespace, _, global, global_id) in entries {
         let scope = global_scope(db, project, global_id);
@@ -99,9 +138,12 @@ pub(super) fn translate_globals(
                             path.len() == 2 && path[0] == namespace && path[1] == name
                         })
                         .map(|(_, info)| info);
+                    let expr = constant.value();
                     let value = folded
-                        .and_then(|info| constant_literal(&info.value))
-                        .or_else(|| constant.value().map(|value| translator.expression(&value)))
+                        .and_then(|info| {
+                            translator.constant_literal_for_expr(&info.value, expr.as_ref())
+                        })
+                        .or_else(|| expr.map(|value| translator.expression(&value)))
                         .unwrap_or_else(|| "'x".to_owned());
                     let ty = folded
                         .and_then(|info| translator.localparam_type(&info.width()))
@@ -129,13 +171,14 @@ pub(super) fn translate_globals(
         }
     }
     output.push_str("endpackage\n");
-    (
-        Some(SvFile {
+    GlobalTranslation {
+        file: Some(SvFile {
             name: "lucid_globals.sv".to_owned(),
             text: output,
         }),
         struct_types,
         enum_widths,
-        translator.state.diagnostics,
-    )
+        const_radices,
+        diagnostics: translator.state.diagnostics,
+    }
 }
