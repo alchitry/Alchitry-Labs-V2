@@ -28,7 +28,9 @@
 
 ******************************************************************************/
 
-module dbg_transport_spi (
+module dbg_transport_spi #(
+    CORE_ID = 0 : CORE_ID >= 0 && CORE_ID <= 15
+)(
     input clk,
     input rst,
     input sck,
@@ -57,6 +59,7 @@ module dbg_transport_spi (
         dff byte_idx[16](#INIT(0))
         dff op[2](#INIT(0))
         dff sub_op(#INIT(0))
+        dff cmd_match(#INIT(0))
         dff cmd_addr[8](#INIT(0))
         dff wdata_buf[24](#INIT(0))
         dff rdata_buf[32](#INIT(0))
@@ -73,6 +76,7 @@ module dbg_transport_spi (
         dff mf_seq[4](#INIT(0))
     }
 
+    sig id_matches
     sig next_mf_byte[6]
     sig slot_offset[6]
     sig slot_idx[4]
@@ -90,6 +94,7 @@ module dbg_transport_spi (
         cfg_shift.en = 0
         cfg_shift.data = 0
         stream_ready = 0
+        id_matches = (spi.data_out[3:0] == $resize(CORE_ID, 4))
 
         if (reg_resp.valid) {
             rdata_buf.d = reg_resp.rdata
@@ -119,6 +124,7 @@ module dbg_transport_spi (
             byte_idx.d = 0
             op.d = 0
             sub_op.d = 0
+            cmd_match.d = 0
             mf_byte.d = 0
             mf_valid_mask.d = 0
             mf_seq.d = 0
@@ -130,12 +136,17 @@ module dbg_transport_spi (
             if (byte_idx.q == 0) {
                 op.d = spi.data_out[7:6]
                 sub_op.d = spi.data_out[5]
-                if (spi.data_out[7:5] == 3b111) {
+                cmd_match.d = id_matches
+                if (!id_matches) {
+                    tx_next = 8h00
+                } else if (spi.data_out[7:5] == 3b111) {
                     mf_byte.d = 0
                     mf_valid_mask.d = 0
                     mf_seq.d = 0
                     tx_next = DbgDefs.STREAM_SYNC_BYTE
                 }
+            } else if (!cmd_match.q) {
+                tx_next = 8h00
             } else {
                 case (op.q) {
                     DbgDefs.OP_STATUS:

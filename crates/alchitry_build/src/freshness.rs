@@ -193,6 +193,15 @@ pub fn bitstream_status(info: &ProjectInfo, build_dir: impl AsRef<Path>) -> Bits
         return BitstreamStatus::Stale;
     }
 
+    let debug_sidecar = alchitry_project::DebugConfig::sidecar_path(&info.path);
+    if debug_sidecar.is_file() {
+        if is_input_newer_or_missing(&debug_sidecar, reference_time) {
+            return BitstreamStatus::Stale;
+        }
+    } else if build_dir.join(crate::DEBUG_MANIFEST_FILE).is_file() {
+        return BitstreamStatus::Stale;
+    }
+
     for file in &info.files {
         if matches!(
             file.role,

@@ -65,70 +65,316 @@ pub struct InstrumentedResult {
     pub required_components: Vec<&'static str>,
 }
 
-/// Resolves a Lucid signal name (such as `"ctr.q"`, `"led"`, or `"sig_a"`) within
-/// a specific module using `NameMap`.
-fn resolve_sv_signal_in_module(name_map: &NameMap, sv_module: &str, lucid_sig: &str) -> String {
-    if let Some(m) = name_map.modules.iter().find(|m| m.sv_module == sv_module) {
-        if let Some(s) = m.signals.iter().find(|s| s.lucid_name == lucid_sig) {
-            return s.sv_name.clone();
-        }
-        // Also support referencing a DFF by base name (auto-append `.q`)
-        let with_q = format!("{lucid_sig}.q");
-        if let Some(s) = m.signals.iter().find(|s| s.lucid_name == with_q) {
-            return s.sv_name.clone();
-        }
+/// Checks whether `ident` appears as a standalone Verilog identifier in `sv_text`.
+fn has_sv_ident(sv_text: &str, ident: &str) -> bool {
+    if ident.is_empty() {
+        return false;
     }
-    // Fallback to standard Lucid-to-SV naming convention
-    if let Some((dff, field)) = lucid_sig.split_once('.') {
-        if field == "q" {
-            return format!("D_{dff}_q");
+    let is_ident_byte = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let bytes = sv_text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = sv_text[start..].find(ident) {
+        let pos = start + rel;
+        let end = pos + ident.len();
+        let before_ok = pos == 0 || !is_ident_byte(bytes[pos - 1]);
+        let after_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if before_ok && after_ok {
+            return true;
         }
-        if field == "d" {
-            return format!("D_{dff}_d");
-        }
+        start = pos + 1;
     }
-    crate::sv_signal_name(lucid_sig)
+    false
 }
 
-/// Finds the SV module type of child instance `inst_name` inside `parent_sv`.
-fn find_child_module_type(parent_sv: &str, inst_name: &str) -> Option<String> {
-    let lines: Vec<&str> = parent_sv.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        // Matches either `child_mod inst_name (` or `) inst_name (`
-        let pattern = format!(" {inst_name} (");
-        if let Some(before) = trimmed.strip_suffix(&pattern) {
-            let before = before.trim();
-            if before == ")" {
-                // Parameterized instantiation: scan upward for `mod_name #(`
-                for prev in lines[..idx].iter().rev() {
-                    let pt = prev.trim();
-                    if let Some(mod_part) = pt.strip_suffix("#(") {
-                        let mod_name = mod_part.trim();
-                        if !mod_name.is_empty() {
-                            return Some(mod_name.to_owned());
+/// Resolves a Lucid signal expression (such as `"ctr.q"`, `"ctr.q[3:0]"`, `"state"`,
+/// `"led"`, or `"pkt.header"`) within a specific module using `NameMap` and optional SV text.
+pub fn resolve_sv_signal_in_module_with_sv(
+    name_map: &NameMap,
+    sv_module: &str,
+    sv_text: Option<&str>,
+    lucid_sig: &str,
+) -> String {
+    let (base, suffix) = match lucid_sig.find('[') {
+        Some(idx) => (&lucid_sig[..idx], &lucid_sig[idx..]),
+        None => (lucid_sig, ""),
+    };
+
+    if let Some(m) = name_map.modules.iter().find(|m| m.sv_module == sv_module) {
+        if let Some(s) = m.signals.iter().find(|s| s.lucid_name == base) {
+            return format!("{}{suffix}", s.sv_name);
+        }
+        let with_q = format!("{base}.q");
+        if let Some(s) = m.signals.iter().find(|s| s.lucid_name == with_q) {
+            return format!("{}{suffix}", s.sv_name);
+        }
+        if let Some((dff, member)) = base.split_once(".q.") {
+            let dff_q = format!("{dff}.q");
+            if let Some(s) = m.signals.iter().find(|s| s.lucid_name == dff_q) {
+                return format!("{}.{member}{suffix}", s.sv_name);
+            }
+        }
+        if let Some((dff, member)) = base.split_once(".d.") {
+            let dff_d = format!("{dff}.d");
+            if let Some(s) = m.signals.iter().find(|s| s.lucid_name == dff_d) {
+                return format!("{}.{member}{suffix}", s.sv_name);
+            }
+        }
+        if let Some((lhs, rhs)) = base.split_once('.')
+            && rhs != "q"
+            && rhs != "d"
+        {
+            if let Some(s) = m.signals.iter().find(|s| s.lucid_name == lhs) {
+                return format!("{}.{rhs}{suffix}", s.sv_name);
+            }
+            let lhs_q = format!("{lhs}.q");
+            if let Some(s) = m.signals.iter().find(|s| s.lucid_name == lhs_q) {
+                return format!("{}.{rhs}{suffix}", s.sv_name);
+            }
+        }
+    }
+
+    // Fallback to standard Lucid-to-SV naming conventions
+    if let Some((dff, member)) = base.split_once(".q.") {
+        return format!("D_{}_q.{member}{suffix}", crate::sv_signal_name(dff));
+    }
+    if let Some((dff, member)) = base.split_once(".d.") {
+        return format!("D_{}_d.{member}{suffix}", crate::sv_signal_name(dff));
+    }
+    if let Some((dff, field)) = base.split_once('.') {
+        if field == "q" {
+            return format!("D_{}_q{suffix}", crate::sv_signal_name(dff));
+        }
+        if field == "d" {
+            return format!("D_{}_d{suffix}", crate::sv_signal_name(dff));
+        }
+        return format!("{}.{field}{suffix}", crate::sv_signal_name(dff));
+    }
+
+    let sv_base = crate::sv_signal_name(base);
+    if let Some(text) = sv_text {
+        let dff_q = format!("D_{sv_base}_q");
+        if !has_sv_ident(text, &sv_base) && has_sv_ident(text, &dff_q) {
+            return format!("{dff_q}{suffix}");
+        }
+    }
+    format!("{sv_base}{suffix}")
+}
+
+fn is_valid_sv_mod_ident(token: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    if matches!(
+        token,
+        "module"
+            | "endmodule"
+            | "function"
+            | "task"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "case"
+            | "casex"
+            | "casez"
+            | "assign"
+            | "always"
+            | "always_comb"
+            | "always_ff"
+            | "initial"
+            | "return"
+            | "begin"
+            | "end"
+    ) {
+        return false;
+    }
+    let bytes = token.as_bytes();
+    (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+}
+
+/// Finds the matching `)` for an opening `(` at `open_pos`.
+fn find_matching_paren(sv: &str, open_pos: usize) -> Option<usize> {
+    let bytes = sv.as_bytes();
+    if bytes.get(open_pos).copied() != Some(b'(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (offset, &b) in bytes[open_pos..].iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open_pos + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Locates the `(open_paren, close_paren)` byte offsets of a module's header port list.
+fn find_module_port_list_parens(sv: &str) -> Option<(usize, usize)> {
+    let mod_pos = sv
+        .lines()
+        .scan(0usize, |offset, line| {
+            let cur = *offset;
+            *offset += line.len() + 1;
+            Some((cur, line))
+        })
+        .find_map(|(offset, line)| {
+            let trimmed_start = line.trim_start();
+            if trimmed_start.starts_with("module ") {
+                let ws_len = line.len() - trimmed_start.len();
+                Some(offset + ws_len)
+            } else {
+                None
+            }
+        })?;
+
+    let bytes = sv.as_bytes();
+    let mut pos = mod_pos + "module ".len();
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    // Skip module name
+    while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+        pos += 1;
+    }
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    // Skip optional `#( ... )` parameter list
+    if pos + 1 < bytes.len() && bytes[pos] == b'#' {
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos).copied() == Some(b'(') {
+            pos = find_matching_paren(sv, pos)? + 1;
+        }
+    }
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    if bytes.get(pos).copied() != Some(b'(') {
+        return None;
+    }
+    let close = find_matching_paren(sv, pos)?;
+    Some((pos, close))
+}
+
+#[derive(Clone, Debug)]
+struct ChildInstLocation {
+    child_mod: String,
+    sv_inst_name: String,
+    open_paren: usize,
+    close_paren: usize,
+}
+
+/// Finds a child module instantiation `inst_name` inside `parent_sv`, supporting
+/// non-parameterized, single-line `#(...)`, multi-line `#(...)`, and empty `()` port lists.
+fn find_child_instance(parent_sv: &str, inst_name: &str) -> Option<ChildInstLocation> {
+    let escaped = crate::sv_signal_name(inst_name);
+    let mut candidates = vec![inst_name];
+    if escaped != inst_name {
+        candidates.push(escaped.as_str());
+    }
+
+    let mut line_offsets = Vec::new();
+    let mut cur = 0usize;
+    let lines: Vec<&str> = parent_sv.split('\n').collect();
+    for line in &lines {
+        line_offsets.push(cur);
+        cur += line.len() + 1;
+    }
+
+    for cand in candidates {
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let line_no_comment = raw_line.split("//").next().unwrap_or(raw_line);
+            let trimmed = line_no_comment.trim();
+            if trimmed.is_empty() || trimmed.starts_with("module ") {
+                continue;
+            }
+            for pat in [format!(" {cand} ("), format!(" {cand}(")] {
+                let Some(rel_pat) = line_no_comment.find(&pat) else {
+                    continue;
+                };
+                let before = line_no_comment[..rel_pat].trim();
+                let mod_name_opt = if before == ")" {
+                    // Multi-line `#(\n ... \n) inst (`
+                    lines[..idx].iter().rev().find_map(|prev| {
+                        let prev_nc = prev.split("//").next().unwrap_or(prev).trim();
+                        if let Some((mod_part, _)) = prev_nc.split_once("#(") {
+                            let tok = mod_part.split_whitespace().last().unwrap_or("");
+                            is_valid_sv_mod_ident(tok).then(|| tok.to_owned())
+                        } else {
+                            None
                         }
+                    })
+                } else if let Some((mod_part, _)) = before.split_once("#(") {
+                    // Single-line `child_mod #(.W(4)) inst (`
+                    let tok = mod_part.trim();
+                    is_valid_sv_mod_ident(tok).then(|| tok.to_owned())
+                } else {
+                    // Direct `child_mod inst (`
+                    is_valid_sv_mod_ident(before).then(|| before.to_owned())
+                };
+
+                if let Some(child_mod) = mod_name_opt {
+                    let open_paren = line_offsets[idx] + rel_pat + pat.len() - 1;
+                    if let Some(close_paren) = find_matching_paren(parent_sv, open_paren) {
+                        return Some(ChildInstLocation {
+                            child_mod,
+                            sv_inst_name: cand.to_owned(),
+                            open_paren,
+                            close_paren,
+                        });
                     }
                 }
-            } else if let Some(mod_name) = before.split_whitespace().last() {
-                return Some(mod_name.to_owned());
             }
         }
     }
     None
 }
 
+/// Finds the SV module type of child instance `inst_name` inside `parent_sv`.
+pub fn find_child_module_type(parent_sv: &str, inst_name: &str) -> Option<String> {
+    find_child_instance(parent_sv, inst_name).map(|loc| loc.child_mod)
+}
+
+fn find_module_file_idx(translation: &Translation, sv_mod: &str) -> Option<usize> {
+    let target_file = format!("{sv_mod}.sv");
+    let pat_space = format!("module {sv_mod} ");
+    let pat_paren = format!("module {sv_mod}(");
+    let pat_hash = format!("module {sv_mod}#");
+    translation.files.iter().position(|f| {
+        f.name == target_file
+            || f.text.contains(&pat_space)
+            || f.text.contains(&pat_paren)
+            || f.text.contains(&pat_hash)
+    })
+}
+
 /// Injects an `output logic [width-1:0] __alchitry_dbg_tap` port and `assign` into `sv`.
 fn inject_tap_port_and_assign(sv: &str, width: u32, concat_expr: &str) -> Result<String, String> {
-    // Insert port before the closing `);` of the module header
-    let header_end = sv
-        .find(");")
-        .ok_or_else(|| "could not find module port list closing `);`".to_owned())?;
-    let port_decl = format!(",\n    output logic [{width}-1:0] __alchitry_dbg_tap\n");
+    let (open_paren, close_paren) = find_module_port_list_parens(sv)
+        .ok_or_else(|| "could not find module header port list `( ... );`".to_owned())?;
+    let existing_ports = sv[open_paren + 1..close_paren].trim();
+    let port_decl = if existing_ports.is_empty() {
+        format!("\n    output logic [{width}-1:0] __alchitry_dbg_tap\n")
+    } else {
+        format!(",\n    output logic [{width}-1:0] __alchitry_dbg_tap\n")
+    };
+
     let mut out = String::with_capacity(sv.len() + port_decl.len() + concat_expr.len() + 64);
-    out.push_str(&sv[..header_end]);
+    out.push_str(&sv[..close_paren]);
     out.push_str(&port_decl);
-    out.push_str(&sv[header_end..]);
+    out.push_str(&sv[close_paren..]);
 
     let endmod = out
         .rfind("endmodule")
@@ -146,31 +392,314 @@ fn connect_child_tap_in_parent(
     wire_name: &str,
     width: u32,
 ) -> Result<String, String> {
-    let marker = format!(" {inst_name} (");
-    let inst_pos = parent_sv
-        .find(&marker)
+    let (_, header_close) = find_module_port_list_parens(parent_sv)
+        .ok_or_else(|| "could not find parent module header `( ... );`".to_owned())?;
+    let semi_rel = parent_sv[header_close..]
+        .find(';')
+        .ok_or_else(|| "could not find `;` after parent module header".to_owned())?;
+    let decl_pos = header_close + semi_rel + 1;
+
+    let loc = find_child_instance(parent_sv, inst_name)
         .ok_or_else(|| format!("could not find instance `{inst_name}` in parent SV"))?;
-    let rest = &parent_sv[inst_pos..];
-    let close_rel = rest
-        .find(");")
-        .ok_or_else(|| format!("could not find closing `);` for instance `{inst_name}`"))?;
-    let close_abs = inst_pos + close_rel;
-
-    let mut out = String::with_capacity(parent_sv.len() + 128);
-    // Declare wire right before the first `always` or before `inst_pos`
-    let header_end = parent_sv
-        .find(");")
-        .ok_or_else(|| "could not find parent module header closing `);`".to_owned())?;
-    let decl_pos = header_end + 2;
+    let inner_conns = parent_sv[loc.open_paren + 1..loc.close_paren].trim();
     let wire_decl = format!("\n    logic [{width}-1:0] {wire_name};\n");
-    let conn = format!(",\n        .__alchitry_dbg_tap({wire_name})\n    ");
+    let conn = if inner_conns.is_empty() {
+        format!("\n        .__alchitry_dbg_tap({wire_name})\n    ")
+    } else {
+        format!(",\n        .__alchitry_dbg_tap({wire_name})\n    ")
+    };
 
+    let mut out = String::with_capacity(parent_sv.len() + wire_decl.len() + conn.len() + 16);
     out.push_str(&parent_sv[..decl_pos]);
     out.push_str(&wire_decl);
-    out.push_str(&parent_sv[decl_pos..close_abs]);
+    out.push_str(&parent_sv[decl_pos..loc.close_paren]);
     out.push_str(&conn);
-    out.push_str(&parent_sv[close_abs..]);
+    out.push_str(&parent_sv[loc.close_paren..]);
     Ok(out)
+}
+
+/// Redirects existing `usb_tx` drivers in `top_sv` to `__alchitry_dbg_unused_tx`
+/// (declared at the start of the module body before any procedural blocks) when
+/// `dbg_transport_uart` takes ownership of `usb_tx`.
+fn redirect_existing_usb_tx_drivers(top_sv: &str) -> (String, bool) {
+    let Some((_, header_close)) = find_module_port_list_parens(top_sv) else {
+        return (top_sv.to_owned(), false);
+    };
+    let Some(semi_rel) = top_sv[header_close..].find(';') else {
+        return (top_sv.to_owned(), false);
+    };
+    let body_start = header_close + semi_rel + 1;
+    let header = &top_sv[..body_start];
+    let body = &top_sv[body_start..];
+
+    let mut changed = false;
+    let mut new_body = String::with_capacity(body.len() + 64);
+    for (idx, line) in body.split('\n').enumerate() {
+        if idx > 0 {
+            new_body.push('\n');
+        }
+        let trimmed = line.trim_start();
+        let indent_len = line.len() - trimmed.len();
+        let indent = &line[..indent_len];
+
+        let replaced = if let Some(rest) = trimmed.strip_prefix("usb_tx") {
+            let next = rest.as_bytes().first().copied();
+            if matches!(next, Some(b' ' | b'\t' | b'=' | b'<' | b'[')) {
+                changed = true;
+                Some(format!("{indent}__alchitry_dbg_unused_tx{rest}"))
+            } else {
+                None
+            }
+        } else if let Some(after_assign) = trimmed.strip_prefix("assign ") {
+            let after_ws = after_assign.trim_start();
+            if let Some(rest) = after_ws.strip_prefix("usb_tx")
+                && matches!(
+                    rest.as_bytes().first().copied(),
+                    Some(b' ' | b'\t' | b'=' | b'[')
+                )
+            {
+                changed = true;
+                Some(format!("{indent}assign __alchitry_dbg_unused_tx{rest}"))
+            } else {
+                None
+            }
+        } else if line.contains(".tx(usb_tx)") {
+            changed = true;
+            Some(line.replace(".tx(usb_tx)", ".tx(__alchitry_dbg_unused_tx)"))
+        } else {
+            None
+        };
+
+        match replaced {
+            Some(r) => new_body.push_str(&r),
+            None => new_body.push_str(line),
+        }
+    }
+
+    let mut out = String::with_capacity(header.len() + new_body.len() + 48);
+    out.push_str(header);
+    if changed {
+        out.push_str("\n    logic __alchitry_dbg_unused_tx;");
+    }
+    out.push_str(&new_body);
+    (out, changed)
+}
+
+#[derive(Clone, Debug)]
+enum PlannedExpr {
+    Local(String),
+    ChildSlice {
+        child_mod: String,
+        wire_name: String,
+        lsb: u32,
+        width: u32,
+    },
+}
+
+impl PlannedExpr {
+    fn render(&self, mod_plans: &BTreeMap<String, ModTapPlan>) -> String {
+        match self {
+            Self::Local(expr) => expr.clone(),
+            Self::ChildSlice {
+                child_mod,
+                wire_name,
+                lsb,
+                width,
+            } => {
+                let total = mod_plans
+                    .get(child_mod)
+                    .map_or(*width, |plan| plan.total_width);
+                if *lsb == 0 && *width == total {
+                    wire_name.clone()
+                } else if *width == 1 {
+                    format!("{wire_name}[{lsb}]")
+                } else {
+                    format!("{wire_name}[{}:{lsb}]", lsb + width - 1)
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ModTapEntry {
+    lucid_path: String,
+    width: u32,
+    lsb: u32,
+    expr: PlannedExpr,
+}
+
+#[derive(Clone, Debug, Default)]
+struct ModTapPlan {
+    entries: Vec<ModTapEntry>,
+    total_width: u32,
+    /// `(parent_mod, inst_name) -> wire_name`
+    parent_connections: BTreeMap<(String, String), String>,
+}
+
+fn plan_signal_in_module(
+    translation: &Translation,
+    mod_name: &str,
+    lucid_path: &str,
+    width: u32,
+    mod_plans: &mut BTreeMap<String, ModTapPlan>,
+    depth: usize,
+) -> Result<PlannedExpr, String> {
+    if depth > 32 {
+        return Err(format!(
+            "exceeded maximum hierarchy depth while bubbling `{lucid_path}`"
+        ));
+    }
+    let mod_idx = find_module_file_idx(translation, mod_name)
+        .ok_or_else(|| format!("SV file for module `{mod_name}` not found in translation"))?;
+    let mod_sv = &translation.files[mod_idx].text;
+
+    if let Some((inst_cand, inner_path)) = lucid_path.split_once('.')
+        && !inst_cand.contains('[')
+        && let Some(child_loc) = find_child_instance(mod_sv, inst_cand)
+    {
+        if find_module_file_idx(translation, &child_loc.child_mod).is_some() {
+            let child_mod = child_loc.child_mod;
+            let existing = mod_plans.get(&child_mod).and_then(|plan| {
+                plan.entries
+                    .iter()
+                    .find(|e| e.lucid_path == inner_path && e.width == width)
+                    .map(|e| e.lsb)
+            });
+            let entry_lsb = if let Some(lsb) = existing {
+                lsb
+            } else {
+                let child_expr = plan_signal_in_module(
+                    translation,
+                    &child_mod,
+                    inner_path,
+                    width,
+                    mod_plans,
+                    depth + 1,
+                )?;
+                let plan = mod_plans.entry(child_mod.clone()).or_default();
+                let lsb = plan.total_width;
+                plan.total_width = plan
+                    .total_width
+                    .checked_add(width)
+                    .ok_or_else(|| "child tap bus width overflow".to_owned())?;
+                plan.entries.push(ModTapEntry {
+                    lucid_path: inner_path.to_owned(),
+                    width,
+                    lsb,
+                    expr: child_expr,
+                });
+                lsb
+            };
+
+            let wire_name = format!("__alchitry_dbg_tap_{}", child_loc.sv_inst_name);
+            mod_plans
+                .entry(child_mod.clone())
+                .or_default()
+                .parent_connections
+                .insert(
+                    (mod_name.to_owned(), inst_cand.to_owned()),
+                    wire_name.clone(),
+                );
+
+            return Ok(PlannedExpr::ChildSlice {
+                child_mod,
+                wire_name,
+                lsb: entry_lsb,
+                width,
+            });
+        }
+
+        // External / primitive child module not in `translation.files`: only allow if
+        // `NameMap` exposes a synthesized parent-level port wire (e.g. `M_inst_port`).
+        let mapped_in_parent = translation
+            .name_map
+            .modules
+            .iter()
+            .find(|m| m.sv_module == mod_name)
+            .is_some_and(|m| m.signals.iter().any(|s| s.lucid_name == lucid_path));
+        if !mapped_in_parent {
+            return Err(format!(
+                "child SV file for module `{}` (instance `{inst_cand}`) not found",
+                child_loc.child_mod
+            ));
+        }
+    }
+
+    let sv_expr = resolve_sv_signal_in_module_with_sv(
+        &translation.name_map,
+        mod_name,
+        Some(mod_sv),
+        lucid_path,
+    );
+    Ok(PlannedExpr::Local(sv_expr))
+}
+
+/// Returns the ordered list of built-in library component paths required for the
+/// given debugger profile and transport.
+pub fn required_debugger_components(
+    profile: InstrumentProfile,
+    transport: InstrumentTransport,
+) -> Vec<&'static str> {
+    let mut required_components = vec![
+        "Debug/dbg_defs.luc",
+        "Debug/dbg_reg_bank.luc",
+        "Debug/dbg_mem_ctrl.luc",
+        "Memory/simple_dual_port_ram.v",
+    ];
+    match profile {
+        InstrumentProfile::Simple => {
+            required_components
+                .extend(["Debug/dbg_trigger_basic.luc", "Debug/dbg_core_simple.luc"]);
+        }
+        InstrumentProfile::Balanced => {
+            required_components.extend([
+                "Debug/dbg_trigger_basic.luc",
+                "Debug/dbg_compactor.luc",
+                "Debug/dbg_packer_pow2.luc",
+                "Debug/dbg_word_rle.luc",
+                "Debug/dbg_rle_coalescer.luc",
+                "Debug/dbg_core_balanced.luc",
+            ]);
+        }
+        InstrumentProfile::Full => {
+            required_components.extend([
+                "Debug/dbg_trigger_adv.luc",
+                "Debug/dbg_compactor.luc",
+                "Debug/dbg_rle_framer.luc",
+                "Debug/dbg_bit_packer.luc",
+                "Debug/dbg_width_gearbox.luc",
+                "Debug/dbg_core_full.luc",
+            ]);
+        }
+    }
+    match transport {
+        InstrumentTransport::Jtag { .. } => {
+            required_components.extend([
+                "Primitives/bscane2.v",
+                "Memory/async_fifo.luc",
+                "Debug/dbg_jtag_tap_bridge.luc",
+                "Debug/dbg_transport_jtag.luc",
+            ]);
+        }
+        InstrumentTransport::Uart { .. } => {
+            required_components.extend([
+                "Interfaces/uart_rx.luc",
+                "Interfaces/uart_tx.luc",
+                "Debug/dbg_transport_uart.luc",
+            ]);
+        }
+        InstrumentTransport::Spi => {
+            required_components.extend([
+                "Interfaces/spi_peripheral.luc",
+                "Debug/dbg_transport_spi.luc",
+            ]);
+        }
+        InstrumentTransport::Ft => {
+            required_components.push("Debug/dbg_transport_ft.luc");
+        }
+    }
+    required_components
 }
 
 /// Applies signal bubbling and top-level hardware debugger instantiation to a
@@ -182,113 +711,178 @@ pub fn instrument_translation(
     if spec.signals.is_empty() {
         return Err("cannot instrument debugger with zero tapped signals".to_owned());
     }
+    if spec.signals.iter().any(|s| s.width == 0) {
+        return Err("every tapped debugger signal must have width >= 1".to_owned());
+    }
+    if spec.ram_depth < 16 || spec.ram_depth > 32_768 || !spec.ram_depth.is_power_of_two() {
+        return Err(format!(
+            "debugger ram_depth ({}) must be a power of two in 16..=32768",
+            spec.ram_depth
+        ));
+    }
 
-    let total_width: u32 = spec.signals.iter().map(|s| s.width).sum();
+    let total_width: u32 = spec
+        .signals
+        .iter()
+        .try_fold(0u32, |acc, s| acc.checked_add(s.width))
+        .ok_or_else(|| "tapped probe bus width overflow".to_owned())?;
     if total_width == 0 {
         return Err("total tapped probe width must be > 0".to_owned());
     }
-    let probe_width = match spec.profile {
-        InstrumentProfile::Balanced => total_width.max(2).next_power_of_two(),
-        InstrumentProfile::Full => total_width.max(2),
-        InstrumentProfile::Simple => total_width,
-    };
-    let capture_width = match spec.profile {
-        InstrumentProfile::Full => spec.capture_width.unwrap_or(probe_width).min(probe_width),
-        _ => probe_width,
+
+    let (probe_width, capture_width) = match spec.profile {
+        InstrumentProfile::Simple => {
+            if total_width > 255 {
+                return Err(format!(
+                    "Simple profile total probe width ({total_width}) exceeds maximum 255 bits"
+                ));
+            }
+            (total_width, total_width)
+        }
+        InstrumentProfile::Balanced => {
+            if total_width > 128 {
+                return Err(format!(
+                    "Balanced profile total probe width ({total_width}) exceeds maximum 128 bits"
+                ));
+            }
+            let pw = total_width.max(2).next_power_of_two();
+            (pw, pw)
+        }
+        InstrumentProfile::Full => {
+            if total_width > 256 {
+                return Err(format!(
+                    "Full profile total probe width ({total_width}) exceeds maximum 256 bits"
+                ));
+            }
+            let pw = total_width.max(2);
+            let cw = match spec.capture_width {
+                Some(0) => return Err("Full profile capture_width must be >= 1".to_owned()),
+                Some(c) if c > 128 => {
+                    return Err(format!(
+                        "Full profile capture_width ({c}) exceeds maximum 128 bits"
+                    ));
+                }
+                Some(c) => c.min(pw),
+                None => pw.min(128),
+            };
+            if spec.ram_width < cw + 4 || spec.ram_width > 144 {
+                return Err(format!(
+                    "Full profile ram_width ({}) must be in {}..=144",
+                    spec.ram_width,
+                    cw + 4
+                ));
+            }
+            if spec.page_words < 4
+                || spec.page_words > 128
+                || !spec.page_words.is_power_of_two()
+                || spec.page_words > spec.ram_depth
+            {
+                return Err(format!(
+                    "Full profile page_words ({}) must be a power of two in 4..={}",
+                    spec.page_words,
+                    spec.ram_depth.min(128)
+                ));
+            }
+            (pw, cw)
+        }
     };
 
-    let top_file_idx = translation
-        .files
-        .iter()
-        .position(|f| {
-            f.name == format!("{}.sv", spec.top_module)
-                || f.text.contains(&format!("module {} ", spec.top_module))
-                || f.text.contains(&format!("module {}(", spec.top_module))
-        })
+    let top_file_idx = find_module_file_idx(translation, &spec.top_module)
         .ok_or_else(|| format!("top module `{}` not found in translation", spec.top_module))?;
 
-    // Separate top-level signals vs single-hop nested instance signals (`inst.sig` where `inst` is a child module)
-    let mut top_concat_terms: Vec<String> = Vec::new();
-    let mut child_taps: BTreeMap<String, Vec<(String, u32)>> = BTreeMap::new();
-
+    // Pass 1: Recursively plan signal taps across the hierarchy while preserving exact `spec.signals` LSB order.
+    let mut mod_plans: BTreeMap<String, ModTapPlan> = BTreeMap::new();
+    let mut top_planned: Vec<PlannedExpr> = Vec::with_capacity(spec.signals.len());
     for sig in &spec.signals {
-        // Distinguish `dff.q` (top-level DFF) from `child_inst.sig`
-        let is_top_dff = sig
-            .lucid_path
-            .split_once('.')
-            .is_some_and(|(_, rest)| rest == "q" || rest == "d");
-        if !is_top_dff
-            && let Some((inst, inner)) = sig.lucid_path.split_once('.')
-            && find_child_module_type(&translation.files[top_file_idx].text, inst).is_some()
-        {
-            let entry = child_taps.entry(inst.to_owned()).or_default();
-            entry.push((inner.to_owned(), sig.width));
-            continue;
-        }
-        let sv_expr =
-            resolve_sv_signal_in_module(&translation.name_map, &spec.top_module, &sig.lucid_path);
-        top_concat_terms.push(sv_expr);
+        let expr = plan_signal_in_module(
+            translation,
+            &spec.top_module,
+            &sig.lucid_path,
+            sig.width,
+            &mut mod_plans,
+            0,
+        )?;
+        top_planned.push(expr);
     }
 
-    // Bubble each child instance's tapped signals up via `__alchitry_dbg_tap`
-    for (inst_name, inner_sigs) in &child_taps {
-        let child_mod = find_child_module_type(&translation.files[top_file_idx].text, inst_name)
-            .ok_or_else(|| format!("child instance `{inst_name}` not found in top module"))?;
-        let child_file_idx = translation
-            .files
-            .iter()
-            .position(|f| {
-                f.name == format!("{child_mod}.sv")
-                    || f.text.contains(&format!("module {child_mod} "))
-            })
-            .ok_or_else(|| format!("child SV file for module `{child_mod}` not found"))?;
+    // Pass 2a: Connect `.__alchitry_dbg_tap(...)` wires in every parent module (at most once per instance).
+    for plan in mod_plans.values() {
+        let child_width = plan.total_width;
+        for ((parent_mod, inst_name), wire_name) in &plan.parent_connections {
+            let parent_idx = find_module_file_idx(translation, parent_mod)
+                .ok_or_else(|| format!("parent SV file for module `{parent_mod}` not found"))?;
+            let updated_parent = connect_child_tap_in_parent(
+                &translation.files[parent_idx].text,
+                inst_name,
+                wire_name,
+                child_width,
+            )?;
+            translation.files[parent_idx].text = updated_parent;
+        }
+    }
 
-        let child_width: u32 = inner_sigs.iter().map(|(_, w)| *w).sum();
-        // LSB-first ordering matches ManifestSignal lsb offsets (MSB first in SV `{...}`)
-        let mut child_terms: Vec<String> = inner_sigs
+    // Pass 2b: Inject `output logic [W-1:0] __alchitry_dbg_tap` and `assign` into each tapped child module (once per module).
+    for (child_mod, plan) in &mod_plans {
+        let child_idx = find_module_file_idx(translation, child_mod)
+            .ok_or_else(|| format!("child SV file for module `{child_mod}` not found"))?;
+        let mut child_terms: Vec<String> = plan
+            .entries
             .iter()
             .rev()
-            .map(|(s, _)| resolve_sv_signal_in_module(&translation.name_map, &child_mod, s))
+            .map(|entry| entry.expr.render(&mod_plans))
             .collect();
         let concat_expr = if child_terms.len() == 1 {
             child_terms.remove(0)
         } else {
             format!("{{{}}}", child_terms.join(", "))
         };
-
         let updated_child = inject_tap_port_and_assign(
-            &translation.files[child_file_idx].text,
-            child_width,
+            &translation.files[child_idx].text,
+            plan.total_width,
             &concat_expr,
         )?;
-        translation.files[child_file_idx].text = updated_child;
-
-        let wire_name = format!("__alchitry_dbg_tap_{inst_name}");
-        let updated_top = connect_child_tap_in_parent(
-            &translation.files[top_file_idx].text,
-            inst_name,
-            &wire_name,
-            child_width,
-        )?;
-        translation.files[top_file_idx].text = updated_top;
-        top_concat_terms.push(wire_name);
+        translation.files[child_idx].text = updated_child;
     }
 
     // Build top-level probe bus (LSB-first signal order -> MSB-first SV concatenation)
-    let mut sv_terms: Vec<String> = top_concat_terms.into_iter().rev().collect();
+    let mut sv_terms: Vec<String> = top_planned
+        .iter()
+        .rev()
+        .map(|expr| expr.render(&mod_plans))
+        .collect();
     if probe_width > total_width {
         let pad = probe_width - total_width;
         sv_terms.insert(0, format!("{pad}'d0"));
     }
     let bus_expr = format!("{{{}}}", sv_terms.join(", "));
 
-    let clk_sv =
-        resolve_sv_signal_in_module(&translation.name_map, &spec.top_module, &spec.clock_lucid);
+    let top_sv_snapshot = &translation.files[top_file_idx].text;
+    let clk_sv = resolve_sv_signal_in_module_with_sv(
+        &translation.name_map,
+        &spec.top_module,
+        Some(top_sv_snapshot),
+        &spec.clock_lucid,
+    );
     let rst_sv = spec
         .reset_lucid
         .as_deref()
-        .map(|r| resolve_sv_signal_in_module(&translation.name_map, &spec.top_module, r))
+        .map(|r| {
+            resolve_sv_signal_in_module_with_sv(
+                &translation.name_map,
+                &spec.top_module,
+                Some(top_sv_snapshot),
+                r,
+            )
+        })
         .unwrap_or_else(|| "1'b0".to_owned());
+
+    if matches!(spec.transport, InstrumentTransport::Uart { .. }) {
+        let (redirected, changed) =
+            redirect_existing_usb_tx_drivers(&translation.files[top_file_idx].text);
+        if changed {
+            translation.files[top_file_idx].text = redirected;
+        }
+    }
 
     let hash_lo = (spec.schema_hash & 0xFFFF_FFFF) as u32;
     let hash_hi = ((spec.schema_hash >> 32) & 0xFFFF_FFFF) as u32;
@@ -324,8 +918,28 @@ pub fn instrument_translation(
         ),
     };
 
+    let has_dbg_globals = translation
+        .files
+        .iter()
+        .any(|f| f.name == "lucid_globals.sv" && f.text.contains("T_DbgDefs_reg_req"));
+    let (t_req, t_resp, t_cfg, t_stream) = if has_dbg_globals {
+        (
+            "lucid_globals::T_DbgDefs_reg_req",
+            "lucid_globals::T_DbgDefs_reg_resp",
+            "lucid_globals::T_DbgDefs_cfg_shift",
+            "lucid_globals::T_DbgDefs_stream_out",
+        )
+    } else {
+        (
+            "logic [41:0]",
+            "logic [32:0]",
+            "logic [1:0]",
+            "logic [52:0]",
+        )
+    };
+
     let glue = format!(
-        "\n    // --- Alchitry In-Chip Hardware Debugger Auto-Instrumentation ---\n    logic [{probe_width}-1:0] __alchitry_dbg_bus;\n    assign __alchitry_dbg_bus = {bus_expr};\n    logic [41:0] __alchitry_dbg_reg_req;\n    logic [32:0] __alchitry_dbg_reg_resp;\n    logic [1:0] __alchitry_dbg_cfg_shift;\n    logic [52:0] __alchitry_dbg_stream_out;\n    logic __alchitry_dbg_stream_ready;\n{core_inst}{transport_inst}"
+        "\n    // --- Alchitry In-Chip Hardware Debugger Auto-Instrumentation ---\n    logic [{probe_width}-1:0] __alchitry_dbg_bus;\n    assign __alchitry_dbg_bus = {bus_expr};\n    {t_req} __alchitry_dbg_reg_req;\n    {t_resp} __alchitry_dbg_reg_resp;\n    {t_cfg} __alchitry_dbg_cfg_shift;\n    {t_stream} __alchitry_dbg_stream_out;\n    logic __alchitry_dbg_stream_ready;\n{core_inst}{transport_inst}"
     );
 
     let top_sv = &mut translation.files[top_file_idx].text;
@@ -334,61 +948,7 @@ pub fn instrument_translation(
         .ok_or_else(|| "could not find `endmodule` in top SV".to_owned())?;
     top_sv.insert_str(endmod, &glue);
 
-    let mut required_components = vec![
-        "Debug/dbg_defs.luc",
-        "Debug/dbg_reg_bank.luc",
-        "Debug/dbg_mem_ctrl.luc",
-        "Memory/simple_dual_port_ram.v",
-    ];
-    match spec.profile {
-        InstrumentProfile::Simple => {
-            required_components
-                .extend(["Debug/dbg_trigger_basic.luc", "Debug/dbg_core_simple.luc"]);
-        }
-        InstrumentProfile::Balanced => {
-            required_components.extend([
-                "Debug/dbg_trigger_basic.luc",
-                "Debug/dbg_compactor.luc",
-                "Debug/dbg_packer_pow2.luc",
-                "Debug/dbg_word_rle.luc",
-                "Debug/dbg_rle_coalescer.luc",
-                "Debug/dbg_core_balanced.luc",
-            ]);
-        }
-        InstrumentProfile::Full => {
-            required_components.extend([
-                "Debug/dbg_trigger_adv.luc",
-                "Debug/dbg_compactor.luc",
-                "Debug/dbg_rle_framer.luc",
-                "Debug/dbg_bit_packer.luc",
-                "Debug/dbg_width_gearbox.luc",
-                "Debug/dbg_core_full.luc",
-            ]);
-        }
-    }
-    match spec.transport {
-        InstrumentTransport::Jtag { .. } => {
-            required_components.extend([
-                "Primitives/bscane2.v",
-                "Memory/async_fifo.luc",
-                "Debug/dbg_jtag_tap_bridge.luc",
-                "Debug/dbg_transport_jtag.luc",
-            ]);
-        }
-        InstrumentTransport::Uart { .. } => {
-            required_components.extend([
-                "Interfaces/uart_rx.luc",
-                "Interfaces/uart_tx.luc",
-                "Debug/dbg_transport_uart.luc",
-            ]);
-        }
-        InstrumentTransport::Spi => {
-            required_components.push("Debug/dbg_transport_spi.luc");
-        }
-        InstrumentTransport::Ft => {
-            required_components.push("Debug/dbg_transport_ft.luc");
-        }
-    }
+    let required_components = required_debugger_components(spec.profile, spec.transport);
 
     Ok(InstrumentedResult {
         probe_width,
@@ -397,19 +957,25 @@ pub fn instrument_translation(
     })
 }
 
-/// Generates Vivado XDC timing constraints for the `BSCANE2` JTAG clock domain
-/// and `async_fifo` gray-code CDC paths inside `dbg_jtag_tap_bridge`.
+/// Generates Vivado XDC timing constraints for the `BSCANE2` JTAG clock domain,
+/// closed-loop status-flag handshake, and bidirectional `async_fifo` Gray-code CDC
+/// paths inside `dbg_jtag_tap_bridge`.
 pub fn generate_vivado_debugger_xdc(tck_max_mhz: f64) -> String {
     let period_ns = 1000.0 / tck_max_mhz.max(1.0);
     format!(
         "# Alchitry In-Chip Hardware Debugger CDC & JTAG Constraints\n\
          create_clock -name alchitry_dbg_tck -period {period_ns:.3} [get_pins -hier -filter {{NAME =~ *bscan*/TCK}}]\n\
-         set_clock_groups -asynchronous -group [get_clocks alchitry_dbg_tck]\n\
-         set_false_path -to [get_cells -hier -filter {{NAME =~ *flags_sync0*}}]\n\
+         set_false_path -to [get_cells -hier -filter {{NAME =~ *flags_req_s0*}}]\n\
+         set_false_path -to [get_cells -hier -filter {{NAME =~ *flags_ack_s0*}}]\n\
+         set_false_path -from [get_cells -hier -filter {{NAME =~ *flags_hold*}}] -to [get_cells -hier -filter {{NAME =~ *flags_tck*}}]\n\
          set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *cmd_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *cmd_fifo*rsync*}}] 10.0\n\
+         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *cmd_fifo*grsync*}}] -to [get_cells -hier -filter {{NAME =~ *cmd_fifo*wsync*}}] 10.0\n\
          set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *resp_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *resp_fifo*rsync*}}] 10.0\n\
+         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *resp_fifo*grsync*}}] -to [get_cells -hier -filter {{NAME =~ *resp_fifo*wsync*}}] 10.0\n\
          set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *cfg_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *cfg_fifo*rsync*}}] 10.0\n\
-         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *stream_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *stream_fifo*rsync*}}] 10.0\n"
+         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *cfg_fifo*grsync*}}] -to [get_cells -hier -filter {{NAME =~ *cfg_fifo*wsync*}}] 10.0\n\
+         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *stream_fifo*gwsync*}}] -to [get_cells -hier -filter {{NAME =~ *stream_fifo*rsync*}}] 10.0\n\
+         set_max_delay -datapath_only -from [get_cells -hier -filter {{NAME =~ *stream_fifo*grsync*}}] -to [get_cells -hier -filter {{NAME =~ *stream_fifo*wsync*}}] 10.0\n"
     )
 }
 
@@ -510,5 +1076,291 @@ mod tests {
         assert!(translation.files[0].text.contains("dbg_transport_jtag"));
         assert!(translation.files[0].text.contains(".JTAG_CHAIN(4)"));
         assert!(generate_vivado_debugger_xdc(30.0).contains("alchitry_dbg_tck"));
+    }
+
+    #[test]
+    fn preserves_manifest_lsb_order_across_interleaved_child_and_top_signals() {
+        let mut translation = Translation {
+            files: vec![
+                SvFile {
+                    name: "alchitry_top.sv".into(),
+                    text: "module alchitry_top (\n    input logic clk\n);\n    logic [7:0] D_ctr_q;\n    sub_z z_sub (\n        .clk(clk)\n    );\n    sub_a a_sub (\n        .clk(clk)\n    );\nendmodule\n"
+                        .into(),
+                },
+                SvFile {
+                    name: "sub_z.sv".into(),
+                    text: "module sub_z (\n    input logic clk\n);\n    logic [3:0] sig_z;\nendmodule\n"
+                        .into(),
+                },
+                SvFile {
+                    name: "sub_a.sv".into(),
+                    text: "module sub_a (\n    input logic clk\n);\n    logic [3:0] sig_a;\nendmodule\n"
+                        .into(),
+                },
+            ],
+            name_map: NameMap::default(),
+            diagnostics: Vec::new(),
+        };
+
+        // Signal order (LSB -> MSB):
+        //   [3:0]   = z_sub.sig_z
+        //   [11:4]  = ctr.q
+        //   [15:12] = a_sub.sig_a
+        // SV MSB-first concatenation MUST therefore order: a_sub, then D_ctr_q, then z_sub.
+        let spec = DebugInstrumentSpec {
+            top_module: "alchitry_top".into(),
+            clock_lucid: "clk".into(),
+            reset_lucid: None,
+            profile: InstrumentProfile::Simple,
+            transport: InstrumentTransport::Jtag { chain: 4 },
+            capture_width: None,
+            ram_width: 16,
+            ram_depth: 64,
+            page_words: 0,
+            schema_hash: 0,
+            signals: vec![
+                TappedSignal {
+                    lucid_path: "z_sub.sig_z".into(),
+                    width: 4,
+                },
+                TappedSignal {
+                    lucid_path: "ctr.q".into(),
+                    width: 8,
+                },
+                TappedSignal {
+                    lucid_path: "a_sub.sig_a".into(),
+                    width: 4,
+                },
+            ],
+        };
+
+        instrument_translation(&mut translation, &spec).unwrap();
+        let top = &translation.files[0].text;
+        let assign_line = top
+            .lines()
+            .find(|l| l.contains("assign __alchitry_dbg_bus ="))
+            .expect("missing __alchitry_dbg_bus assign");
+        let pos_a = assign_line.find("a_sub").expect("missing a_sub tap");
+        let pos_ctr = assign_line.find("D_ctr_q").expect("missing D_ctr_q");
+        let pos_z = assign_line.find("z_sub").expect("missing z_sub tap");
+        assert!(
+            pos_a < pos_ctr && pos_ctr < pos_z,
+            "MSB-to-LSB concatenation order did not match manifest LSB order: {assign_line}"
+        );
+    }
+
+    #[test]
+    fn deduplicates_tap_port_when_multiple_instances_of_same_child_module_are_tapped() {
+        let mut translation = Translation {
+            files: vec![
+                SvFile {
+                    name: "alchitry_top.sv".into(),
+                    text: "module alchitry_top (\n    input logic clk\n);\n    child_mod u0 (\n        .clk(clk)\n    );\n    child_mod u1 (\n        .clk(clk)\n    );\nendmodule\n"
+                        .into(),
+                },
+                SvFile {
+                    name: "child_mod.sv".into(),
+                    text: "module child_mod (\n    input logic clk\n);\n    logic [3:0] D_inner_q;\nendmodule\n"
+                        .into(),
+                },
+            ],
+            name_map: NameMap::default(),
+            diagnostics: Vec::new(),
+        };
+
+        let spec = DebugInstrumentSpec {
+            top_module: "alchitry_top".into(),
+            clock_lucid: "clk".into(),
+            reset_lucid: None,
+            profile: InstrumentProfile::Simple,
+            transport: InstrumentTransport::Jtag { chain: 4 },
+            capture_width: None,
+            ram_width: 8,
+            ram_depth: 64,
+            page_words: 0,
+            schema_hash: 0,
+            signals: vec![
+                TappedSignal {
+                    lucid_path: "u0.inner.q".into(),
+                    width: 4,
+                },
+                TappedSignal {
+                    lucid_path: "u1.inner.q".into(),
+                    width: 4,
+                },
+            ],
+        };
+
+        instrument_translation(&mut translation, &spec).unwrap();
+        let child_sv = &translation.files[1].text;
+        assert_eq!(
+            child_sv.matches("output logic").count(),
+            1,
+            "child_mod.sv received duplicate __alchitry_dbg_tap ports:\n{child_sv}"
+        );
+        assert_eq!(
+            child_sv.matches("assign __alchitry_dbg_tap").count(),
+            1,
+            "child_mod.sv received duplicate __alchitry_dbg_tap assigns:\n{child_sv}"
+        );
+    }
+
+    #[test]
+    fn supports_multihop_bubbling_child_q_port_dff_slice_and_spi_xdc_fixes() {
+        let mut translation = Translation {
+            files: vec![
+                SvFile {
+                    name: "alchitry_top.sv".into(),
+                    text: "module alchitry_top (\n    input logic clk\n);\n    logic [7:0] D_ctr_q;\n    mid_mod mid (\n        .clk(clk)\n    );\n    ff_mod #(.W(1)) u_ff ();\nendmodule\n"
+                        .into(),
+                },
+                SvFile {
+                    name: "mid_mod.sv".into(),
+                    text: "module mid_mod (\n    input logic clk\n);\n    leaf_mod #(.W(4)) leaf (\n        .clk(clk)\n    );\nendmodule\n"
+                        .into(),
+                },
+                SvFile {
+                    name: "leaf_mod.sv".into(),
+                    text: "module leaf_mod #(\n    parameter W = 4\n) (\n    input logic clk\n);\n    logic [3:0] D_acc_q;\nendmodule\n"
+                        .into(),
+                },
+                SvFile {
+                    name: "ff_mod.sv".into(),
+                    text: "module ff_mod #(\n    parameter W = 1\n) ();\n    logic q;\nendmodule\n"
+                        .into(),
+                },
+            ],
+            name_map: NameMap::default(),
+            diagnostics: Vec::new(),
+        };
+
+        let spec = DebugInstrumentSpec {
+            top_module: "alchitry_top".into(),
+            clock_lucid: "clk".into(),
+            reset_lucid: None,
+            profile: InstrumentProfile::Simple,
+            transport: InstrumentTransport::Spi,
+            capture_width: None,
+            ram_width: 9,
+            ram_depth: 64,
+            page_words: 0,
+            schema_hash: 0,
+            signals: vec![
+                TappedSignal {
+                    lucid_path: "mid.leaf.acc.q".into(),
+                    width: 4,
+                },
+                TappedSignal {
+                    lucid_path: "u_ff.q".into(),
+                    width: 1,
+                },
+                TappedSignal {
+                    lucid_path: "ctr.q[3:0]".into(),
+                    width: 4,
+                },
+            ],
+        };
+
+        let res = instrument_translation(&mut translation, &spec).unwrap();
+        assert!(
+            res.required_components
+                .contains(&"Interfaces/spi_peripheral.luc"),
+            "SPI instrumentation omitted spi_peripheral.luc"
+        );
+        assert!(
+            translation.files[2]
+                .text
+                .contains("assign __alchitry_dbg_tap = D_acc_q;"),
+            "2-hop leaf_mod was not instrumented:\n{}",
+            translation.files[2].text
+        );
+        assert!(
+            !translation.files[3].text.contains("(,"),
+            "zero-port ff_mod emitted invalid leading comma:\n{}",
+            translation.files[3].text
+        );
+        assert!(
+            !translation.files[0].text.contains("D_u_ff_q"),
+            "child signal `u_ff.q` was misclassified as top-level DFF `D_u_ff_q`:\n{}",
+            translation.files[0].text
+        );
+        assert!(
+            translation.files[0].text.contains("D_ctr_q[3:0]"),
+            "DFF slice `ctr.q[3:0]` was not resolved to `D_ctr_q[3:0]`:\n{}",
+            translation.files[0].text
+        );
+
+        let xdc = generate_vivado_debugger_xdc(30.0);
+        assert!(
+            xdc.contains("grsync") && xdc.contains("wsync"),
+            "Vivado XDC omitted reverse Gray-code CDC paths:\n{xdc}"
+        );
+        assert!(
+            !xdc.contains("set_clock_groups -asynchronous"),
+            "Vivado XDC must not override set_max_delay with set_clock_groups -asynchronous:\n{xdc}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_rtl_widths_and_avoids_uart_usb_tx_multidriver() {
+        let make_tr = || {
+            Translation {
+            files: vec![SvFile {
+                name: "alchitry_top.sv".into(),
+                text: "module alchitry_top (\n    input logic clk,\n    input logic usb_rx,\n    output logic usb_tx\n);\n    logic [129:0] wide;\n    always_comb begin\n        usb_tx = usb_rx;\n    end\nendmodule\n"
+                    .into(),
+            }],
+            name_map: NameMap::default(),
+            diagnostics: Vec::new(),
+        }
+        };
+
+        // 130-bit Balanced rounds to 256, exceeding dbg_word_rle DATA_WIDTH<=240 and dbg_reg_bank RAM_WIDTH<=255
+        let mut tr_wide = make_tr();
+        let bad_balanced = DebugInstrumentSpec {
+            top_module: "alchitry_top".into(),
+            clock_lucid: "clk".into(),
+            reset_lucid: None,
+            profile: InstrumentProfile::Balanced,
+            transport: InstrumentTransport::Jtag { chain: 4 },
+            capture_width: None,
+            ram_width: 264,
+            ram_depth: 256,
+            page_words: 0,
+            schema_hash: 0,
+            signals: vec![TappedSignal {
+                lucid_path: "wide".into(),
+                width: 130,
+            }],
+        };
+        assert!(instrument_translation(&mut tr_wide, &bad_balanced).is_err());
+
+        // UART transport on standard Alchitry top with `usb_tx = usb_rx;` must not leave two drivers on `usb_tx`
+        let mut tr_uart = make_tr();
+        let uart_spec = DebugInstrumentSpec {
+            top_module: "alchitry_top".into(),
+            clock_lucid: "clk".into(),
+            reset_lucid: None,
+            profile: InstrumentProfile::Simple,
+            transport: InstrumentTransport::Uart {
+                clk_freq_hz: 100_000_000,
+                baud: 1_000_000,
+            },
+            capture_width: None,
+            ram_width: 8,
+            ram_depth: 64,
+            page_words: 0,
+            schema_hash: 0,
+            signals: vec![TappedSignal {
+                lucid_path: "wide[7:0]".into(),
+                width: 8,
+            }],
+        };
+        instrument_translation(&mut tr_uart, &uart_spec).unwrap();
+        let top_sv = &tr_uart.files[0].text;
+        assert!(
+            !(top_sv.contains("usb_tx =") && top_sv.contains(".tx(usb_tx)")),
+            "UART instrumentation left procedural `usb_tx =` colliding with `.tx(usb_tx)`:\n{top_sv}"
+        );
     }
 }

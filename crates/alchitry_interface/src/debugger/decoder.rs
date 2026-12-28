@@ -86,9 +86,10 @@ pub fn decode_simple_raw(
         });
     }
 
-    // Reconstruct the trigger sample index relative to the retained window
+    // Reconstruct the trigger sample index relative to the retained window (only valid in Done state)
     let trig_cycle_low = u64::from(status.trigger_pos);
-    let trigger_index = if sample_count == 0 {
+    let trigger_index = if sample_count == 0 || status.state != super::protocol::CaptureState::Done
+    {
         None
     } else {
         let base_hi = status.sample_count & !0xFFFF_FFFFu64;
@@ -379,7 +380,7 @@ impl<'a> BitReader<'a> {
     }
 
     fn read_u64(&mut self, n: usize) -> Option<u64> {
-        if self.remaining() < n {
+        if n > 64 || self.remaining() < n {
             return None;
         }
         let mut val = 0u64;
@@ -477,7 +478,7 @@ pub fn decode_full_raw_bitstream(
 
 /// Decodes a `Full` profile **paged bitstream RLE / Sparse-Byte Delta** stream
 /// (`raw_bypass = 0`), respecting self-contained `PAGE_WORDS * RAM_WIDTH`-bit
-/// pages and all-1s EOP padding.
+/// pages, partial trailing pages, circular wrap alignment, and all-1s EOP padding.
 pub fn decode_full_paged_bitstream(
     probe_width: usize,
     ram_width: usize,
@@ -497,30 +498,53 @@ pub fn decode_full_paged_bitstream(
         .filter_map(|(i, &en)| en.then_some(i))
         .collect();
     let k = active_indices.len();
-    if k == 0 {
+    if k == 0 || k > 128 {
         return Err(InterfaceError::InvalidArgument(
-            "enable_mask must enable at least one signal".into(),
+            "Full paged decode requires 1..=128 enabled bits".into(),
         ));
     }
     let active_bytes = k.div_ceil(8);
     let page_bits = page_words * ram_width;
-    let total_bits = stream_words.len() * 32;
-    let num_pages = total_bits / page_bits;
+    let max_stream_bits = stream_words.len() * 32;
+
+    // Determine valid bit range and first page-aligned Keyframe boundary:
+    // - After circular wrap with write_ptr % page_words != 0, readout begins at write_ptr
+    //   inside an overwritten page; skip the headless fragment `(page_words - write_ptr % page_words) % page_words`
+    //   to land directly on the oldest intact page Keyframe.
+    // - For non-wrapped captures with write_ptr > 0, clamp valid bits to `write_ptr * ram_width`
+    //   (plus any unflushed partial bits reported in `last_fill` if already flushed) so gearbox
+    //   32-bit zero padding past the last BRAM entry is not misread as `0 + K` raw tokens.
+    let (first_page_bit, total_bits) = if status.wrapped {
+        let skip_entries = (page_words - (usize::from(status.write_ptr) % page_words)) % page_words;
+        let total_entries = max_stream_bits / ram_width;
+        (
+            (skip_entries * ram_width).min(max_stream_bits),
+            (total_entries * ram_width).min(max_stream_bits),
+        )
+    } else if status.write_ptr > 0 {
+        (
+            0usize,
+            (usize::from(status.write_ptr) * ram_width).min(max_stream_bits),
+        )
+    } else {
+        (0usize, max_stream_bits)
+    };
 
     let mut samples = Vec::new();
     let mut cycle = 0u64;
     let mut prev: Option<Vec<u32>> = None;
 
-    for p in 0..num_pages {
-        let start_bit = p * page_bits;
-        let end_bit = start_bit + page_bits;
+    let mut start_bit = first_page_bit;
+    while start_bit < total_bits {
+        let end_bit = (start_bit + page_bits).min(total_bits);
         let mut reader = BitReader {
             words: stream_words,
             bit_pos: start_bit,
             bit_limit: end_bit,
         };
+        start_bit = end_bit;
 
-        while reader.remaining() > 0 {
+        'page: while reader.remaining() > 0 {
             let Some(b0) = reader.read_bit() else {
                 break;
             };
@@ -616,7 +640,7 @@ pub fn decode_full_paged_bitstream(
                             for byte_i in 0..active_bytes {
                                 if ((byte_mask >> byte_i) & 1) != 0 {
                                     let Some(bval) = reader.read_u64(8) else {
-                                        break;
+                                        break 'page;
                                     };
                                     let limb = (byte_i * 8) / 32;
                                     let shift = (byte_i * 8) % 32;

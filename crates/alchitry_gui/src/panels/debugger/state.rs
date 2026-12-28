@@ -68,27 +68,46 @@ impl HardwareDebuggerState {
             .as_ref()
             .is_some_and(|m| m.schema_hash != info.schema_hash);
 
+        let max_capture_bits = if info.has_cap(CAP_COMPACTOR) {
+            u32::from(info.capture_width).max(1)
+        } else {
+            u32::from(info.probe_width).max(1)
+        };
+        let mut used_bits = 0u32;
+
         self.rows = if let Some(ref m) = manifest {
             m.signals
                 .iter()
-                .map(|s| SignalRowState {
-                    lucid_path: s.lucid_path.clone(),
-                    lsb: s.lsb,
-                    width: s.width,
-                    enabled: true,
-                    trigger_rule: TriggerRule::DontCare,
-                    radix: parse_radix(s.radix.as_deref()),
+                .map(|s| {
+                    let enable = used_bits + s.width <= max_capture_bits;
+                    if enable {
+                        used_bits += s.width;
+                    }
+                    SignalRowState {
+                        lucid_path: s.lucid_path.clone(),
+                        lsb: s.lsb,
+                        width: s.width,
+                        enabled: enable,
+                        trigger_rule: TriggerRule::DontCare,
+                        radix: parse_radix(s.radix.as_deref()),
+                    }
                 })
                 .collect()
         } else {
             (0..u32::from(info.probe_width))
-                .map(|bit| SignalRowState {
-                    lucid_path: format!("probe[{bit}]"),
-                    lsb: bit,
-                    width: 1,
-                    enabled: true,
-                    trigger_rule: TriggerRule::DontCare,
-                    radix: ValueRadix::Binary,
+                .map(|bit| {
+                    let enable = used_bits < max_capture_bits;
+                    if enable {
+                        used_bits += 1;
+                    }
+                    SignalRowState {
+                        lucid_path: format!("probe[{bit}]"),
+                        lsb: bit,
+                        width: 1,
+                        enabled: enable,
+                        trigger_rule: TriggerRule::DontCare,
+                        radix: ValueRadix::Binary,
+                    }
                 })
                 .collect()
         };
@@ -133,13 +152,31 @@ impl HardwareDebuggerState {
             .is_some_and(|info| info.has_cap(CAP_ADV_TRIGGER))
     }
 
-    /// Toggles signal capture enablement (ignored in `Simple` mode where all signals are captured).
+    /// Toggles signal capture enablement (ignored in `Simple` mode, and enforces
+    /// `1 <= enabled_bit_count <= capture_width` when signal masking is supported).
     pub fn toggle_signal_enabled(&mut self, index: usize) {
         if !self.supports_signal_masking() {
             return;
         }
-        if let Some(row) = self.rows.get_mut(index) {
-            row.enabled = !row.enabled;
+        let max_cap = self
+            .connected_info
+            .as_ref()
+            .map_or(usize::MAX, |i| usize::from(i.capture_width).max(1));
+        let cur_bits = self.enabled_bit_count();
+        let Some(row) = self.rows.get_mut(index) else {
+            return;
+        };
+        let w = row.width as usize;
+        if row.enabled {
+            if cur_bits <= w {
+                return;
+            }
+            row.enabled = false;
+        } else {
+            if cur_bits + w > max_cap {
+                return;
+            }
+            row.enabled = true;
         }
     }
 
@@ -195,6 +232,10 @@ impl HardwareDebuggerState {
     }
 
     /// Builds the per-bit `TriggerRule` vector of length `PROBE_WIDTH`.
+    ///
+    /// For multi-bit bus rows, edge rules (`Rising`, `Falling`, `AnyEdge`) target the
+    /// row's LSB (`row.lsb`) rather than requiring every bit of the bus to flip on the
+    /// exact same clock cycle.
     pub fn build_trigger_rules(&self) -> Vec<TriggerRule> {
         let probe_w = self
             .connected_info
@@ -203,9 +244,19 @@ impl HardwareDebuggerState {
         let mut rules = vec![TriggerRule::DontCare; probe_w];
         for row in &self.rows {
             if row.trigger_rule != TriggerRule::DontCare {
-                for bit in row.lsb..(row.lsb + row.width) {
-                    if let Some(slot) = rules.get_mut(bit as usize) {
+                let is_edge = matches!(
+                    row.trigger_rule,
+                    TriggerRule::Rising | TriggerRule::Falling | TriggerRule::AnyEdge
+                );
+                if is_edge {
+                    if let Some(slot) = rules.get_mut(row.lsb as usize) {
                         *slot = row.trigger_rule;
+                    }
+                } else {
+                    for bit in row.lsb..(row.lsb + row.width) {
+                        if let Some(slot) = rules.get_mut(bit as usize) {
+                            *slot = row.trigger_rule;
+                        }
                     }
                 }
             }
@@ -215,7 +266,7 @@ impl HardwareDebuggerState {
 
     /// Calculates the live uncompressed sample depth given the active profile and
     /// enabled signal subset (exact for `Simple`, power-of-2 steps for `Balanced`,
-    /// and smooth bit-exact division for `Full`).
+    /// and bit-exact / paged-keyframe division for `Full`).
     pub fn effective_uncompressed_depth(&self) -> usize {
         let Some(ref info) = self.connected_info else {
             return 0;
@@ -227,8 +278,27 @@ impl HardwareDebuggerState {
             return 0;
         }
         if info.has_cap(CAP_BIT_EXACT) || info.profile == DebugProfile::Full {
-            let total_bits = depth * usize::from(info.ram_width);
-            total_bits / k
+            let ram_w = usize::from(info.ram_width);
+            if self.rle_enabled && info.page_words > 0 {
+                let page_w = usize::from(info.page_words);
+                let page_bits = page_w * ram_w;
+                let kf_bits = 20 + k;
+                let samples_per_page = if page_bits < kf_bits {
+                    0
+                } else {
+                    1 + (page_bits - kf_bits) / (1 + k)
+                };
+                let full_pages = depth / page_w;
+                let rem_bits = (depth % page_w) * ram_w;
+                let rem_samples = if rem_bits < kf_bits {
+                    0
+                } else {
+                    1 + (rem_bits - kf_bits) / (1 + k)
+                };
+                full_pages * samples_per_page + rem_samples
+            } else {
+                (depth * ram_w) / k
+            }
         } else if info.has_cap(CAP_POW2_PACK) || info.profile == DebugProfile::Balanced {
             let k_pow2 = k.next_power_of_two().min(probe_w);
             depth * (probe_w / k_pow2)
@@ -254,9 +324,10 @@ impl HardwareDebuggerState {
             .manifest
             .as_ref()
             .map_or(100_000_000, |m| m.clock_freq_hz.max(1));
-        let period_ps = (1_000_000_000_000u64 / freq_hz)
-            .saturating_mul(u64::from(self.decim_div) + 1)
-            .max(1);
+        let period_ps = ((1_000_000_000_000u128 * (u128::from(self.decim_div) + 1))
+            / u128::from(freq_hz))
+        .max(1)
+        .min(u128::from(u64::MAX)) as u64;
 
         let specs: Vec<HardwareSignalSpec> = self
             .rows
@@ -272,7 +343,7 @@ impl HardwareDebuggerState {
                 full_path: r.lucid_path.clone(),
                 lsb: r.lsb as usize,
                 width: r.width,
-                signed: false,
+                signed: r.radix == ValueRadix::SignedDec,
                 default_radix: r.radix,
             })
             .collect();
@@ -288,7 +359,16 @@ impl HardwareDebuggerState {
             .and_then(|idx| capture.samples.get(idx).map(|s| s.cycle));
 
         let overflow_gaps = if capture.dropped_cycles > 0 {
-            let end_ps = (capture.samples.len() as u64).saturating_mul(period_ps);
+            let end_ps = if let (Some(first), Some(last)) = (
+                capture.samples.iter().map(|s| s.cycle).min(),
+                capture.samples.iter().map(|s| s.cycle).max(),
+            ) {
+                last.saturating_sub(first)
+                    .saturating_add(1)
+                    .saturating_mul(period_ps)
+            } else {
+                period_ps
+            };
             vec![OverflowGap {
                 start_time_ps: end_ps.saturating_sub(period_ps),
                 end_time_ps: end_ps,
@@ -326,6 +406,7 @@ fn parse_radix(name: Option<&str>) -> ValueRadix {
         "binary" | "bin" => ValueRadix::Binary,
         "ascii" => ValueRadix::Ascii,
         "analog" => ValueRadix::Analog,
+        "enum" => ValueRadix::Enum,
         _ => ValueRadix::Hex,
     }
 }
@@ -477,6 +558,137 @@ mod tests {
         assert_eq!(
             wave.trigger_marker.as_ref().map(|m| m.time_ps),
             Some(10_000)
+        );
+    }
+
+    #[test]
+    fn enforces_capture_width_and_nonzero_mask_and_multibit_edge_trigger_and_signed_waveform() {
+        use alchitry_interface::debugger::{CAP_BITSTREAM_RLE, compute_compactor_routing};
+
+        // 1. Decoupled Full core (probe_width = 32 > capture_width = 16):
+        //    attach() must not enable > 16 bits, and toggle_signal_enabled must keep 1 <= enabled <= 16.
+        let mut st = HardwareDebuggerState::default();
+        let decoupled_info = CoreInfo {
+            protocol_version: 1,
+            schema_hash: 0x1234,
+            profile: DebugProfile::Full,
+            probe_width: 32,
+            capture_width: 16,
+            ram_width: 36,
+            ram_depth: 64,
+            page_words: 16,
+            capabilities: CAP_COMPACTOR | CAP_BIT_EXACT | CAP_BITSTREAM_RLE | CAP_STREAMING,
+        };
+        let manifest = DebugManifest {
+            schema_hash: 0x1234,
+            board: "Alchitry Pt V2".to_owned(),
+            profile: alchitry_project::ResolvedDebugProfile::Full,
+            transport: alchitry_project::DebugTransportChoice::Jtag,
+            probe_width: 32,
+            capture_width: 16,
+            ram_width: 36,
+            ram_depth: 64,
+            page_words: 16,
+            jtag_chain: 4,
+            clock_signal: "clk".to_owned(),
+            clock_freq_hz: 12_000_000,
+            signals: vec![
+                ManifestSignal {
+                    lucid_path: "delta".to_owned(),
+                    lsb: 0,
+                    width: 8,
+                    radix: Some("signed".to_owned()),
+                },
+                ManifestSignal {
+                    lucid_path: "fsm".to_owned(),
+                    lsb: 8,
+                    width: 8,
+                    radix: Some("enum".to_owned()),
+                },
+                ManifestSignal {
+                    lucid_path: "extra".to_owned(),
+                    lsb: 16,
+                    width: 16,
+                    radix: None,
+                },
+            ],
+        };
+        st.attach(decoupled_info, Some(manifest));
+        assert!(
+            st.enabled_bit_count() <= 16,
+            "attach enabled {} bits exceeding capture_width 16",
+            st.enabled_bit_count()
+        );
+        compute_compactor_routing(&st.build_enable_mask(), 16)
+            .expect("initial enable_mask must be routable into capture_width");
+
+        // Trying to also enable `extra` (16b) when 16b are already enabled must be refused
+        st.toggle_signal_enabled(2);
+        assert!(st.enabled_bit_count() <= 16);
+
+        // Trying to disable ALL rows down to 0 bits must keep at least one row enabled
+        st.toggle_signal_enabled(0);
+        st.toggle_signal_enabled(1);
+        assert!(st.enabled_bit_count() > 0);
+
+        // Re-enable both 8-bit rows (`delta` + `fsm` = 16b)
+        if !st.rows[0].enabled {
+            st.toggle_signal_enabled(0);
+        }
+        if !st.rows[1].enabled {
+            st.toggle_signal_enabled(1);
+        }
+
+        // 2. Full paged mode (`rle_enabled = true`) depth must account for keyframe + 1-bit token prefix
+        let paged_depth = st.effective_uncompressed_depth();
+        st.rle_enabled = false;
+        let raw_depth = st.effective_uncompressed_depth();
+        assert!(
+            paged_depth < raw_depth,
+            "Full paged depth ({paged_depth}) must be less than raw bit-exact depth ({raw_depth})"
+        );
+
+        // 3. Edge trigger on an 8-bit signal must target LSB rather than requiring all 8 bits to rise at once
+        st.rows[0].trigger_rule = TriggerRule::Rising;
+        let rules = st.build_trigger_rules();
+        assert_eq!(rules[0], TriggerRule::Rising);
+        assert!(
+            rules[1..8].iter().all(|&r| r == TriggerRule::DontCare),
+            "multi-bit Rising trigger must not require all 8 bits to rise simultaneously: {:?}",
+            &rules[0..8]
+        );
+
+        // 4. Signed radix, enum radix, precise decimated period, and sparse-cycle OverflowGap timestamp
+        st.decim_div = 999; // 12 MHz / 1000 = 12 kHz => exact 83_333_333 ps
+        let cap = DecodedCapture {
+            probe_width: 32,
+            samples: vec![
+                DecodedSample {
+                    cycle: 0,
+                    words: vec![0x0000_01FF], // delta = -1 (0xFF), fsm = 1
+                },
+                DecodedSample {
+                    cycle: 10,
+                    words: vec![0x0000_02FE], // delta = -2 (0xFE), fsm = 2
+                },
+            ],
+            trigger_index: Some(0),
+            total_samples: 11,
+            wrapped: false,
+            dropped_cycles: 5,
+        };
+        let wave = st.apply_decoded_capture(&cap);
+        assert_eq!(wave.clock_period_ps, Some(83_333_333));
+        let delta_sig = &wave.groups[0].signals[0];
+        assert!(
+            delta_sig.signed,
+            "signed radix must set WaveSignal.signed = true"
+        );
+        assert_eq!(delta_sig.numeric_range(), Some((-2.0, -1.0)));
+        assert_eq!(wave.groups[0].signals[1].default_radix, ValueRadix::Enum);
+        assert_eq!(
+            wave.overflow_gaps[0].end_time_ps, wave.duration_ps,
+            "OverflowGap end_time_ps must match actual cycle-based duration_ps"
         );
     }
 }

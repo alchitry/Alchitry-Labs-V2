@@ -53,8 +53,9 @@ module dbg_bit_packer #(
     output page_seq[15],
     output last_fill[8]
 ) {
-    const ACC_BITS = 3 * RAM_WIDTH
+    const ACC_BITS = 4 * RAM_WIDTH
     const PAGE_BITS = PAGE_WORDS * RAM_WIDTH
+    const SAMPLE_BITS = MAX_TOK_BITS - 20
 
     .clk(clk), .rst(rst) {
         dff acc[ACC_BITS](#INIT(0))
@@ -63,14 +64,39 @@ module dbg_bit_packer #(
         dff page_started(#INIT(0))
         dff page_seq_cnt[15](#INIT(0))
         dff trig_pending(#INIT(0))
+        dff pad_eop_pending(#INIT(0))
+        dff pad_eop_data[RAM_WIDTH](#INIT(0))
+        dff pad_eop_trig(#INIT(0))
+        dff prev_sample_bits[SAMPLE_BITS](#INIT(0))
     }
 
     sig next_acc[ACC_BITS]
     sig next_fill[10]
     sig used_in_page[16]
     sig rem_in_page[16]
-    sig eop_mask[RAM_WIDTH]
-    sig eop_word[RAM_WIDTH]
+    sig cur_sample_bits[SAMPLE_BITS]
+    sig eff_k[8]
+    sig has_short_rle
+    sig has_long_rle
+    sig is_sat_long_rle
+    sig rle_len[8]
+    sig rle_bits[15]
+    sig rle_cnt_m1[12]
+    sig rle_rem_m1[12]
+    sig next_seq[15]
+    sig cur_kf[ACC_BITS]
+    sig next_kf[ACC_BITS]
+    sig prev_kf_cur_seq[ACC_BITS]
+    sig prev_kf_next_seq[ACC_BITS]
+    sig old_acc[ACC_BITS]
+    sig old_fill[10]
+    sig old_word0[RAM_WIDTH]
+    sig old_word1[RAM_WIDTH]
+    sig old_rem_fill[10]
+    sig old_shifted[ACC_BITS]
+    sig new_acc[ACC_BITS]
+    sig new_fill[10]
+    sig raw_sample_tok[ACC_BITS]
 
     always {
         word_valid = 0
@@ -84,9 +110,33 @@ module dbg_bit_packer #(
         used_in_page = ($resize(page_word_idx.q, 16) * RAM_WIDTH) + $resize(fill.q, 16)
         rem_in_page = (used_in_page >= PAGE_BITS) ? 16d0 : (PAGE_BITS - used_in_page)
 
-        // All-1s mask from fill.q up to RAM_WIDTH-1 cleanly closes any page (4b1111 EOP if >=4b remain, or 1-3 trailing 1s)
-        eop_mask = (RAM_WIDTH)x{1b1} << fill.q[7:0]
-        eop_word = acc.q[RAM_WIDTH - 1:0] | eop_mask
+        cur_sample_bits = kf_bits[MAX_TOK_BITS - 1:20]
+        eff_k = (kf_len >= 8d20) ? (kf_len - 8d20) : 8d0
+        next_seq = page_seq_cnt.q + 15d1
+
+        has_short_rle = (tok_len > 8d6) && (tok_bits[1:0] == 2b01)
+        has_long_rle = (tok_len > 8d15) && (tok_bits[2:0] == 3b011)
+        is_sat_long_rle = (tok_len == 8d15) && (tok_bits[2:0] == 3b011)
+
+        rle_len = has_short_rle ? 8d6 : (has_long_rle ? 8d15 : 8d0)
+        rle_bits = has_short_rle ? $resize(tok_bits[5:0], 15) : (has_long_rle ? tok_bits[14:0] : 15b0)
+        rle_cnt_m1 = has_short_rle ? $resize(tok_bits[5:2], 12) : tok_bits[14:3]
+        rle_rem_m1 = (rle_cnt_m1 > 12d0) ? (rle_cnt_m1 - 12d1) : 12d0
+
+        cur_kf = $resize(c{cur_sample_bits, page_seq_cnt.q, 5b00111}, ACC_BITS)
+        next_kf = $resize(c{cur_sample_bits, next_seq, 5b00111}, ACC_BITS)
+        prev_kf_cur_seq = $resize(c{prev_sample_bits.q, page_seq_cnt.q, 5b00111}, ACC_BITS)
+        prev_kf_next_seq = $resize(c{prev_sample_bits.q, next_seq, 5b00111}, ACC_BITS)
+        raw_sample_tok = $resize(cur_sample_bits, ACC_BITS) << 1
+
+        old_acc = acc.q
+        old_fill = fill.q
+        old_word0 = 0
+        old_word1 = (RAM_WIDTH)x{1b1}
+        old_rem_fill = 0
+        old_shifted = 0
+        new_acc = next_kf
+        new_fill = $resize(kf_len, 10)
 
         if (clear) {
             acc.d = 0
@@ -95,11 +145,16 @@ module dbg_bit_packer #(
             page_started.d = 0
             page_seq_cnt.d = 0
             trig_pending.d = 0
+            pad_eop_pending.d = 0
+            pad_eop_data.d = 0
+            pad_eop_trig.d = 0
+            prev_sample_bits.d = 0
         } else if (!paged_mode) {
             // Continuous 100%-dense bit-exact raw packing
             if (tok_valid) {
                 next_acc = acc.q | ($resize(tok_bits, ACC_BITS) << fill.q)
                 next_fill = fill.q + $resize(tok_len, 10)
+                prev_sample_bits.d = cur_sample_bits
             }
 
             if (next_fill >= RAM_WIDTH) {
@@ -125,10 +180,46 @@ module dbg_bit_packer #(
             }
         } else {
             // Page-aligned keyframe framing (each PAGE_WORDS block is self-contained)
-            if (tok_valid && !page_started.q) {
-                // Start first page with a full Keyframe at bit 0
-                next_acc = $resize(kf_bits, ACC_BITS)
-                next_fill = $resize(kf_len, 10)
+            if (tok_valid) {
+                prev_sample_bits.d = cur_sample_bits
+            }
+
+            if (pad_eop_pending.q) {
+                // Emit final EOP word (PAGE_WORDS - 1) of the previous page while buffering into new page
+                word_valid = 1
+                word_data = pad_eop_data.q
+                word_trig = pad_eop_trig.q
+                pad_eop_pending.d = 0
+                pad_eop_trig.d = 0
+                if (tok_valid) {
+                    acc.d = acc.q | ($resize(tok_bits, ACC_BITS) << fill.q)
+                    fill.d = fill.q + $resize(tok_len, 10)
+                    trig_pending.d = trig_pending.q | tok_trig
+                }
+            } else if (tok_valid && !page_started.q) {
+                // Start page at bit 0 with a self-contained Keyframe (preserving any preceding RLE run)
+                if (is_sat_long_rle) {
+                    next_acc = prev_kf_cur_seq | ($resize(c{12hFFE, 3b011}, ACC_BITS) << kf_len)
+                    next_fill = $resize(kf_len, 10) + 10d15
+                } else if (rle_len > 0) {
+                    if (rle_cnt_m1 == 12d0) {
+                        next_acc = prev_kf_cur_seq | (raw_sample_tok << kf_len)
+                        next_fill = $resize(kf_len, 10) + 10d1 + $resize(eff_k, 10)
+                    } else if (rle_rem_m1 <= 12d15) {
+                        next_acc = prev_kf_cur_seq
+                                 | ($resize(c{rle_rem_m1[3:0], 2b01}, ACC_BITS) << kf_len)
+                                 | (raw_sample_tok << (kf_len + 8d6))
+                        next_fill = $resize(kf_len, 10) + 10d7 + $resize(eff_k, 10)
+                    } else {
+                        next_acc = prev_kf_cur_seq
+                                 | ($resize(c{rle_rem_m1, 3b011}, ACC_BITS) << kf_len)
+                                 | (raw_sample_tok << (kf_len + 8d15))
+                        next_fill = $resize(kf_len, 10) + 10d16 + $resize(eff_k, 10)
+                    }
+                } else {
+                    next_acc = cur_kf
+                    next_fill = $resize(kf_len, 10)
+                }
                 page_started.d = 1
                 page_word_idx.d = 0
 
@@ -146,30 +237,65 @@ module dbg_bit_packer #(
                     trig_pending.d = tok_trig
                 }
             } else if (tok_valid && page_started.q && (rem_in_page < $resize(tok_len, 16))) {
-                // Token does not fit in current page: close final word with 1-padding (EOP)
-                // and load the next page's Keyframe into acc starting at bit 0
-                if (page_word_idx.q == (PAGE_WORDS - 1)) {
-                    word_valid = 1
-                    word_data = eop_word
-                    word_trig = trig_pending.q
-                    acc.d = $resize(kf_bits, ACC_BITS)
-                    fill.d = $resize(kf_len, 10)
-                    page_word_idx.d = 0
-                    page_seq_cnt.d = page_seq_cnt.q + 1
-                    trig_pending.d = tok_trig
-                } else {
-                    // Drain one full word first if fill >= RAM_WIDTH, else emit EOP word and pad
-                    word_valid = 1
-                    if (fill.q >= RAM_WIDTH) {
-                        word_data = acc.q[RAM_WIDTH - 1:0]
-                        acc.d = acc.q >> RAM_WIDTH
-                        fill.d = fill.q - RAM_WIDTH
+                // Token overflows current page: pack any fitting RLE prefix into old page before EOP,
+                // close old page cleanly across 1 or 2 EOP words, and start next page with Keyframe(next_seq).
+                if (rle_len > 0 && rem_in_page >= $resize(rle_len, 16)) {
+                    old_acc = acc.q | ($resize(rle_bits, ACC_BITS) << fill.q)
+                    old_fill = fill.q + $resize(rle_len, 10)
+                    new_acc = next_kf
+                    new_fill = $resize(kf_len, 10)
+                } else if (is_sat_long_rle) {
+                    old_acc = acc.q
+                    old_fill = fill.q
+                    new_acc = prev_kf_next_seq | ($resize(c{12hFFE, 3b011}, ACC_BITS) << kf_len)
+                    new_fill = $resize(kf_len, 10) + 10d15
+                } else if (rle_len > 0) {
+                    old_acc = acc.q
+                    old_fill = fill.q
+                    if (rle_cnt_m1 == 12d0) {
+                        new_acc = prev_kf_next_seq | (raw_sample_tok << kf_len)
+                        new_fill = $resize(kf_len, 10) + 10d1 + $resize(eff_k, 10)
+                    } else if (rle_rem_m1 <= 12d15) {
+                        new_acc = prev_kf_next_seq
+                                | ($resize(c{rle_rem_m1[3:0], 2b01}, ACC_BITS) << kf_len)
+                                | (raw_sample_tok << (kf_len + 8d6))
+                        new_fill = $resize(kf_len, 10) + 10d7 + $resize(eff_k, 10)
                     } else {
-                        word_data = eop_word
-                        acc.d = (ACC_BITS)x{1b1}
-                        fill.d = 0
+                        new_acc = prev_kf_next_seq
+                                | ($resize(c{rle_rem_m1, 3b011}, ACC_BITS) << kf_len)
+                                | (raw_sample_tok << (kf_len + 8d15))
+                        new_fill = $resize(kf_len, 10) + 10d16 + $resize(eff_k, 10)
                     }
-                    page_word_idx.d = page_word_idx.q + 1
+                } else {
+                    old_acc = acc.q
+                    old_fill = fill.q
+                    new_acc = next_kf
+                    new_fill = $resize(kf_len, 10)
+                }
+
+                if (old_fill >= RAM_WIDTH) {
+                    old_word0 = old_acc[RAM_WIDTH - 1:0]
+                    old_rem_fill = old_fill - RAM_WIDTH
+                    old_shifted = old_acc >> RAM_WIDTH
+                    old_word1 = old_shifted[RAM_WIDTH - 1:0] | ((RAM_WIDTH)x{1b1} << old_rem_fill[7:0])
+                } else {
+                    old_word0 = old_acc[RAM_WIDTH - 1:0] | ((RAM_WIDTH)x{1b1} << old_fill[7:0])
+                    old_word1 = (RAM_WIDTH)x{1b1}
+                }
+
+                word_valid = 1
+                word_data = old_word0
+                word_trig = trig_pending.q
+                acc.d = new_acc
+                fill.d = new_fill
+                page_word_idx.d = 0
+                page_seq_cnt.d = next_seq
+                trig_pending.d = tok_trig
+
+                if (page_word_idx.q < (PAGE_WORDS - 1)) {
+                    pad_eop_pending.d = 1
+                    pad_eop_data.d = old_word1
+                    pad_eop_trig.d = 0
                 }
             } else {
                 // Normal intra-page packing
@@ -187,7 +313,7 @@ module dbg_bit_packer #(
                     trig_pending.d = 0
                     if (page_word_idx.q == (PAGE_WORDS - 1)) {
                         page_word_idx.d = 0
-                        page_seq_cnt.d = page_seq_cnt.q + 1
+                        page_seq_cnt.d = next_seq
                         page_started.d = 0
                     } else {
                         page_word_idx.d = page_word_idx.q + 1
@@ -199,6 +325,13 @@ module dbg_bit_packer #(
                     acc.d = 0
                     fill.d = 0
                     trig_pending.d = 0
+                    if (page_word_idx.q == (PAGE_WORDS - 1)) {
+                        page_word_idx.d = 0
+                        page_seq_cnt.d = next_seq
+                        page_started.d = 0
+                    } else {
+                        page_word_idx.d = page_word_idx.q + 1
+                    }
                 } else {
                     acc.d = next_acc
                     fill.d = next_fill

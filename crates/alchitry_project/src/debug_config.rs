@@ -66,29 +66,54 @@ impl ResolvedDebugProfile {
     /// Computes the recommended internal BRAM word width for this profile & FPGA family.
     pub const fn recommended_ram_width(self, family: FpgaFamily, capture_width: u32) -> u32 {
         match self {
-            Self::Simple => capture_width,
+            Self::Simple => {
+                if capture_width < 1 {
+                    1
+                } else if capture_width > 255 {
+                    255
+                } else {
+                    capture_width
+                }
+            }
             Self::Balanced => {
                 let tag = match family {
                     FpgaFamily::Artix7 => 8,
                     FpgaFamily::Ice40 => 16,
                 };
-                capture_width.next_power_of_two() + tag
+                let clamped = if capture_width < 2 {
+                    2
+                } else if capture_width > 128 {
+                    128
+                } else {
+                    capture_width
+                };
+                clamped.next_power_of_two() + tag
             }
-            Self::Full => match family {
-                FpgaFamily::Artix7 => {
-                    if capture_width <= 32 {
-                        36
-                    } else if capture_width <= 64 {
-                        72
-                    } else {
-                        144
+            Self::Full => {
+                let clamped = if capture_width < 1 {
+                    1
+                } else if capture_width > 128 {
+                    128
+                } else {
+                    capture_width
+                };
+                match family {
+                    FpgaFamily::Artix7 => {
+                        if clamped <= 32 {
+                            36
+                        } else if clamped <= 64 {
+                            72
+                        } else {
+                            144
+                        }
+                    }
+                    FpgaFamily::Ice40 => {
+                        let min_w = clamped + 4;
+                        let rounded = min_w.div_ceil(16) * 16;
+                        if rounded > 144 { 144 } else { rounded }
                     }
                 }
-                FpgaFamily::Ice40 => {
-                    let min_w = capture_width + 4;
-                    min_w.div_ceil(16) * 16
-                }
-            },
+            }
         }
     }
 }
@@ -199,10 +224,21 @@ impl DebugConfig {
             .join("debug.json")
     }
 
-    pub fn load_sidecar(alp_path: &Path) -> Option<Self> {
+    /// Loads `<project_dir>/debug.json` if present, returning an explicit error if the file
+    /// exists on disk with malformed JSON.
+    pub fn try_load_sidecar(alp_path: &Path) -> Result<Option<Self>, String> {
         let path = Self::sidecar_path(alp_path);
-        let text = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&text).ok()
+        match std::fs::read_to_string(&path) {
+            Ok(text) => serde_json::from_str(&text)
+                .map(Some)
+                .map_err(|e| format!("failed to parse {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("failed to read {}: {e}", path.display())),
+        }
+    }
+
+    pub fn load_sidecar(alp_path: &Path) -> Option<Self> {
+        Self::try_load_sidecar(alp_path).ok().flatten()
     }
 
     pub fn save_sidecar(&self, alp_path: &Path) -> std::io::Result<PathBuf> {
@@ -343,5 +379,31 @@ mod tests {
             &sigs2,
         );
         assert_ne!(h1, h3);
+    }
+
+    #[test]
+    fn recommended_ram_width_stays_within_rtl_and_discovery_rom_bounds() {
+        for family in [FpgaFamily::Artix7, FpgaFamily::Ice40] {
+            for w in [0, 1, 16, 64, 128, 130, 200, 255, 256] {
+                let simple_rw = ResolvedDebugProfile::Simple.recommended_ram_width(family, w);
+                assert!(
+                    (1..=255).contains(&simple_rw),
+                    "Simple ram_width {simple_rw} out of 1..=255 for w={w}"
+                );
+
+                let bal_rw = ResolvedDebugProfile::Balanced.recommended_ram_width(family, w);
+                assert!(
+                    bal_rw <= 255,
+                    "Balanced ram_width {bal_rw} exceeds 8-bit ROM limit 255 for w={w} ({family:?})"
+                );
+
+                let clamped_cap = w.clamp(1, 128);
+                let full_rw = ResolvedDebugProfile::Full.recommended_ram_width(family, clamped_cap);
+                assert!(
+                    full_rw >= clamped_cap + 4 && full_rw <= 144,
+                    "Full ram_width {full_rw} violates [cap+4, 144] for cap={clamped_cap} ({family:?})"
+                );
+            }
+        }
     }
 }

@@ -247,8 +247,49 @@ impl Element for WaveformCanvas {
             },
         );
 
-        // 5. Full-height overlays (failure marker, hover crosshair, ref cursor B, primary cursor A)
+        // 5. Full-height overlays (overflow gaps, trigger marker, failure marker, hover crosshair, ref cursor B, primary cursor A)
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for gap in &self.wave.overflow_gaps {
+                let x0 = viewport
+                    .time_to_x(gap.start_time_ps as f64, width_px)
+                    .clamp(0.0, width_px);
+                let x1 = viewport
+                    .time_to_x(gap.end_time_ps as f64, width_px)
+                    .clamp(0.0, width_px);
+                if x1 > x0 {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(
+                                bounds.origin.x + px(x0),
+                                bounds.origin.y + px(RULER_HEIGHT_PX),
+                            ),
+                            size(
+                                px((x1 - x0).max(2.0)),
+                                px((height_px - RULER_HEIGHT_PX).max(0.0)),
+                            ),
+                        ),
+                        theme.danger.alpha(0.14),
+                    ));
+                }
+            }
+
+            if let Some(ref trig) = self.wave.trigger_marker {
+                let x = viewport.time_to_x(trig.time_ps as f64, width_px);
+                if x >= 0.0 && x <= width_px {
+                    let label = trig.label.as_deref().unwrap_or("TRIG");
+                    paint_vertical_marker(
+                        bounds,
+                        x,
+                        theme.warning,
+                        Some(label),
+                        &mono_font,
+                        theme.background,
+                        window,
+                        cx,
+                    );
+                }
+            }
+
             if let Some(fail_ps) = self.failure_time_ps
                 && fail_ps > 0
             {

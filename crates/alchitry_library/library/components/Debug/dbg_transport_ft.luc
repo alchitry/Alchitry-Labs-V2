@@ -28,7 +28,9 @@
 
 ******************************************************************************/
 
-module dbg_transport_ft (
+module dbg_transport_ft #(
+    CORE_ID = 0 : CORE_ID >= 0 && CORE_ID <= 15
+)(
     input clk,
     input rst,
 
@@ -65,6 +67,8 @@ module dbg_transport_ft (
 
     .clk(clk), .rst(rst) {
         dff state[$width(State)](#INIT(State.IDLE))
+        dff cmd_match(#INIT(0))
+        dff ft_bus_ready(#INIT(0))
         dff cmd_addr[8](#INIT(0))
         dff wdata_buf[24](#INIT(0))
         dff wbyte_idx[2](#INIT(0))
@@ -88,7 +92,10 @@ module dbg_transport_ft (
     }
 
     sig rx_avail
+    sig rx_ready
     sig tx_space
+    sig id_matches
+    sig is_tx_state
     sig slot_offset[6]
     sig slot_idx[4]
     sig slot_sub[2]
@@ -97,6 +104,16 @@ module dbg_transport_ft (
     always {
         rx_avail = !ft_rxf_n
         tx_space = !ft_txe_n
+        is_tx_state = (state.q == State.TX_BYTES) || (state.q == State.TX_STREAM)
+
+        // Require 1 turnaround cycle with ft_oe == 0 & rx_avail == 1 before asserting ft_rd_n = 0
+        if (is_tx_state || !rx_avail) {
+            ft_bus_ready.d = 0
+        } else {
+            ft_bus_ready.d = 1
+        }
+        rx_ready = rx_avail && ft_bus_ready.q
+        id_matches = (ft_data_in[3:0] == $resize(CORE_ID, 4))
 
         ft_rd_n = 1
         ft_wr_n = 1
@@ -131,13 +148,16 @@ module dbg_transport_ft (
 
         case (state.q) {
             State.IDLE:
-                if (rx_avail) {
+                if (rx_ready) {
                     ft_rd_n = 0
+                    cmd_match.d = id_matches
                     case (ft_data_in[7:6]) {
                         DbgDefs.OP_STATUS:
-                            tx_buf.d = c{24h0, stream_out.flags, 4hA}
-                            tx_rem.d = 3d1
-                            state.d = State.TX_BYTES
+                            if (id_matches) {
+                                tx_buf.d = c{24h0, stream_out.flags, 4hA}
+                                tx_rem.d = 3d1
+                                state.d = State.TX_BYTES
+                            }
 
                         DbgDefs.OP_REG_READ:
                             state.d = State.READ_ADDR
@@ -159,14 +179,18 @@ module dbg_transport_ft (
                 }
 
             State.READ_ADDR:
-                if (rx_avail) {
+                if (rx_ready) {
                     ft_rd_n = 0
                     cmd_addr.d = ft_data_in
-                    reg_req.valid = 1
-                    reg_req.write = 0
-                    reg_req.addr = ft_data_in
-                    read_timeout.d = 4d15
-                    state.d = State.READ_WAIT
+                    if (cmd_match.q) {
+                        reg_req.valid = 1
+                        reg_req.write = 0
+                        reg_req.addr = ft_data_in
+                        read_timeout.d = 4d15
+                        state.d = State.READ_WAIT
+                    } else {
+                        state.d = State.IDLE
+                    }
                 }
 
             State.READ_WAIT:
@@ -183,7 +207,7 @@ module dbg_transport_ft (
                 }
 
             State.WRITE_ADDR:
-                if (rx_avail) {
+                if (rx_ready) {
                     ft_rd_n = 0
                     cmd_addr.d = ft_data_in
                     wbyte_idx.d = 0
@@ -191,7 +215,7 @@ module dbg_transport_ft (
                 }
 
             State.WRITE_DATA:
-                if (rx_avail) {
+                if (rx_ready) {
                     ft_rd_n = 0
                     case (wbyte_idx.q) {
                         2d0:
@@ -204,31 +228,39 @@ module dbg_transport_ft (
                             wdata_buf.d[23:16] = ft_data_in
                             wbyte_idx.d = 2d3
                         default:
-                            reg_req.valid = 1
-                            reg_req.write = 1
-                            reg_req.addr = cmd_addr.q
-                            reg_req.wdata = c{ft_data_in, wdata_buf.q}
-                            tx_buf.d = c{24h0, stream_out.flags, 4hA}
-                            tx_rem.d = 3d1
-                            state.d = State.TX_BYTES
+                            if (cmd_match.q) {
+                                reg_req.valid = 1
+                                reg_req.write = 1
+                                reg_req.addr = cmd_addr.q
+                                reg_req.wdata = c{ft_data_in, wdata_buf.q}
+                                tx_buf.d = c{24h0, stream_out.flags, 4hA}
+                                tx_rem.d = 3d1
+                                state.d = State.TX_BYTES
+                            } else {
+                                state.d = State.IDLE
+                            }
                     }
                 }
 
             State.CFG_LEN_LO:
-                if (rx_avail) {
+                if (rx_ready) {
                     ft_rd_n = 0
                     cfg_rem.d[7:0] = ft_data_in
                     state.d = State.CFG_LEN_HI
                 }
 
             State.CFG_LEN_HI:
-                if (rx_avail) {
+                if (rx_ready) {
                     ft_rd_n = 0
                     cfg_rem.d[15:8] = ft_data_in
                     if (ft_data_in == 8h00 && cfg_rem.q[7:0] == 8h00) {
-                        tx_buf.d = c{24h0, stream_out.flags, 4hA}
-                        tx_rem.d = 3d1
-                        state.d = State.TX_BYTES
+                        if (cmd_match.q) {
+                            tx_buf.d = c{24h0, stream_out.flags, 4hA}
+                            tx_rem.d = 3d1
+                            state.d = State.TX_BYTES
+                        } else {
+                            state.d = State.IDLE
+                        }
                     } else {
                         state.d = State.CFG_DATA
                     }
@@ -236,17 +268,19 @@ module dbg_transport_ft (
 
             State.CFG_DATA:
                 // Only accept next config byte once previous 8-bit shift finished
-                if (!cfg_active.q && rx_avail) {
+                if (!cfg_active.q && rx_ready) {
                     ft_rd_n = 0
-                    cfg_shift.en = 1
-                    cfg_shift.data = ft_data_in[0]
-                    cfg_byte_shift.d = ft_data_in[7:1]
-                    cfg_bit_rem.d = 3d7
-                    cfg_active.d = 1
+                    if (cmd_match.q) {
+                        cfg_shift.en = 1
+                        cfg_shift.data = ft_data_in[0]
+                        cfg_byte_shift.d = ft_data_in[7:1]
+                        cfg_bit_rem.d = 3d7
+                        cfg_active.d = 1
+                    }
 
                     if (cfg_rem.q <= 16d1) {
                         cfg_rem.d = 16d0
-                        state.d = State.CFG_FINISH
+                        state.d = cmd_match.q ? State.CFG_FINISH : State.IDLE
                     } else {
                         cfg_rem.d = cfg_rem.q - 16d1
                     }
@@ -260,9 +294,9 @@ module dbg_transport_ft (
                 }
 
             State.STREAM_CNT:
-                if (rx_avail) {
+                if (rx_ready) {
                     ft_rd_n = 0
-                    if (ft_data_in == 8h00) {
+                    if (ft_data_in == 8h00 || !cmd_match.q) {
                         state.d = State.IDLE
                     } else {
                         frames_rem.d = ft_data_in

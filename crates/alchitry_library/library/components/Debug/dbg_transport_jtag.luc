@@ -31,6 +31,7 @@
 
 module dbg_transport_jtag #(
     JTAG_CHAIN = 4 : JTAG_CHAIN >= 1 && JTAG_CHAIN <= 4,
+    CORE_ID = 0 : CORE_ID >= 0 && CORE_ID <= 15,
     STREAM_FIFO_DEPTH = 32 : STREAM_FIFO_DEPTH >= 16 && STREAM_FIFO_DEPTH == $pow(2, $clog2(STREAM_FIFO_DEPTH))
 )(
     input clk,
@@ -46,6 +47,7 @@ module dbg_transport_jtag #(
     bscane2 bscan (#JTAG_CHAIN(JTAG_CHAIN))
 
     dbg_jtag_tap_bridge bridge (
+        #CORE_ID(CORE_ID),
         #STREAM_FIFO_DEPTH(STREAM_FIFO_DEPTH),
         .clk(clk),
         .rst(rst)

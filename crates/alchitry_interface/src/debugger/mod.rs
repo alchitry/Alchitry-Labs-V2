@@ -537,4 +537,253 @@ mod tests {
         assert_eq!(decoded.samples[0].slice_u64(0, 16), 10);
         assert_eq!(decoded.samples[3].slice_u64(0, 16), 13);
     }
+
+    #[test]
+    fn decode_full_paged_bitstream_decodes_short_and_partial_pages() {
+        struct BitWriter {
+            words: Vec<u32>,
+            bit_pos: usize,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    words: Vec::new(),
+                    bit_pos: 0,
+                }
+            }
+            fn push_bits(&mut self, val: u64, count: usize) {
+                for i in 0..count {
+                    let limb = self.bit_pos / 32;
+                    let off = self.bit_pos % 32;
+                    if limb >= self.words.len() {
+                        self.words.push(0);
+                    }
+                    if ((val >> i) & 1) != 0 {
+                        self.words[limb] |= 1u32 << off;
+                    }
+                    self.bit_pos += 1;
+                }
+            }
+        }
+
+        // Short capture: only 2 BRAM words written (< page_words = 8), 32-bit RAM width.
+        // Keyframe (20 + 8 = 28b) + Raw sample (1 + 8 = 9b) + EOP 1-padding to 64 bits.
+        let mask8 = vec![true; 8];
+        let mut bw = BitWriter::new();
+        bw.push_bits(0b00111, 5);
+        bw.push_bits(0, 15);
+        bw.push_bits(0x42, 8);
+        bw.push_bits(0, 1);
+        bw.push_bits(0x99, 8);
+        while bw.bit_pos < 64 {
+            bw.push_bits(1, 1);
+        }
+
+        let status = CoreStatus {
+            state: CaptureState::Done,
+            wrapped: false,
+            overflow_seen: false,
+            fifo_avail_words: 0,
+            write_ptr: 2,
+            last_fill: 0,
+            sample_count: 2,
+            trigger_pos: 1,
+            dropped_cycles: 0,
+        };
+
+        let dec = decode_full_paged_bitstream(8, 32, 8, &mask8, &bw.words, &status).unwrap();
+        assert_eq!(
+            dec.samples.len(),
+            2,
+            "short capture (< page_words) must not be discarded"
+        );
+        assert_eq!(dec.samples[0].slice_u64(0, 8), 0x42);
+        assert_eq!(dec.samples[1].slice_u64(0, 8), 0x99);
+
+        // Truncated Sparse-Byte Delta at the end of a partial page must not push a half-mutated sample.
+        let mask24 = vec![true; 24];
+        let mut trunc_bw = BitWriter::new();
+        trunc_bw.push_bits(0b00111, 5);
+        trunc_bw.push_bits(0, 15);
+        trunc_bw.push_bits(0x12_3456, 24); // 44 bits
+        // Start a 2-byte delta (mask = 0b011 -> expects 16 bits of payload), leaving only 4 bits for byte 1 before bit 64
+        trunc_bw.push_bits(0b10111, 5); // 49 bits
+        trunc_bw.push_bits(0b011, 3); // 52 bits
+        trunc_bw.push_bits(0xAB, 8); // 60 bits
+        trunc_bw.push_bits(0x0C, 4); // 64 bits (second byte truncated after 4 bits!)
+        assert_eq!(trunc_bw.bit_pos, 64);
+        let trunc_dec =
+            decode_full_paged_bitstream(24, 32, 8, &mask24, &trunc_bw.words, &status).unwrap();
+        assert_eq!(
+            trunc_dec.samples.len(),
+            1,
+            "truncated delta token must not emit a corrupted partial sample"
+        );
+        assert_eq!(trunc_dec.samples[0].slice_u64(0, 24), 0x12_3456);
+    }
+
+    #[test]
+    fn decode_full_paged_bitstream_aligns_to_oldest_intact_page_after_circular_wrap() {
+        struct BitWriter {
+            words: Vec<u32>,
+            bit_pos: usize,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    words: Vec::new(),
+                    bit_pos: 0,
+                }
+            }
+            fn push_bits(&mut self, val: u64, count: usize) {
+                for i in 0..count {
+                    let limb = self.bit_pos / 32;
+                    let off = self.bit_pos % 32;
+                    if limb >= self.words.len() {
+                        self.words.push(0);
+                    }
+                    if ((val >> i) & 1) != 0 {
+                        self.words[limb] |= 1u32 << off;
+                    }
+                    self.bit_pos += 1;
+                }
+            }
+        }
+
+        // RAM_DEPTH = 8, PAGE_WORDS = 4, RAM_WIDTH = 32, wrapped = true, write_ptr = 2.
+        // Readout starts at BRAM[2]:
+        //   Readout entries 0..2 (64 bits): orphaned tail of overwritten Page 0 (garbage / non-EOP zeros)
+        //   Readout entries 2..6 (128 bits): intact Page 1 starting with Keyframe(0xA5) + Raw(0x5A) + EOP
+        //   Readout entries 6..8 (64 bits): partial Page 2 starting with Keyframe(0xCC) + EOP
+        let mut bw = BitWriter::new();
+        // 64 bits of orphaned headless data (all zeros -> would decode as fake 0-samples if not skipped!)
+        bw.push_bits(0, 64);
+
+        // Intact Page 1 at bit 64..192
+        bw.push_bits(0b00111, 5);
+        bw.push_bits(1, 15);
+        bw.push_bits(0xA5, 8);
+        bw.push_bits(0, 1);
+        bw.push_bits(0x5A, 8);
+        while bw.bit_pos < 192 {
+            bw.push_bits(1, 1);
+        }
+
+        // Partial Page 2 at bit 192..256
+        bw.push_bits(0b00111, 5);
+        bw.push_bits(2, 15);
+        bw.push_bits(0xCC, 8);
+        while bw.bit_pos < 256 {
+            bw.push_bits(1, 1);
+        }
+
+        let status = CoreStatus {
+            state: CaptureState::Done,
+            wrapped: true,
+            overflow_seen: false,
+            fifo_avail_words: 0,
+            write_ptr: 2,
+            last_fill: 0,
+            sample_count: 10,
+            trigger_pos: 9,
+            dropped_cycles: 0,
+        };
+        let mask8 = vec![true; 8];
+        let dec = decode_full_paged_bitstream(8, 32, 4, &mask8, &bw.words, &status).unwrap();
+        let vals: Vec<u64> = dec.samples.iter().map(|s| s.slice_u64(0, 8)).collect();
+        assert_eq!(vals, vec![0xA5, 0x5A, 0xCC]);
+    }
+
+    #[test]
+    fn decode_simple_raw_omits_trigger_index_when_not_in_done_state() {
+        let status = CoreStatus {
+            state: CaptureState::Idle,
+            wrapped: false,
+            overflow_seen: false,
+            fifo_avail_words: 0,
+            write_ptr: 2,
+            last_fill: 0,
+            sample_count: 2,
+            trigger_pos: 0,
+            dropped_cycles: 0,
+        };
+        let decoded = decode_simple_raw(8, &[0x11, 0x22], &status).unwrap();
+        assert_eq!(decoded.trigger_index, None);
+    }
+
+    #[test]
+    fn drain_capture_uses_tight_gearbox_word_count_for_full_profile() {
+        struct CountingTransport {
+            stream_words: std::collections::VecDeque<u32>,
+            frames_requested: usize,
+        }
+        impl DebugTransport for CountingTransport {
+            fn status(&mut self) -> crate::Result<u8> {
+                Ok(0x3A)
+            }
+            fn flush_stream(&mut self) -> crate::Result<()> {
+                Ok(())
+            }
+            fn read_reg(&mut self, addr: u8) -> crate::Result<u32> {
+                Ok(match addr {
+                    REG_STATUS => 0x03, // DONE, wrapped=false
+                    REG_WRITE_PTR => 16,
+                    REG_SAMPLE_CNT_LO => 16,
+                    _ => 0,
+                })
+            }
+            fn write_reg(&mut self, _addr: u8, _value: u32) -> crate::Result<()> {
+                Ok(())
+            }
+            fn shift_config(&mut self, _bytes: &[u8]) -> crate::Result<()> {
+                Ok(())
+            }
+            fn read_stream_frames(&mut self, frame_count: usize) -> crate::Result<Vec<MicroFrame>> {
+                self.frames_requested += frame_count;
+                let mut frames = Vec::new();
+                for seq in 0..frame_count {
+                    let mut words = Vec::new();
+                    let mut mask = 0u16;
+                    for slot in 0..SLOTS_PER_FRAME {
+                        if let Some(w) = self.stream_words.pop_front() {
+                            words.push(w);
+                            mask |= 1u16 << slot;
+                        }
+                    }
+                    frames.push(MicroFrame {
+                        words,
+                        valid_mask: mask,
+                        flags: 3,
+                        seq: (seq as u8) & 0x0F,
+                    });
+                }
+                Ok(frames)
+            }
+        }
+
+        // 16 entries of 36-bit BRAM = 576 bits = exactly 18 x 32-bit gearbox words (2 micro-frames).
+        let info = CoreInfo {
+            protocol_version: 1,
+            schema_hash: 0,
+            profile: DebugProfile::Full,
+            probe_width: 16,
+            capture_width: 16,
+            ram_width: 36,
+            ram_depth: 64,
+            page_words: 16,
+            capabilities: CAP_COMPACTOR | CAP_BIT_EXACT | CAP_BITSTREAM_RLE,
+        };
+        let transport = CountingTransport {
+            stream_words: (0..18u32).collect(),
+            frames_requested: 0,
+        };
+        let mut client = DebugClient::new(transport);
+        let (_st, words) = client.drain_capture(&info).unwrap();
+        assert_eq!(words.len(), 18);
+        assert!(
+            client.transport().frames_requested <= 4,
+            "Full drain_capture requested {} frames instead of stopping at 18 gearbox words",
+            client.transport().frames_requested
+        );
+    }
 }

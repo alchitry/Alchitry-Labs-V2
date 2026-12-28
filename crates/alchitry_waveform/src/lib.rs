@@ -642,16 +642,39 @@ impl LoadedWaveform {
         overflow_gaps: Vec<OverflowGap>,
     ) -> Self {
         let period = clock_period_ps.max(1);
-        let first_cycle = samples.first().map_or(0, |(c, _)| *c);
-        let last_cycle = samples.last().map_or(first_cycle, |(c, _)| *c);
-        let duration_ps = (last_cycle.saturating_sub(first_cycle) + 1)
+        if samples.is_empty() || signals.is_empty() {
+            return Self {
+                duration_ps: period,
+                clock_period_ps: Some(period),
+                clock_rising_edges_ps: Vec::new(),
+                groups: Vec::new(),
+                trigger_marker: None,
+                overflow_gaps,
+            };
+        }
+
+        let is_sorted = samples.windows(2).all(|w| w[0].0 <= w[1].0);
+        let mut sorted_storage: Vec<(u64, &[u32])> = Vec::new();
+        let ordered: &[(u64, &[u32])] = if is_sorted {
+            samples
+        } else {
+            sorted_storage.extend_from_slice(samples);
+            sorted_storage.sort_by_key(|&(c, _)| c);
+            &sorted_storage
+        };
+
+        let first_cycle = ordered.first().map_or(0, |(c, _)| *c);
+        let last_cycle = ordered.last().map_or(first_cycle, |(c, _)| *c);
+        let cycle_span = last_cycle.saturating_sub(first_cycle);
+        let duration_ps = cycle_span
+            .saturating_add(1)
             .saturating_mul(period)
             .max(period);
 
         let mut wave_signals = Vec::with_capacity(signals.len());
-        for (idx, spec) in signals.iter().enumerate() {
+        for spec in signals {
             let mut transitions: Vec<Transition> = Vec::new();
-            for &(cycle, words) in samples {
+            for &(cycle, words) in ordered {
                 let time_ps = cycle.saturating_sub(first_cycle).saturating_mul(period);
                 let value = if spec.width <= 1 {
                     let bit = words
@@ -669,13 +692,23 @@ impl LoadedWaveform {
                     }
                     SignalValueKind::Bits(bit_str)
                 };
-                if transitions.last().is_none_or(|prev| prev.value != value) {
+                if let Some(last) = transitions.last_mut()
+                    && last.time_ps == time_ps
+                {
+                    last.value = value;
+                    if transitions.len() >= 2
+                        && transitions[transitions.len() - 2].value
+                            == transitions[transitions.len() - 1].value
+                    {
+                        transitions.pop();
+                    }
+                } else if transitions.last().is_none_or(|prev| prev.value != value) {
                     transitions.push(Transition { time_ps, value });
                 }
             }
             let is_static = transitions.len() <= 1;
             wave_signals.push(WaveSignal {
-                id: format!("hw_{idx}_{}", spec.full_path),
+                id: format!("hw_{}_{}", spec.lsb, spec.full_path),
                 name: spec.name.clone(),
                 full_path: spec.full_path.clone(),
                 bits: spec.width.max(1),
@@ -689,15 +722,16 @@ impl LoadedWaveform {
             });
         }
 
-        let rising_edges = (0..=last_cycle.saturating_sub(first_cycle))
-            .take(65_536)
+        let rising_edges = (0..=cycle_span.min(65_535))
             .map(|c| c.saturating_mul(period))
             .collect();
 
-        let trigger_marker = trigger_cycle.map(|tc| TriggerMarker {
-            time_ps: tc.saturating_sub(first_cycle).saturating_mul(period),
-            label: Some("Trigger".to_owned()),
-        });
+        let trigger_marker = trigger_cycle
+            .filter(|&tc| tc >= first_cycle && tc <= last_cycle)
+            .map(|tc| TriggerMarker {
+                time_ps: tc.saturating_sub(first_cycle).saturating_mul(period),
+                label: Some("Trigger".to_owned()),
+            });
 
         let group = WaveGroup {
             id: "hw_debugger".to_owned(),
@@ -3403,6 +3437,51 @@ b0101 !
         assert_eq!(
             sigs[1].transitions[2].value,
             SignalValueKind::Bits("1111".to_owned())
+        );
+    }
+
+    #[test]
+    fn from_hardware_capture_handles_u64_max_span_out_of_window_trigger_and_unsorted_samples() {
+        let specs = vec![HardwareSignalSpec {
+            name: "sig".to_owned(),
+            full_path: "top.sig".to_owned(),
+            lsb: 0,
+            width: 1,
+            signed: false,
+            default_radix: ValueRadix::Binary,
+        }];
+        let s0 = [0u32];
+        let s1 = [1u32];
+
+        // 1. Empty samples must not fabricate non-empty signal groups with 0 transitions
+        let empty_wf =
+            LoadedWaveform::from_hardware_capture(&specs, &[], 10_000, Some(5), Vec::new());
+        assert!(empty_wf.groups.is_empty());
+        assert_eq!(empty_wf.trigger_marker, None);
+
+        // 2. Full u64::MAX cycle span must not panic with `+ 1` overflow
+        let max_samples: Vec<(u64, &[u32])> = vec![(0, &s0), (u64::MAX, &s1)];
+        let max_wf = LoadedWaveform::from_hardware_capture(&specs, &max_samples, 1, None, vec![]);
+        assert_eq!(max_wf.duration_ps, u64::MAX);
+
+        // 3. Out-of-window trigger_cycle (before first_cycle or after last_cycle) must be None,
+        //    not clamped to time_ps = 0!
+        let win_samples: Vec<(u64, &[u32])> = vec![(100, &s0), (101, &s1)];
+        let before_wf =
+            LoadedWaveform::from_hardware_capture(&specs, &win_samples, 10_000, Some(50), vec![]);
+        assert_eq!(before_wf.trigger_marker, None);
+        let after_wf =
+            LoadedWaveform::from_hardware_capture(&specs, &win_samples, 10_000, Some(200), vec![]);
+        assert_eq!(after_wf.trigger_marker, None);
+
+        // 4. Unsorted and duplicate cycles must produce strictly increasing transition timestamps
+        let unsorted: Vec<(u64, &[u32])> = vec![(20, &s1), (10, &s0), (10, &s1)];
+        let sorted_wf =
+            LoadedWaveform::from_hardware_capture(&specs, &unsorted, 10_000, None, vec![]);
+        let tr = &sorted_wf.groups[0].signals[0].transitions;
+        assert!(
+            tr.windows(2).all(|w| w[0].time_ps < w[1].time_ps),
+            "transitions must have strictly increasing time_ps: {tr:?}"
         );
     }
 }

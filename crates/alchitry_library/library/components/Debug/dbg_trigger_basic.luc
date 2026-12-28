@@ -49,6 +49,7 @@ module dbg_trigger_basic #(
             dff trig_cfg[CFG_BITS](#INIT(0))
             dff prev_valid(#INIT(0))
             dff holdoff_cnt[16](#INIT(0))
+            dff fired(#INIT(0))
         }
         dff data_reg[WIDTH]
         dff data_prev[WIDTH]
@@ -72,6 +73,7 @@ module dbg_trigger_basic #(
         if (!armed) {
             prev_valid.d = 0
             holdoff_cnt.d = 0
+            fired.d = 0
         } else if (sample_ce) {
             prev_valid.d = 1
         }
@@ -92,9 +94,10 @@ module dbg_trigger_basic #(
         }
 
         triggered = 0
-        if (armed && sample_ce && match) {
+        if (armed && !fired.q && sample_ce && match) {
             if (holdoff_cnt.q >= holdoff) {
                 triggered = 1
+                fired.d = 1
             } else {
                 holdoff_cnt.d = holdoff_cnt.q + 1
             }

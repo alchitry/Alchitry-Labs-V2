@@ -71,6 +71,7 @@ module dbg_rle_framer #(
     }
 
     sig eff_k[8]
+    sig eff_k_pad[9]
     sig diff[CAPTURE_WIDTH]
     sig byte_changed[NUM_BYTES]
     sig active_bytes[5]
@@ -85,7 +86,8 @@ module dbg_rle_framer #(
 
     always {
         eff_k = (k_active == 0 || k_active > CAPTURE_WIDTH) ? $resize(CAPTURE_WIDTH, 8) : k_active[7:0]
-        active_bytes = ($resize(eff_k, 5) + 5d7) >> 3
+        eff_k_pad = $resize(eff_k, 9) + 9d7
+        active_bytes = eff_k_pad[7:3]
 
         // Always provide a ready page-boundary Keyframe token for the incoming sample:
         // LSB-first: 5b00111 (bits [4:0] = 1,1,1,0,0), page_seq[14:0] at [19:5], sample at [20 +: K]

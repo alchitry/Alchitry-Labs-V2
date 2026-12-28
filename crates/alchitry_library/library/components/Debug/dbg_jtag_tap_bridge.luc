@@ -29,6 +29,7 @@
 ******************************************************************************/
 
 module dbg_jtag_tap_bridge #(
+    CORE_ID = 0 : CORE_ID >= 0 && CORE_ID <= 15,
     STREAM_FIFO_DEPTH = 32 : STREAM_FIFO_DEPTH >= 16 && STREAM_FIFO_DEPTH == $pow(2, $clog2(STREAM_FIFO_DEPTH))
 )(
     // Capture clock domain
@@ -52,16 +53,18 @@ module dbg_jtag_tap_bridge #(
     input stream_out<DbgDefs.stream_out>,
     output stream_ready
 ) {
-    // CDC FIFOs between TCK and capture_clk
+    // CDC FIFOs between TCK and capture_clk (512-byte cfg_fifo absorbs full multi-term config bursts even when TCK > clk)
     async_fifo cmd_fifo    (#WIDTH(41), #ENTRIES(4),                 .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
     async_fifo resp_fifo   (#WIDTH(32), #ENTRIES(4),                 .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
-    async_fifo cfg_fifo    (#WIDTH(8),  #ENTRIES(16),                .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
+    async_fifo cfg_fifo    (#WIDTH(8),  #ENTRIES(512),               .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
     async_fifo stream_fifo (#WIDTH(32), #ENTRIES(STREAM_FIFO_DEPTH), .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
 
-    // Synchronize 4-bit live status flags from clk -> tck
+    // Glitch-free closed-loop toggle handshake CDC for 4-bit live status flags (clk -> tck)
     .clk(tck) {
-        dff flags_sync0[4](#INIT(0))
-        dff flags_sync1[4](#INIT(0))
+        dff flags_req_s0(#INIT(0))
+        dff flags_req_s1(#INIT(0))
+        dff flags_ack(#INIT(0))
+        dff flags_tck[4](#INIT(0))
 
         dff bit_idx[3](#INIT(0))
         dff byte_idx[16](#INIT(0))
@@ -70,6 +73,7 @@ module dbg_jtag_tap_bridge #(
 
         dff op[2](#INIT(0))
         dff sub_op(#INIT(0))
+        dff cmd_match(#INIT(0))
         dff cmd_addr[8](#INIT(0))
         dff wdata_buf[24](#INIT(0))
         dff rdata_buf[32](#INIT(0))
@@ -85,24 +89,43 @@ module dbg_jtag_tap_bridge #(
         dff mf_seq[4](#INIT(0))
     }
 
-    // Capture-clock config byte-to-bit unroller
+    // Capture-clock config byte-to-bit unroller & flags CDC launch registers
     .clk(clk), .rst(rst) {
         dff cfg_active(#INIT(0))
         dff cfg_bit_rem[3](#INIT(0))
         dff cfg_byte_shift[7](#INIT(0))
+
+        dff flags_hold[4](#INIT(0))
+        dff flags_req(#INIT(0))
+        dff flags_ack_s0(#INIT(0))
+        dff flags_ack_s1(#INIT(0))
     }
 
     sig sync_flags[4]
     sig next_rx[8]
+    sig id_matches
     sig next_mf_byte[6]
     sig slot_offset[6]
     sig slot_idx[4]
     sig slot_sub[2]
 
     always {
-        flags_sync0.d = stream_out.flags
-        flags_sync1.d = flags_sync0.q
-        sync_flags = flags_sync1.q
+        // Capture-clock side of 4-bit flags CDC handshake
+        flags_ack_s0.d = flags_ack.q
+        flags_ack_s1.d = flags_ack_s0.q
+        if (flags_req.q == flags_ack_s1.q && stream_out.flags != flags_hold.q) {
+            flags_hold.d = stream_out.flags
+            flags_req.d = ~flags_req.q
+        }
+
+        // TCK side of 4-bit flags CDC handshake
+        flags_req_s0.d = flags_req.q
+        flags_req_s1.d = flags_req_s0.q
+        if (flags_req_s1.q != flags_ack.q) {
+            flags_tck.d = flags_hold.q
+            flags_ack.d = flags_req_s1.q
+        }
+        sync_flags = flags_tck.q
 
         // --- Capture clock domain ---
         // Command FIFO -> reg_req
@@ -159,6 +182,7 @@ module dbg_jtag_tap_bridge #(
         tdo = tx_byte.q[0]
 
         next_rx = c{tdi, rx_byte.q[7:1]}
+        id_matches = (next_rx[3:0] == $resize(CORE_ID, 4))
         next_mf_byte = (mf_byte.q == 6d63) ? 6d0 : (mf_byte.q + 1)
         slot_offset = next_mf_byte - 6d1
         slot_idx = slot_offset[5:2]
@@ -169,6 +193,7 @@ module dbg_jtag_tap_bridge #(
             byte_idx.d = 0
             op.d = 0
             sub_op.d = 0
+            cmd_match.d = 0
             mf_byte.d = 0
             mf_valid_mask.d = 0
             mf_seq.d = 0
@@ -176,6 +201,7 @@ module dbg_jtag_tap_bridge #(
             if (capture) {
                 bit_idx.d = 0
                 byte_idx.d = 0
+                cmd_match.d = 0
                 tx_byte.d = c{sync_flags, 4hA}
                 mf_byte.d = 0
                 mf_valid_mask.d = 0
@@ -185,7 +211,7 @@ module dbg_jtag_tap_bridge #(
                 tx_byte.d = c{1b0, tx_byte.q[7:1]}
 
                 // In OP_STATUS with sub_op=1 (flush), drain stream_fifo every TCK
-                if (byte_idx.q >= 1 && op.q == DbgDefs.OP_STATUS && sub_op.q && !stream_fifo.empty) {
+                if (byte_idx.q >= 1 && cmd_match.q && op.q == DbgDefs.OP_STATUS && sub_op.q && !stream_fifo.empty) {
                     stream_fifo.rget = 1
                 }
 
@@ -198,16 +224,25 @@ module dbg_jtag_tap_bridge #(
                     if (byte_idx.q == 0) {
                         op.d = next_rx[7:6]
                         sub_op.d = next_rx[5]
+                        cmd_match.d = id_matches
 
-                        if (next_rx[7:5] == 3b111) {
+                        if (!id_matches) {
+                            tx_byte.d = 8h00
+                        } else if (next_rx[7:5] == 3b111) {
                             // Begin STREAM_BURST: Byte 0 of frame 0 is sync byte (no pop yet!)
                             mf_byte.d = 0
                             mf_valid_mask.d = 0
                             mf_seq.d = 0
                             tx_byte.d = DbgDefs.STREAM_SYNC_BYTE
                         } else {
+                            // Drain any stale leftover response before a new OP_REG_READ starts
+                            if (next_rx[7:6] == DbgDefs.OP_REG_READ && !resp_fifo.empty) {
+                                resp_fifo.rget = 1
+                            }
                             tx_byte.d = c{sync_flags, 4hA}
                         }
+                    } else if (!cmd_match.q) {
+                        tx_byte.d = 8h00
                     } else {
                         case (op.q) {
                             DbgDefs.OP_STATUS:

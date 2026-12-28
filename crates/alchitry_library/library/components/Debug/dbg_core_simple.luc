@@ -29,8 +29,8 @@
 ******************************************************************************/
 
 module dbg_core_simple #(
-    PROBE_WIDTH = 8 : PROBE_WIDTH >= 1 && PROBE_WIDTH <= 256,
-    RAM_DEPTH = 256 : RAM_DEPTH >= 16 && RAM_DEPTH == $pow(2, $clog2(RAM_DEPTH)),
+    PROBE_WIDTH = 8 : PROBE_WIDTH >= 1 && PROBE_WIDTH <= 255,
+    RAM_DEPTH = 256 : RAM_DEPTH >= 16 && RAM_DEPTH <= 32768 && RAM_DEPTH == $pow(2, $clog2(RAM_DEPTH)),
     SCHEMA_HASH_LO = 32h0 : $width(SCHEMA_HASH_LO) <= 32,
     SCHEMA_HASH_HI = 32h0 : $width(SCHEMA_HASH_HI) <= 32
 )(
@@ -116,7 +116,7 @@ module dbg_core_simple #(
 
         // Trigger matcher connections
         trig.data_in = data
-        trig.armed = (mem.fsm_state == DbgDefs.STATE_ARMED)
+        trig.armed = (mem.fsm_state == DbgDefs.STATE_ARMED) && !regs.arm_pulse
         trig.sample_ce = sample_ce
         trig.holdoff = regs.holdoff_count
         trig.cfg_shift_en = cfg_shift.en

@@ -360,11 +360,13 @@ pub(crate) fn sanitize_xdc(text: &str) -> String {
             || trimmed.contains("[current_design")
             || trimmed.starts_with("set_input_delay ")
             || trimmed.starts_with("set_output_delay ")
-            || trimmed.starts_with("set_false_path ")
-            || trimmed.starts_with("set_max_delay ")
+            || trimmed.starts_with("set_false_path")
+            || trimmed.starts_with("set_max_delay")
             || trimmed.starts_with("set_multicycle_path ")
-            || trimmed.starts_with("set_clock_groups ")
+            || trimmed.starts_with("set_clock_groups")
             || trimmed.starts_with("set_property ASYNC_REG ")
+            || trimmed.contains("[get_pins")
+            || trimmed.contains("[get_cells")
         {
             continue;
         }

@@ -57,15 +57,20 @@ module dbg_width_gearbox #(
     sig next_fill[9]
     sig can_accept
     sig will_emit
+    sig extra_words[17]
+    sig total_avail[17]
 
     always {
         can_accept = (fill.q <= 9d32)
         in_ready = !clear && can_accept
 
         will_emit = (fill.q >= 9d32) || (flush && !in_valid && fill.q > 0)
+        extra_words = (fill.q > 9d32) ? 17d2 : ((fill.q > 9d0) ? 17d1 : 17d0)
+        total_avail = $resize(avail_hint, 17) + extra_words
+
         stream_out.valid = !clear && will_emit
         stream_out.data = buf.q[31:0]
-        stream_out.avail = avail_hint
+        stream_out.avail = (total_avail > 17h0FFFF) ? 16hFFFF : total_avail[15:0]
         stream_out.flags = flags_in
 
         next_buf = buf.q

@@ -83,10 +83,10 @@ module dbg_word_rle #(
                 out_word = c{1b0, (RUN_BITS)x{1b0}, in_data}
                 out_trig = in_trig
             } else if (in_data == prev_word.q && !in_trig) {
-                if (run_cnt.q == MAX_RUN_MINUS_1) {
-                    // 2^RUN_BITS identical words accumulated (including current): emit marker on idle cycle
+                if (run_cnt.q == MAX_RUN_MINUS_1 || flush) {
+                    // Emit standalone marker (count = run_cnt.q + 1, including current word)
                     out_valid = 1
-                    out_word = c{1b1, (RUN_BITS)x{1b1}, (DATA_WIDTH)x{1b0}}
+                    out_word = c{1b1, run_cnt.q, (DATA_WIDTH)x{1b0}}
                     out_trig = 0
                     run_cnt.d = 0
                 } else {

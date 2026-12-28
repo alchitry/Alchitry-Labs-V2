@@ -35,6 +35,7 @@ module dbg_trigger_adv #(
     input rst,
     input data_in[WIDTH],
     input armed,
+    input capturing,
     input sample_ce_in,
     input holdoff[16],
     // combine_mode:
@@ -61,6 +62,7 @@ module dbg_trigger_adv #(
         dff prev_valid(#INIT(0))
         dff holdoff_cnt[16](#INIT(0))
         dff seq_stage2(#INIT(0))
+        dff fired(#INIT(0))
     }
 
     .clk(clk) {
@@ -89,12 +91,16 @@ module dbg_trigger_adv #(
             data_prev.d = data_reg.q
         }
 
-        if (!armed) {
+        if (!capturing) {
             prev_valid.d = 0
-            holdoff_cnt.d = 0
-            seq_stage2.d = 0
         } else if (sample_ce_in) {
             prev_valid.d = 1
+        }
+
+        if (!armed) {
+            holdoff_cnt.d = 0
+            seq_stage2.d = 0
+            fired.d = 0
         }
 
         qual_rules = $build(cfg.q[TERM_BITS - 1:0], WIDTH)
@@ -147,16 +153,17 @@ module dbg_trigger_adv #(
                     combined_match = term1_match
                 } else {
                     combined_match = 0
-                    if (armed && sample_ce_in && term0_match) {
+                    if (armed && !fired.q && sample_ce_out && term0_match) {
                         seq_stage2.d = 1
                     }
                 }
         }
 
         triggered = 0
-        if (armed && sample_ce_out && combined_match) {
+        if (armed && !fired.q && sample_ce_out && combined_match) {
             if (holdoff_cnt.q >= holdoff) {
                 triggered = 1
+                fired.d = 1
             } else {
                 holdoff_cnt.d = holdoff_cnt.q + 1
             }

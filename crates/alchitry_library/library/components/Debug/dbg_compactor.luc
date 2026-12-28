@@ -34,6 +34,7 @@ module dbg_compactor #(
 )(
     input clk,
     input rst,
+    input clear,
 
     input valid_in,
     input data_in[IN_WIDTH],
@@ -52,8 +53,10 @@ module dbg_compactor #(
 ) {
     const STAGES = $clog2(IN_WIDTH)
     const MID_STAGE = $resize(STAGES / 2, 16)
+    const HALF1_LOOPS = MID_STAGE > 0 ? MID_STAGE : 16d1
     const REM_STAGES = $resize(STAGES - (STAGES / 2), 16)
     const CFG_BITS = STAGES * IN_WIDTH - ((32d1 << STAGES) - 1)
+    const SHIFT_HI_LSB = CFG_BITS > 1 ? 1 : 0
 
     .clk(clk), .rst(rst) {
         dff sel_cfg[CFG_BITS](#INIT(0))
@@ -66,7 +69,7 @@ module dbg_compactor #(
         dff out_trig_reg(#INIT(0))
     }
 
-    sig half1[MID_STAGE + 1][IN_WIDTH]
+    sig half1[HALF1_LOOPS + 1][IN_WIDTH]
     sig half2[REM_STAGES + 1][IN_WIDTH]
     sig masked_out[OUT_WIDTH]
 
@@ -74,29 +77,29 @@ module dbg_compactor #(
         cfg_shift_out = sel_cfg.q[0]
         if (cfg_shift_en) {
             if (CFG_BITS > 1) {
-                sel_cfg.d = c{cfg_shift_in, sel_cfg.q[CFG_BITS - 1:1]}
+                sel_cfg.d = c{cfg_shift_in, sel_cfg.q[CFG_BITS - 1:SHIFT_HI_LSB]}
             } else {
                 sel_cfg.d = cfg_shift_in
             }
         }
 
         // First pipeline half: stages 0 .. MID_STAGE - 1
-        half1[0] = data_in
-        repeat (s, MID_STAGE) {
-            repeat (i, IN_WIDTH) {
-                if (i + (32d1 << s) < IN_WIDTH) {
-                    half1[s + 1][i] = sel_cfg.q[(i + (32d1 << s) < IN_WIDTH) ? (s * IN_WIDTH - ((32d1 << s) - 1) + i) : 0]
-                        ? half1[s][(i + (32d1 << s) < IN_WIDTH) ? (i + (32d1 << s)) : i]
-                        : half1[s][i]
-                } else {
-                    half1[s + 1][i] = half1[s][i]
+        repeat (k, HALF1_LOOPS + 1) {
+            half1[k] = data_in
+        }
+        if (MID_STAGE > 0) {
+            repeat (s, HALF1_LOOPS) {
+                repeat (i, IN_WIDTH) {
+                    if (i + (32d1 << s) < IN_WIDTH) {
+                        half1[s + 1][i] = sel_cfg.q[(i + (32d1 << s) < IN_WIDTH) ? (s * IN_WIDTH - ((32d1 << s) - 1) + i) : 0]
+                            ? half1[s][(i + (32d1 << s) < IN_WIDTH) ? (i + (32d1 << s)) : i]
+                            : half1[s][i]
+                    } else {
+                        half1[s + 1][i] = half1[s][i]
+                    }
                 }
             }
         }
-
-        mid_valid.d = valid_in
-        mid_data.d = half1[MID_STAGE]
-        mid_trig.d = trig_in
 
         // Second pipeline half: stages MID_STAGE .. STAGES - 1
         half2[0] = mid_data.q
@@ -117,9 +120,21 @@ module dbg_compactor #(
             masked_out[i] = (i < k_active) ? half2[REM_STAGES][i] : 1b0
         }
 
-        out_valid_reg.d = mid_valid.q
-        out_data_reg.d = masked_out
-        out_trig_reg.d = mid_trig.q
+        if (clear) {
+            mid_valid.d = 0
+            mid_data.d = 0
+            mid_trig.d = 0
+            out_valid_reg.d = 0
+            out_data_reg.d = 0
+            out_trig_reg.d = 0
+        } else {
+            mid_valid.d = valid_in
+            mid_data.d = half1[MID_STAGE]
+            mid_trig.d = trig_in
+            out_valid_reg.d = mid_valid.q
+            out_data_reg.d = masked_out
+            out_trig_reg.d = mid_trig.q
+        }
 
         valid_out = out_valid_reg.q
         data_out = out_data_reg.q

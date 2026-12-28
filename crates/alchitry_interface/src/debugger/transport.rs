@@ -95,8 +95,9 @@ impl DebugTransport for JtagDebugTransport {
     }
 
     fn flush_stream(&mut self) -> Result<()> {
-        // 1 cmd byte + 5 dummy bytes = 40 TCK edges, draining a 32-entry stream_fifo cleanly
-        let tx = [self.cmd(OP_STATUS_FLUSH), 0, 0, 0, 0, 0];
+        // 1 cmd byte + 33 dummy bytes = 264 TCK edges, draining up to a 256-entry stream_fifo cleanly
+        let mut tx = [0u8; 34];
+        tx[0] = self.cmd(OP_STATUS_FLUSH);
         self.shift_bytes(&tx, None)
     }
 
@@ -489,7 +490,20 @@ impl<T: DebugTransport> DebugClient<T> {
         } else {
             usize::from(status.write_ptr)
         };
-        let expected_words = expected_entries * info.words_per_entry();
+        let expected_words = match info.profile {
+            DebugProfile::Full => (expected_entries * usize::from(info.ram_width)).div_ceil(32),
+            DebugProfile::Balanced => {
+                let pkt_words = if info.probe_width <= 24 {
+                    1
+                } else {
+                    1 + usize::from(info.probe_width).div_ceil(32)
+                };
+                expected_entries * pkt_words
+            }
+            DebugProfile::Simple | DebugProfile::Unknown(_) => {
+                expected_entries * info.words_per_entry()
+            }
+        };
         let mut out = Vec::with_capacity(expected_words);
 
         let mut empty_polls = 0usize;
@@ -503,6 +517,11 @@ impl<T: DebugTransport> DebugClient<T> {
             }
             if out.len() == before {
                 empty_polls += 1;
+                if let Ok(live) = self.read_status()
+                    && live.fifo_avail_words == 0
+                {
+                    break;
+                }
                 if empty_polls >= 8 {
                     break;
                 }

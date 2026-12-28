@@ -83,6 +83,9 @@ module dbg_reg_bank #(
         dff reg_pack_cfg[32](#INIT(0))
         dff reg_trig_cfg[32](#INIT(0))
         dff reg_decim_cfg[32](#INIT(0))
+
+        dff sample_hi_shadow[32](#INIT(0))
+        dff sample_hi_latched(#INIT(0))
     }
 
     always {
@@ -102,6 +105,9 @@ module dbg_reg_bank #(
                         ctrl_stream_mode.d = req.wdata[3]
                         ctrl_rle_enable.d = req.wdata[4]
                         ctrl_raw_bypass.d = req.wdata[5]
+                        if (req.wdata[0] || req.wdata[2]) {
+                            sample_hi_latched.d = 0
+                        }
                     DbgDefs.REG_PACK_CFG:
                         reg_pack_cfg.d = req.wdata
                     DbgDefs.REG_TRIG_CFG:
@@ -138,8 +144,11 @@ module dbg_reg_bank #(
                         resp_data.d = c{8b0, last_fill, wptr}
                     DbgDefs.REG_SAMPLE_CNT_LO:
                         resp_data.d = sample_cnt_lo
+                        sample_hi_shadow.d = sample_cnt_hi
+                        sample_hi_latched.d = 1
                     DbgDefs.REG_SAMPLE_CNT_HI:
-                        resp_data.d = sample_cnt_hi
+                        resp_data.d = sample_hi_latched.q ? sample_hi_shadow.q : sample_cnt_hi
+                        sample_hi_latched.d = 0
                     DbgDefs.REG_TRIG_POS_LO:
                         resp_data.d = trig_pos_lo
                     DbgDefs.REG_DROPPED_TOTAL:
