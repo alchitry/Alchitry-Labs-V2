@@ -1222,7 +1222,7 @@ fn project_summary_filters_problems_and_displays_enriched_timing(cx: &mut TestAp
         window.render_frame(cx);
         assert!(window.find("summary-problems-empty").visible());
 
-        // Enriched timing shows estimated Fmax, failing endpoints, and critical path details.
+        // Enriched timing shows estimated Fmax and failing endpoints without the critical path line.
         shell.update(cx, |shell, cx| {
             *shell.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
                 timing: Some(TimingSummary {
@@ -1254,17 +1254,7 @@ fn project_summary_filters_problems_and_displays_enriched_timing(cx: &mut TestAp
             timing_label.contains("3 failing endpoints"),
             "{timing_label}"
         );
-        let path_label = window
-            .find("summary-timing-path")
-            .label()
-            .unwrap()
-            .to_owned();
-        assert!(
-            path_label.contains("alu_reg[0]/C → acc_reg[31]/D")
-                && path_label.contains("11.05 ns")
-                && path_label.contains("8 logic levels"),
-            "unexpected timing path label: {path_label}"
-        );
+        assert!(window.try_find("summary-timing-path").is_none());
     })
     .unwrap();
 }

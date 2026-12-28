@@ -361,7 +361,7 @@ impl Render for ProjectSummaryPanel {
             .aria_label(format!("Build status: {build_status}"))
             .text_color(build_status_color)
             .child(format!("Build · {build_status}"));
-        let (timing_line, timing_marginal_line, timing_path_line) = if let Some(timing) = timing {
+        let (timing_line, timing_marginal_line) = if let Some(timing) = timing {
             let is_failed = timing.is_failed();
             let is_marginal = timing.is_marginal();
             let is_unconstrained = !is_failed && !timing.constraints_met;
@@ -423,7 +423,6 @@ impl Render for ProjectSummaryPanel {
                 theme.success
             };
             let shell_for_timing = self.shell.clone();
-            let shell_for_path = self.shell.clone();
             let marginal_line = timing.marginal_warning.as_ref().map(|warn| {
                 div()
                     .id("summary-timing-marginal-warning")
@@ -433,66 +432,6 @@ impl Render for ProjectSummaryPanel {
                     .text_color(theme.warning)
                     .child(format!("⚠ {warn}"))
             });
-            let path_line = timing
-                .paths
-                .first()
-                .map(|path| {
-                    let endpoints =
-                        format!("{} → {}", path.display_source(), path.display_destination());
-                    (endpoints, path.data_path_delay_ns, path.logic_levels)
-                })
-                .or_else(|| {
-                    timing.worst_path.as_ref().and_then(|path| {
-                        let src = path
-                            .lucid_source
-                            .as_ref()
-                            .map(|ep| ep.display.as_str())
-                            .or(path.source.as_deref());
-                        let dst = path
-                            .lucid_destination
-                            .as_ref()
-                            .map(|ep| ep.display.as_str())
-                            .or(path.destination.as_deref());
-                        let endpoints = match (src, dst) {
-                            (Some(src), Some(dst)) => format!("{src} → {dst}"),
-                            (Some(src), None) => src.to_owned(),
-                            (None, Some(dst)) => dst.to_owned(),
-                            (None, None) => return None,
-                        };
-                        Some((endpoints, path.data_path_delay_ns, path.logic_levels))
-                    })
-                })
-                .map(|(endpoints, delay, levels)| {
-                    let mut detail = format!("Critical path: {endpoints}");
-                    if let Some(delay) = delay {
-                        detail.push_str(&format!(" · {delay:.2} ns"));
-                    }
-                    if let Some(levels) = levels {
-                        detail.push_str(&format!(
-                            " · {levels} logic level{}",
-                            if levels == 1 { "" } else { "s" }
-                        ));
-                    }
-                    div()
-                        .id("summary-timing-path")
-                        .test_support()
-                        .aria_label(detail.clone())
-                        .text_xs()
-                        .text_color(if is_failed { theme.danger } else { muted })
-                        .cursor_pointer()
-                        .hover(move |row| row.bg(hover_bg))
-                        .rounded_sm()
-                        .px_1()
-                        .on_click(move |_, window, cx| {
-                            let shell = shell_for_path.clone();
-                            window.defer(cx, move |window, cx| {
-                                let _ = shell.update(cx, |shell, cx| {
-                                    shell.open_timing_panel(window, cx);
-                                });
-                            });
-                        })
-                        .child(detail)
-                });
             (
                 Some(
                     div()
@@ -531,7 +470,6 @@ impl Render for ProjectSummaryPanel {
                         ),
                 ),
                 marginal_line,
-                path_line,
             )
         } else if build_started && matches!(build_status.as_str(), "Succeeded" | "Previous build") {
             (
@@ -544,10 +482,9 @@ impl Render for ProjectSummaryPanel {
                         .child("Timing report not found"),
                 ),
                 None,
-                None,
             )
         } else {
-            (None, None, None)
+            (None, None)
         };
         let utilization_rows = utilization
             .map(|summary| {
@@ -671,7 +608,6 @@ impl Render for ProjectSummaryPanel {
             .children(sim_line)
             .children(timing_line)
             .children(timing_marginal_line)
-            .children(timing_path_line)
             .child(div().flex().flex_wrap().gap_2().children(utilization_rows));
 
         let border = theme.border;
