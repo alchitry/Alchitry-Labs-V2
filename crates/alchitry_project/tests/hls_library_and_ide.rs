@@ -2,7 +2,6 @@ use std::{fs, path::PathBuf, process::Command};
 
 use alchitry_boards::Board;
 use alchitry_diagnostics::Severity;
-use alchitry_library::{ComponentLibrary, create_project, list_templates};
 use alchitry_project::{FileRole, Workspace};
 use text_size::TextSize;
 
@@ -101,70 +100,91 @@ fn yosys_synth_check(files: &[lucid_sv::SvFile], top: &str, board: Board, tag: &
     );
 }
 
-#[test]
-fn hls_library_components_and_demo_template_materialize_for_cu_and_au() {
-    let library = ComponentLibrary::default();
-    let catalog = library.catalog();
-    for expected in [
-        "HLS/hls_gcd.luc",
-        "HLS/hls_dot_product.luc",
-        "HLS/hls_fir_filter.luc",
-        "HLS/hls_reg_init_sequencer.luc",
-    ] {
-        let entry = catalog
-            .iter()
-            .find(|item| item.file == expected)
-            .unwrap_or_else(|| panic!("missing built-in HLS component {expected}"));
-        assert_eq!(entry.categories, vec!["HLS"]);
-        assert!(entry.component.supports_board(Board::Cu));
-        assert!(entry.component.supports_board(Board::Au));
+const REG_INIT_SEQUENCER_SRC: &str = r#"hls module hls_reg_init_sequencer #(
+    NUM_REGS = 8 : NUM_REGS >= 1
+)(
+    mem reg_addr[NUM_REGS][8],
+    mem reg_data[NUM_REGS][8],
+    input tx_busy,
+    output tx_start,
+    output tx_addr[8],
+    output tx_data[8],
+    output sent_count[8]
+) {
+    var count[8]
+    var cur_addr[8]
+    var cur_data[8]
+
+    tx_start = 0
+    tx_addr = 0
+    tx_data = 0
+    count = 0
+
+    for (i, NUM_REGS) {
+        while (tx_busy != 0) {
+            tx_start = 0
+        }
+        cur_addr = reg_addr[i]
+        cur_data = reg_data[i]
+        tx_addr = cur_addr
+        tx_data = cur_data
+        tx_start = 1
+        tx_start = 0
+        while (tx_busy != 0) {
+            tx_start = 0
+        }
+        count = count + 1
     }
 
-    let templates = list_templates().unwrap();
-    let hls_demo = templates
-        .iter()
-        .find(|tpl| tpl.name == "HLS Demo")
-        .expect("missing HLS Demo template");
-    assert!(hls_demo.compatible_boards.contains(&Board::Cu));
-    assert!(hls_demo.compatible_boards.contains(&Board::Au));
-
-    for board in [Board::Cu, Board::Au] {
-        let temp = TempDir::new(&format!("demo-{}", board.name().replace(' ', "_")));
-        let dest = temp.0.join("HLS Demo");
-        let alp_path = create_project(&hls_demo.id, "HLS Demo", board, &dest).unwrap();
-        let mut ws = Workspace::new_empty();
-        let alp_text = fs::read_to_string(&alp_path).unwrap();
-        ws.load_project(&alp_path, &alp_text, &library);
-        assert_no_errors(&mut ws);
-
-        let translation = ws.translate();
-        assert!(
-            translation.diagnostics.is_empty(),
-            "translation errors on {board}: {:#?}",
-            translation.diagnostics
-        );
-        yosys_synth_check(
-            &translation.files,
-            "alchitry_top",
-            board,
-            &format!("hls-demo-synth-{}", board.name().replace(' ', "_")),
-        );
-    }
+    sent_count = count
 }
+"#;
+
+const DOT_PRODUCT_SRC: &str = r#"hls module hls_dot_product #(
+    WIDTH = 16 : WIDTH >= 4,
+    LEN = 16 : LEN >= 1
+)(
+    mem a[LEN][WIDTH],
+    mem b[LEN][WIDTH],
+    output acc_out[WIDTH * 2]
+) {
+    var acc[WIDTH * 2]
+
+    acc = 0
+    pipeline for (i, LEN) {
+        acc = acc + a[i] * b[i]
+    }
+    acc_out = acc
+}
+"#;
+
+const FIR_FILTER_SRC: &str = r#"hls module hls_fir_filter #(
+    TAPS = 8 : TAPS >= 1
+)(
+    signed fixed<8, 8> mem samples[TAPS],
+    signed fixed<8, 8> mem coeffs[TAPS],
+    signed fixed<16, 8> output y_out
+) {
+    signed fixed<16, 8> var acc
+
+    acc = 0.0
+    pipeline for (i, TAPS) {
+        acc = acc + samples[i] * coeffs[i]
+    }
+    y_out = acc
+}
+"#;
 
 #[test]
-fn hls_library_reg_init_sequencer_and_kernels_simulate_and_synth_on_cu_and_au() {
-    let library = ComponentLibrary::default();
-
+fn hls_reg_init_sequencer_and_kernels_simulate_and_synth_on_cu_and_au() {
     // 1. Simulate and synthesize `hls_reg_init_sequencer` on both Cu and Au.
-    let seq_comp = library.find("HLS/hls_reg_init_sequencer.luc").unwrap();
     for board in [Board::Cu, Board::Au] {
         let mut ws = Workspace::new_empty();
         ws.set_board(Some(board));
         ws.set_top(Some("hls_reg_init_sequencer".to_owned()));
         ws.upsert_file(
             "source/hls_reg_init_sequencer.luc",
-            seq_comp.text.clone(),
+            REG_INIT_SEQUENCER_SRC,
             FileRole::Source,
         )
         .unwrap();
@@ -253,21 +273,16 @@ endmodule
     }
 
     // 2. Verify `hls_dot_product` and `hls_fir_filter` schedule at II = 1 and synthesize cleanly.
-    for (comp_path, top_name) in [
-        ("HLS/hls_dot_product.luc", "hls_dot_product"),
-        ("HLS/hls_fir_filter.luc", "hls_fir_filter"),
+    for (src, top_name) in [
+        (DOT_PRODUCT_SRC, "hls_dot_product"),
+        (FIR_FILTER_SRC, "hls_fir_filter"),
     ] {
-        let comp = library.find(comp_path).unwrap();
         for board in [Board::Cu, Board::Au] {
             let mut ws = Workspace::new_empty();
             ws.set_board(Some(board));
             ws.set_top(Some(top_name.to_owned()));
             let file_id = ws
-                .upsert_file(
-                    format!("source/{top_name}.luc"),
-                    comp.text.clone(),
-                    FileRole::Source,
-                )
+                .upsert_file(format!("source/{top_name}.luc"), src, FileRole::Source)
                 .unwrap();
             assert_no_errors(&mut ws);
 

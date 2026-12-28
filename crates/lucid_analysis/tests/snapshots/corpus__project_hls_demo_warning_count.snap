@@ -1,6 +1,0 @@
----
-source: crates/lucid_analysis/tests/corpus.rs
-assertion_line: 71
-expression: warnings.to_string()
----
-26
