@@ -244,12 +244,22 @@ fn resources_and_prompts_expose_boards_components_templates_and_docs() {
         "resources/read",
         json!({ "uri": "alchitry://docs/lucid-v2" }),
     );
-    assert!(
-        docs["result"]["contents"][0]["text"]
-            .as_str()
-            .unwrap()
-            .contains("alchitry.lucid(dut)")
+    let docs_text = docs["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(docs_text.contains("alchitry.lucid(dut)"));
+    assert!(docs_text.contains("alchitry://docs/lucid-hls"));
+
+    let hls_docs = rpc(
+        &mut server,
+        12,
+        "resources/read",
+        json!({ "uri": "alchitry://docs/lucid-hls" }),
     );
+    let hls_text = hls_docs["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(hls_text.contains("hls module"));
+    assert!(hls_text.contains("hls pipeline"));
+    assert!(hls_text.contains("#[backpressure]"));
+    assert!(hls_text.contains("pipeline for"));
+    assert!(hls_text.contains("bfloat16"));
 
     // Prompts
     let prompts = rpc(&mut server, 9, "prompts/list", json!({}))["result"]["prompts"].clone();

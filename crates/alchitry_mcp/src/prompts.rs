@@ -87,7 +87,7 @@ pub fn get_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value, R
                 format!("Write a {language} testbench for module `{module}`"),
                 format!(
                     "Write a comprehensive {language} testbench for module `{module}`{project_note}.\n\
-                     1. Read `alchitry://docs/lucid-v2` if needed for Alchitry cocotb / Lucid conventions.\n\
+                     1. Read `alchitry://docs/lucid-v2` if needed for Alchitry cocotb / Lucid conventions (and `alchitry://docs/lucid-hls` if `{module}` is an `hls module` or `hls pipeline`).\n\
                      2. Call `get_hierarchy` to inspect `{module}`'s exact ports, widths, and parameters.\n\
                      3. Call `manage_project` with `action: \"scaffold_testbench\"` to generate a starter testbench (or create a registered test file).\n\
                      4. Add meaningful test cases covering reset, nominal operation, and edge cases.\n\
@@ -118,8 +118,8 @@ pub fn get_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value, R
                 "Investigate timing violations{project_note}.\n\
                  1. Call `project_summary` to inspect the latest build's `timing` and `utilization` summaries (or start a build with `build_start` if stale/missing).\n\
                  2. Call `translate_to_sv` with `include_name_map: true` to map SystemVerilog signal/module names from timing reports back to Lucid declarations.\n\
-                 3. Identify long combinational paths, missing pipeline stages, or misconfigured clock constraints in `.acf`.\n\
-                 4. Propose targeted RTL pipelining or constraint fixes and verify with `check_project` and `run_sim`."
+                 3. Identify long combinational paths, missing pipeline stages, or misconfigured clock constraints in `.acf` (for HLS modules, read `alchitry://docs/lucid-hls` for `#[target_freq]`, `#[clock_margin]`, `#[ii]`, and `#[share]` attributes).\n\
+                 4. Propose targeted RTL/HLS pipelining or constraint fixes and verify with `check_project` and `run_sim`."
             ),
         ),
         "generate-constraints" => {
