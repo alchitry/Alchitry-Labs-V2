@@ -273,6 +273,41 @@ STANDARD(LVCMOS33), SIDE(TOP) {
             .unwrap()
             .contains("@alchitry.target(\"adder\")")
     );
+
+    // 6. Lucid HLS reference resource is exposed and readable in hosted mode
+    let (list_status, listed) = post_mcp(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "resources/list",
+            "params": {}
+        }),
+    );
+    assert_eq!(list_status, 200);
+    assert!(
+        listed["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|res| res["uri"] == "alchitry://docs/lucid-hls")
+    );
+    let (hls_status, hls_doc) = post_mcp(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "resources/read",
+            "params": { "uri": "alchitry://docs/lucid-hls" }
+        }),
+    );
+    assert_eq!(hls_status, 200);
+    assert!(
+        hls_doc["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("hls pipeline")
+    );
 }
 
 #[test]

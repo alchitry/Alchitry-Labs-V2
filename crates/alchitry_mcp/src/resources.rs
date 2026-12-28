@@ -38,6 +38,12 @@ pub fn list_resources() -> Vec<ResourceDefinition> {
             mime_type: "text/markdown".to_owned(),
         },
         ResourceDefinition {
+            uri: "alchitry://docs/lucid-hls".to_owned(),
+            name: "Lucid HLS Reference".to_owned(),
+            description: "Reference for Lucid High-Level Synthesis (`hls module`, `hls pipeline`, `pipeline for`, `mem`, fixed-point & floating-point types, scheduling/timing attributes, synthesized ports, and cocotb testing).".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+        },
+        ResourceDefinition {
             uri: "alchitry://project/summary".to_owned(),
             name: "Active Project Summary".to_owned(),
             description: "Summary of the active or default Alchitry .alp project, including files, board, top module, bitstream freshness, and cached build reports.".to_owned(),
@@ -154,6 +160,13 @@ pub fn read_resource(state: &mut ServerState, uri: &str) -> Result<ResourceConte
             uri: uri.to_owned(),
             mime_type: "text/markdown".to_owned(),
             text: LUCID_V2_REFERENCE.to_owned(),
+        });
+    }
+    if uri == "alchitry://docs/lucid-hls" {
+        return Ok(ResourceContent {
+            uri: uri.to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            text: LUCID_HLS_REFERENCE.to_owned(),
         });
     }
     if uri == "alchitry://project/summary" {
@@ -457,6 +470,10 @@ const LUCID_V2_REFERENCE: &str = r#"# Lucid V2, ACF & Alchitry Testbench Referen
 - **Bit sizing & literals:** `8hFF`, `4b1010`, `16d1000`, `8x{1b0}` (replication), `c{a, b}` (concatenation), `$clog2(N)`, `$width(sig)`, `$signed(x)`, `$unsigned(x)`.
 - **Arrays:** Multidimensional `[OUTER][INNER]`, slice with `[hi:lo]` or `[start+:width]` / `[start-:width]`.
 
+## Lucid HLS (High-Level Synthesis)
+- Lucid supports vendor-agnostic imperative HLS via `hls module` (call-and-wait: auto `clk`, `rst`, `start`, `done`, `busy`) and `hls pipeline` (streaming: auto `clk`, `rst`, `in_valid`, `out_valid`, plus optional `#[backpressure]` for `in_ready`/`out_ready`), compiling through Calyx to synthesizable SystemVerilog for Alchitry Cu (iCE40) and Au / Pt (Artix-7).
+- Read `alchitry://docs/lucid-hls` for full HLS syntax, `mem` ports, `pipeline for`, `par`, fixed-point (`fixed<I, F>`), floating-point (`float32`, `float16`, `bfloat16`), scheduling/timing attributes, and cocotb testing patterns.
+
 ## ACF (Alchitry Constraints Format)
 - Always check `alchitry://boards/{board}` for valid pin names, banks, and IO standards.
 - Basic pin & clock syntax:
@@ -487,4 +504,176 @@ const LUCID_V2_REFERENCE: &str = r#"# Lucid V2, ACF & Alchitry Testbench Referen
       await ReadOnly()
       assert int(io.count.value) == 5
   ```
+"#;
+
+const LUCID_HLS_REFERENCE: &str = r#"# Lucid HLS Reference
+
+Lucid HLS lets you write imperative, cycle-scheduled hardware algorithms directly inside `.luc` files. Modules compile through Calyx to vendor-agnostic, synthesizable SystemVerilog targeting both **Alchitry Cu (iCE40 / Yosys + nextpnr)** and **Alchitry Au / Pt (Artix-7 / Vivado & Yosys)**—no vendor HLS toolchain required.
+
+## Module Forms & Synthesized Control Interfaces
+
+Do **not** manually declare `clk`, `rst`, or handshake ports on HLS modules; the compiler synthesizes them automatically.
+
+### 1. Call-and-Wait (`hls module`)
+Best for iterative algorithms (`while`, `for`, `pipeline for`, memories, sub-HLS calls).
+- **Auto-synthesized ports:** `input clk`, `input rst`, `input start`, `output done`, `output busy`.
+- **Protocol:** Assert `start = 1` for 1 cycle while `busy == 0`; execution runs until `done` pulses `1` for 1 cycle and outputs hold their result. Input ports are read in program order rather than auto-latched on `start`, so capture them into `var`s up front (as below) or hold them stable until consumed.
+  ```lucid
+  hls module gcd #(
+      WIDTH = 16 : WIDTH >= 4
+  )(
+      input a_in[WIDTH],
+      input b_in[WIDTH],
+      output res[WIDTH]
+  ) {
+      var a[WIDTH]
+      var b[WIDTH]
+
+      a = a_in
+      b = b_in
+      while (b != 0) {
+          if (a > b) {
+              a = a - b
+          } else {
+              b = b - a
+          }
+      }
+      res = a
+  }
+  ```
+
+### 2. Streaming Pipeline (`hls pipeline`)
+Best for feedforward or streaming dataflow blocks. Pure feedforward pipelines schedule at `II = 1` with automatic SDC stage cutting; stateful/Calyx-backed pipelines (containing loops, memories, `/`, `$sqrt`, or sub-HLS instances) latch inputs on handshake and serialize requests until the internal core finishes.
+- **Auto-synthesized ports:** `input clk`, `input rst`, `input in_valid`, `output out_valid`.
+- **With `#[backpressure]`:** Also synthesizes `output in_ready` and `input out_ready` using a 2-entry output skid buffer to break combinational ready chains cleanly.
+- Data ports may optionally be marked `stream input` / `stream output` (e.g., `float32 stream input x`, `stream output y[16]`); they share the pipeline's `in_valid`/`out_valid` (and optional `in_ready`/`out_ready`) handshake.
+  ```lucid
+  #[backpressure]
+  #[target_freq("100MHz")]
+  hls pipeline mac_pipe (
+      float32 stream input a,
+      float32 stream input b,
+      float32 stream input c,
+      float32 stream output y
+  ) {
+      y = a * b + c
+  }
+  ```
+
+## Declarations & Memories
+
+- **`var` (sequential register):** `var acc[32] = 0`, `signed var x[16]`, `fixed<8, 8> var v`, `float32 var sum`, arrays (`var buf[4][16]`), and structs. Updated imperatively in program order across FSM/pipeline states.
+- **`sig` (local storage):** Inside an HLS body, `sig` lowers identically to `var` (synthesized as a sequential register, not a combinational wire); prefer `var` for clarity.
+- **`mem` (external memory port):** Declared in the port list as `mem a[DEPTH][WIDTH]`, `signed fixed<8, 8> mem samples[TAPS]`, or `float32 mem vec[N]`. Expands on the module interface into synchronous 1-cycle-read BRAM ports:
+  - `output {name}_addr[max($clog2(DEPTH), 1)]`
+  - `input {name}_rdata[WIDTH]`
+  - `output {name}_wdata[WIDTH]`
+  - `output {name}_we`
+  - `output {name}_ce`
+- **`mem` (local memory):** Declared inside the body (`mem scratch[N][16]`) to synthesize an internal synchronous BRAM/memory.
+- **`const`, `enum`, `struct`:** Standard Lucid V2 declarations work inside and alongside HLS modules.
+
+## Control Flow, Loop Pipelining & Parallelism
+
+- **Sequential statements:** No semicolons required; statements execute in order.
+- **Branching:** `if (cond) { ... } else { ... }` and `case (expr) { ... }`.
+- **Loops:**
+  - `while (cond) { ... }` (dynamic trip count).
+  - `for (count) { ... }` or `for (i, count [, start [, step]]) { ... }` (note argument order matches Lucid `repeat`: variable, count, optional start, optional step).
+  - `repeat (i, count) { ... }` (compile-time unrolled).
+  - `pipeline for (i, count [, start [, step]]) { ... }` — modulo-pipelined loop inside `hls module`; schedules overlapping iterations at `II = max(ResMII, RecMII)` (often `II = 1` for BRAM MAC/FIR loops):
+    ```lucid
+    hls module dot_product #(
+        WIDTH = 16 : WIDTH >= 4,
+        LEN = 16 : LEN >= 1
+    )(
+        mem a[LEN][WIDTH],
+        mem b[LEN][WIDTH],
+        output acc_out[WIDTH * 2]
+    ) {
+        var acc[WIDTH * 2] = 0
+        pipeline for (i, LEN) {
+            acc = acc + a[i] * b[i]
+        }
+        acc_out = acc
+    }
+    ```
+- **Explicit parallelism (`par`):** Run independent statements or sub-calls concurrently in the same schedule region:
+  ```lucid
+  sq s1 (#W(8))
+  sq s2 (#W(8))
+  par {
+      sx = s1(x)
+      sy = s2(y)
+  }
+  ```
+- **Sub-HLS calls:** Instantiate another `hls module` inside an HLS body and invoke it as `res = sub(arg1, ...)` (for single-output modules) or `sub(arg1, ...)` as a statement.
+
+## Fixed-Point & Floating-Point Arithmetic
+
+### Fixed-Point (`fixed<INT, FRAC>`)
+- Unsigned `fixed<INT, FRAC>` or signed `signed fixed<INT, FRAC>` (total bit width = `INT + FRAC`).
+- Supports real literals (`0.0`, `1.25`, `-0.5`) and automatic binary-point alignment across `+`, `-`, `*`, comparisons, and assignments.
+- Compile-time constant helpers: `$fixed_point(val, total_width, frac_bits)`, `$c_fixed_point(...)` (ceil), `$f_fixed_point(...)` (floor).
+
+### Floating-Point (`float32`, `float16`, `bfloat16`)
+- IEEE-754 single (`float32`, 32-bit E8M23), half (`float16`, 16-bit E5M10), and brain float (`bfloat16`, 16-bit E8M7).
+- Supported operations: `+`, `-`, `*`, `/`, unary `-`, comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), and `$sqrt(x)`.
+- **Explicit casts required** (no implicit integer↔float or cross-precision float mixing; real literals adopt the peer float type):
+  - To float: `$to_float(x)` (`float32`), `$to_float16(x)` (`float16`), `$to_bfloat(x)` (`bfloat16`).
+  - From float: `$to_int(x)` / `$to_int(x, WIDTH)` (unsigned, default 32-bit), `$to_signed(x)` / `$to_signed(x, WIDTH)` (signed, default 32-bit), `$to_fixed(x, INT, FRAC)` (signed fixed-point).
+
+## Scheduling & Timing Attributes
+
+Stack attributes (`#[...]`) immediately above `hls module`, `hls pipeline`, or `pipeline for` / `for` loops:
+
+| Attribute | Applies To | Purpose & Values |
+| :--- | :--- | :--- |
+| `#[backpressure]` | `hls pipeline` | Synthesizes `in_ready`/`out_ready` with a 2-entry output skid buffer. Takes no arguments. |
+| `#[ii(N)]` | `pipeline for`, `hls module` | Requests target initiation interval `N >= 1` for modulo-pipelined `pipeline for` loops (inherited from an enclosing `hls module`; defaults to `max(ResMII, RecMII)`). Accepted by the analyzer on `hls pipeline` and plain `for` loops, where feedforward pipelines always target `II = 1`. |
+| `#[pipeline(ii = N, depth = M)]` | `pipeline for`, `hls module` | Sets `ii >= 1` (same enforcement as `#[ii(N)]`); `depth >= 1` is currently parsed and validated by the analyzer only. |
+| `#[target_freq("125MHz")]` | `hls module`, `hls pipeline` | Overrides `.acf` clock period (default `100MHz` / `10.0 ns`) for timing-driven SDC stage cutting. Accepts Hz integer (e.g., `125_000_000`) or string (`Hz`/`kHz`/`MHz`/`GHz`). |
+| `#[clock_margin(0.25)]` | `hls module`, `hls pipeline` | Overrides the default `0.20` (20%) routing-delay margin subtracted from clock period (`0.0 < f < 1.0`). |
+| `#[share(true\|false)]` | `hls module`, `hls pipeline` | Enables/disables Calyx hardware resource sharing (`cell-share`) at the root module scope; accepts `true`/`false` or `1`/`0`. (Loop-level `#[share]` and `while` attributes are currently validated by the analyzer only.) |
+
+## Instantiation from RTL & Testing in cocotb
+
+- **From Lucid RTL:** Connect `.clk` and `.rst` via standard connection blocks; HLS modules are monomorphized automatically for each parameter specialization (and SystemVerilog callers receive zero-modification dispatch wrappers).
+  ```lucid
+  .clk(clk) {
+      .rst(rst) {
+          gcd u_gcd(#WIDTH(8))
+      }
+  }
+  ```
+- **Clock budget:** The project's `.acf` `FREQUENCY(...)` constraint (defaulting to `100MHz` when omitted) and selected board (`Cu` iCE40 vs `Au`/`Pt` Artix-7) automatically drive multiplier selection (shift-add vs DSP) and SDC pipeline stage insertion.
+- **Testing `hls module` in cocotb:**
+  ```python
+  import cocotb
+  from cocotb.triggers import RisingEdge, ReadOnly
+  import alchitry
+
+  @alchitry.target("gcd", WIDTH=8)
+  @cocotb.test()
+  async def test_gcd(dut):
+      io = alchitry.lucid(dut)
+      alchitry.clock(io.clk, "100MHz")
+      io.start.value = 0
+      await alchitry.reset(io.rst, cycles=2, active_low=False, clock=io.clk)
+
+      io.a_in.value = 108
+      io.b_in.value = 72
+      io.start.value = 1
+      await RisingEdge(io.clk)
+      io.start.value = 0
+
+      for _ in range(200):
+          await RisingEdge(io.clk)
+          await ReadOnly()
+          if int(io.done.value) == 1:
+              assert int(io.res.value) == 36
+              return
+      raise AssertionError("timed out waiting for done")
+  ```
+- **Testing `hls pipeline` in cocotb:** Drive `io.in_valid.value = 1` with input operands (honoring `io.in_ready` and driving `io.out_ready` when `#[backpressure]` is set) and sample outputs on cycles where `io.out_valid.value == 1`.
 "#;

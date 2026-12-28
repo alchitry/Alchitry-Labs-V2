@@ -39,9 +39,9 @@ const HOSTED_SERVER_NAME: &str = "alchitry-lucid-mcp";
 const HOSTED_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const HOSTED_INSTRUCTIONS: &str = "\
-Hosted, stateless Alchitry Lucid V2 & ACF code-checking MCP server. \
-Read `alchitry://docs/lucid-v2` before writing Lucid V2 or cocotb tests, read `alchitry://boards/{board}` for exact pinouts and IO standards, and read `alchitry://components` to discover built-in Lucid components. \
-Pass inline source files to `check_code`, `format_code`, `translate_code`, and `inspect_code` to validate and refine Lucid V2, SystemVerilog, and ACF code without local tools.";
+Hosted, stateless Alchitry Lucid V2, Lucid HLS (`hls module` / `hls pipeline`), & ACF code-checking MCP server. \
+Read `alchitry://docs/lucid-v2` before writing Lucid V2 or cocotb tests, read `alchitry://docs/lucid-hls` before writing `hls module` or `hls pipeline` code, read `alchitry://boards/{board}` for exact pinouts and IO standards, and read `alchitry://components` to discover built-in Lucid components. \
+Pass inline source files to `check_code`, `format_code`, `translate_code`, and `inspect_code` to validate and refine Lucid V2, Lucid HLS, SystemVerilog, and ACF code without local tools.";
 
 #[derive(Clone, Copy, Debug)]
 pub struct HostedLimits {
@@ -896,7 +896,7 @@ fn hosted_prompts() -> Vec<PromptDefinition> {
     vec![
         PromptDefinition {
             name: "check-lucid-code",
-            description: "Write and iteratively verify Lucid V2 + ACF code using the hosted Alchitry checker.",
+            description: "Write and iteratively verify Lucid V2, Lucid HLS, and ACF code using the hosted Alchitry checker.",
             arguments: vec![PromptArgument {
                 name: "board",
                 description: "Optional Alchitry board name (e.g., AuV2-35T, CuV2).",
@@ -935,7 +935,7 @@ fn get_hosted_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value
                 "Author and validate Lucid V2 code".to_owned(),
                 format!(
                     "Author and verify Lucid V2 HDL{board_note}.\n\
-                     1. Read `alchitry://docs/lucid-v2` to ensure modern Lucid V2 syntax.\n\
+                     1. Read `alchitry://docs/lucid-v2` to ensure modern Lucid V2 syntax (and `alchitry://docs/lucid-hls` when writing `hls module` or `hls pipeline` blocks).\n\
                      2. Read `alchitry://components` before instantiating built-in components (e.g. `reset_conditioner`, `edge_detector`, `uart_tx`).\n\
                      3. Call `check_code` with all inline files, `board`, and any used built-in `components`.\n\
                      4. Fix all error diagnostics and warnings, then optionally call `format_code` and `translate_code` to confirm clean SystemVerilog output."
@@ -962,7 +962,7 @@ fn get_hosted_prompt(name: &str, args: &HashMap<String, String>) -> Result<Value
                 format!("Scaffold a {language} testbench"),
                 format!(
                     "Write a thorough {language} testbench for the user's module.\n\
-                     1. Read `alchitry://docs/lucid-v2` for Alchitry cocotb conventions.\n\
+                     1. Read `alchitry://docs/lucid-v2` for Alchitry cocotb conventions (and `alchitry://docs/lucid-hls` if testing an `hls module` or `hls pipeline`).\n\
                      2. Call `check_code` to verify the DUT compiles cleanly.\n\
                      3. Call `inspect_code` with `scaffoldTestbench: \"{language}\"` to obtain accurate port names, parameter defaults, and starter test code.\n\
                      4. Expand the starter testbench with reset, nominal, and edge-case assertions."

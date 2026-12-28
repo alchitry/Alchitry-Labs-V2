@@ -31,8 +31,8 @@ const SERVER_NAME: &str = "alchitry-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const SERVER_INSTRUCTIONS: &str = "\
-Alchitry Labs MCP server for Lucid V2, SystemVerilog, ACF constraints, simulation, waveform inspection, FPGA builds, and optional hardware interaction. \
-Read `alchitry://docs/lucid-v2` before writing Lucid V2 or cocotb tests, read `alchitry://boards/{board}` for exact pinouts and IO standards, and read `alchitry://components` before instantiating library modules. \
+Alchitry Labs MCP server for Lucid V2, Lucid HLS (`hls module` / `hls pipeline`), SystemVerilog, ACF constraints, simulation, waveform inspection, FPGA builds, and optional hardware interaction. \
+Read `alchitry://docs/lucid-v2` before writing Lucid V2 or cocotb tests, read `alchitry://docs/lucid-hls` before writing `hls module` or `hls pipeline` code, read `alchitry://boards/{board}` for exact pinouts and IO standards, and read `alchitry://components` before instantiating library modules. \
 After editing HDL or constraints, run `check_project` and `run_sim`, then inspect failing signals with `waveform_signals` and `waveform_query`.";
 
 pub struct McpServer {
