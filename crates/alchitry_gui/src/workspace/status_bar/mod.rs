@@ -166,9 +166,10 @@ impl WorkspaceShell {
         if self.shared.session.borrow().is_none() {
             return None;
         }
-        let timing = match self.shared.last_build.borrow().as_ref() {
+        let last_build = self.shared.last_build.borrow();
+        let timing = match last_build.as_ref() {
             Some(crate::workspace::BuildState::Succeeded { timing, .. })
-            | Some(crate::workspace::BuildState::Previous { timing, .. }) => timing.clone(),
+            | Some(crate::workspace::BuildState::Previous { timing, .. }) => timing.as_ref(),
             _ => None,
         }?;
         let theme = cx.theme();

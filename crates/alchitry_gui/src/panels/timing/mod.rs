@@ -1,6 +1,6 @@
 mod clock_relationships;
 
-use std::{cell::Cell, collections::BTreeSet, path::Path, rc::Rc};
+use std::{cell::Cell, collections::BTreeSet, ops::Range, path::Path, rc::Rc};
 
 use alchitry_build::{
     ResolvedLucidLocation, TimingCheckType, TimingDiagnosisKind, TimingHistoryEntry, TimingHopKind,
@@ -22,6 +22,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Input, InputEvent, InputState},
+        scroll::ScrollableElement,
         tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
@@ -81,6 +82,54 @@ struct CachedTimingHistoryKey {
     len: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimingSummaryKey {
+    ptr: usize,
+    paths_len: usize,
+    clocks_len: usize,
+    wns_bits: Option<u64>,
+    whs_bits: Option<u64>,
+    status: TimingStatus,
+    constraints_met: bool,
+}
+
+impl TimingSummaryKey {
+    fn of(timing: &TimingSummary) -> Self {
+        Self {
+            ptr: std::ptr::from_ref(timing) as usize,
+            paths_len: timing.paths.len(),
+            clocks_len: timing.clocks.len(),
+            wns_bits: timing.wns_ns.map(f64::to_bits),
+            whs_bits: timing.whs_ns().map(f64::to_bits),
+            status: timing.status,
+            constraints_met: timing.constraints_met,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedLiveConstraintsKey {
+    generation: u64,
+    board: Option<alchitry_boards::Board>,
+    acf_revisions: Vec<(FileId, u64)>,
+}
+
+struct CachedLiveConstraints {
+    key: CachedLiveConstraintsKey,
+    constraints: Rc<Option<ConstraintSet>>,
+    top_ports: Rc<Option<TopPorts>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedFilteredPathsKey {
+    timing_ptr: usize,
+    query: String,
+    check_filter: CheckFilter,
+    failing_only: bool,
+    clock_filter: Option<String>,
+    sort_by: PathSort,
+}
+
 pub(crate) struct TimingPanel {
     pub(crate) focus_handle: FocusHandle,
     pub(crate) shared: SharedWorkspace,
@@ -96,11 +145,15 @@ pub(crate) struct TimingPanel {
     highlight_in_editor: bool,
     selected_path_index: Option<usize>,
     baseline_history_index: Option<usize>,
-    cached_history: Option<(CachedTimingHistoryKey, Vec<TimingHistoryEntry>)>,
+    cached_timing: Option<(TimingSummaryKey, Rc<TimingSummary>)>,
+    cached_live_constraints: Option<CachedLiveConstraints>,
+    cached_filtered_paths: Option<(CachedFilteredPathsKey, Rc<Vec<usize>>)>,
+    cached_history: Option<(CachedTimingHistoryKey, Rc<Vec<TimingHistoryEntry>>)>,
+    cached_history_build_key: Option<Option<TimingSummaryKey>>,
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
     main_scroll: SmoothScrollHandle,
-    paths_list_scroll: SmoothScrollHandle,
+    paths_list_scroll: UniformListScrollHandle,
     path_detail_scroll: SmoothScrollHandle,
     status_notice: Option<String>,
 }
@@ -199,8 +252,9 @@ impl TimingPanel {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter paths…"));
         let search_subscription = cx.subscribe(&search_input, |this, _, event: &InputEvent, cx| {
             if matches!(event, InputEvent::Change) {
-                let timing = this.current_timing();
-                this.sync_editor_highlight(timing.as_ref(), cx);
+                this.paths_list_scroll
+                    .scroll_to_item(0, ScrollStrategy::Top);
+                this.sync_editor_highlight_current(cx);
                 cx.notify();
             }
         });
@@ -219,11 +273,15 @@ impl TimingPanel {
             highlight_in_editor: false,
             selected_path_index: None,
             baseline_history_index: None,
+            cached_timing: None,
+            cached_live_constraints: None,
+            cached_filtered_paths: None,
             cached_history: None,
+            cached_history_build_key: None,
             search_input,
             _search_subscription: search_subscription,
             main_scroll: SmoothScrollHandle::default(),
-            paths_list_scroll: SmoothScrollHandle::default(),
+            paths_list_scroll: UniformListScrollHandle::new(),
             path_detail_scroll: SmoothScrollHandle::default(),
             status_notice: None,
         }
@@ -235,21 +293,78 @@ impl TimingPanel {
         }
     }
 
-    pub(crate) fn current_timing(&self) -> Option<TimingSummary> {
-        match self.shared.last_build.borrow().as_ref() {
-            Some(BuildState::Succeeded { timing, .. })
-            | Some(BuildState::Previous { timing, .. }) => timing.clone(),
+    fn current_timing_key(&self) -> Option<TimingSummaryKey> {
+        let last_build = self.shared.last_build.borrow();
+        match last_build.as_ref() {
+            Some(BuildState::Succeeded {
+                timing: Some(t), ..
+            })
+            | Some(BuildState::Previous {
+                timing: Some(t), ..
+            }) => Some(TimingSummaryKey::of(t)),
             _ => None,
         }
     }
 
-    fn live_constraints_and_ports(&self) -> (Option<ConstraintSet>, Option<TopPorts>) {
-        let (board, top_ports) = {
+    pub(crate) fn current_timing(&mut self) -> Option<Rc<TimingSummary>> {
+        let last_build = self.shared.last_build.borrow();
+        let timing = match last_build.as_ref() {
+            Some(BuildState::Succeeded {
+                timing: Some(t), ..
+            })
+            | Some(BuildState::Previous {
+                timing: Some(t), ..
+            }) => t,
+            _ => {
+                self.cached_timing = None;
+                self.cached_filtered_paths = None;
+                return None;
+            }
+        };
+        let key = TimingSummaryKey::of(timing);
+        if let Some((cached_key, cached_rc)) = &self.cached_timing
+            && *cached_key == key
+        {
+            return Some(cached_rc.clone());
+        }
+        let rc = Rc::new(timing.clone());
+        self.cached_timing = Some((key, rc.clone()));
+        self.cached_filtered_paths = None;
+        Some(rc)
+    }
+
+    fn live_constraints_and_ports(&mut self) -> (Rc<Option<ConstraintSet>>, Rc<Option<TopPorts>>) {
+        let generation = self.shared.generation.get();
+        let board = {
             let session = self.shared.session.borrow();
             let Some(session) = session.as_ref() else {
-                return (None, None);
+                self.cached_live_constraints = None;
+                return (Rc::new(None), Rc::new(None));
             };
-            (session.info.board, session.analysis.top_ports())
+            session.info.board
+        };
+        let acf_revisions: Vec<(FileId, u64)> = {
+            let docs = self.shared.documents.borrow();
+            docs.iter()
+                .filter(|doc| doc.language == Language::Acf)
+                .map(|doc| (doc.id, doc.revision))
+                .collect()
+        };
+        let key = CachedLiveConstraintsKey {
+            generation,
+            board,
+            acf_revisions,
+        };
+        if let Some(cached) = &self.cached_live_constraints
+            && cached.key == key
+        {
+            return (cached.constraints.clone(), cached.top_ports.clone());
+        }
+        let top_ports = {
+            let session = self.shared.session.borrow();
+            session
+                .as_ref()
+                .and_then(|session| session.analysis.top_ports())
         };
         let files: Vec<ConstraintFile> = {
             let docs = self.shared.documents.borrow();
@@ -263,11 +378,20 @@ impl TimingPanel {
                 })
                 .collect()
         };
-        if files.is_empty() {
-            return (None, top_ports);
-        }
-        let (set, _) = check_acf(&files, board, top_ports.as_ref());
-        (Some(set), top_ports)
+        let set = if files.is_empty() {
+            None
+        } else {
+            let (set, _) = check_acf(&files, board, top_ports.as_ref());
+            Some(set)
+        };
+        let set_rc = Rc::new(set);
+        let ports_rc = Rc::new(top_ports);
+        self.cached_live_constraints = Some(CachedLiveConstraints {
+            key,
+            constraints: set_rc.clone(),
+            top_ports: ports_rc.clone(),
+        });
+        (set_rc, ports_rc)
     }
 
     fn toggle_clock_pair_async(
@@ -611,11 +735,22 @@ impl TimingPanel {
         })
     }
 
-    fn refresh_history_entries(&mut self) -> &[TimingHistoryEntry] {
+    fn refresh_history_entries(&mut self) -> Rc<Vec<TimingHistoryEntry>> {
         let Some(dir) = self.build_directory() else {
             self.cached_history = None;
-            return &[];
+            self.cached_history_build_key = None;
+            return Rc::new(Vec::new());
         };
+        let build_key = self.current_timing_key();
+        // Skip filesystem stat on every scroll frame when neither the build nor the project directory
+        // changed and we aren't actively viewing the History tab.
+        if self.active_tab != TimingTab::History
+            && self.cached_history_build_key == Some(build_key)
+            && let Some((cached_key, entries)) = &self.cached_history
+            && cached_key.dir == dir
+        {
+            return entries.clone();
+        }
         let meta = std::fs::metadata(dir.join("timing_history.json")).ok();
         let key = CachedTimingHistoryKey {
             dir: dir.clone(),
@@ -634,15 +769,25 @@ impl TimingPanel {
             {
                 self.baseline_history_index = None;
             }
-            self.cached_history = Some((key, entries));
+            self.cached_history = Some((key, Rc::new(entries)));
         }
+        self.cached_history_build_key = Some(build_key);
         self.cached_history
             .as_ref()
-            .map(|(_, entries)| entries.as_slice())
-            .unwrap_or(&[])
+            .map(|(_, entries)| entries.clone())
+            .unwrap_or_else(|| Rc::new(Vec::new()))
     }
 
-    fn sync_editor_highlight(&self, timing: Option<&TimingSummary>, cx: &mut Context<Self>) {
+    fn sync_editor_highlight_current(&mut self, cx: &mut Context<Self>) {
+        let timing = self.current_timing();
+        self.sync_editor_highlight(timing.as_ref(), cx);
+    }
+
+    fn sync_editor_highlight(
+        &mut self,
+        timing: Option<&Rc<TimingSummary>>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.highlight_in_editor {
             if self.shared.timing_highlight.borrow().is_some() {
                 *self.shared.timing_highlight.borrow_mut() = None;
@@ -650,12 +795,34 @@ impl TimingPanel {
             }
             return;
         }
-        let selected = timing.and_then(|t| self.resolve_selected_path(t, cx));
-        let next = selected.map(TimingEditorHighlight::from_path);
+        let next = timing
+            .and_then(|t| {
+                self.resolve_selected_path_index(t, cx)
+                    .and_then(|i| t.paths.get(i))
+            })
+            .map(TimingEditorHighlight::from_path);
         let changed = *self.shared.timing_highlight.borrow() != next;
         if changed {
             *self.shared.timing_highlight.borrow_mut() = next;
             self.notify_shell(cx);
+        }
+    }
+
+    fn select_path(&mut self, path_index: usize, cx: &mut Context<Self>) {
+        self.selected_path_index = Some(path_index);
+        self.sync_editor_highlight_current(cx);
+        cx.notify();
+    }
+
+    fn toggle_editor_highlight(&mut self, cx: &mut Context<Self>) {
+        self.highlight_in_editor = !self.highlight_in_editor;
+        self.sync_editor_highlight_current(cx);
+        cx.notify();
+    }
+
+    fn copy_current_summary(&mut self, cx: &mut Context<Self>) {
+        if let Some(timing) = self.current_timing() {
+            self.copy_summary(&timing, cx);
         }
     }
 
@@ -669,8 +836,22 @@ impl TimingPanel {
         });
     }
 
-    fn filtered_paths<'a>(&self, timing: &'a TimingSummary, query: &str) -> Vec<&'a TimingPath> {
-        let query = query.trim().to_ascii_lowercase();
+    fn filtered_path_indices(&mut self, timing: &Rc<TimingSummary>, query: &str) -> Rc<Vec<usize>> {
+        let normalized_query = query.trim().to_ascii_lowercase();
+        let key = CachedFilteredPathsKey {
+            timing_ptr: Rc::as_ptr(timing) as usize,
+            query: normalized_query.clone(),
+            check_filter: self.check_filter,
+            failing_only: self.failing_only,
+            clock_filter: self.clock_filter.clone(),
+            sort_by: self.sort_by,
+        };
+        if let Some((cached_key, cached_indices)) = &self.cached_filtered_paths
+            && *cached_key == key
+        {
+            return cached_indices.clone();
+        }
+
         let loc_matches = |loc: &ResolvedLucidLocation, q: &str| {
             loc.display.to_ascii_lowercase().contains(q)
                 || loc
@@ -686,80 +867,98 @@ impl TimingPanel {
                     .iter()
                     .any(|seg| seg.to_ascii_lowercase().contains(q))
         };
-        let mut paths: Vec<&TimingPath> = timing
+        let mut indices: Vec<usize> = timing
             .paths
             .iter()
-            .filter(|p| {
+            .enumerate()
+            .filter_map(|(i, p)| {
                 if !self.check_filter.matches(p.check_type) {
-                    return false;
+                    return None;
                 }
                 if self.failing_only && !p.is_failing() {
-                    return false;
+                    return None;
                 }
                 if let Some(clk) = &self.clock_filter {
                     let matches_clk = p.launch_clock.as_deref() == Some(clk.as_str())
                         || p.capture_clock.as_deref() == Some(clk.as_str());
                     if !matches_clk {
-                        return false;
+                        return None;
                     }
                 }
-                if !query.is_empty() {
-                    let matches_endpoint_or_hop =
-                        p.display_source().to_ascii_lowercase().contains(&query)
-                            || p.display_destination()
-                                .to_ascii_lowercase()
-                                .contains(&query)
-                            || p.source.to_ascii_lowercase().contains(&query)
-                            || p.destination.to_ascii_lowercase().contains(&query)
-                            || p.source_lucid
-                                .as_ref()
-                                .is_some_and(|l| loc_matches(l, &query))
-                            || p.destination_lucid
-                                .as_ref()
-                                .is_some_and(|l| loc_matches(l, &query))
-                            || p.hops.iter().any(|h| {
-                                h.resource.to_ascii_lowercase().contains(&query)
-                                    || h.lucid.as_ref().is_some_and(|l| loc_matches(l, &query))
-                            });
+                if !normalized_query.is_empty() {
+                    let matches_endpoint_or_hop = p
+                        .display_source()
+                        .to_ascii_lowercase()
+                        .contains(&normalized_query)
+                        || p.display_destination()
+                            .to_ascii_lowercase()
+                            .contains(&normalized_query)
+                        || p.source.to_ascii_lowercase().contains(&normalized_query)
+                        || p.destination
+                            .to_ascii_lowercase()
+                            .contains(&normalized_query)
+                        || p.source_lucid
+                            .as_ref()
+                            .is_some_and(|l| loc_matches(l, &normalized_query))
+                        || p.destination_lucid
+                            .as_ref()
+                            .is_some_and(|l| loc_matches(l, &normalized_query))
+                        || p.hops.iter().any(|h| {
+                            h.resource.to_ascii_lowercase().contains(&normalized_query)
+                                || h.lucid
+                                    .as_ref()
+                                    .is_some_and(|l| loc_matches(l, &normalized_query))
+                        });
                     if !matches_endpoint_or_hop {
-                        return false;
+                        return None;
                     }
                 }
-                true
+                Some(i)
             })
             .collect();
 
-        paths.sort_by(|a, b| match self.sort_by {
-            PathSort::Slack => a
-                .slack_ns
-                .unwrap_or(f64::INFINITY)
-                .total_cmp(&b.slack_ns.unwrap_or(f64::INFINITY)),
-            PathSort::Delay => b
-                .data_path_delay_ns
-                .unwrap_or(0.0)
-                .total_cmp(&a.data_path_delay_ns.unwrap_or(0.0)),
-            PathSort::Levels => b
-                .logic_levels
-                .unwrap_or(0)
-                .cmp(&a.logic_levels.unwrap_or(0)),
-            PathSort::RoutePct => b
-                .route_percent()
-                .unwrap_or(0.0)
-                .total_cmp(&a.route_percent().unwrap_or(0.0)),
+        indices.sort_by(|&ai, &bi| {
+            let a = &timing.paths[ai];
+            let b = &timing.paths[bi];
+            match self.sort_by {
+                PathSort::Slack => a
+                    .slack_ns
+                    .unwrap_or(f64::INFINITY)
+                    .total_cmp(&b.slack_ns.unwrap_or(f64::INFINITY)),
+                PathSort::Delay => b
+                    .data_path_delay_ns
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.data_path_delay_ns.unwrap_or(0.0)),
+                PathSort::Levels => b
+                    .logic_levels
+                    .unwrap_or(0)
+                    .cmp(&a.logic_levels.unwrap_or(0)),
+                PathSort::RoutePct => b
+                    .route_percent()
+                    .unwrap_or(0.0)
+                    .total_cmp(&a.route_percent().unwrap_or(0.0)),
+            }
         });
-        paths
+        let rc = Rc::new(indices);
+        self.cached_filtered_paths = Some((key, rc.clone()));
+        rc
     }
 
-    fn resolve_selected_path<'a>(
-        &self,
-        timing: &'a TimingSummary,
+    fn resolve_selected_path_index(
+        &mut self,
+        timing: &Rc<TimingSummary>,
         cx: &App,
-    ) -> Option<&'a TimingPath> {
+    ) -> Option<usize> {
         let query = self.search_input.read(cx).value().to_string();
-        let paths = self.filtered_paths(timing, &query);
+        let indices = self.filtered_path_indices(timing, &query);
         self.selected_path_index
-            .and_then(|idx| paths.iter().copied().find(|p| p.index == idx))
-            .or_else(|| paths.first().copied())
+            .and_then(|idx| {
+                indices
+                    .iter()
+                    .copied()
+                    .find(|&i| timing.paths.get(i).is_some_and(|p| p.index == idx))
+            })
+            .or_else(|| indices.first().copied())
     }
 
     fn find_file_id_for_lucid_path(&self, lucid_file: &str) -> Option<FileId> {
@@ -921,9 +1120,8 @@ impl TimingPanel {
         let shell_for_vivado = self.shell.clone();
         let shell_for_raw = self.shell.clone();
 
-        let timing_for_copy = timing.cloned();
-        let timing_for_highlight = timing.cloned();
         let highlight_active = self.highlight_in_editor;
+        let has_timing = timing.is_some();
 
         div()
             .flex()
@@ -971,7 +1169,7 @@ impl TimingPanel {
                     .flex_wrap()
                     .items_center()
                     .gap_1p5()
-                    .when(timing.is_some(), |bar| {
+                    .when(has_timing, |bar| {
                         bar.child(
                             toggle_button(
                                 "timing-highlight-toggle",
@@ -982,21 +1180,17 @@ impl TimingPanel {
                             .tooltip(
                                 "Highlight the selected timing path's source, hops, and destination in open editors",
                             )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.highlight_in_editor = !this.highlight_in_editor;
-                                this.sync_editor_highlight(timing_for_highlight.as_ref(), cx);
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_editor_highlight(cx);
                             })),
                         )
-                    })
-                    .when_some(timing_for_copy, |bar, summary| {
-                        bar.child(
+                        .child(
                             Button::new("timing-copy-summary")
                                 .small()
                                 .outline()
                                 .label("Copy Summary")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.copy_summary(&summary, cx);
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_current_summary(cx);
                                 })),
                         )
                     })
@@ -1194,7 +1388,7 @@ impl TimingPanel {
     }
 
     fn render_overview(
-        &self,
+        &mut self,
         timing: &TimingSummary,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1526,7 +1720,7 @@ impl TimingPanel {
         });
 
         let (constraints, _) = self.live_constraints_and_ports();
-        let clock_pairs = collect_clock_pairs(constraints.as_ref(), Some(timing));
+        let clock_pairs = collect_clock_pairs(constraints.as_ref().as_ref(), Some(timing));
         let relationships_section = self.render_clock_relationships(&clock_pairs, window, cx);
 
         smooth_vertical_scroll_region(
@@ -1552,17 +1746,25 @@ impl TimingPanel {
     }
 
     fn render_paths(
-        &self,
-        timing: &TimingSummary,
+        &mut self,
+        timing: &Rc<TimingSummary>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let query = self.search_input.read(cx).value().to_string();
-        let paths = self.filtered_paths(timing, &query);
-        let selected = self
+        let filtered_indices = self.filtered_path_indices(timing, &query);
+        let selected_idx_in_timing = self
             .selected_path_index
-            .and_then(|idx| paths.iter().copied().find(|p| p.index == idx))
-            .or_else(|| paths.first().copied());
+            .and_then(|idx| {
+                filtered_indices
+                    .iter()
+                    .copied()
+                    .find(|&i| timing.paths.get(i).is_some_and(|p| p.index == idx))
+            })
+            .or_else(|| filtered_indices.first().copied());
+        let selected_path_number = selected_idx_in_timing
+            .and_then(|i| timing.paths.get(i))
+            .map(|p| p.index);
 
         let panel_for_filter = cx.weak_entity();
         let check_filter_slider = multi_slider_compact(
@@ -1601,8 +1803,9 @@ impl TimingPanel {
                 let _ = panel_for_filter.update(cx, |this, cx| {
                     if this.check_filter != filter {
                         this.check_filter = filter;
-                        let current = this.current_timing();
-                        this.sync_editor_highlight(current.as_ref(), cx);
+                        this.paths_list_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.sync_editor_highlight_current(cx);
                         cx.notify();
                     }
                 });
@@ -1646,8 +1849,9 @@ impl TimingPanel {
                 let _ = panel_for_sort.update(cx, |this, cx| {
                     if this.sort_by != sort {
                         this.sort_by = sort;
-                        let current = this.current_timing();
-                        this.sync_editor_highlight(current.as_ref(), cx);
+                        this.paths_list_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.sync_editor_highlight_current(cx);
                         cx.notify();
                     }
                 });
@@ -1657,10 +1861,6 @@ impl TimingPanel {
         let theme = cx.theme();
         let border = theme.border;
         let muted_fg = theme.muted_foreground;
-        let mono = theme.mono_font_family.clone();
-        let hover_bg = theme.muted;
-        let active_bg = theme.accent;
-        let primary = theme.primary;
 
         let filter_bar = div()
             .flex()
@@ -1682,8 +1882,9 @@ impl TimingPanel {
                     .small()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.failing_only = !this.failing_only;
-                        let current = this.current_timing();
-                        this.sync_editor_highlight(current.as_ref(), cx);
+                        this.paths_list_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.sync_editor_highlight_current(cx);
                         cx.notify();
                     })),
             )
@@ -1705,109 +1906,157 @@ impl TimingPanel {
                     .child(sort_slider),
             );
 
-        let timing_clone_for_select = timing.clone();
-        let list_pane = smooth_vertical_scroll_region(
-            "timing-paths-list-region",
-            "timing-paths-list",
-            &self.paths_list_scroll,
+        let row_count = filtered_indices.len();
+        let list_pane = if row_count == 0 {
             div()
-                .flex()
-                .flex_col()
-                .p_2()
-                .gap_1()
-                .when(paths.is_empty(), |col| {
-                    col.child(
-                        div()
-                            .p_4()
-                            .text_xs()
-                            .text_color(muted_fg)
-                            .child("No timing paths match the current filters."),
-                    )
-                })
-                .children(paths.iter().map(|path| {
-                    let is_selected = selected.is_some_and(|s| s.index == path.index);
-                    let p_idx = path.index;
-                    let s_color = slack_color(path.slack_ns, theme);
-                    let timing_for_click = timing_clone_for_select.clone();
-                    let src_label = path_source(path, self.show_raw_names).to_owned();
-                    let dst_label = path_dest(path, self.show_raw_names).to_owned();
-                    let meta = format!(
-                        "{} · {} levels · route {}",
-                        path.check_type.label(),
-                        path.logic_levels
-                            .map(|l| l.to_string())
-                            .unwrap_or_else(|| "—".to_owned()),
-                        path.route_percent()
-                            .map(|r| format!("{r:.0}%"))
-                            .unwrap_or_else(|| "—".to_owned()),
-                    );
-
-                    div()
-                        .id(("timing-path-row", p_idx))
-                        .test_support()
-                        .p_2()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(if is_selected { primary } else { border })
-                        .bg(if is_selected {
-                            active_bg
-                        } else {
-                            theme.background
-                        })
-                        .cursor_pointer()
-                        .when(!is_selected, |el| el.hover(move |el| el.bg(hover_bg)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.selected_path_index = Some(p_idx);
-                            this.sync_editor_highlight(Some(&timing_for_click), cx);
-                            cx.notify();
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_semibold()
-                                        .font_family(mono.clone())
-                                        .text_color(s_color)
-                                        .child(format!("#{p_idx} · {}", fmt_slack(path.slack_ns))),
-                                )
-                                .child(div().text_xs().text_color(muted_fg).child(meta)),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family(mono.clone())
-                                .text_color(theme.foreground)
-                                .overflow_x_hidden()
-                                .child(format!("{src_label} → {dst_label}")),
-                        )
-                })),
-        )
-        .w(px(340.))
-        .flex_shrink_0()
-        .border_r_1()
-        .border_color(border)
-        .min_h_0();
-
-        let detail_pane = if let Some(path) = selected {
-            self.render_path_inspector(path, cx)
-        } else {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
+                .id("timing-paths-list-region")
+                .w(px(340.))
+                .flex_shrink_0()
+                .border_r_1()
+                .border_color(border)
+                .min_h_0()
+                .p_4()
                 .text_xs()
                 .text_color(muted_fg)
-                .child("Select a timing path to inspect its breakdown.")
+                .child("No timing paths match the current filters.")
+                .into_any_element()
+        } else {
+            let timing_for_list = timing.clone();
+            let indices_for_list = filtered_indices.clone();
+            let show_raw = self.show_raw_names;
+            let list = uniform_list(
+                "timing-paths-list",
+                row_count,
+                cx.processor(move |_this, range: Range<usize>, _window, cx| {
+                    let theme = cx.theme();
+                    let border = theme.border;
+                    let muted_fg = theme.muted_foreground;
+                    let fg = theme.foreground;
+                    let bg = theme.background;
+                    let hover_bg = theme.muted;
+                    let active_bg = theme.accent;
+                    let primary = theme.primary;
+                    let mono = theme.mono_font_family.clone();
+
+                    let mut items = Vec::with_capacity(range.len());
+                    for row_ix in range {
+                        let Some(&path_slot) = indices_for_list.get(row_ix) else {
+                            continue;
+                        };
+                        let Some(path) = timing_for_list.paths.get(path_slot) else {
+                            continue;
+                        };
+                        let p_idx = path.index;
+                        let is_selected = selected_path_number == Some(p_idx);
+                        let s_color = slack_color(path.slack_ns, theme);
+                        let src_label = path_source(path, show_raw);
+                        let dst_label = path_dest(path, show_raw);
+                        let meta = format!(
+                            "{} · {} levels · route {}",
+                            path.check_type.label(),
+                            path.logic_levels
+                                .map(|l| l.to_string())
+                                .unwrap_or_else(|| "—".to_owned()),
+                            path.route_percent()
+                                .map(|r| format!("{r:.0}%"))
+                                .unwrap_or_else(|| "—".to_owned()),
+                        );
+
+                        items.push(
+                            div().w_full().px_2().pb_1().child(
+                                div()
+                                    .id(("timing-path-row", p_idx))
+                                    .test_support()
+                                    .h(px(52.))
+                                    .px_2()
+                                    .py_1p5()
+                                    .rounded_sm()
+                                    .border_1()
+                                    .border_color(if is_selected { primary } else { border })
+                                    .bg(if is_selected { active_bg } else { bg })
+                                    .cursor_pointer()
+                                    .when(!is_selected, |el| el.hover(move |el| el.bg(hover_bg)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_path(p_idx, cx);
+                                    }))
+                                    .flex()
+                                    .flex_col()
+                                    .justify_between()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_1()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_semibold()
+                                                    .font_family(mono.clone())
+                                                    .text_color(s_color)
+                                                    .whitespace_nowrap()
+                                                    .child(format!(
+                                                        "#{p_idx} · {}",
+                                                        fmt_slack(path.slack_ns)
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(muted_fg)
+                                                    .whitespace_nowrap()
+                                                    .child(meta),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_family(mono.clone())
+                                            .text_color(fg)
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .child(format!("{src_label} → {dst_label}")),
+                                    ),
+                            ),
+                        );
+                    }
+                    items
+                }),
+            )
+            .size_full()
+            .pt_2()
+            .track_scroll(&self.paths_list_scroll);
+
+            div()
+                .id("timing-paths-list-region")
+                .w(px(340.))
+                .flex_shrink_0()
+                .border_r_1()
+                .border_color(border)
+                .min_h_0()
+                .relative()
+                .overflow_hidden()
+                .child(list)
+                .vertical_scrollbar(&self.paths_list_scroll)
                 .into_any_element()
         };
+
+        let detail_pane =
+            if let Some(path) = selected_idx_in_timing.and_then(|i| timing.paths.get(i)) {
+                self.render_path_inspector(path, cx)
+            } else {
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .text_color(muted_fg)
+                    .child("Select a timing path to inspect its breakdown.")
+                    .into_any_element()
+            };
 
         div()
             .flex()
@@ -1826,7 +2075,8 @@ impl TimingPanel {
             .into_any_element()
     }
 
-    fn render_path_inspector(&self, path: &TimingPath, cx: &mut Context<Self>) -> AnyElement {
+    fn render_path_inspector(&mut self, path: &TimingPath, cx: &mut Context<Self>) -> AnyElement {
+        let (live_constraints, live_top_ports) = self.live_constraints_and_ports();
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted;
@@ -1910,8 +2160,8 @@ impl TimingPanel {
                     }),
             );
 
-        let (live_constraints, live_top_ports) = self.live_constraints_and_ports();
         let known_acf_clocks: BTreeSet<String> = live_constraints
+            .as_ref()
             .as_ref()
             .map(|set| {
                 set.pins
@@ -1935,8 +2185,8 @@ impl TimingPanel {
                 untimed_port_quickfix_target(
                     &path.source,
                     &path.destination,
-                    live_top_ports.as_ref(),
-                    live_constraints.as_ref(),
+                    live_top_ports.as_ref().as_ref(),
+                    live_constraints.as_ref().as_ref(),
                 )
             })
             .flatten();
@@ -2364,8 +2614,9 @@ impl TimingPanel {
                                                 input.set_value(module_query.clone(), window, cx);
                                             });
                                             this.active_tab = TimingTab::Paths;
-                                            let current = this.current_timing();
-                                            this.sync_editor_highlight(current.as_ref(), cx);
+                                            this.paths_list_scroll
+                                                .scroll_to_item(0, ScrollStrategy::Top);
+                                            this.sync_editor_highlight_current(cx);
                                             cx.notify();
                                         })),
                                 )
@@ -2565,7 +2816,7 @@ impl Render for TimingPanel {
         if self.highlight_in_editor {
             self.sync_editor_highlight(timing.as_ref(), cx);
         }
-        let history_entries = self.refresh_history_entries().to_vec();
+        let history_entries = self.refresh_history_entries();
         let history_count = history_entries.len();
 
         let body = match timing.as_ref() {
@@ -2581,7 +2832,7 @@ impl Render for TimingPanel {
                 } else {
                     let shell_build = self.shell.clone();
                     let (constraints, _) = self.live_constraints_and_ports();
-                    let clock_pairs = collect_clock_pairs(constraints.as_ref(), None);
+                    let clock_pairs = collect_clock_pairs(constraints.as_ref().as_ref(), None);
                     let relationships_section =
                         self.render_clock_relationships(&clock_pairs, window, cx);
                     div()
@@ -2626,8 +2877,8 @@ impl Render for TimingPanel {
             }
         };
 
-        let header = self.render_header(timing.as_ref(), cx);
-        let tab_bar = self.render_tab_bar(timing.as_ref(), history_count, window, cx);
+        let header = self.render_header(timing.as_deref(), cx);
+        let tab_bar = self.render_tab_bar(timing.as_deref(), history_count, window, cx);
 
         div()
             .id("timing-analyzer-panel")
