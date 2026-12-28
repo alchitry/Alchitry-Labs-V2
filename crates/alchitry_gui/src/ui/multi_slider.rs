@@ -160,6 +160,9 @@ impl Element for SkewIndicator {
         window: &mut Window,
         _: &mut App,
     ) {
+        if !bounds.intersects(&window.content_mask().bounds) {
+            return;
+        }
         let width = f32::from(bounds.size.width);
         let height = f32::from(bounds.size.height);
         let origin_x = f32::from(bounds.origin.x);

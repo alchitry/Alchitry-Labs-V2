@@ -28,6 +28,9 @@ pub(crate) struct ClockPairEntry {
     pub(crate) state: ClockRelationState,
     pub(crate) interaction_wns_ns: Option<f64>,
     pub(crate) unsafe_cdc: bool,
+    /// `true` when this pair interacts in the timing report, is configured in ACF,
+    /// connects two user ACF clocks, or the design has at most 6 total clocks.
+    pub(crate) is_relevant: bool,
 }
 
 /// Normalizes a Vivado/SDC clock name (e.g. `clk_ft_clk`) to its ACF port name (`ft_clk`)
@@ -100,7 +103,8 @@ pub(crate) fn collect_clock_pairs(
         }
     }
 
-    // Index worst interaction metrics per unordered clock pair.
+    // Index worst interaction metrics per unordered clock pair (from both the clock interaction
+    // matrix and any captured cross-clock timing paths).
     let mut interactions: BTreeMap<(String, String), (Option<f64>, bool)> = BTreeMap::new();
     if let Some(summary) = timing {
         for ci in &summary.clock_interactions {
@@ -116,8 +120,26 @@ pub(crate) fn collect_clock_pairs(
             }
             entry.1 |= ci.unsafe_cdc;
         }
+        for path in &summary.paths {
+            let (Some(launch), Some(capture)) =
+                (path.launch_clock.as_deref(), path.capture_clock.as_deref())
+            else {
+                continue;
+            };
+            let a = normalize_clock_name(launch, &acf_clocks);
+            let b = normalize_clock_name(capture, &acf_clocks);
+            if a == b || a.is_empty() || b.is_empty() {
+                continue;
+            }
+            let key = if a < b { (a, b) } else { (b, a) };
+            let entry = interactions.entry(key).or_insert((None, false));
+            if let Some(slack) = path.slack_ns {
+                entry.0 = Some(entry.0.map_or(slack, |prev| prev.min(slack)));
+            }
+        }
     }
 
+    let small_clock_set = ordered_clocks.len() <= 6;
     let mut pairs = Vec::new();
     for i in 0..ordered_clocks.len() {
         for j in (i + 1)..ordered_clocks.len() {
@@ -129,14 +151,21 @@ pub(crate) fn collect_clock_pairs(
             } else {
                 (clk_b.clone(), clk_a.clone())
             };
-            let (interaction_wns_ns, unsafe_cdc) =
-                interactions.get(&key).copied().unwrap_or((None, false));
+            let interaction = interactions.get(&key).copied();
+            let has_interaction = interaction.is_some();
+            let (interaction_wns_ns, unsafe_cdc) = interaction.unwrap_or((None, false));
+            let both_acf = acf_clocks.contains(clk_a) && acf_clocks.contains(clk_b);
+            let is_relevant = small_clock_set
+                || has_interaction
+                || state != ClockRelationState::Timed
+                || both_acf;
             pairs.push(ClockPairEntry {
                 clock_a: clk_a.clone(),
                 clock_b: clk_b.clone(),
                 state,
                 interaction_wns_ns,
                 unsafe_cdc,
+                is_relevant,
             });
         }
     }

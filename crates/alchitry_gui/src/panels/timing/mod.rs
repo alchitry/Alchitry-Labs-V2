@@ -122,6 +122,30 @@ struct CachedLiveConstraints {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedClockPairsKey {
+    constraints_key: Option<CachedLiveConstraintsKey>,
+    timing_key: Option<TimingSummaryKey>,
+}
+
+struct CachedClockPairs {
+    key: CachedClockPairsKey,
+    all_pairs: Rc<Vec<ClockPairEntry>>,
+    relevant_pairs: Rc<Vec<ClockPairEntry>>,
+}
+
+struct CachedOverviewDiagnoses {
+    timing_key: TimingSummaryKey,
+    items: Rc<Vec<(String, String)>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SyncedHighlightKey {
+    timing_key: Option<TimingSummaryKey>,
+    resolved_slot: Option<usize>,
+    enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedFilteredPathsKey {
     timing_ptr: usize,
     query: String,
@@ -143,17 +167,23 @@ pub(crate) struct TimingPanel {
     clock_filter: Option<String>,
     sort_by: PathSort,
     show_raw_names: bool,
+    show_all_clock_pairs: bool,
     highlight_in_editor: bool,
     selected_path_index: Option<usize>,
     baseline_history_index: Option<usize>,
     cached_timing: Option<(TimingSummaryKey, Rc<TimingSummary>)>,
     cached_live_constraints: Option<CachedLiveConstraints>,
+    cached_clock_pairs: Option<CachedClockPairs>,
+    cached_overview_diagnoses: Option<CachedOverviewDiagnoses>,
     cached_filtered_paths: Option<(CachedFilteredPathsKey, Rc<Vec<usize>>)>,
     cached_history: Option<(CachedTimingHistoryKey, Rc<Vec<TimingHistoryEntry>>)>,
     cached_history_build_key: Option<Option<TimingSummaryKey>>,
+    last_synced_highlight: Option<SyncedHighlightKey>,
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
     main_scroll: SmoothScrollHandle,
+    clocks_list_scroll: UniformListScrollHandle,
+    clock_rel_list_scroll: UniformListScrollHandle,
     paths_list_scroll: UniformListScrollHandle,
     path_detail_scroll: SmoothScrollHandle,
     path_from_scroll: SmoothScrollHandle,
@@ -273,17 +303,23 @@ impl TimingPanel {
             clock_filter: None,
             sort_by: PathSort::Slack,
             show_raw_names: false,
+            show_all_clock_pairs: false,
             highlight_in_editor: false,
             selected_path_index: None,
             baseline_history_index: None,
             cached_timing: None,
             cached_live_constraints: None,
+            cached_clock_pairs: None,
+            cached_overview_diagnoses: None,
             cached_filtered_paths: None,
             cached_history: None,
             cached_history_build_key: None,
+            last_synced_highlight: None,
             search_input,
             _search_subscription: search_subscription,
             main_scroll: SmoothScrollHandle::default(),
+            clocks_list_scroll: UniformListScrollHandle::new(),
+            clock_rel_list_scroll: UniformListScrollHandle::new(),
             paths_list_scroll: UniformListScrollHandle::new(),
             path_detail_scroll: SmoothScrollHandle::default(),
             path_from_scroll: SmoothScrollHandle::default(),
@@ -551,160 +587,282 @@ impl TimingPanel {
         });
     }
 
-    fn render_clock_relationships(
-        &self,
-        pairs: &[ClockPairEntry],
+    fn cached_clock_pairs(
+        &mut self,
+        timing: Option<&TimingSummary>,
+    ) -> (Rc<Vec<ClockPairEntry>>, Rc<Vec<ClockPairEntry>>) {
+        let (constraints, _) = self.live_constraints_and_ports();
+        let key = CachedClockPairsKey {
+            constraints_key: self.cached_live_constraints.as_ref().map(|c| c.key.clone()),
+            timing_key: timing.map(TimingSummaryKey::of),
+        };
+        if let Some(cached) = &self.cached_clock_pairs
+            && cached.key == key
+        {
+            return (cached.all_pairs.clone(), cached.relevant_pairs.clone());
+        }
+        let all = collect_clock_pairs(constraints.as_ref().as_ref(), timing);
+        let relevant: Vec<ClockPairEntry> = all
+            .iter()
+            .filter(|pair| pair.is_relevant)
+            .cloned()
+            .collect();
+        let all_rc = Rc::new(all);
+        let relevant_rc = Rc::new(relevant);
+        self.cached_clock_pairs = Some(CachedClockPairs {
+            key,
+            all_pairs: all_rc.clone(),
+            relevant_pairs: relevant_rc.clone(),
+        });
+        (all_rc, relevant_rc)
+    }
+
+    fn cached_overview_diagnoses(&mut self, timing: &TimingSummary) -> Rc<Vec<(String, String)>> {
+        let key = TimingSummaryKey::of(timing);
+        if let Some(cached) = &self.cached_overview_diagnoses
+            && cached.timing_key == key
+        {
+            return cached.items.clone();
+        }
+        let mut diag_items: Vec<(String, String)> = Vec::new();
+        for path in &timing.paths {
+            for diag in &path.diagnoses {
+                if !diag_items.iter().any(|(t, _)| t == &diag.badge) {
+                    diag_items.push((diag.badge.clone(), diag.suggestion.clone()));
+                }
+            }
+        }
+        let items = Rc::new(diag_items);
+        self.cached_overview_diagnoses = Some(CachedOverviewDiagnoses {
+            timing_key: key,
+            items: items.clone(),
+        });
+        items
+    }
+
+    fn render_clock_relationship_row(
+        i: usize,
+        pair: &ClockPairEntry,
+        panel: WeakEntity<Self>,
+        fixed_height: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if pairs.is_empty() {
-            return None;
-        }
+    ) -> AnyElement {
         let theme = cx.theme();
         let border = theme.border;
-        let muted = theme.muted;
         let muted_fg = theme.muted_foreground;
         let fg = theme.foreground;
         let danger = theme.danger;
         let info = theme.info;
         let warning = theme.warning;
         let mono = theme.mono_font_family.clone();
-        let panel = cx.weak_entity();
 
-        let rows: Vec<AnyElement> = pairs
-            .iter()
-            .enumerate()
-            .map(|(i, pair)| {
-                let is_async = pair.state == ClockRelationState::Asynchronous;
-                let is_exclusive = pair.state == ClockRelationState::Exclusive;
-                let badge_color = match pair.state {
-                    ClockRelationState::Timed if pair.unsafe_cdc => danger,
-                    ClockRelationState::Timed => info,
-                    ClockRelationState::Asynchronous => warning,
-                    ClockRelationState::Exclusive => muted_fg,
-                };
-                let wns_color = slack_color(pair.interaction_wns_ns, cx.theme());
-                let clk_a = pair.clock_a.clone();
-                let clk_b = pair.clock_b.clone();
-                let control = if is_exclusive {
-                    div()
-                        .text_color(muted_fg)
-                        .child("Exclusive in ACF")
-                        .into_any_element()
-                } else {
-                    let panel = panel.clone();
-                    multi_slider_compact(
-                        SharedString::from(format!("timing-clock-rel-slider-{i}")),
-                        vec![
-                            MultiSliderOption {
-                                value: false,
-                                label: "Timed".into(),
-                                tooltip: Some(
-                                    "Analyze timing paths between these two clocks".into(),
-                                ),
-                                id: ElementId::Name(format!("timing-clock-rel-timed-{i}").into()),
-                            },
-                            MultiSliderOption {
-                                value: true,
-                                label: "Async".into(),
-                                tooltip: Some(
-                                    "Mark these clocks asynchronous (`clock_group async` in ACF)"
-                                        .into(),
-                                ),
-                                id: ElementId::Name(format!("timing-clock-rel-async-{i}").into()),
-                            },
-                        ],
-                        is_async,
-                        px(124.),
-                        window,
-                        cx,
-                        move |make_async, window, cx| {
-                            if make_async == is_async {
-                                return;
-                            }
-                            let _ = panel.update(cx, |this, cx| {
-                                this.toggle_clock_pair_async(
-                                    clk_a.clone(),
-                                    clk_b.clone(),
-                                    make_async,
-                                    window,
-                                    cx,
-                                );
-                            });
-                        },
-                    )
-                };
-                let full_pair = format!("{} ↔ {}", pair.clock_a, pair.clock_b);
-                let display_pair =
-                    condense_path_pair_with_sep(&pair.clock_a, &pair.clock_b, " ↔ ", 64);
-                let pair_tooltip = (display_pair != full_pair || full_pair.chars().count() > 36)
-                    .then_some(full_pair);
+        let is_async = pair.state == ClockRelationState::Asynchronous;
+        let is_exclusive = pair.state == ClockRelationState::Exclusive;
+        let badge_color = match pair.state {
+            ClockRelationState::Timed if pair.unsafe_cdc => danger,
+            ClockRelationState::Timed => info,
+            ClockRelationState::Asynchronous => warning,
+            ClockRelationState::Exclusive => muted_fg,
+        };
+        let wns_color = slack_color(pair.interaction_wns_ns, theme);
+        let clk_a = pair.clock_a.clone();
+        let clk_b = pair.clock_b.clone();
+        let control = if is_exclusive {
+            div()
+                .text_color(muted_fg)
+                .child("Exclusive in ACF")
+                .into_any_element()
+        } else {
+            multi_slider_compact(
+                SharedString::from(format!("timing-clock-rel-slider-{i}")),
+                vec![
+                    MultiSliderOption {
+                        value: false,
+                        label: "Timed".into(),
+                        tooltip: Some("Analyze timing paths between these two clocks".into()),
+                        id: ElementId::Name(format!("timing-clock-rel-timed-{i}").into()),
+                    },
+                    MultiSliderOption {
+                        value: true,
+                        label: "Async".into(),
+                        tooltip: Some(
+                            "Mark these clocks asynchronous (`clock_group async` in ACF)".into(),
+                        ),
+                        id: ElementId::Name(format!("timing-clock-rel-async-{i}").into()),
+                    },
+                ],
+                is_async,
+                px(124.),
+                window,
+                cx,
+                move |make_async, window, cx| {
+                    if make_async == is_async {
+                        return;
+                    }
+                    let _ = panel.update(cx, |this, cx| {
+                        this.toggle_clock_pair_async(
+                            clk_a.clone(),
+                            clk_b.clone(),
+                            make_async,
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            )
+        };
+        let full_pair = format!("{} ↔ {}", pair.clock_a, pair.clock_b);
+        let display_pair = condense_path_pair_with_sep(&pair.clock_a, &pair.clock_b, " ↔ ", 64);
+        let pair_tooltip =
+            (display_pair != full_pair || full_pair.chars().count() > 36).then_some(full_pair);
+        div()
+            .id(("timing-clock-rel-row", i))
+            .test_support()
+            .w_full()
+            .min_w_0()
+            .when(fixed_height, |el| el.h(px(36.)))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1p5()
+            .border_t_1()
+            .border_color(border.alpha(0.5))
+            .text_xs()
+            .child(
                 div()
-                    .id(("timing-clock-rel-row", i))
-                    .test_support()
-                    .w_full()
+                    .id(("timing-clock-rel-pair", i))
+                    .flex_1()
                     .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(mono.clone())
+                    .text_color(fg)
+                    .when_some(pair_tooltip, |el, tip| {
+                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    })
+                    .child(display_pair),
+            )
+            .child(
+                div()
+                    .w(px(110.))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_1p5()
-                    .border_t_1()
-                    .border_color(border.alpha(0.5))
-                    .text_xs()
                     .child(
                         div()
-                            .id(("timing-clock-rel-pair", i))
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_family(mono.clone())
-                            .text_color(fg)
-                            .when_some(pair_tooltip, |el, tip| {
-                                el.tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
-                                })
-                            })
-                            .child(display_pair),
-                    )
-                    .child(
-                        div()
-                            .w(px(110.))
-                            .flex_shrink_0()
+                            .id(SharedString::from(format!("timing-clock-rel-badge-{i}")))
+                            .test_support()
+                            .aria_label(pair.state.label())
                             .flex()
                             .items_center()
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("timing-clock-rel-badge-{i}")))
-                                    .test_support()
-                                    .aria_label(pair.state.label())
-                                    .flex()
-                                    .items_center()
-                                    .px_1p5()
-                                    .py_0p5()
-                                    .rounded_sm()
-                                    .bg(badge_color.alpha(0.14))
-                                    .text_color(badge_color)
-                                    .font_medium()
-                                    .whitespace_nowrap()
-                                    .child(pair.state.label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(px(85.))
-                            .flex_shrink_0()
+                            .px_1p5()
+                            .py_0p5()
+                            .rounded_sm()
+                            .bg(badge_color.alpha(0.14))
+                            .text_color(badge_color)
+                            .font_medium()
                             .whitespace_nowrap()
-                            .font_family(mono.clone())
-                            .text_color(wns_color)
-                            .child(fmt_slack(pair.interaction_wns_ns)),
-                    )
-                    .child(div().w(px(132.)).flex_shrink_0().child(control))
-                    .into_any_element()
-            })
-            .collect();
+                            .child(pair.state.label()),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(85.))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .font_family(mono)
+                    .text_color(wns_color)
+                    .child(fmt_slack(pair.interaction_wns_ns)),
+            )
+            .child(div().w(px(132.)).flex_shrink_0().child(control))
+            .into_any_element()
+    }
+
+    fn render_clock_relationships(
+        &self,
+        all_pairs: &Rc<Vec<ClockPairEntry>>,
+        relevant_pairs: &Rc<Vec<ClockPairEntry>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if all_pairs.is_empty() {
+            return None;
+        }
+        const INLINE_ROW_LIMIT: usize = 20;
+
+        let theme = cx.theme();
+        let border = theme.border;
+        let muted = theme.muted;
+        let muted_fg = theme.muted_foreground;
+        let panel = cx.weak_entity();
+
+        let total_count = all_pairs.len();
+        let hidden_count = total_count.saturating_sub(relevant_pairs.len());
+        let visible_pairs = if self.show_all_clock_pairs {
+            all_pairs.clone()
+        } else {
+            relevant_pairs.clone()
+        };
+
+        let table_body: AnyElement = if visible_pairs.is_empty() {
+            div()
+                .px_3()
+                .py_2()
+                .text_xs()
+                .text_color(muted_fg)
+                .child(format!(
+                    "No interacting or user-defined clock pairs across {total_count} internal clock pairs. Enable \"Show all {total_count} pairs\" to inspect non-interacting pairs."
+                ))
+                .into_any_element()
+        } else if visible_pairs.len() <= INLINE_ROW_LIMIT {
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .children(visible_pairs.iter().enumerate().map(|(i, pair)| {
+                    Self::render_clock_relationship_row(i, pair, panel.clone(), false, window, cx)
+                }))
+                .into_any_element()
+        } else {
+            let pairs_for_list = visible_pairs.clone();
+            let panel_for_list = panel.clone();
+            let list = uniform_list(
+                "timing-clock-rel-list",
+                visible_pairs.len(),
+                cx.processor(move |_this, range: Range<usize>, window, cx| {
+                    let mut items = Vec::with_capacity(range.len());
+                    for i in range {
+                        if let Some(pair) = pairs_for_list.get(i) {
+                            items.push(Self::render_clock_relationship_row(
+                                i,
+                                pair,
+                                panel_for_list.clone(),
+                                true,
+                                window,
+                                cx,
+                            ));
+                        }
+                    }
+                    items
+                }),
+            )
+            .size_full()
+            .track_scroll(&self.clock_rel_list_scroll);
+
+            div()
+                .id("timing-clock-rel-list-region")
+                .w_full()
+                .h(px(360.))
+                .relative()
+                .overflow_hidden()
+                .child(list)
+                .vertical_scrollbar(&self.clock_rel_list_scroll)
+                .into_any_element()
+        };
 
         Some(
             div()
@@ -722,7 +880,32 @@ impl TimingPanel {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_sm().font_semibold().child("Clock Relationships"))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_sm().font_semibold().child("Clock Relationships"))
+                                .when(hidden_count > 0, |row| {
+                                    row.child(
+                                        toggle_button(
+                                            "timing-clock-rel-show-all",
+                                            format!("Show all {total_count} pairs"),
+                                            self.show_all_clock_pairs,
+                                        )
+                                        .xsmall()
+                                        .tooltip(format!(
+                                            "Include {hidden_count} non-interacting internal clock pairs"
+                                        ))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.show_all_clock_pairs = !this.show_all_clock_pairs;
+                                            this.clock_rel_list_scroll
+                                                .scroll_to_item(0, ScrollStrategy::Top);
+                                            cx.notify();
+                                        })),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .text_xs()
@@ -758,7 +941,7 @@ impl TimingPanel {
                                 .child(div().w(px(85.)).flex_shrink_0().child("WNS"))
                                 .child(div().w(px(132.)).flex_shrink_0().child("Mode")),
                         )
-                        .children(rows),
+                        .child(table_body),
                 )
                 .into_any_element(),
         )
@@ -829,17 +1012,30 @@ impl TimingPanel {
         cx: &mut Context<Self>,
     ) {
         if !self.highlight_in_editor {
+            self.last_synced_highlight = Some(SyncedHighlightKey {
+                timing_key: None,
+                resolved_slot: None,
+                enabled: false,
+            });
             if self.shared.timing_highlight.borrow().is_some() {
                 *self.shared.timing_highlight.borrow_mut() = None;
                 self.notify_shell(cx);
             }
             return;
         }
+        let timing_key = timing.map(|t| TimingSummaryKey::of(t));
+        let resolved_slot = timing.and_then(|t| self.resolve_selected_path_index(t, cx));
+        let key = SyncedHighlightKey {
+            timing_key,
+            resolved_slot,
+            enabled: true,
+        };
+        if self.last_synced_highlight == Some(key) {
+            return;
+        }
+        self.last_synced_highlight = Some(key);
         let next = timing
-            .and_then(|t| {
-                self.resolve_selected_path_index(t, cx)
-                    .and_then(|i| t.paths.get(i))
-            })
+            .and_then(|t| resolved_slot.and_then(|i| t.paths.get(i)))
             .map(TimingEditorHighlight::from_path);
         let changed = *self.shared.timing_highlight.borrow() != next;
         if changed {
@@ -1433,7 +1629,7 @@ impl TimingPanel {
 
     fn render_overview(
         &mut self,
-        timing: &TimingSummary,
+        timing: &Rc<TimingSummary>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1567,12 +1763,149 @@ impl TimingPanel {
             ));
 
         // Clocks table
+        const INLINE_CLOCK_LIMIT: usize = 20;
+        let render_clock_row = |i: usize,
+                                clk: &alchitry_build::ClockTiming,
+                                fixed_height: bool,
+                                theme: &gpui_kit::component::Theme| {
+            let row_color = slack_color(clk.wns_ns, theme);
+            let display_name = condense_middle(&clk.name, 56);
+            let name_tooltip = (display_name != clk.name || clk.name.chars().count() > 36)
+                .then(|| clk.name.clone());
+            div()
+                .id(("timing-clock-row", i))
+                .w_full()
+                .min_w_0()
+                .when(fixed_height, |el| el.h(px(28.)))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .border_t_1()
+                .border_color(theme.border.alpha(0.5))
+                .text_xs()
+                .font_family(theme.mono_font_family.clone())
+                .child(
+                    div()
+                        .id(("timing-clock-name", i))
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .text_color(theme.foreground)
+                        .when_some(name_tooltip, |el, tip| {
+                            el.tooltip(move |window, cx| {
+                                Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                        })
+                        .child(display_name),
+                )
+                .child(
+                    div()
+                        .w(px(90.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            clk.target_mhz()
+                                .map(|m| format!("{m:.1} MHz"))
+                                .unwrap_or_else(|| "—".to_owned()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(95.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(theme.foreground)
+                        .child(
+                            clk.estimated_fmax_mhz()
+                                .map(|m| format!("{m:.1} MHz"))
+                                .unwrap_or_else(|| "—".to_owned()),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(85.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(row_color)
+                        .child(fmt_slack(clk.wns_ns)),
+                )
+                .child(
+                    div()
+                        .w(px(85.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(slack_color(clk.whs_ns, theme))
+                        .child(fmt_slack(clk.whs_ns)),
+                )
+                .child(
+                    div()
+                        .w(px(70.))
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            clk.failing_endpoints
+                                .map(|f| f.to_string())
+                                .unwrap_or_else(|| "—".to_owned()),
+                        ),
+                )
+        };
+
         let clocks_section = if timing.clocks.is_empty() {
             div()
                 .text_xs()
                 .text_color(muted_fg)
                 .child("No per-clock timing table reported by toolchain.")
         } else {
+            let clocks_body: AnyElement = if timing.clocks.len() <= INLINE_CLOCK_LIMIT {
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .children(
+                        timing
+                            .clocks
+                            .iter()
+                            .enumerate()
+                            .map(|(i, clk)| render_clock_row(i, clk, false, theme)),
+                    )
+                    .into_any_element()
+            } else {
+                let timing_for_clocks = timing.clone();
+                let list = uniform_list(
+                    "timing-clocks-list",
+                    timing.clocks.len(),
+                    cx.processor(move |_this, range: Range<usize>, _window, cx| {
+                        let theme = cx.theme();
+                        let mut items = Vec::with_capacity(range.len());
+                        for i in range {
+                            if let Some(clk) = timing_for_clocks.clocks.get(i) {
+                                items.push(render_clock_row(i, clk, true, theme));
+                            }
+                        }
+                        items
+                    }),
+                )
+                .size_full()
+                .track_scroll(&self.clocks_list_scroll);
+
+                div()
+                    .id("timing-clocks-list-region")
+                    .w_full()
+                    .h(px(320.))
+                    .relative()
+                    .overflow_hidden()
+                    .child(list)
+                    .vertical_scrollbar(&self.clocks_list_scroll)
+                    .into_any_element()
+            };
+
             div()
                 .w_full()
                 .min_w_0()
@@ -1610,106 +1943,17 @@ impl TimingPanel {
                                 .child(div().w(px(85.)).flex_shrink_0().child("WHS"))
                                 .child(div().w(px(70.)).flex_shrink_0().child("Failing")),
                         )
-                        .children(timing.clocks.iter().enumerate().map(|(i, clk)| {
-                            let row_color = slack_color(clk.wns_ns, theme);
-                            let display_name = condense_middle(&clk.name, 56);
-                            let name_tooltip = (display_name != clk.name
-                                || clk.name.chars().count() > 36)
-                                .then(|| clk.name.clone());
-                            div()
-                                .id(("timing-clock-row", i))
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_1p5()
-                                .border_t_1()
-                                .border_color(border.alpha(0.5))
-                                .text_xs()
-                                .font_family(mono.clone())
-                                .child(
-                                    div()
-                                        .id(("timing-clock-name", i))
-                                        .flex_1()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_color(theme.foreground)
-                                        .when_some(name_tooltip, |el, tip| {
-                                            el.tooltip(move |window, cx| {
-                                                Tooltip::new(tip.clone()).build(window, cx)
-                                            })
-                                        })
-                                        .child(display_name),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(90.))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_color(muted_fg)
-                                        .child(
-                                            clk.target_mhz()
-                                                .map(|m| format!("{m:.1} MHz"))
-                                                .unwrap_or_else(|| "—".to_owned()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(95.))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_color(theme.foreground)
-                                        .child(
-                                            clk.estimated_fmax_mhz()
-                                                .map(|m| format!("{m:.1} MHz"))
-                                                .unwrap_or_else(|| "—".to_owned()),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(85.))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_color(row_color)
-                                        .child(fmt_slack(clk.wns_ns)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(85.))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_color(slack_color(clk.whs_ns, theme))
-                                        .child(fmt_slack(clk.whs_ns)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(70.))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .text_color(muted_fg)
-                                        .child(
-                                            clk.failing_endpoints
-                                                .map(|f| f.to_string())
-                                                .unwrap_or_else(|| "—".to_owned()),
-                                        ),
-                                )
-                        })),
+                        .child(clocks_body),
                 )
         };
 
-        // Top diagnoses across failing paths
-        let mut diag_items: Vec<(String, String)> = Vec::new();
-        for path in &timing.paths {
-            for diag in &path.diagnoses {
-                if !diag_items.iter().any(|(t, _)| t == &diag.badge) {
-                    diag_items.push((diag.badge.clone(), diag.suggestion.clone()));
-                }
-            }
-        }
+        // Top diagnoses across failing paths (cached per build)
+        let diag_items = self.cached_overview_diagnoses(timing);
+        let theme = cx.theme();
+        let warning_color = theme.warning;
+        let fg_color = theme.foreground;
+        let danger_color = theme.danger;
+        let success_color = theme.success;
         let diagnoses_section = (!diag_items.is_empty()).then(|| {
             div()
                 .w_full()
@@ -1718,13 +1962,13 @@ impl TimingPanel {
                 .flex_col()
                 .gap_1p5()
                 .child(div().text_sm().font_semibold().child("Automated Diagnosis"))
-                .children(diag_items.into_iter().map(|(title, suggestion)| {
+                .children(diag_items.iter().map(|(title, suggestion)| {
                     div()
                         .p_2p5()
                         .rounded_sm()
                         .border_1()
-                        .border_color(theme.warning.alpha(0.45))
-                        .bg(theme.warning.alpha(0.08))
+                        .border_color(warning_color.alpha(0.45))
+                        .bg(warning_color.alpha(0.08))
                         .flex()
                         .flex_col()
                         .gap_0p5()
@@ -1732,14 +1976,14 @@ impl TimingPanel {
                             div()
                                 .text_xs()
                                 .font_semibold()
-                                .text_color(theme.warning)
-                                .child(title),
+                                .text_color(warning_color)
+                                .child(title.clone()),
                         )
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(theme.foreground)
-                                .child(suggestion),
+                                .text_color(fg_color)
+                                .child(suggestion.clone()),
                         )
                 }))
         });
@@ -1764,9 +2008,9 @@ impl TimingPanel {
                         .children(timing.clock_interactions.iter().take(12).enumerate().map(
                             |(i, ci)| {
                                 let color = if ci.unsafe_cdc {
-                                    theme.danger
+                                    danger_color
                                 } else {
-                                    theme.success
+                                    success_color
                                 };
                                 let full_pair = format!("{} → {}", ci.from_clock, ci.to_clock);
                                 let display_pair =
@@ -1847,8 +2091,8 @@ impl TimingPanel {
                         .py_1p5()
                         .rounded_sm()
                         .border_1()
-                        .border_color(theme.warning.alpha(0.4))
-                        .bg(theme.warning.alpha(0.06))
+                        .border_color(warning_color.alpha(0.4))
+                        .bg(warning_color.alpha(0.06))
                         .text_xs()
                         .child(
                             div()
@@ -1860,15 +2104,15 @@ impl TimingPanel {
                             div()
                                 .flex_shrink_0()
                                 .font_family(mono.clone())
-                                .text_color(theme.warning)
+                                .text_color(warning_color)
                                 .child(warn.count.to_string()),
                         )
                 }))
         });
 
-        let (constraints, _) = self.live_constraints_and_ports();
-        let clock_pairs = collect_clock_pairs(constraints.as_ref().as_ref(), Some(timing));
-        let relationships_section = self.render_clock_relationships(&clock_pairs, window, cx);
+        let (all_pairs, relevant_pairs) = self.cached_clock_pairs(Some(timing));
+        let relationships_section =
+            self.render_clock_relationships(&all_pairs, &relevant_pairs, window, cx);
 
         smooth_vertical_scroll_region(
             "timing-overview-scroll-region",
@@ -3157,10 +3401,9 @@ impl Render for TimingPanel {
                     self.render_history(&history_entries, cx)
                 } else {
                     let shell_build = self.shell.clone();
-                    let (constraints, _) = self.live_constraints_and_ports();
-                    let clock_pairs = collect_clock_pairs(constraints.as_ref().as_ref(), None);
+                    let (all_pairs, relevant_pairs) = self.cached_clock_pairs(None);
                     let relationships_section =
-                        self.render_clock_relationships(&clock_pairs, window, cx);
+                        self.render_clock_relationships(&all_pairs, &relevant_pairs, window, cx);
                     div()
                         .flex_1()
                         .min_w_0()
