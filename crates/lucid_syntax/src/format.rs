@@ -109,7 +109,7 @@ fn indentation_ranges(node: &SyntaxNode, ranges: &mut Vec<ByteRange>, line_start
         | K::WHILE_STAT
         | K::FOR_STAT => push_between(node, K::L_PAREN, K::R_PAREN, ranges),
         K::ATTRIBUTE => {
-            push_between(node, K::L_BRACKET, K::R_BRACKET, ranges);
+            push_between(node, K::HASH_BRACKET, K::R_BRACKET, ranges);
             push_between(node, K::L_PAREN, K::R_PAREN, ranges);
         }
         K::FIXED_TYPE => push_between(node, K::LT, K::GT, ranges),
@@ -237,6 +237,13 @@ fn operator_spacing(root: &SyntaxNode) -> Spacing {
             K::TERNARY_EXPR => {
                 for token in direct_tokens(&node) {
                     if matches!(token.kind(), K::QUESTION | K::COLON) {
+                        mark_spacing(&mut spacing, &token, Some(true), Some(true));
+                    }
+                }
+            }
+            K::ATTRIBUTE => {
+                for token in direct_tokens(&node) {
+                    if token.kind() == K::ARROW {
                         mark_spacing(&mut spacing, &token, Some(true), Some(true));
                     }
                 }

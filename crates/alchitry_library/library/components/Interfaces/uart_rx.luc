@@ -52,6 +52,7 @@ module uart_rx #(
         dff bit_ctr[3]       // bit counter
         dff saved_data[8]    // received data
         dff new_data_buffer  // new data flag buffer
+        #[async_reg]
         dff rxd[3]           // input buffer
     }
 

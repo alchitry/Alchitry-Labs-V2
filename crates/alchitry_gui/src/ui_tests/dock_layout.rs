@@ -34,7 +34,8 @@ fn saved_tab_groups(pane: &SavedPane) -> Vec<Vec<PathBuf>> {
                     SavedTab::SerialTerminal
                     | SavedTab::RegisterInterface
                     | SavedTab::Simulation
-                    | SavedTab::PinPlanner => None,
+                    | SavedTab::PinPlanner
+                    | SavedTab::TimingAnalyzer => None,
                 })
                 .collect(),
         ],

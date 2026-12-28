@@ -438,6 +438,22 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                         "type": "integer",
                         "minimum": 1,
                         "description": "Parallel build jobs."
+                    },
+                    "strategy": {
+                        "type": "string",
+                        "enum": ["default", "high_effort"],
+                        "default": "default",
+                        "description": "Timing optimization strategy ('default' or 'high_effort')."
+                    },
+                    "saveDcp": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Always save Vivado routed.dcp checkpoint even when timing passes (always saved on failure)."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Optional placement seed for nextpnr open-source builds."
                     }
                 }
             }),
@@ -483,6 +499,41 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                 }
             }),
             annotations: ToolAnnotations::mutating(false, true),
+        },
+        ToolDefinition {
+            name: "get_timing_report",
+            description: "Inspect the latest build's structured, Lucid-mapped timing report across Vivado, nextpnr-ice40, nextpnr-xilinx, and iCEcube2, including setup/hold/pulse-width metrics, marginal phys_opt warnings, clocks, top failing paths with hop breakdowns, root-cause diagnoses, module hotspots, and run-to-run timing history.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Path to a .alp project file or directory."
+                    },
+                    "maxPaths": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 200,
+                        "default": 25,
+                        "description": "Maximum timing paths to return."
+                    },
+                    "failingOnly": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Return only failing paths (slack < 0)."
+                    },
+                    "includeHops": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Include hop-by-hop cell/net breakdowns."
+                    },
+                    "module": {
+                        "type": "string",
+                        "description": "Optional substring filter matching Lucid or raw netlist module/signal names."
+                    }
+                }
+            }),
+            annotations: ToolAnnotations::read_only(),
         },
         ToolDefinition {
             name: "toolchain_status",
@@ -654,6 +705,7 @@ pub fn call_tool(state: &mut ServerState, name: &str, args: Value) -> ToolOutcom
         "build_start" => build::build_start(state, args),
         "build_status" => build::build_status(state, args),
         "build_cancel" => build::build_cancel(state, args),
+        "get_timing_report" => build::get_timing_report(state, args),
         "toolchain_status" => build::toolchain_status(state, args),
         "hardware_boards" => hardware::hardware_boards(state, args),
         "hardware_load" => hardware::hardware_load(state, args),

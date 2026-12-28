@@ -1,3 +1,4 @@
+mod cdc_constraints;
 mod freshness;
 mod icecube;
 mod icestorm;
@@ -6,6 +7,9 @@ mod runner;
 mod scripts;
 mod stage;
 mod timing;
+mod timing_diagnosis;
+mod timing_map;
+mod timing_model;
 mod tools;
 mod utilization;
 mod xray;
@@ -23,26 +27,68 @@ use alchitry_boards::Board;
 use alchitry_diagnostics::Severity;
 use alchitry_project::Workspace;
 use lucid_sv::Translation;
+use serde::{Deserialize, Serialize};
 
-pub use freshness::{BitstreamStatus, bitstream_status, is_bitstream_stale};
+pub use freshness::{
+    BitstreamStatus, BuildTimingMeta, bitstream_status, is_bitstream_stale, read_build_timing_meta,
+};
 pub use ip::{
     create_ip_project_script, generate_mig_core, initialize_template_ip_cores, ip_project_file,
     ip_regeneration_script, mig_core_script, open_ip_catalog, regenerate_ip_cores,
     regenerate_ip_cores_with_progress, render_initial_ip_script,
 };
-pub use runner::{BuildReports, board_bin_path, board_bitstream_path, read_build_reports};
+pub use lucid_sv::NameMap;
+pub use runner::{
+    BuildReports, board_bin_path, board_bitstream_path, build_name_map_needs_shapes,
+    read_build_reports, read_build_reports_with_live_name_map,
+};
 pub use stage::stage_sources;
 pub use timing::{
-    ClockTiming, MappedTimingEndpoint, TimingPathSummary, TimingSummary, map_timing_endpoint,
-    parse_icecube_timing, parse_nextpnr_report, parse_vivado_timing, resolve_timing_with_name_map,
+    ClockInteraction, ClockTiming, MappedTimingEndpoint, ModuleTimingHotspot,
+    PostRoutePhysOptOutcome, ResolvedEndpointConfidence, ResolvedLucidLocation,
+    TIMING_HISTORY_FILE, TIMING_REPORT_FILE, TimingCheckMetrics, TimingCheckType,
+    TimingCheckWarning, TimingDiagnosis, TimingDiagnosisKind, TimingHistoryEntry, TimingHop,
+    TimingHopKind, TimingPath, TimingPathSummary, TimingReportStage, TimingStatus, TimingSummary,
+    TimingToolchain, VIVADO_TIMING_META_FILE, map_timing_endpoint, parse_icecube_timing,
+    parse_nextpnr_report, parse_vivado_clock_interaction, parse_vivado_paths, parse_vivado_timing,
+    parse_vivado_timing_meta, read_timing_history, record_timing_history,
+    resolve_timing_with_name_map,
+};
+pub use timing_diagnosis::{diagnose_path, diagnose_timing_summary};
+pub use timing_map::{
+    NameMapResolver, apply_name_map_to_timing, compute_module_hotspots, path_hotspot_key,
 };
 pub use tools::{
     IceCubePaths, detect_icecube_dir, detect_vivado_dir, resolve_icecube_license,
-    resolve_icecube_paths, resolve_vivado_executable,
+    resolve_icecube_paths, resolve_vivado_executable, vivado_open_checkpoint_command,
 };
 pub use utilization::{
     ResourceUsage, UtilizationSummary, parse_icecube_utilization, parse_vivado_utilization,
 };
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuildTimingStrategy {
+    #[default]
+    Default,
+    HighEffort,
+}
+
+impl BuildTimingStrategy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::HighEffort => "high_effort",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::HighEffort => "High Effort",
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct BuildConfig {
@@ -52,6 +98,9 @@ pub struct BuildConfig {
     pub ice40_backend: Ice40Backend,
     pub artix7_backend: Artix7Backend,
     pub jobs: usize,
+    pub timing_strategy: BuildTimingStrategy,
+    pub always_save_vivado_checkpoint: bool,
+    pub nextpnr_seed: Option<u64>,
 }
 
 impl Default for BuildConfig {
@@ -63,6 +112,9 @@ impl Default for BuildConfig {
             ice40_backend: Ice40Backend::IceCube,
             artix7_backend: Artix7Backend::Vivado,
             jobs: std::thread::available_parallelism().map_or(1, usize::from),
+            timing_strategy: BuildTimingStrategy::Default,
+            always_save_vivado_checkpoint: false,
+            nextpnr_seed: None,
         }
     }
 }
@@ -179,6 +231,14 @@ pub fn prepare(
     stage::prepare(workspace, directory)
 }
 
+pub fn prepare_with_config(
+    workspace: &mut Workspace,
+    directory: impl AsRef<Path>,
+    config: &BuildConfig,
+) -> Result<PreparedBuild, BuildError> {
+    stage::prepare_with_config(workspace, directory, Some(config))
+}
+
 pub fn build(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
@@ -186,7 +246,7 @@ pub fn build(
     cancelled: &AtomicBool,
     output: impl FnMut(&str),
 ) -> Result<BuildResult, BuildError> {
-    let prepared = stage::prepare_with_jobs(workspace, directory, Some(config.jobs.max(1)))?;
+    let prepared = stage::prepare_with_config(workspace, directory, Some(config))?;
     run_prepared(prepared, config, cancelled, output)
 }
 

@@ -29,9 +29,10 @@ pub(crate) use buttons::{
 pub(crate) use card::{card, selectable_card};
 pub(crate) use dialog::{
     AlchitryDialogOptions, ChoiceDialog, ChoicePrompt, ConfirmationDialog, ConfirmationPrompt,
-    DialogChoice, PathField, StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt,
-    TelemetryConsentChoice, TelemetryConsentDialog, ValidatedInput, dialog_footer, form_error,
-    modal_backdrop, open_alchitry_dialog, path_input_state, section_description,
+    DialogChoice, FailedTimingChoice, FailedTimingDialog, FailedTimingPrompt, PathField,
+    StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt, TelemetryConsentChoice,
+    TelemetryConsentDialog, ValidatedInput, dialog_footer, form_error, modal_backdrop,
+    open_alchitry_dialog, path_input_state, section_description,
 };
 pub(crate) use dock_skin::{
     AlchitryDockRenderer, TabContextMenuHandler, TabHoverHandler, sash_handle_appearance,
@@ -45,10 +46,10 @@ pub(crate) use editor::{
     horizontal_only_scrollbar_renderer,
 };
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};
-pub(crate) use multi_slider::{MultiSliderOption, multi_slider};
+pub(crate) use multi_slider::{MultiSliderOption, multi_slider, multi_slider_compact};
 pub(crate) use panel_toolbar::PanelToolbar;
 pub(crate) use smooth_scroll::{
     SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
-    smooth_vertical_scroll_region,
+    SmoothUniformListExt, SmoothUniformListScrollHandle, smooth_vertical_scroll_region,
 };
 pub(crate) use tree_view::{TreeItem, TreeView, TreeViewState};

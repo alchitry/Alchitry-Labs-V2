@@ -223,14 +223,12 @@ fn translate_with_plan(
         .iter()
         .map(|(name, _)| name.clone())
         .collect::<HashSet<_>>();
-    let struct_layouts = index
-        .globals
-        .first()
-        .map(|(_, global)| global_scope(db, project, *global).structs.clone())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|structure| (structure.id, structure))
-        .collect::<HashMap<_, _>>();
+    let mut struct_layouts = HashMap::new();
+    for (_, global) in &index.globals {
+        for structure in &global_scope(db, project, *global).structs {
+            struct_layouts.insert(structure.id, structure.clone());
+        }
+    }
     let mut result = Translation::default();
     let globals = globals::translate_globals(db, project, &index.globals, &global_names, options);
     if let Some(global_file) = globals.file {
@@ -359,6 +357,11 @@ fn translate_with_plan(
         let mut translator = Translator { ctx: &ctx, state };
         let text = translator.module(&ast_module);
         result.diagnostics.extend(translator.state.diagnostics);
+        let mut all_structs: HashMap<u32, &StructType> =
+            ctx.struct_layouts.iter().map(|(&id, s)| (id, s)).collect();
+        for structure in &facts.structs {
+            all_structs.insert(structure.id, structure);
+        }
         let sv_name = format!("{}.sv", spec.sv_name);
         let file_name = source.path(db).display().to_string();
         result.name_map.modules.push(ModuleName {
@@ -366,7 +369,9 @@ fn translate_with_plan(
             lucid_file: file_name,
             sv_module: spec.sv_name.clone(),
             sv_file: sv_name.clone(),
-            signals: module_signals(facts),
+            signals: module_signals(facts, &translator.state.signal_widths, &all_structs),
+            instances: module::module_instances(&ast_module, &ctx.module_names),
+            timing_constraints: module::module_timing_constraints(&ast_module),
         });
         result.files.push(SvFile {
             name: sv_name,
@@ -414,6 +419,7 @@ fn translate_with_plan(
                                             kind: kind.clone(),
                                             start: decl.map_or(0, |d| d.start),
                                             end: decl.map_or(0, |d| d.end),
+                                            shape: None,
                                         }
                                     })
                                     .collect()
@@ -425,6 +431,8 @@ fn translate_with_plan(
                             sv_module: compiled_mod.name.clone(),
                             sv_file: sv_file.clone(),
                             signals,
+                            instances: Vec::new(),
+                            timing_constraints: Vec::new(),
                         });
                     }
                     result.files.push(SvFile {

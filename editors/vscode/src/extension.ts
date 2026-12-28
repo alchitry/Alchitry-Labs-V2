@@ -326,18 +326,91 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         error?: string;
         directory?: string;
         bitstream?: string;
-        timing?: { constraintsMet: boolean; wnsNs?: number; tnsNs?: number };
+        timing?: {
+            status?: 'met' | 'met_with_warning' | 'failed' | 'unknown';
+            constraintsMet: boolean;
+            toolchain?: string;
+            reportStage?: string;
+            marginalWarning?: string;
+            wnsNs?: number;
+            tnsNs?: number;
+            whsNs?: number;
+            fmaxMhz?: number;
+            failingEndpoints?: number;
+            checkpointPath?: string;
+            paths?: Array<{
+                index: number;
+                checkType: string;
+                slackNs?: number;
+                source: string;
+                destination: string;
+                logicLevels?: number;
+                routePercent?: number;
+                diagnoses?: string[];
+            }>;
+        };
     }) => {
-        buildStatus.text = result.success ? '$(check) Build complete' : '$(error) Build failed';
         if (result.success) {
+            const t = result.timing;
+            const timingFailed = Boolean(
+                t && (t.status === 'failed' || (!t.constraintsMet && t.status !== 'unknown'))
+            );
+            if (timingFailed && t) {
+                const wns = t.wnsNs !== undefined ? ` (WNS ${t.wnsNs.toFixed(2)} ns)` : '';
+                buildStatus.text = `$(warning) Timing failed${wns}`;
+            } else if (t && t.status === 'met_with_warning') {
+                const fmax = t.fmaxMhz !== undefined ? ` (${t.fmaxMhz.toFixed(1)} MHz)` : '';
+                buildStatus.text = `$(warning) Build marginal${fmax}`;
+            } else if (t?.fmaxMhz !== undefined) {
+                buildStatus.text = `$(check) Build complete (${t.fmaxMhz.toFixed(1)} MHz)`;
+            } else {
+                buildStatus.text = '$(check) Build complete';
+            }
+
             buildOutput.appendLine(`Build completed: ${result.directory ?? ''}`);
             if (result.bitstream) {
                 buildOutput.appendLine(`Bitstream: ${result.bitstream}`);
             }
-            if (result.timing) {
-                buildOutput.appendLine(`Timing constraints met: ${result.timing.constraintsMet}`);
+            if (t) {
+                const stage = t.toolchain && t.reportStage ? ` (${t.toolchain} · ${t.reportStage})` : '';
+                buildOutput.appendLine(`Timing constraints met: ${t.constraintsMet}${stage}`);
+                if (t.marginalWarning) {
+                    buildOutput.appendLine(`WARNING: ${t.marginalWarning}`);
+                    void vscode.window.showWarningMessage(t.marginalWarning);
+                }
+                if (t.wnsNs !== undefined) {
+                    const tns = t.tnsNs !== undefined ? ` · TNS ${t.tnsNs.toFixed(3)} ns` : '';
+                    buildOutput.appendLine(`  Setup WNS: ${t.wnsNs.toFixed(3)} ns${tns}`);
+                }
+                if (t.whsNs !== undefined) {
+                    buildOutput.appendLine(`  Hold WHS: ${t.whsNs.toFixed(3)} ns`);
+                }
+                if (t.fmaxMhz !== undefined) {
+                    buildOutput.appendLine(`  Est. Fmax: ${t.fmaxMhz.toFixed(1)} MHz`);
+                }
+                if (t.failingEndpoints && t.failingEndpoints > 0) {
+                    buildOutput.appendLine(`  Failing endpoints: ${t.failingEndpoints}`);
+                }
+                if (t.checkpointPath) {
+                    buildOutput.appendLine(`  Vivado checkpoint: ${t.checkpointPath}`);
+                }
+                if (timingFailed) {
+                    const wnsStr = t.wnsNs !== undefined ? ` (WNS ${t.wnsNs.toFixed(3)} ns)` : '';
+                    void vscode.window.showWarningMessage(
+                        `Alchitry build failed timing${wnsStr}. See Alchitry Build output for critical paths.`
+                    );
+                }
+                if (t.paths && t.paths.length > 0) {
+                    buildOutput.appendLine('Top timing paths:');
+                    for (const p of t.paths.slice(0, 5)) {
+                        const slack = p.slackNs !== undefined ? `${p.slackNs >= 0 ? '+' : ''}${p.slackNs.toFixed(3)} ns` : '—';
+                        const diag = p.diagnoses && p.diagnoses.length > 0 ? ` [${p.diagnoses.join('; ')}]` : '';
+                        buildOutput.appendLine(`  #${p.index} [${p.checkType}] ${slack}: ${p.source} -> ${p.destination}${diag}`);
+                    }
+                }
             }
         } else {
+            buildStatus.text = '$(error) Build failed';
             buildOutput.appendLine(result.error ?? 'Build failed');
             void vscode.window.showErrorMessage(`Alchitry build failed: ${result.error ?? 'unknown error'}`);
         }

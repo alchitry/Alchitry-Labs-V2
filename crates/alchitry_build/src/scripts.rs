@@ -14,6 +14,14 @@ if {[llength $ip_cores] > 0} {
 }
 ";
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct VivadoScriptOptions {
+    pub(super) jobs: Option<usize>,
+    pub(super) strategy: crate::BuildTimingStrategy,
+    pub(super) always_save_checkpoint: bool,
+}
+
+#[cfg(test)]
 pub(super) fn vivado_script(
     board: Board,
     top: &str,
@@ -22,11 +30,32 @@ pub(super) fn vivado_script(
     xci_files: &[std::path::PathBuf],
     jobs: Option<usize>,
 ) -> String {
+    vivado_script_with_options(
+        board,
+        top,
+        source_directory,
+        constraint_directory,
+        xci_files,
+        VivadoScriptOptions {
+            jobs,
+            ..VivadoScriptOptions::default()
+        },
+    )
+}
+
+pub(super) fn vivado_script_with_options(
+    board: Board,
+    top: &str,
+    source_directory: &Path,
+    constraint_directory: &Path,
+    xci_files: &[std::path::PathBuf],
+    options: VivadoScriptOptions,
+) -> String {
     let project_directory = source_directory.parent().unwrap_or(source_directory);
     // Non-project (in-memory) flow: IP cores must be generated and synthesized
     // out-of-context with `synth_ip` before `synth_design` can link them.
     let mut script = String::new();
-    if let Some(jobs) = jobs.filter(|&jobs| jobs > 0) {
+    if let Some(jobs) = options.jobs.filter(|&jobs| jobs > 0) {
         script.push_str(&format!("set_param general.maxThreads {jobs}\n"));
     }
     script.push_str(&format!(
@@ -60,19 +89,124 @@ pub(super) fn vivado_script(
         tcl_list(&xdc)
     ));
     for constraint in constraint_files(constraint_directory, &["xdc", "sdc"]) {
-        if constraint != xdc {
+        if constraint == xdc {
+            continue;
+        }
+        if let Some(ref_module) = crate::cdc_constraints::vivado_ref_module_name(&constraint) {
+            script.push_str(&format!(
+                "read_xdc -ref {} {}\n",
+                tcl_text(ref_module),
+                tcl_list(&constraint)
+            ));
+        } else {
             script.push_str(&format!("read_xdc {}\n", tcl_list(&constraint)));
         }
     }
+
+    let (synth_extra, opt_cmd, place_cmd, post_place_phys_opt, route_cmd, post_route_phys_opt) =
+        match options.strategy {
+            crate::BuildTimingStrategy::Default => (
+                "",
+                "opt_design",
+                "place_design",
+                "phys_opt_design",
+                "route_design",
+                "phys_opt_design",
+            ),
+            crate::BuildTimingStrategy::HighEffort => (
+                " -directive PerformanceOptimized -retiming",
+                "opt_design -directive Explore",
+                "place_design -directive ExtraNetDelay_high",
+                "phys_opt_design -directive AggressiveExplore",
+                "route_design -directive AggressiveExplore",
+                "phys_opt_design -directive AggressiveExplore",
+            ),
+        };
+
+    let util_rpt = tcl(&project_directory.join("utilization_routed.rpt"));
+    let timing_rpt = tcl(&project_directory.join("timing_summary_routed.rpt"));
+    let failing_rpt = tcl(&project_directory.join("timing_failing_paths.rpt"));
+    let ci_rpt = tcl(&project_directory.join("clock_interaction_routed.rpt"));
+    let fanout_rpt = tcl(&project_directory.join("high_fanout_routed.rpt"));
+    let meta_file = tcl(&project_directory.join(crate::VIVADO_TIMING_META_FILE));
+    let dcp_file = tcl(&project_directory.join("routed.dcp"));
+    let bit_file = tcl(&project_directory.join("alchitry.bit"));
+
     script.push_str(&format!(
-        "synth_design -top {} -part {} -include_dirs [list {}]\nopt_design\nplace_design\nroute_design\nreport_utilization -file {}\nreport_timing_summary -file {} -max_paths 10\nwrite_bitstream -force {}\n",
+        "synth_design -top {} -part {} -include_dirs [list {}]{synth_extra}\n\
+         {opt_cmd}\n\
+         {place_cmd}\n\
+         {post_place_phys_opt}\n\
+         {route_cmd}\n\
+         report_utilization -file {util_rpt}\n\
+         report_clock_interaction -delay_type min_max -file {ci_rpt}\n\
+         report_timing_summary -delay_type min_max -report_unconstrained -check_timing_verbose -max_paths 25 -nworst 3 -file {timing_rpt}\n",
         tcl_text(top),
         board.fpga_part(),
         tcl(source_directory),
-        tcl(&project_directory.join("utilization_routed.rpt")),
-        tcl(&project_directory.join("timing_summary_routed.rpt")),
-        tcl(&project_directory.join("alchitry.bit"))
     ));
+
+    // Helper procs inside TCL for checking timing failure & formatting JSON numbers.
+    script.push_str(&format!(
+        "proc _alchitry_worst_slack {{delay_type}} {{\n\
+             set p [get_timing_paths -quiet -max_paths 1 -delay_type $delay_type]\n\
+             if {{[llength $p] > 0}} {{\n\
+                 set s [get_property -quiet SLACK $p]\n\
+                 if {{$s ne \"\"}} {{ return $s }}\n\
+             }}\n\
+             return \"\"\n\
+         }}\n\
+         proc _alchitry_is_finite_num {{val}} {{\n\
+             if {{$val eq \"\" || ![string is double -strict $val]}} {{ return 0 }}\n\
+             set lower [string tolower $val]\n\
+             if {{$lower eq \"inf\" || $lower eq \"-inf\" || $lower eq \"+inf\" || $lower eq \"nan\"}} {{ return 0 }}\n\
+             return 1\n\
+         }}\n\
+         proc _alchitry_json_num {{val}} {{\n\
+             if {{![_alchitry_is_finite_num $val]}} {{ return \"null\" }}\n\
+             return $val\n\
+         }}\n\
+         proc _alchitry_timing_failed {{rpt_path wns whs}} {{\n\
+             if {{[_alchitry_is_finite_num $wns] && $wns < 0}} {{ return 1 }}\n\
+             if {{[_alchitry_is_finite_num $whs] && $whs < 0}} {{ return 1 }}\n\
+             if {{[file exists $rpt_path]}} {{\n\
+                 set fh [open $rpt_path r]\n\
+                 set txt [read $fh]\n\
+                 close $fh\n\
+                 if {{[string first \"Timing constraints are not met.\" $txt] >= 0}} {{ return 1 }}\n\
+             }}\n\
+             return 0\n\
+         }}\n\
+         set _pre_wns [_alchitry_worst_slack max]\n\
+         set _pre_whs [_alchitry_worst_slack min]\n\
+         set _timing_failed [_alchitry_timing_failed {timing_rpt} $_pre_wns $_pre_whs]\n\
+         if {{$_timing_failed}} {{\n\
+             puts \"Alchitry: Post-route timing failed; running post-route phys_opt_design...\"\n\
+             {post_route_phys_opt}\n\
+             report_timing_summary -delay_type min_max -report_unconstrained -check_timing_verbose -max_paths 25 -nworst 3 -file {timing_rpt}\n\
+             report_clock_interaction -delay_type min_max -file {ci_rpt}\n\
+             set _post_wns [_alchitry_worst_slack max]\n\
+             set _post_whs [_alchitry_worst_slack min]\n\
+             set _timing_failed [_alchitry_timing_failed {timing_rpt} $_post_wns $_post_whs]\n\
+             set _closed [expr {{$_timing_failed ? \"false\" : \"true\"}}]\n\
+             set _mfh [open {meta_file} w]\n\
+             puts $_mfh \"{{\\\"post_route_phys_opt_ran\\\":true,\\\"pre_wns_ns\\\":[_alchitry_json_num $_pre_wns],\\\"pre_whs_ns\\\":[_alchitry_json_num $_pre_whs],\\\"post_wns_ns\\\":[_alchitry_json_num $_post_wns],\\\"post_whs_ns\\\":[_alchitry_json_num $_post_whs],\\\"closed_timing\\\":$_closed}}\"\n\
+             close $_mfh\n\
+         }}\n\
+         if {{$_timing_failed}} {{\n\
+             report_timing -slack_lesser_than 0 -delay_type min_max -max_paths 50 -nworst 3 -sort_by slack -path_type full_clock_expanded -input_pins -file {failing_rpt}\n\
+             report_high_fanout_nets -timing -load_types -max_nets 20 -file {fanout_rpt}\n\
+             write_checkpoint -force {dcp_file}\n\
+         }}\n"
+    ));
+
+    if options.always_save_checkpoint {
+        script.push_str(&format!(
+            "if {{!$_timing_failed}} {{ write_checkpoint -force {dcp_file} }}\n"
+        ));
+    }
+
+    script.push_str(&format!("write_bitstream -force {bit_file}\n"));
     script
 }
 
@@ -506,6 +640,71 @@ mod tests {
         assert_eq!(
             synplify_quote(Path::new(r#"dir/"quoted"/top.sv"#)),
             r#""dir/\"quoted\"/top.sv""#
+        );
+    }
+
+    #[test]
+    fn vivado_script_with_options_runs_phys_opt_and_conditional_checkpoint() {
+        use super::{VivadoScriptOptions, vivado_script_with_options};
+        use crate::BuildTimingStrategy;
+
+        let default_tcl = vivado_script_with_options(
+            Board::Au,
+            "M_top",
+            Path::new("/build/source"),
+            Path::new("/build/constraint"),
+            &[],
+            VivadoScriptOptions::default(),
+        );
+        // Post-place phys_opt_design runs on every build.
+        let place_pos = default_tcl.find("place_design").unwrap();
+        let post_place_phys_pos = default_tcl.find("phys_opt_design").unwrap();
+        let route_pos = default_tcl.find("route_design").unwrap();
+        assert!(place_pos < post_place_phys_pos && post_place_phys_pos < route_pos);
+
+        // Conditional post-route phys_opt_design + metadata JSON + failure-only routed.dcp.
+        assert!(default_tcl.contains("alchitry_timing_meta.json"));
+        assert!(default_tcl.contains("clock_interaction_routed.rpt"));
+        assert!(default_tcl.contains("timing_failing_paths.rpt"));
+        assert!(default_tcl.contains("high_fanout_routed.rpt"));
+        assert_eq!(
+            default_tcl
+                .matches("write_checkpoint -force {/build/routed.dcp}")
+                .count(),
+            1
+        );
+        assert!(default_tcl.contains("write_bitstream -force {/build/alchitry.bit}"));
+
+        // Always-save checkpoint + HighEffort.
+        let high_effort_tcl = vivado_script_with_options(
+            Board::Au,
+            "M_top",
+            Path::new("/build/source"),
+            Path::new("/build/constraint"),
+            &[],
+            VivadoScriptOptions {
+                jobs: Some(4),
+                strategy: BuildTimingStrategy::HighEffort,
+                always_save_checkpoint: true,
+            },
+        );
+        assert!(high_effort_tcl.contains("set_param general.maxThreads 4"));
+        assert!(high_effort_tcl.contains("opt_design -directive Explore"));
+        assert!(high_effort_tcl.contains("place_design -directive ExtraNetDelay_high"));
+        assert!(high_effort_tcl.contains("phys_opt_design -directive AggressiveExplore"));
+        assert!(high_effort_tcl.contains("route_design -directive AggressiveExplore"));
+        assert_eq!(
+            high_effort_tcl
+                .matches("write_checkpoint -force {/build/routed.dcp}")
+                .count(),
+            2
+        );
+        assert!(high_effort_tcl.contains("write_bitstream -force {/build/alchitry.bit}"));
+
+        // Non-finite Vivado SLACK values such as `inf` on unconstrained paths must be serialized as `null`.
+        assert!(
+            default_tcl.contains("string is double -strict") && default_tcl.contains("inf"),
+            "TCL JSON helper must guard against non-finite Vivado SLACK values (`inf`)"
         );
     }
 }

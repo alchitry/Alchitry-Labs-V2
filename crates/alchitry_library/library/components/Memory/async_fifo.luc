@@ -42,6 +42,9 @@
    is a priority over reliability.
 */
 
+#[cdc_max_delay(gwsync -> rsync[0])]
+#[cdc_max_delay(grsync -> wsync[0])]
+#[cdc_max_delay(ram -> ram)]
 module async_fifo #(
     WIDTH ~ 4 : WIDTH > 0, // Size of the data
     ENTRIES ~ 8 : ENTRIES == $pow(2,$clog2(ENTRIES)), // ENTRIES must be a power of 2
@@ -65,6 +68,7 @@ module async_fifo #(
     // write clock domain
     .clk(wclk), .rst(wrst) {
         dff waddr[ADDR_SIZE] // write address
+        #[async_reg]
         dff wsync[SYNC_STAGES][ADDR_SIZE] // write sync dffs
         dff gwsync[ADDR_SIZE]
     }
@@ -72,6 +76,7 @@ module async_fifo #(
     // read clock domain
     .clk(rclk), .rst(rrst) {
         dff raddr[ADDR_SIZE] // read address
+        #[async_reg]
         dff rsync[SYNC_STAGES][ADDR_SIZE] // read sync dffs
         dff grsync[ADDR_SIZE]
     }

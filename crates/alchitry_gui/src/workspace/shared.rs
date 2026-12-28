@@ -8,9 +8,83 @@ use crate::{
     services::git::GitWorkspaceState, services::project::ProjectSession,
     services::settings::ScrollbarStyle,
 };
-use alchitry_build::{TimingSummary, UtilizationSummary};
+use alchitry_build::{TimingPath, TimingSummary, UtilizationSummary};
 use alchitry_diagnostics::{Diagnostic, FileId};
 use alchitry_project::DesignHierarchy;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct TimingHighlightEntry {
+    pub(crate) lucid_file: String,
+    pub(crate) offset: usize,
+    pub(crate) end: Option<usize>,
+    pub(crate) is_endpoint: bool,
+    pub(crate) label: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct TimingEditorHighlight {
+    pub(crate) path_index: usize,
+    pub(crate) summary_label: String,
+    pub(crate) is_failing: bool,
+    pub(crate) slack_ns: Option<f64>,
+    pub(crate) entries: Vec<TimingHighlightEntry>,
+}
+
+impl TimingEditorHighlight {
+    pub(crate) fn from_path(path: &TimingPath) -> Self {
+        let mut entries = Vec::new();
+        let mut push_loc =
+            |loc: &alchitry_build::ResolvedLucidLocation, is_endpoint: bool, label: String| {
+                let Some(file) = loc.file.as_deref().filter(|f| !f.is_empty()) else {
+                    return;
+                };
+                let Some(start) = loc.start else {
+                    return;
+                };
+                let offset = start as usize;
+                let end = loc.end.map(|end| end as usize).filter(|&end| end > offset);
+                if !entries.iter().any(|e: &TimingHighlightEntry| {
+                    e.lucid_file == file && e.offset == offset && e.is_endpoint == is_endpoint
+                }) {
+                    entries.push(TimingHighlightEntry {
+                        lucid_file: file.to_owned(),
+                        offset,
+                        end,
+                        is_endpoint,
+                        label,
+                    });
+                }
+            };
+        if let Some(src) = &path.source_lucid {
+            push_loc(src, true, format!("Source: {}", src.display));
+        }
+        if let Some(dst) = &path.destination_lucid {
+            push_loc(dst, true, format!("Destination: {}", dst.display));
+        }
+        for hop in &path.hops {
+            if let Some(loc) = &hop.lucid {
+                push_loc(loc, false, format!("Hop: {}", loc.display));
+            }
+        }
+        let slack_text = path
+            .slack_ns
+            .map(|s| format!("{s:+.3} ns"))
+            .unwrap_or_else(|| "—".to_owned());
+        let summary_label = format!(
+            "Path #{} ({slack_text}): {} → {}",
+            path.index,
+            path.display_source(),
+            path.display_destination(),
+        );
+        Self {
+            path_index: path.index,
+            summary_label,
+            is_failing: path.is_failing(),
+            slack_ns: path.slack_ns,
+            entries,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(crate) enum BuildState {
@@ -39,6 +113,7 @@ pub(crate) struct SharedWorkspace {
     pub(crate) status: Rc<RefCell<String>>,
     pub(crate) job_output: Rc<RefCell<Vec<String>>>,
     pub(crate) last_build: Rc<RefCell<Option<BuildState>>>,
+    pub(crate) timing_highlight: Rc<RefCell<Option<TimingEditorHighlight>>>,
     pub(crate) simulation: Rc<RefCell<SimulationModel>>,
     pub(crate) git: Rc<RefCell<GitWorkspaceState>>,
     pub(crate) editor_line_wrap: Rc<Cell<bool>>,

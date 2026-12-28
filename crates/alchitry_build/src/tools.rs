@@ -24,6 +24,21 @@ pub(crate) fn vivado_command(executable: &Path, prepared: &PreparedBuild) -> Com
     command
 }
 
+/// Builds a `Command` that opens a saved Vivado `.dcp` design checkpoint in the
+/// Vivado GUI for interactive schematic, timing, and floorplan inspection.
+pub fn vivado_open_checkpoint_command(
+    configured_vivado: Option<&Path>,
+    checkpoint: &Path,
+) -> Result<Command, BuildError> {
+    let executable = resolve_vivado_executable(configured_vivado)?;
+    let mut command = Command::new(executable);
+    command.args(["-nojournal", "-nolog"]).arg(checkpoint);
+    if let Some(parent) = checkpoint.parent() {
+        command.current_dir(parent);
+    }
+    Ok(command)
+}
+
 pub(crate) fn icecube_synthesis_command(
     icecube: &IceCubePaths,
     license: Option<&Path>,

@@ -459,6 +459,114 @@ fn library_bin_to_dec_parameters_and_multidimensional_ports_match_sv() {
     }
 }
 
+#[test]
+fn cdc_attributes_emit_async_reg_and_populate_name_map() {
+    let source_text = r#"
+#[cdc_max_delay(src_reg -> sync_reg[0])]
+#[false_path(in_sig -> sync_reg)]
+module cdc_child (
+    input clk,
+    input in_sig,
+    output out_sig
+) {
+    .clk(clk) {
+        dff src_reg
+        #[async_reg]
+        dff sync_reg[2]
+    }
+    always {
+        src_reg.d = in_sig
+        sync_reg.d[0] = src_reg.q
+        sync_reg.d[1] = sync_reg.q[0]
+        out_sig = sync_reg.q[1]
+    }
+}
+"#;
+    let db = AnalysisDatabase::default();
+    let source = SourceFile::new(
+        &db,
+        FileId(1),
+        PathBuf::from("cdc_child.luc"),
+        source_text.to_owned(),
+    );
+    let project = Project::new(
+        &db,
+        vec![source],
+        Vec::new(),
+        Vec::new(),
+        Some("cdc_child".to_owned()),
+    );
+    let translated = lucid_sv::translate(&db, project);
+    assert!(
+        translated
+            .diagnostics
+            .iter()
+            .all(|d| d.severity != Severity::Error),
+        "{:#?}",
+        translated.diagnostics
+    );
+    let sv_file = translated
+        .files
+        .iter()
+        .find(|f| f.name == "cdc_child.sv")
+        .unwrap();
+    assert!(
+        sv_file
+            .text
+            .contains("(* ASYNC_REG = \"TRUE\" *) logic [1:0] D_sync_reg_q = '0;"),
+        "{}",
+        sv_file.text
+    );
+    // Verify slang/SV adapter accepts the emitted SV without error.
+    let sv = analyze(
+        &[SvSource {
+            file: FileId(100),
+            path: PathBuf::from(&sv_file.name),
+            text: sv_file.text.clone(),
+        }],
+        &[],
+        &SvOptions {
+            lint: false,
+            ..SvOptions::default()
+        },
+    );
+    let errors: Vec<_> = sv
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+
+    let mod_map = translated
+        .name_map
+        .modules
+        .iter()
+        .find(|m| m.lucid_module == "cdc_child")
+        .unwrap();
+    assert_eq!(mod_map.timing_constraints.len(), 3);
+    assert!(matches!(
+        &mod_map.timing_constraints[0],
+        lucid_sv::ModuleTimingConstraint::AsyncReg {
+            endpoint: lucid_sv::TimingEndpoint::Register { sv_name, .. }
+        } if sv_name == "D_sync_reg_q"
+    ));
+    assert!(matches!(
+        &mod_map.timing_constraints[1],
+        lucid_sv::ModuleTimingConstraint::CdcMaxDelay {
+            from: lucid_sv::TimingEndpoint::Register { sv_name: f, .. },
+            to: lucid_sv::TimingEndpoint::Register { sv_name: t, indices },
+            max_ps: None,
+        } if f == "D_src_reg_q" && t == "D_sync_reg_q" && indices == &[0]
+    ));
+    assert!(matches!(
+        &mod_map.timing_constraints[2],
+        lucid_sv::ModuleTimingConstraint::FalsePath {
+            from: lucid_sv::TimingEndpoint::Port { sv_name: f, .. },
+            to: lucid_sv::TimingEndpoint::Register { sv_name: t, .. },
+        } if f == "in_sig" && t == "D_sync_reg_q"
+    ));
+}
+
 fn matches_bits(expected: &ExprInfo, actual: &SvBits) -> bool {
     let Value::Bits(expected) = &expected.value else {
         return false;

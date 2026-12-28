@@ -2,7 +2,7 @@ mod attrs;
 mod pin;
 
 use acf_syntax::{
-    ast::{AstNode, Attribute, NativeBlock as AstNativeBlock, Pin},
+    ast::{AstNode, Attribute, ClockGroup as AstClockGroup, NativeBlock as AstNativeBlock, Pin},
     parse,
 };
 use alchitry_boards::Board;
@@ -11,7 +11,8 @@ use text_size::{TextRange, TextSize};
 
 use self::attrs::RawAttribute;
 use crate::model::{
-    ConstraintFile, ConstraintFormat, ConstraintSet, NativeBlock, PortType, TopPorts,
+    ClockGroupConstraint, ClockGroupKind, ConstraintFile, ConstraintFormat, ConstraintSet,
+    NativeBlock, PortType, TopPorts,
 };
 
 const SYNTAX: &str = "C0001";
@@ -26,6 +27,7 @@ pub(super) const PULL: &str = "C0206";
 pub(super) const DRIVE: &str = "C0207";
 pub(super) const SLEW: &str = "C0208";
 pub(super) const DIFF_TERM: &str = "C0209";
+pub(super) const TIMING_DIRECTION: &str = "C0210";
 pub(super) const PORT_SELECTION: &str = "C0301";
 pub(super) const DUPLICATE_PIN: &str = "C0302";
 pub(super) const DUPLICATE_PORT: &str = "C0303";
@@ -212,6 +214,11 @@ impl Checker<'_> {
                         self.check_pin(file, &pin, inherited);
                     }
                 }
+                acf_syntax::SyntaxKind::CLOCK_GROUP => {
+                    if let Some(group) = AstClockGroup::cast(child) {
+                        self.check_clock_group(file, &group);
+                    }
+                }
                 acf_syntax::SyntaxKind::NATIVE => {
                     if let Some(native) = AstNativeBlock::cast(child) {
                         self.check_native(file, &native, inherited);
@@ -220,6 +227,57 @@ impl Checker<'_> {
                 _ => {}
             }
         }
+    }
+
+    fn check_clock_group(&mut self, file: &ConstraintFile, group: &AstClockGroup) {
+        let Some(kind_token) = group.kind_token() else {
+            return;
+        };
+        let kind = match kind_token.text().to_ascii_lowercase().as_str() {
+            "async" | "asynchronous" => ClockGroupKind::Asynchronous,
+            "exclusive" | "logically_exclusive" => ClockGroupKind::LogicallyExclusive,
+            "physically_exclusive" => ClockGroupKind::PhysicallyExclusive,
+            other => {
+                self.emit(
+                    Severity::Error,
+                    ATTRIBUTE,
+                    format!(
+                        "Unknown clock_group kind \"{other}\". Expected async, exclusive, or physically_exclusive."
+                    ),
+                    file.file,
+                    kind_token.text_range(),
+                );
+                return;
+            }
+        };
+        let mut groups = Vec::new();
+        for item in group.items() {
+            let names: Vec<String> = item
+                .clocks()
+                .into_iter()
+                .map(|(name, _)| name)
+                .filter(|name| !name.is_empty())
+                .collect();
+            if !names.is_empty() {
+                groups.push(names);
+            }
+        }
+        if groups.len() < 2 {
+            self.emit(
+                Severity::Error,
+                ATTRIBUTE,
+                "clock_group requires at least two clock entries.",
+                file.file,
+                group.syntax().text_range(),
+            );
+            return;
+        }
+        self.set.clock_groups.push(ClockGroupConstraint {
+            kind,
+            groups,
+            file: file.file,
+            range: group.syntax().text_range(),
+        });
     }
 
     fn check_native(

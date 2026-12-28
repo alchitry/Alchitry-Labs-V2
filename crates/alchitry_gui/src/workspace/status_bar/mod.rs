@@ -162,6 +162,156 @@ impl WorkspaceShell {
         )
     }
 
+    fn render_timing_pill(&self, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.shared.session.borrow().is_none() {
+            return None;
+        }
+        let last_build = self.shared.last_build.borrow();
+        let timing = match last_build.as_ref() {
+            Some(crate::workspace::BuildState::Succeeded { timing, .. })
+            | Some(crate::workspace::BuildState::Previous { timing, .. }) => timing.as_ref(),
+            _ => None,
+        }?;
+        let theme = cx.theme();
+        let hover_bg = theme.muted;
+        let multi_clock = timing.has_multiple_clocks();
+        let clock_count = timing.clocks.len();
+        let (icon, accent, label, tooltip_text) = match timing.status {
+            alchitry_build::TimingStatus::Failed => {
+                let failing = timing.total_failing_endpoints();
+                let wns = timing.wns_ns.map(|w| format!("{w:+.2} ns"));
+                if multi_clock {
+                    let mut details = vec![format!("{clock_count} clock domains")];
+                    if let Some(wns) = wns {
+                        details.push(format!("WNS {wns}"));
+                    }
+                    if failing > 0 {
+                        details.push(format!("{failing} failing"));
+                    }
+                    let label = "Timing Failed".to_owned();
+                    let tip = format!(
+                        "Timing failed ({}) · Click to open Timing Analyzer",
+                        details.join(", ")
+                    );
+                    (IconName::CircleX, theme.danger, label, tip)
+                } else {
+                    let wns_str = wns.unwrap_or_else(|| "Failed".to_owned());
+                    let label = if failing > 0 {
+                        format!("WNS {wns_str} · {failing} failing")
+                    } else {
+                        format!("Timing Failed · {wns_str}")
+                    };
+                    let tip = format!("{label} · Click to open Timing Analyzer");
+                    (IconName::CircleX, theme.danger, label, tip)
+                }
+            }
+            alchitry_build::TimingStatus::MetWithWarning => {
+                let label = if multi_clock {
+                    "Timing Marginal".to_owned()
+                } else {
+                    let metric = timing
+                        .estimated_fmax_mhz()
+                        .map(|f| format!("{f:.1} MHz"))
+                        .or_else(|| timing.wns_ns.map(|w| format!("WNS {w:+.2} ns")))
+                        .unwrap_or_else(|| "Timing".to_owned());
+                    format!("{metric} · Marginal")
+                };
+                let tip = timing.marginal_warning.clone().unwrap_or_else(|| {
+                    if multi_clock {
+                        format!(
+                            "Marginal timing across {clock_count} clock domains · Click to open Timing Analyzer"
+                        )
+                    } else {
+                        "Marginal timing · Click to open Timing Analyzer".to_owned()
+                    }
+                });
+                (IconName::TriangleAlert, theme.warning, label, tip)
+            }
+            _ if timing.is_failed() => {
+                if multi_clock {
+                    let label = "Timing Failed".to_owned();
+                    let tip = match timing.wns_ns {
+                        Some(wns) => format!(
+                            "Timing failed ({clock_count} clock domains, WNS {wns:+.2} ns) · Click to open Timing Analyzer"
+                        ),
+                        None => format!(
+                            "Timing failed ({clock_count} clock domains) · Click to open Timing Analyzer"
+                        ),
+                    };
+                    (IconName::CircleX, theme.danger, label, tip)
+                } else {
+                    let label = timing
+                        .wns_ns
+                        .map(|w| format!("WNS {w:+.2} ns"))
+                        .unwrap_or_else(|| "Timing Failed".to_owned());
+                    let tip = format!("{label} · Click to open Timing Analyzer");
+                    (IconName::CircleX, theme.danger, label, tip)
+                }
+            }
+            alchitry_build::TimingStatus::Unknown if !timing.constraints_met => {
+                let label = "Unconstrained".to_owned();
+                let tip = "No clock timing constraints reported · Click to open Timing Analyzer"
+                    .to_owned();
+                (IconName::Info, theme.muted_foreground, label, tip)
+            }
+            _ => {
+                if multi_clock {
+                    let label = "Timing Passed".to_owned();
+                    let tip = match timing.wns_ns {
+                        Some(wns) => format!(
+                            "Timing passed across {clock_count} clock domains (WNS {wns:+.2} ns) · Click to open Timing Analyzer"
+                        ),
+                        None => format!(
+                            "Timing passed across {clock_count} clock domains · Click to open Timing Analyzer"
+                        ),
+                    };
+                    (IconName::CircleCheck, theme.success, label, tip)
+                } else {
+                    let label = match (timing.estimated_fmax_mhz(), timing.wns_ns) {
+                        (Some(fmax), Some(wns)) => format!("{fmax:.1} MHz ({wns:+.2} ns)"),
+                        (Some(fmax), None) => format!("{fmax:.1} MHz"),
+                        (None, Some(wns)) => format!("WNS {wns:+.2} ns"),
+                        (None, None) => "Timing Passed".to_owned(),
+                    };
+                    let tip = format!("Timing passed: {label} · Click to open Timing Analyzer");
+                    (IconName::CircleCheck, theme.success, label, tip)
+                }
+            }
+        };
+
+        Some(
+            div()
+                .id("status-bar-timing-pill")
+                .test_support()
+                .aria_label(format!("Timing: {label}"))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_1()
+                .h(rems(1.75))
+                .px_2()
+                .rounded_sm()
+                .border_1()
+                .border_color(accent.alpha(0.55))
+                .bg(theme.background)
+                .text_color(accent)
+                .cursor_pointer()
+                .hover(move |pill| pill.bg(hover_bg))
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some(load) = this.load_status.as_mut() {
+                        load.popover_open = false;
+                    }
+                    this.board_picker_open = false;
+                    this.backend_picker_open = false;
+                    this.open_timing_panel(window, cx);
+                    cx.notify();
+                }))
+                .child(Icon::new(icon).size(rems(0.85)).text_color(accent))
+                .child(div().whitespace_nowrap().child(label)),
+        )
+    }
+
     pub(in crate::workspace) fn render_status_bar(
         &self,
         window: &Window,
@@ -227,6 +377,7 @@ impl WorkspaceShell {
                 });
 
         let diagnostics_pill = self.render_diagnostics_pill(cx);
+        let timing_pill = self.render_timing_pill(cx);
         let load_pill = self
             .load_status
             .as_ref()
@@ -263,6 +414,7 @@ impl WorkspaceShell {
             .text_sm()
             .test_support()
             .children(diagnostics_pill)
+            .children(timing_pill)
             // The status message (e.g. a build summary) can be long or even
             // multi-line; collapse it onto one line and clip it to the bar so
             // it can never wrap or paint out of the fixed-height status bar.

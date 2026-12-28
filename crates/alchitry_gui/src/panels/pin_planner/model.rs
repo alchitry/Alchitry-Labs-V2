@@ -49,6 +49,9 @@ pub(crate) struct PinAssignment {
     pub slew: Option<String>,
     pub frequency: Option<String>,
     pub diff_term: Option<String>,
+    pub untimed: bool,
+    pub input_delay: Option<String>,
+    pub output_delay: Option<String>,
     pub side: BoardSide,
     pub pinout: ConverterVersion,
     pub valid_pin: bool,
@@ -56,7 +59,7 @@ pub(crate) struct PinAssignment {
 }
 
 impl PinAssignment {
-    /// Concise attribute tags (e.g. `LVCMOS33`, `PULLDOWN`, `100MHz`) for UI chips and tooltips.
+    /// Concise attribute tags (e.g. `LVCMOS33`, `PULLDOWN`, `100MHz`, `UNTIMED`) for UI chips and tooltips.
     pub(crate) fn attribute_badges(&self) -> Vec<String> {
         let mut badges = Vec::new();
         if let Some(standard) = &self.standard {
@@ -72,6 +75,15 @@ impl PinAssignment {
         }
         if let Some(freq) = &self.frequency {
             badges.push(freq.clone());
+        }
+        if self.untimed {
+            badges.push("UNTIMED".to_owned());
+        }
+        if let Some(delay) = &self.input_delay {
+            badges.push(format!("IN_DELAY({delay})"));
+        }
+        if let Some(delay) = &self.output_delay {
+            badges.push(format!("OUT_DELAY({delay})"));
         }
         if let Some(drive) = &self.drive {
             badges.push(format!("DRIVE({drive})"));
@@ -857,6 +869,9 @@ struct InheritedAttrs {
     slew: Option<String>,
     frequency: Option<String>,
     diff_term: Option<String>,
+    untimed: bool,
+    input_delay: Option<String>,
+    output_delay: Option<String>,
     side: Option<BoardSide>,
     pinout: Option<ConverterVersion>,
 }
@@ -872,6 +887,10 @@ impl InheritedAttrs {
             .find(|node| node.kind() == SyntaxKind::ATTRIBUTE_VALUE)
             .map(|node| node.text().to_string().trim().to_owned())
             .unwrap_or_default();
+        if name_tok.text() == "UNTIMED" {
+            self.untimed = value.is_empty() || value.eq_ignore_ascii_case("TRUE");
+            return;
+        }
         if value.is_empty() {
             return;
         }
@@ -882,6 +901,8 @@ impl InheritedAttrs {
             "SLEW" => self.slew = Some(value),
             "FREQUENCY" => self.frequency = Some(value),
             "DIFF_TERM" => self.diff_term = Some(value),
+            "INPUT_DELAY" => self.input_delay = Some(value),
+            "OUTPUT_DELAY" => self.output_delay = Some(value),
             "SIDE" => {
                 self.side = match value.as_str() {
                     "TOP" => Some(BoardSide::Top),
@@ -1003,6 +1024,9 @@ fn walk_acf_node(
                     slew: effective.slew,
                     frequency: effective.frequency,
                     diff_term: effective.diff_term,
+                    untimed: effective.untimed,
+                    input_delay: effective.input_delay,
+                    output_delay: effective.output_delay,
                     side,
                     pinout,
                     valid_pin,

@@ -9,8 +9,8 @@ use gpui_kit::{
 
 use crate::ui::{
     AlchitryDialogOptions, ChoiceDialog, ChoicePrompt, ConfirmationDialog, ConfirmationPrompt,
-    DialogChoice, SmoothScrollExt, StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt,
-    form_error, section_description,
+    DialogChoice, FailedTimingChoice, FailedTimingDialog, FailedTimingPrompt, SmoothScrollExt,
+    StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt, form_error, section_description,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -164,6 +164,38 @@ impl WorkspaceShell {
             cx,
             move |_window, cx| {
                 StaleBuildDialog::new(
+                    prompt,
+                    move |choice, remember, cx| {
+                        let _ = main_window.update(cx, |_, main_window, cx| {
+                            let _ = shell.update(cx, |shell, cx| {
+                                on_choice(shell, choice, remember, main_window, cx);
+                            });
+                        });
+                    },
+                    cx,
+                )
+            },
+        );
+    }
+
+    pub(in crate::workspace) fn open_failed_timing_dialog(
+        &mut self,
+        title: impl Into<String>,
+        prompt: FailedTimingPrompt,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        on_choice: impl FnOnce(&mut Self, FailedTimingChoice, bool, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        let title = title.into();
+        let shell = cx.entity().downgrade();
+        let main_window = window.window_handle();
+        self.open_dialog(
+            AlchitryDialogOptions::new(title),
+            window,
+            cx,
+            move |_window, cx| {
+                FailedTimingDialog::new(
                     prompt,
                     move |choice, remember, cx| {
                         let _ = main_window.update(cx, |_, main_window, cx| {

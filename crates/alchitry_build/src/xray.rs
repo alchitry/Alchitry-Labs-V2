@@ -19,6 +19,7 @@ const NEXT_PNR_REPORT: &str = "alchitry_nextpnr.json";
 
 pub(crate) fn build(
     prepared: &PreparedBuild,
+    config: &crate::BuildConfig,
     cancelled: &AtomicBool,
     output: &mut impl FnMut(&str),
 ) -> Result<ExitStatus, BuildError> {
@@ -66,6 +67,7 @@ pub(crate) fn build(
     let json = prepared.directory.join("alchitry.json");
     let routed_json = prepared.directory.join("alchitry_routed.json");
     let report = prepared.directory.join(NEXT_PNR_REPORT);
+    let timing_report = prepared.directory.join(crate::TIMING_REPORT_FILE);
     let xdc = prepared.directory.join("alchitry_nextpnr.xdc");
     let fasm = prepared.directory.join("alchitry.fasm");
     let frames = prepared.directory.join("alchitry.frames");
@@ -78,6 +80,7 @@ pub(crate) fn build(
         &json,
         &routed_json,
         &report,
+        &timing_report,
         &xdc,
         &fasm,
         &frames,
@@ -121,17 +124,22 @@ pub(crate) fn build(
             })?,
         prepared.board,
     );
+    let mut nextpnr_arguments = nextpnr_args(
+        prepared.board,
+        &chipdb,
+        &json,
+        &routed_json,
+        &xdc,
+        &fasm,
+        &report,
+    );
+    if let Some(seed) = config.nextpnr_seed {
+        nextpnr_arguments.push("--seed".to_owned());
+        nextpnr_arguments.push(seed.to_string());
+    }
     let mut nextpnr = toolchain.command(Tool::NextpnrXilinx);
     nextpnr
-        .args(nextpnr_args(
-            prepared.board,
-            &chipdb,
-            &json,
-            &routed_json,
-            &xdc,
-            &fasm,
-            &report,
-        ))
+        .args(nextpnr_arguments)
         .current_dir(&prepared.directory);
     let status = run_tool(
         &mut nextpnr,
@@ -261,9 +269,15 @@ fn remove_stale_vivado_reports(directory: &Path) -> Result<(), std::io::Error> {
                 .unwrap_or_default();
             if name == "timing_summary_routed.rpt"
                 || name.ends_with("_timing_summary_routed.rpt")
+                || name.ends_with("_timing.rpt")
                 || name.ends_with(".srr")
                 || name == "utilization_routed.rpt"
                 || name == "placer.log"
+                || name == "timing_failing_paths.rpt"
+                || name == "clock_interaction_routed.rpt"
+                || name == "high_fanout_routed.rpt"
+                || name == crate::VIVADO_TIMING_META_FILE
+                || name == "routed.dcp"
             {
                 fs::remove_file(path)?;
             }
@@ -315,11 +329,14 @@ fn merged_xdc(directory: &Path) -> Result<String, std::io::Error> {
         .filter_map(Result::ok)
         .map(|entry| entry.path())
         .filter(|path| {
-            path.extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| {
-                    extension.eq_ignore_ascii_case("xdc") || extension.eq_ignore_ascii_case("sdc")
-                })
+            crate::cdc_constraints::vivado_ref_module_name(path).is_none()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("xdc")
+                            || extension.eq_ignore_ascii_case("sdc")
+                    })
         })
         .collect::<Vec<_>>();
     paths.sort();
@@ -338,7 +355,17 @@ pub(crate) fn sanitize_xdc(text: &str) -> String {
     let mut output = String::new();
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.contains("[current_design") {
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.contains("[current_design")
+            || trimmed.starts_with("set_input_delay ")
+            || trimmed.starts_with("set_output_delay ")
+            || trimmed.starts_with("set_false_path ")
+            || trimmed.starts_with("set_max_delay ")
+            || trimmed.starts_with("set_multicycle_path ")
+            || trimmed.starts_with("set_clock_groups ")
+            || trimmed.starts_with("set_property ASYNC_REG ")
+        {
             continue;
         }
         let without_name = remove_option(trimmed, "-name");
@@ -469,6 +496,7 @@ fn nextpnr_args(
         routed_json.to_string_lossy().into_owned(),
         "--report".to_owned(),
         report.to_string_lossy().into_owned(),
+        "--opt-timing".to_owned(),
         "--timing-allow-fail".to_owned(),
         "-o".to_owned(),
         format!("xdc={}", xdc.display()),
@@ -605,7 +633,13 @@ mod tests {
         fs::create_dir_all(&nested).unwrap();
         let stale = [
             temp.path().join("timing_summary_routed.rpt"),
+            temp.path().join("timing_failing_paths.rpt"),
+            temp.path().join("clock_interaction_routed.rpt"),
+            temp.path().join("high_fanout_routed.rpt"),
+            temp.path().join("alchitry_timing_meta.json"),
+            temp.path().join("routed.dcp"),
             nested.join("top_timing_summary_routed.rpt"),
+            nested.join("top_timing.rpt"),
             nested.join("top.srr"),
             nested.join("utilization_routed.rpt"),
             nested.join("placer.log"),
@@ -643,5 +677,28 @@ mod tests {
             unbrace_single_tokens("set_property -dict { PACKAGE_PIN {M16} } [get_ports {clk}]"),
             "set_property -dict { PACKAGE_PIN M16 } [get_ports clk]"
         );
+    }
+
+    #[test]
+    fn sanitize_xdc_strips_vivado_only_timing_exceptions_and_async_reg() {
+        let input = "\
+set_property PACKAGE_PIN N14 [get_ports {clk}]
+create_clock -period 10.000 -name clk_clk [get_ports {clk}]
+set_input_delay -clock [get_clocks {clk_ft_clk}] -max 7.200 [get_ports {ft_data[0]}]
+set_output_delay -clock [get_clocks {clk_ft_clk}] -min -4.500 [get_ports {ft_data[0]}]
+set_false_path -from [get_ports {rst_n}]
+set_max_delay -datapath_only -from [get_cells {a}] -to [get_cells {b}] 10.0
+set_clock_groups -asynchronous -group [get_clocks {clk_clk}] -group [get_clocks {clk_ft_clk}]
+set_property ASYNC_REG TRUE [get_cells -hier -filter {NAME =~ *D_rsync_q*}]
+";
+        let sanitized = sanitize_xdc(input);
+        assert!(sanitized.contains("PACKAGE_PIN N14"));
+        assert!(sanitized.contains("create_clock -period 10.000"));
+        assert!(!sanitized.contains("set_input_delay"));
+        assert!(!sanitized.contains("set_output_delay"));
+        assert!(!sanitized.contains("set_false_path"));
+        assert!(!sanitized.contains("set_max_delay"));
+        assert!(!sanitized.contains("set_clock_groups"));
+        assert!(!sanitized.contains("ASYNC_REG"));
     }
 }

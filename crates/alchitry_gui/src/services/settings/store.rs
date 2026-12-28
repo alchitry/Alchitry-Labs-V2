@@ -235,6 +235,14 @@ impl SettingsStore {
         self.write_to_disk(&self.settings)
     }
 
+    pub fn set_failed_timing_load_behavior(
+        &mut self,
+        behavior: super::schema::FailedTimingLoadBehavior,
+    ) -> Result<(), String> {
+        self.settings.failed_timing_load_behavior = behavior;
+        self.write_to_disk(&self.settings)
+    }
+
     pub fn set_telemetry_preferences(
         &mut self,
         send_analytics: bool,

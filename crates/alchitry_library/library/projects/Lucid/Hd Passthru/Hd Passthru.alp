@@ -156,6 +156,12 @@
                     "type": "Component",
                     "path": "Constraints/hd_v2.acf"
                 }
+            },
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "constraint/hdmi_clock.acf"
+                }
             }
         ],
         "ipCores": []

@@ -28,11 +28,66 @@ pub(crate) fn build_meta_path(build_dir: impl AsRef<Path>, board: Board) -> Path
         .join(format!("{}.build_meta.json", sanitized_board_name(board)))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct BuildTimingMeta {
+    pub status: crate::TimingStatus,
+    pub constraints_met: bool,
+    pub wns_ns: Option<f64>,
+    pub whs_ns: Option<f64>,
+    pub failing_endpoints: Option<u32>,
+}
+
+pub fn read_build_timing_meta(
+    build_dir: impl AsRef<Path>,
+    board: Board,
+) -> Option<BuildTimingMeta> {
+    let build_dir = build_dir.as_ref();
+    let bitstream_path = board_bitstream_path(build_dir, board);
+    let bitstream_meta = fs::metadata(&bitstream_path).ok()?;
+    if !bitstream_meta.is_file() {
+        return None;
+    }
+    let bitstream_mtime = bitstream_meta.modified().ok()?;
+    let value = read_matching_build_meta(build_dir, board, bitstream_meta.len(), bitstream_mtime)?;
+    let status_str = value.get("timing_status")?.as_str()?;
+    let status = match status_str {
+        "met" => crate::TimingStatus::Met,
+        "met_with_warning" => crate::TimingStatus::MetWithWarning,
+        "failed" => crate::TimingStatus::Failed,
+        _ => crate::TimingStatus::Unknown,
+    };
+    let constraints_met = value
+        .get("timing_met")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or_else(|| status.is_met());
+    Some(BuildTimingMeta {
+        status,
+        constraints_met,
+        wns_ns: value.get("wns_ns").and_then(serde_json::Value::as_f64),
+        whs_ns: value.get("whs_ns").and_then(serde_json::Value::as_f64),
+        failing_endpoints: value
+            .get("failing_endpoints")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn write_build_meta(
     build_dir: &Path,
     board: Board,
     bitstream_path: &Path,
     started_at: SystemTime,
+) {
+    write_build_meta_with_timing(build_dir, board, bitstream_path, started_at, None);
+}
+
+pub(crate) fn write_build_meta_with_timing(
+    build_dir: &Path,
+    board: Board,
+    bitstream_path: &Path,
+    started_at: SystemTime,
+    timing: Option<&crate::TimingSummary>,
 ) {
     let Ok(bitstream_meta) = fs::metadata(bitstream_path) else {
         return;
@@ -46,24 +101,46 @@ pub(crate) fn write_build_meta(
     let Ok(started_since_epoch) = started_at.duration_since(UNIX_EPOCH) else {
         return;
     };
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "bin_len": bitstream_meta.len(),
         "bin_mtime_secs": bitstream_since_epoch.as_secs(),
         "bin_mtime_nanos": bitstream_since_epoch.subsec_nanos(),
         "started_secs": started_since_epoch.as_secs(),
         "started_nanos": started_since_epoch.subsec_nanos(),
     });
+    if let Some(timing) = timing
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert(
+            "timing_status".to_owned(),
+            serde_json::Value::String(timing.status.as_str().to_owned()),
+        );
+        obj.insert(
+            "timing_met".to_owned(),
+            serde_json::Value::Bool(timing.constraints_met),
+        );
+        if let Some(wns) = timing.wns_ns {
+            obj.insert("wns_ns".to_owned(), serde_json::json!(wns));
+        }
+        if let Some(whs) = timing.whs_ns() {
+            obj.insert("whs_ns".to_owned(), serde_json::json!(whs));
+        }
+        obj.insert(
+            "failing_endpoints".to_owned(),
+            serde_json::json!(timing.total_failing_endpoints()),
+        );
+    }
     if let Ok(text) = serde_json::to_string(&payload) {
         let _ = fs::write(build_meta_path(build_dir, board), text);
     }
 }
 
-fn read_matching_build_start(
+fn read_matching_build_meta(
     build_dir: &Path,
     board: Board,
     bitstream_len: u64,
     bitstream_mtime: SystemTime,
-) -> Option<SystemTime> {
+) -> Option<serde_json::Value> {
     let bitstream_since_epoch = bitstream_mtime.duration_since(UNIX_EPOCH).ok()?;
     let text = fs::read_to_string(build_meta_path(build_dir, board)).ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -76,6 +153,16 @@ fn read_matching_build_start(
     {
         return None;
     }
+    Some(value)
+}
+
+fn read_matching_build_start(
+    build_dir: &Path,
+    board: Board,
+    bitstream_len: u64,
+    bitstream_mtime: SystemTime,
+) -> Option<SystemTime> {
+    let value = read_matching_build_meta(build_dir, board, bitstream_len, bitstream_mtime)?;
     let started_secs = value.get("started_secs")?.as_u64()?;
     let started_nanos = u32::try_from(value.get("started_nanos")?.as_u64()?).ok()?;
     UNIX_EPOCH.checked_add(Duration::new(started_secs, started_nanos))
@@ -596,5 +683,37 @@ mod tests {
         // Modifying a file in core.files marks stale.
         set_mtime(&extra_file, newer_time);
         assert!(is_ip_core_stale(&core, ref_time));
+    }
+
+    #[test]
+    fn read_build_timing_meta_rejects_metadata_when_bitstream_is_replaced() {
+        use super::{read_build_timing_meta, write_build_meta_with_timing};
+        use crate::{TimingStatus, TimingSummary};
+
+        let dir = TestDir::new();
+        let build_dir = dir.0.join("build");
+        let bin = write_bin(&build_dir, Board::Au, time_at(1_700_000_200));
+        let failed = TimingSummary {
+            status: TimingStatus::Failed,
+            constraints_met: false,
+            wns_ns: Some(-1.2),
+            failing_endpoints: Some(3),
+            ..TimingSummary::default()
+        };
+        write_build_meta_with_timing(
+            &build_dir,
+            Board::Au,
+            &bin,
+            time_at(1_700_000_100),
+            Some(&failed),
+        );
+        let meta = read_build_timing_meta(&build_dir, Board::Au).expect("matching meta");
+        assert_eq!(meta.status, TimingStatus::Failed);
+        assert!(!meta.constraints_met);
+
+        // Replacing the bitstream externally invalidates the recorded timing metadata.
+        fs::write(&bin, b"externally rebuilt passing bitstream").unwrap();
+        set_mtime(&bin, time_at(1_700_000_300));
+        assert_eq!(read_build_timing_meta(&build_dir, Board::Au), None);
     }
 }

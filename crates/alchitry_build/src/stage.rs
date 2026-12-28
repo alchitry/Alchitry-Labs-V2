@@ -25,13 +25,13 @@ pub(crate) fn prepare(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
 ) -> Result<PreparedBuild, BuildError> {
-    prepare_with_jobs(workspace, directory, None)
+    prepare_with_config(workspace, directory, None)
 }
 
-pub(crate) fn prepare_with_jobs(
+pub(crate) fn prepare_with_config(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
-    jobs: Option<usize>,
+    config: Option<&crate::BuildConfig>,
 ) -> Result<PreparedBuild, BuildError> {
     let started_at = SystemTime::now();
     let directory = std::path::absolute(directory.as_ref())?;
@@ -73,6 +73,17 @@ pub(crate) fn prepare_with_jobs(
             constraint_directory.join("alchitry.xdc"),
             to_xdc_with_bitstream_xdc(&constraint_set, &top_ports, &bitstream_xdc),
         )?;
+        for (sv_module, ref_xdc) in
+            crate::cdc_constraints::vivado_ref_xdcs(&translation.name_map, &sv_top)
+        {
+            fs::write(
+                constraint_directory.join(format!(
+                    "{}{sv_module}.xdc",
+                    crate::cdc_constraints::VIVADO_REF_XDC_PREFIX
+                )),
+                ref_xdc,
+            )?;
+        }
     } else {
         fs::write(
             constraint_directory.join("alchitry.pcf"),
@@ -82,6 +93,14 @@ pub(crate) fn prepare_with_jobs(
             constraint_directory.join("alchitry.sdc"),
             to_sdc(&constraint_set, &top_ports),
         )?;
+        let component_sdc =
+            crate::cdc_constraints::icecube_component_sdc(&translation.name_map, &sv_top);
+        if !component_sdc.is_empty() {
+            fs::write(
+                constraint_directory.join("alchitry_components.sdc"),
+                component_sdc,
+            )?;
+        }
     }
     for file in &inputs.constraint_files {
         if let Language::NativeConstraint(format) = file.language {
@@ -101,17 +120,25 @@ pub(crate) fn prepare_with_jobs(
     }
     source_list.sort();
     xci_files.sort();
+    let vivado_options = match config {
+        Some(cfg) => scripts::VivadoScriptOptions {
+            jobs: Some(cfg.jobs.max(1)),
+            strategy: cfg.timing_strategy,
+            always_save_checkpoint: cfg.always_save_vivado_checkpoint,
+        },
+        None => scripts::VivadoScriptOptions::default(),
+    };
     let script = if board.family() == FpgaFamily::Artix7 {
         let script = directory.join("project.tcl");
         fs::write(
             &script,
-            scripts::vivado_script(
+            scripts::vivado_script_with_options(
                 board,
                 &sv_top,
                 &source_directory,
                 &constraint_directory,
                 &xci_files,
-                jobs,
+                vivado_options,
             ),
         )?;
         script

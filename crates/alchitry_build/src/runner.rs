@@ -11,10 +11,12 @@ use alchitry_toolchain::process;
 
 use crate::{
     Artix7Backend, BuildConfig, BuildError, BuildResult, Ice40Backend, PreparedBuild,
-    TimingSummary, UtilizationSummary,
-    freshness::{build_meta_path, write_build_meta},
+    TIMING_REPORT_FILE, TimingPath, TimingSummary, TimingToolchain, UtilizationSummary,
+    VIVADO_TIMING_META_FILE, apply_name_map_to_timing, diagnose_timing_summary,
+    freshness::{build_meta_path, write_build_meta_with_timing},
     icecube, icestorm, parse_icecube_timing, parse_icecube_utilization, parse_nextpnr_report,
-    parse_vivado_timing, parse_vivado_utilization, tools, xray,
+    parse_vivado_clock_interaction, parse_vivado_paths, parse_vivado_timing,
+    parse_vivado_timing_meta, parse_vivado_utilization, record_timing_history, tools, xray,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -28,25 +30,144 @@ pub fn read_build_reports(
     board: Board,
     captured_output: Option<&str>,
 ) -> BuildReports {
-    if let Ok(text) = fs::read_to_string(directory.join("alchitry_nextpnr.json")) {
-        let (timing, utilization) = parse_nextpnr_report(&text);
-        if !timing.clocks.is_empty() || !utilization.resources.is_empty() {
+    read_build_reports_with_name_map(directory, board, captured_output, None, None)
+}
+
+/// Returns true when the build directory has no `source/name_map.json` or its `name_map.json`
+/// was produced before `SignalShape` metadata was recorded (no signal carries a `shape`).
+pub fn build_name_map_needs_shapes(directory: &Path) -> bool {
+    let Some(map) = fs::read_to_string(directory.join("source").join("name_map.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<lucid_sv::NameMap>(&text).ok())
+    else {
+        return true;
+    };
+    !map.modules
+        .iter()
+        .flat_map(|m| &m.signals)
+        .any(|s| s.shape.is_some())
+}
+
+/// Reads build timing/utilization reports, merging missing `SignalShape` metadata from
+/// `live_name_map` into an older on-disk `source/name_map.json` (or using `live_name_map`
+/// directly if no on-disk `name_map.json` exists).
+pub fn read_build_reports_with_live_name_map(
+    directory: &Path,
+    board: Board,
+    captured_output: Option<&str>,
+    live_name_map: Option<&lucid_sv::NameMap>,
+) -> BuildReports {
+    let merged = match (
+        fs::read_to_string(directory.join("source").join("name_map.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<lucid_sv::NameMap>(&text).ok()),
+        live_name_map,
+    ) {
+        (Some(mut disk), Some(live)) => {
+            enrich_name_map_shapes(&mut disk, live);
+            Some(disk)
+        }
+        (Some(disk), None) => Some(disk),
+        (None, Some(live)) => Some(live.clone()),
+        (None, None) => None,
+    };
+    read_build_reports_with_name_map(directory, board, captured_output, merged.as_ref(), None)
+}
+
+fn enrich_name_map_shapes(target: &mut lucid_sv::NameMap, live: &lucid_sv::NameMap) {
+    for module in &mut target.modules {
+        let Some(live_module) = live
+            .modules
+            .iter()
+            .find(|m| m.lucid_module == module.lucid_module || m.sv_module == module.sv_module)
+        else {
+            continue;
+        };
+        for signal in &mut module.signals {
+            if signal.shape.is_some() {
+                continue;
+            }
+            if let Some(live_sig) = live_module
+                .signals
+                .iter()
+                .find(|s| s.sv_name == signal.sv_name || s.lucid_name == signal.lucid_name)
+                && live_sig.shape.is_some()
+            {
+                signal.shape = live_sig.shape.clone();
+            }
+        }
+    }
+}
+
+fn read_build_reports_with_name_map(
+    directory: &Path,
+    board: Board,
+    captured_output: Option<&str>,
+    name_map: Option<&lucid_sv::NameMap>,
+    sv_top: Option<&str>,
+) -> BuildReports {
+    let loaded_name_map = if name_map.is_none() {
+        fs::read_to_string(directory.join("source").join("name_map.json"))
+            .ok()
+            .and_then(|text| serde_json::from_str::<lucid_sv::NameMap>(&text).ok())
+    } else {
+        None
+    };
+    let effective_name_map = name_map.or(loaded_name_map.as_ref());
+
+    let nextpnr_path = directory.join("alchitry_nextpnr.json");
+    if let Ok(text) = fs::read_to_string(&nextpnr_path) {
+        let (mut timing, utilization) = parse_nextpnr_report(&text);
+        if !timing.clocks.is_empty()
+            || !timing.paths.is_empty()
+            || !utilization.resources.is_empty()
+        {
+            timing.toolchain = if board.family() == FpgaFamily::Artix7 {
+                TimingToolchain::NextpnrXilinx
+            } else {
+                TimingToolchain::NextpnrIce40
+            };
+            timing.raw_report_paths.push(nextpnr_path);
+            if let Some(map) = effective_name_map {
+                apply_name_map_to_timing(&mut timing, map, sv_top);
+            }
+            diagnose_timing_summary(&mut timing);
+            timing.finalize();
             return BuildReports {
-                timing: (!timing.clocks.is_empty()).then_some(timing),
+                timing: (!timing.clocks.is_empty() || !timing.paths.is_empty()).then_some(timing),
                 utilization: (!utilization.resources.is_empty()).then_some(utilization),
             };
         }
     }
     let (timing_path, utilization_path) = find_report_paths(directory);
     let timing = timing_path
-        .and_then(|path| fs::read_to_string(path).ok())
-        .map(|text| {
-            if board.family() == FpgaFamily::Artix7 {
-                parse_vivado_timing(&text)
+        .and_then(|path| fs::read_to_string(&path).ok().map(|text| (path, text)))
+        .map(|(path, text)| {
+            let mut summary = if board.family() == FpgaFamily::Artix7 {
+                let mut s = parse_vivado_timing(&text);
+                s.raw_report_paths.push(path);
+                enrich_vivado_timing(directory, &mut s);
+                s
             } else {
-                parse_icecube_timing(&text)
+                let mut s = parse_icecube_timing(&text);
+                if path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(is_post_route_timing_report_name)
+                {
+                    s.report_stage = crate::TimingReportStage::PostRoute;
+                }
+                s.raw_report_paths.push(path);
+                s
+            };
+            if let Some(map) = effective_name_map {
+                apply_name_map_to_timing(&mut summary, map, sv_top);
             }
-        });
+            diagnose_timing_summary(&mut summary);
+            summary.finalize();
+            summary
+        })
+        .or_else(|| TimingSummary::read_from_build_dir(directory));
     let utilization_report = utilization_path
         .and_then(|path| fs::read_to_string(path).ok())
         .map(|text| {
@@ -70,6 +191,56 @@ pub fn read_build_reports(
         timing,
         utilization,
     }
+}
+
+fn enrich_vivado_timing(directory: &Path, summary: &mut TimingSummary) {
+    let failing_path = directory.join("timing_failing_paths.rpt");
+    if let Ok(failing_text) = fs::read_to_string(&failing_path) {
+        summary.raw_report_paths.push(failing_path);
+        let detailed_paths = parse_vivado_paths(&failing_text);
+        if !detailed_paths.is_empty() {
+            merge_vivado_paths(&mut summary.paths, detailed_paths);
+        }
+    }
+    let ci_path = directory.join("clock_interaction_routed.rpt");
+    if let Ok(ci_text) = fs::read_to_string(&ci_path) {
+        summary.raw_report_paths.push(ci_path);
+        summary.clock_interactions = parse_vivado_clock_interaction(&ci_text);
+    }
+    let fanout_path = directory.join("high_fanout_routed.rpt");
+    if fanout_path.is_file() {
+        summary.raw_report_paths.push(fanout_path);
+    }
+    let meta_path = directory.join(VIVADO_TIMING_META_FILE);
+    if let Ok(meta_text) = fs::read_to_string(&meta_path)
+        && let Some(outcome) = parse_vivado_timing_meta(&meta_text)
+    {
+        summary.post_route_phys_opt = Some(outcome);
+    }
+    let dcp_path = directory.join("routed.dcp");
+    if dcp_path.is_file() {
+        summary.checkpoint_path = Some(dcp_path);
+    }
+}
+
+fn merge_vivado_paths(existing: &mut Vec<TimingPath>, detailed: Vec<TimingPath>) {
+    // Detailed failing paths (from `report_timing -path_type full_clock_expanded -input_pins`)
+    // have richer hop tables; put them first, then append any non-duplicate summary paths.
+    let mut merged = detailed;
+    for candidate in existing.drain(..) {
+        let duplicate = merged.iter().any(|p| {
+            p.check_type == candidate.check_type
+                && p.source == candidate.source
+                && p.destination == candidate.destination
+        });
+        if !duplicate {
+            merged.push(candidate);
+        }
+    }
+    for (idx, path) in merged.iter_mut().enumerate() {
+        path.index = idx + 1;
+    }
+    *existing = merged;
 }
 
 pub fn board_bin_path(build_dir: impl AsRef<Path>, board: Board) -> PathBuf {
@@ -109,9 +280,10 @@ pub(crate) fn run_prepared(
     };
     let status = if prepared.board.family() == FpgaFamily::Artix7 {
         if config.artix7_backend == Artix7Backend::OpenSource {
-            xray::build(&prepared, cancelled, &mut capture_output)?
+            xray::build(&prepared, config, cancelled, &mut capture_output)?
         } else {
             remove_stale_open_source_outputs(&prepared.directory, prepared.board)?;
+            remove_stale_timing_artifacts(&prepared.directory)?;
             let vivado = tools::resolve_vivado_executable(config.vivado_path.as_deref())?;
             let mut command = tools::vivado_command(&vivado, &prepared);
             run_tool(
@@ -123,9 +295,10 @@ pub(crate) fn run_prepared(
             )?
         }
     } else if config.ice40_backend == Ice40Backend::OpenSource {
-        icestorm::build(&prepared, cancelled, &mut capture_output)?
+        icestorm::build(&prepared, config, cancelled, &mut capture_output)?
     } else {
         remove_if_exists(&prepared.directory.join("alchitry_nextpnr.json"))?;
+        remove_stale_timing_artifacts(&prepared.directory)?;
         remove_if_exists(&board_bitstream_path(&prepared.directory, prepared.board))?;
         remove_if_exists(&build_meta_path(&prepared.directory, prepared.board))?;
         let icecube_paths = tools::resolve_icecube_paths(config.icecube_path.as_deref())?;
@@ -165,10 +338,22 @@ pub(crate) fn run_prepared(
             status,
         });
     }
-    let mut reports =
-        read_build_reports(&prepared.directory, prepared.board, Some(&captured_output));
-    if let Some(timing) = reports.timing.as_mut() {
-        crate::resolve_timing_with_name_map(timing, &prepared.translation.name_map);
+    let reports = read_build_reports_with_name_map(
+        &prepared.directory,
+        prepared.board,
+        Some(&captured_output),
+        Some(&prepared.translation.name_map),
+        Some(&prepared.sv_top),
+    );
+    if let Some(timing) = reports.timing.as_ref() {
+        timing.write_to_build_dir(&prepared.directory);
+        record_timing_history(
+            &prepared.directory,
+            prepared.board.name(),
+            config.timing_strategy.as_str(),
+            timing,
+            reports.utilization.as_ref(),
+        );
     }
     let expected_extension = board_bitstream_extension(prepared.board);
     let board_bitstream_destination = board_bitstream_path(&prepared.directory, prepared.board);
@@ -190,11 +375,12 @@ pub(crate) fn run_prepared(
             if bitstream != board_bitstream_destination {
                 fs::copy(&bitstream, &board_bitstream_destination)?;
             }
-            write_build_meta(
+            write_build_meta_with_timing(
                 &prepared.directory,
                 prepared.board,
                 &board_bitstream_destination,
                 prepared.started_at,
+                reports.timing.as_ref(),
             );
             Ok::<PathBuf, BuildError>(board_bitstream_destination)
         } else {
@@ -255,6 +441,20 @@ fn remove_if_exists(path: &Path) -> Result<(), std::io::Error> {
     }
 }
 
+fn remove_stale_timing_artifacts(directory: &Path) -> Result<(), std::io::Error> {
+    for name in [
+        TIMING_REPORT_FILE,
+        VIVADO_TIMING_META_FILE,
+        "timing_failing_paths.rpt",
+        "clock_interaction_routed.rpt",
+        "high_fanout_routed.rpt",
+        "routed.dcp",
+    ] {
+        remove_if_exists(&directory.join(name))?;
+    }
+    Ok(())
+}
+
 fn remove_stale_open_source_outputs(directory: &Path, board: Board) -> Result<(), std::io::Error> {
     for path in [
         directory.join("alchitry_nextpnr.json"),
@@ -269,10 +469,15 @@ fn remove_stale_open_source_outputs(directory: &Path, board: Board) -> Result<()
     Ok(())
 }
 
-fn is_timing_report_name(name: &str) -> bool {
+fn is_post_route_timing_report_name(name: &str) -> bool {
     name == "timing_summary_routed.rpt"
         || name.ends_with("_timing_summary_routed.rpt")
-        || name.ends_with(".srr")
+        || name.ends_with("_timing.rpt")
+}
+
+#[cfg(test)]
+fn is_timing_report_name(name: &str) -> bool {
+    is_post_route_timing_report_name(name) || name.ends_with(".srr")
 }
 
 fn find_report_paths(directory: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
@@ -284,6 +489,7 @@ fn find_report_paths(directory: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
         return (timing, utilization_routed);
     }
 
+    let mut srr_fallback: Option<PathBuf> = None;
     let mut placer_log: Option<PathBuf> = None;
     let mut pending = VecDeque::from([directory.to_path_buf()]);
     while let Some(dir) = pending.pop_front() {
@@ -305,8 +511,10 @@ fn find_report_paths(directory: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
                 }
                 pending.push_back(path);
             } else if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
-                if timing.is_none() && is_timing_report_name(name) {
+                if timing.is_none() && is_post_route_timing_report_name(name) {
                     timing = Some(path.clone());
+                } else if srr_fallback.is_none() && name.ends_with(".srr") {
+                    srr_fallback = Some(path.clone());
                 }
                 if utilization_routed.is_none() && name == "utilization_routed.rpt" {
                     utilization_routed = Some(path.clone());
@@ -319,7 +527,7 @@ fn find_report_paths(directory: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
             }
         }
     }
-    (timing, utilization_routed.or(placer_log))
+    (timing.or(srr_fallback), utilization_routed.or(placer_log))
 }
 
 #[cfg(test)]
@@ -328,7 +536,8 @@ fn find_timing_report(directory: &Path) -> Option<PathBuf> {
     if direct.is_file() {
         return Some(direct);
     }
-    find_file(directory, is_timing_report_name)
+    find_file(directory, is_post_route_timing_report_name)
+        .or_else(|| find_file(directory, is_timing_report_name))
 }
 
 #[cfg(test)]
@@ -791,5 +1000,64 @@ mod tests {
         assert_eq!(result.bitstream, Some(expected_bit.clone()));
         assert_eq!(fs::read(&expected_bit).unwrap(), b"bitdata");
         assert!(build_meta_path(ok_root, Board::Au).is_file());
+    }
+
+    #[test]
+    fn icecube_post_route_sbtimer_report_is_preferred_over_srr() {
+        use crate::TimingReportStage;
+
+        let temp = TempDir::new("icecube-sbtimer-priority");
+        let root = temp.path();
+        let router_dir = root.join("alchitry_imp/sbt/outputs/router");
+        fs::create_dir_all(&router_dir).unwrap();
+        // Pre-P&R Synplify report claims passing +2.0 ns.
+        fs::write(
+            root.join("alchitry_imp/top.srr"),
+            "Worst slack in design: 2.0\n",
+        )
+        .unwrap();
+        // Post-route sbtimer report shows failing -1.25 ns.
+        fs::write(
+            router_dir.join("top_timing.rpt"),
+            "Clock: clk\nRequested Frequency: 100.0 MHz\nAchieved Frequency: 88.9 MHz\nWorst slack: -1.25 ns\n",
+        )
+        .unwrap();
+
+        let reports = read_build_reports(root, Board::Cu, None);
+        let timing = reports.timing.expect("expected timing summary");
+        assert_eq!(timing.report_stage, TimingReportStage::PostRoute);
+        assert!(!timing.constraints_met);
+        assert!((timing.wns_ns.unwrap() + 1.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn vivado_post_route_phys_opt_meta_sets_marginal_warning_and_checkpoint_path() {
+        use crate::TimingStatus;
+
+        let temp = TempDir::new("vivado-phys-opt-meta");
+        let root = temp.path();
+        fs::write(
+            root.join("timing_summary_routed.rpt"),
+            "WNS(ns): 0.14 TNS(ns): 0.0 WHS(ns): 0.05 THS(ns): 0.0",
+        )
+        .unwrap();
+        fs::write(
+            root.join("alchitry_timing_meta.json"),
+            r#"{"post_route_phys_opt_ran":true,"pre_wns_ns":-0.32,"pre_whs_ns":0.06,"post_wns_ns":0.14,"post_whs_ns":0.05,"closed_timing":true}"#,
+        )
+        .unwrap();
+        let dcp = root.join("routed.dcp");
+        fs::write(&dcp, "dummy-dcp").unwrap();
+
+        let reports = read_build_reports(root, Board::Au, None);
+        let timing = reports.timing.expect("expected timing summary");
+        assert!(timing.constraints_met);
+        assert_eq!(timing.status, TimingStatus::MetWithWarning);
+        assert!(
+            timing.marginal_warning.as_deref().is_some_and(|w| w
+                .contains("post-route physical optimization")
+                && w.contains("-0.32"))
+        );
+        assert_eq!(timing.checkpoint_path.as_deref(), Some(dcp.as_path()));
     }
 }

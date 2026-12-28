@@ -183,6 +183,10 @@ impl Global {
 }
 
 impl Module {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
     pub fn name(&self) -> Option<Name> {
         support::child(self.syntax())
     }
@@ -241,6 +245,45 @@ impl Attribute {
 
     pub fn args(&self) -> impl Iterator<Item = AttrArg> + '_ {
         support::children(self.syntax())
+    }
+
+    pub fn has_args(&self) -> bool {
+        support::token(self.syntax(), SyntaxKind::L_PAREN).is_some()
+    }
+
+    /// Raw text inside the outermost `(...)` of an attribute, if present.
+    pub fn args_text(&self) -> Option<String> {
+        let mut inside = false;
+        let mut depth = 0usize;
+        let mut out = String::new();
+        for element in self.syntax().descendants_with_tokens() {
+            let Some(token) = element.into_token() else {
+                continue;
+            };
+            match token.kind() {
+                SyntaxKind::L_PAREN => {
+                    if inside {
+                        depth += 1;
+                        out.push_str(token.text());
+                    } else {
+                        inside = true;
+                        depth = 1;
+                    }
+                }
+                SyntaxKind::R_PAREN if inside => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(out.trim().to_owned());
+                    }
+                    out.push_str(token.text());
+                }
+                _ if inside => {
+                    out.push_str(token.text());
+                }
+                _ => {}
+            }
+        }
+        None
     }
 }
 
@@ -550,6 +593,10 @@ impl MemDec {
 }
 
 impl DffDec {
+    pub fn attributes(&self) -> impl Iterator<Item = Attribute> + '_ {
+        support::children(self.syntax())
+    }
+
     pub fn is_signed(&self) -> bool {
         support::token(self.syntax(), SyntaxKind::SIGNED_KW).is_some()
     }

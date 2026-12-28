@@ -62,8 +62,11 @@ module spi_peripheral #(
             dff data_in_shift[8]  // received data
             dff data_out_shift[8] // transmit data
         }
+        #[async_reg]
         dff sdi_reg[3]       // input buffer
+        #[async_reg]
         dff sck_reg[4]       // sck buffer
+        #[async_reg]
         dff cs_reg[3]        // cs buffer
         dff done_reg         // done buffer
     }

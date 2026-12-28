@@ -2031,6 +2031,7 @@ b0011 %
                         kind: "DffQ".to_owned(),
                         start: 0,
                         end: 5,
+                        shape: None,
                     },
                     SignalName {
                         lucid_name: "ctr.d".to_owned(),
@@ -2038,8 +2039,11 @@ b0011 %
                         kind: "DffD".to_owned(),
                         start: 6,
                         end: 11,
+                        shape: None,
                     },
                 ],
+                instances: Vec::new(),
+                timing_constraints: Vec::new(),
             }],
         }
     }
@@ -2967,7 +2971,10 @@ b0101 !
                     kind: "DffD".to_owned(),
                     start: 0,
                     end: 8,
+                    shape: None,
                 }],
+                instances: Vec::new(),
+                timing_constraints: Vec::new(),
             }],
         };
 

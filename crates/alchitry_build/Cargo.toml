@@ -12,6 +12,7 @@ alchitry_library = { path = "../alchitry_library" }
 alchitry_project = { path = "../alchitry_project" }
 alchitry_toolchain = { path = "../alchitry_toolchain" }
 lucid_sv = { path = "../lucid_sv" }
+serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

@@ -311,7 +311,7 @@ fn formats_hls_module_and_pipeline_idempotently() {
 fn hls_error_recovery_and_prefix_truncations_are_lossless() {
     let bad_sources = [
         "hls foo () {}\n",
-        "#[backpressure]\nmodule not_hls () {}\n",
+        "#[backpressure]\nglobal not_hls {}\n",
         "hls module broken (input a[8]) {\n    #[ii(1)]\n    var x = 1\n    var y = 2\n}\n",
         "hls module unclosed (input a[8]) {\n    while (a > 0) {\n        a = a - 1\n",
     ];

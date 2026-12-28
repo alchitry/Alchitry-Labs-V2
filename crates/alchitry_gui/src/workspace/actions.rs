@@ -25,6 +25,7 @@ actions!(
         ImportSourceFiles,
         ImportConstraintFiles,
         BuildProject,
+        BuildHighEffort,
         LoadToRam,
         LoadToFlash,
         EraseFlash,
@@ -36,6 +37,7 @@ actions!(
         OpenSerialTerminal,
         OpenRegisterInterface,
         OpenPinPlanner,
+        OpenTimingAnalyzer,
         FormatDocument,
         ShowCodeActions,
         RenameSymbol,
@@ -106,6 +108,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "file.import_files"
             | "app.open_settings"
             | "build.build_project"
+            | "build.build_high_effort"
             | "build.load_ram"
             | "build.load_flash"
             | "build.erase_flash"
@@ -120,6 +123,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "view.toggle_build_log_line_wrap"
             | "view.open_component_library"
             | "view.open_pin_planner"
+            | "view.open_timing_analyzer"
             | "view.open_serial_terminal"
             | "view.open_register_interface"
             | "editor.format_document"
@@ -153,6 +157,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_create_module_testbench))
             .on_action(cx.listener(Self::on_create_system_verilog_testbench))
             .on_action(cx.listener(Self::on_build_project))
+            .on_action(cx.listener(Self::on_build_high_effort))
             .on_action(cx.listener(Self::on_load_to_ram))
             .on_action(cx.listener(Self::on_load_to_flash))
             .on_action(cx.listener(Self::on_erase_flash))
@@ -164,6 +169,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_open_serial_terminal))
             .on_action(cx.listener(Self::on_open_register_interface))
             .on_action(cx.listener(Self::on_open_pin_planner))
+            .on_action(cx.listener(Self::on_open_timing_analyzer))
             .on_action(cx.listener(Self::on_format_document))
             .on_action(cx.listener(Self::on_show_code_actions))
             .on_action(cx.listener(Self::on_rename_symbol))
@@ -209,6 +215,7 @@ impl WorkspaceShell {
             "file.import_files" => self.begin_import_files(None, window, cx),
             "app.open_settings" => self.open_settings(window, cx),
             "build.build_project" => self.start_build(window, cx),
+            "build.build_high_effort" => self.start_high_effort_build(window, cx),
             "build.load_ram" => self.start_load(LoadTarget::Ram, window, cx),
             "build.load_flash" => self.start_load(LoadTarget::Flash, window, cx),
             "build.erase_flash" => self.start_load(LoadTarget::Erase, window, cx),
@@ -230,6 +237,9 @@ impl WorkspaceShell {
             "view.open_component_library" => self.open_component_library(window, cx),
             "view.open_pin_planner" => {
                 self.open_pin_planner(window, cx);
+            }
+            "view.open_timing_analyzer" => {
+                self.open_timing_panel(window, cx);
             }
             "view.open_serial_terminal" => self.open_serial_terminal(window, cx),
             "view.open_register_interface" => self.open_register_interface(window, cx),
@@ -488,6 +498,24 @@ impl WorkspaceShell {
         self.open_pin_planner(window, cx);
     }
 
+    fn on_open_timing_analyzer(
+        &mut self,
+        _: &OpenTimingAnalyzer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_timing_panel(window, cx);
+    }
+
+    fn on_build_high_effort(
+        &mut self,
+        _: &BuildHighEffort,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_high_effort_build(window, cx);
+    }
+
     fn on_format_document(
         &mut self,
         _: &FormatDocument,
@@ -580,9 +608,11 @@ pub(super) fn register_menus(cx: &mut App) {
             PreviewGeneratedSystemVerilog,
         ),
         MenuItem::action("Build Project", BuildProject),
+        MenuItem::action("Build Project (High Effort)", BuildHighEffort),
         MenuItem::action("Run Simulation", RunSimulation),
         MenuItem::action("Interactive Simulator", LaunchInteractiveSimulation),
         MenuItem::action("Pin Planner", OpenPinPlanner),
+        MenuItem::action("Timing Analyzer", OpenTimingAnalyzer),
         MenuItem::action("Cancel Job", CancelJob),
         MenuItem::action("Settings…", OpenSettings),
     ])]);

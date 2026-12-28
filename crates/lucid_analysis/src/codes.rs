@@ -62,6 +62,7 @@ pub const HLS_INVALID_FOR_LOOP: &str = "L0608";
 pub const HLS_RTL_INSTANCE_FORBIDDEN: &str = "L0609";
 pub const HLS_FLOAT_TYPE_MISMATCH: &str = "L0610";
 pub const HLS_INVALID_FLOAT_OP: &str = "L0611";
+pub const FABRIC_CLOCK: &str = "L0701";
 
 pub fn syntax_error_code(message: &str) -> &'static str {
     if message.contains("not supported; use a Python testbench") {

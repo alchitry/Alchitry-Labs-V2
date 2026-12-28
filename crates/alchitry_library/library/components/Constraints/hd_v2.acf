@@ -4,7 +4,7 @@
     "supportedBoards" : ["V2"]
 **/
 PINOUT(V2), SIDE(TOP) {
-    STANDARD(LVCMOS33) { // standard 3.3V IO standard
+    STANDARD(LVCMOS33), UNTIMED { // standard 3.3V IO standard (DDC, CEC, hot-plug)
         pin hdmi_sda_1 A70
         pin hdmi_scl_1 A72
         pin hdmi_cec_1 A76

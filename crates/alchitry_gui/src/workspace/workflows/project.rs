@@ -172,10 +172,15 @@ impl WorkspaceShell {
                                 session.info.path.parent().unwrap_or_else(|| Path::new("."));
                             let build_directory = project_directory.join("build");
                             build_directory.is_dir().then(|| {
-                                let reports = alchitry_build::read_build_reports(
+                                let live_name_map =
+                                    alchitry_build::build_name_map_needs_shapes(&build_directory)
+                                        .then(|| session.analysis.pending_name_map())
+                                        .flatten();
+                                let reports = alchitry_build::read_build_reports_with_live_name_map(
                                     &build_directory,
                                     board,
                                     None,
+                                    live_name_map.as_ref(),
                                 );
                                 crate::workspace::BuildState::Previous {
                                     timing: reports.timing,

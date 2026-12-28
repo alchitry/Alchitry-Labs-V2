@@ -27,7 +27,7 @@ const HLS_RECOVERY: TokenSet = TokenSet::new(&[
 ]);
 
 pub(crate) fn at_attribute(parser: &Parser<'_>) -> bool {
-    parser.at(SyntaxKind::HASH) && parser.nth(1) == Some(SyntaxKind::L_BRACKET)
+    parser.at(SyntaxKind::HASH_BRACKET)
 }
 
 pub(crate) fn hls_module(parser: &mut Parser<'_>) {
@@ -57,39 +57,10 @@ pub(crate) fn hls_module(parser: &mut Parser<'_>) {
 }
 
 pub(crate) fn attribute(parser: &mut Parser<'_>) {
-    let marker = parser.start();
-    parser.expect(SyntaxKind::HASH);
-    parser.expect(SyntaxKind::L_BRACKET);
-    parser.eat_nls();
-    types::name(parser);
-    parser.eat_nls();
-    if parser.eat(SyntaxKind::L_PAREN) {
-        parser.eat_nls();
-        while !parser.at_eof() && !parser.at(SyntaxKind::R_PAREN) {
-            let before = parser.position();
-            attr_arg(parser);
-            if parser.at_skip_nls(SyntaxKind::R_PAREN) {
-                parser.eat_nls();
-                break;
-            }
-            if !parser.at_skip_nls(SyntaxKind::COMMA) {
-                break;
-            }
-            parser.eat_nls();
-            parser.eat(SyntaxKind::COMMA);
-            parser.eat_nls();
-            if parser.at(SyntaxKind::R_PAREN) || parser.position() == before {
-                break;
-            }
-        }
-        parser.expect_close(SyntaxKind::R_PAREN, TokenSet::new(&[SyntaxKind::R_BRACKET]));
-        parser.eat_nls();
-    }
-    parser.expect_close(SyntaxKind::R_BRACKET, TokenSet::default());
-    marker.complete(parser, SyntaxKind::ATTRIBUTE);
+    items::attribute(parser);
 }
 
-fn attr_arg(parser: &mut Parser<'_>) {
+pub(crate) fn attr_arg(parser: &mut Parser<'_>) {
     let marker = parser.start();
     if matches!(
         parser.nth(0),

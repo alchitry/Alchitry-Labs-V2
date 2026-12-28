@@ -414,4 +414,9 @@ fn allow_unconnected_suppresses_instance_output_warnings() {
     ));
     let invalid_attr_diags: Vec<_> = invalid_attr.iter().filter(|d| d.code == "L0305").collect();
     assert_eq!(invalid_attr_diags.len(), 2, "{invalid_attr:#?}");
+
+    let async_reg_and_allow = check(&format!(
+        "{base}module top (input clk) {{\n    #[async_reg]\n    #[allow(unconnected)]\n    child c (.clk(clk))\n}}\n"
+    ));
+    assert!(async_reg_and_allow.is_empty(), "{async_reg_and_allow:#?}");
 }

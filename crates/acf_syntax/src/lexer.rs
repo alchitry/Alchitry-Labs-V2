@@ -21,6 +21,8 @@ enum RawKind {
     Real,
     #[regex(r"[0-9]+")]
     Int,
+    #[regex(r#""(?:\\[^\r\n]|[^\\"\r\n])*""#)]
+    String,
     #[regex(r"\r\n|\n|\r")]
     Newline,
     #[token("/*", priority = 5)]
@@ -47,6 +49,12 @@ enum RawKind {
     RBracket,
     #[token(".")]
     Dot,
+    #[token("=")]
+    Eq,
+    #[token("-")]
+    Minus,
+    #[token("+")]
+    Plus,
     #[regex(r"(?s:.)", priority = 0)]
     Other,
 }
@@ -131,9 +139,12 @@ fn map_kind(kind: RawKind, text: &str) -> SyntaxKind {
         RawKind::NativeStart => unreachable!(),
         RawKind::FreqUnit => SyntaxKind::FREQ_UNIT,
         RawKind::Name if text == "pin" => SyntaxKind::PIN_KW,
+        RawKind::Name if text == "clock_group" => SyntaxKind::CLOCK_GROUP_KW,
+        RawKind::Name if text == "UNTIMED" => SyntaxKind::UNTIMED_KW,
         RawKind::Name => SyntaxKind::BASIC_NAME,
         RawKind::Real => SyntaxKind::REAL,
         RawKind::Int => SyntaxKind::INT,
+        RawKind::String => SyntaxKind::STRING,
         RawKind::Newline => SyntaxKind::NEWLINE,
         RawKind::BlockCommentStart => unreachable!(),
         RawKind::Comment => SyntaxKind::COMMENT,
@@ -147,6 +158,9 @@ fn map_kind(kind: RawKind, text: &str) -> SyntaxKind {
         RawKind::LBracket => SyntaxKind::L_BRACKET,
         RawKind::RBracket => SyntaxKind::R_BRACKET,
         RawKind::Dot => SyntaxKind::DOT,
+        RawKind::Eq => SyntaxKind::EQ,
+        RawKind::Minus => SyntaxKind::MINUS,
+        RawKind::Plus => SyntaxKind::PLUS,
         RawKind::Other => SyntaxKind::ERROR_TOKEN,
     }
 }

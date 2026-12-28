@@ -32,6 +32,8 @@ macro_rules! ast_node {
 ast_node!(SourceFile, SOURCE_FILE);
 ast_node!(Pin, PIN);
 ast_node!(AttributeBlock, ATTRIBUTE_BLOCK);
+ast_node!(ClockGroup, CLOCK_GROUP);
+ast_node!(ClockGroupItem, CLOCK_GROUP_ITEM);
 ast_node!(NativeBlock, NATIVE);
 ast_node!(Attribute, ATTRIBUTE);
 ast_node!(PortName, PORT_NAME);
@@ -47,8 +49,49 @@ impl SourceFile {
         self.0.descendants().filter_map(Pin::cast)
     }
 
+    pub fn clock_groups(&self) -> impl Iterator<Item = ClockGroup> + '_ {
+        self.0.descendants().filter_map(ClockGroup::cast)
+    }
+
     pub fn native_blocks(&self) -> impl Iterator<Item = NativeBlock> + '_ {
         self.0.descendants().filter_map(NativeBlock::cast)
+    }
+}
+
+impl ClockGroup {
+    pub fn kind_token(&self) -> Option<SyntaxToken> {
+        self.0
+            .children_with_tokens()
+            .filter_map(|element| element.into_token())
+            .find(|token| matches!(token.kind(), K::BASIC_NAME | K::FREQ_UNIT | K::UNTIMED_KW))
+    }
+
+    pub fn items(&self) -> impl Iterator<Item = ClockGroupItem> + '_ {
+        self.0.children().filter_map(ClockGroupItem::cast)
+    }
+}
+
+impl ClockGroupItem {
+    pub fn clocks(&self) -> Vec<(String, TextRange)> {
+        let mut clocks = Vec::new();
+        for child in self.0.children_with_tokens() {
+            match child {
+                rowan::NodeOrToken::Node(node) if node.kind() == K::PORT_NAME => {
+                    clocks.push((node.text().to_string().trim().to_owned(), node.text_range()));
+                }
+                rowan::NodeOrToken::Token(token) if token.kind() == K::STRING => {
+                    let raw = token.text();
+                    let unquoted = raw
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                        .unwrap_or(raw)
+                        .to_owned();
+                    clocks.push((unquoted, token.text_range()));
+                }
+                _ => {}
+            }
+        }
+        clocks
     }
 }
 
@@ -68,7 +111,7 @@ impl Pin {
         let node = self.0.children().find(|node| node.kind() == K::PIN_NAME)?;
         node.children_with_tokens()
             .filter_map(|element| element.into_token())
-            .find(|token| matches!(token.kind(), K::BASIC_NAME | K::FREQ_UNIT))
+            .find(|token| matches!(token.kind(), K::BASIC_NAME | K::FREQ_UNIT | K::UNTIMED_KW))
             .map(|token| token.text().to_owned())
     }
 
@@ -96,7 +139,7 @@ impl PortName {
                     }
                 }
                 rowan::NodeOrToken::Token(token)
-                    if matches!(token.kind(), K::BASIC_NAME | K::FREQ_UNIT) =>
+                    if matches!(token.kind(), K::BASIC_NAME | K::FREQ_UNIT | K::UNTIMED_KW) =>
                 {
                     segments.push(PortSegment {
                         name: token.text().to_owned(),
@@ -128,6 +171,6 @@ impl Attribute {
         self.0
             .children_with_tokens()
             .filter_map(|element| element.into_token())
-            .find(|token| matches!(token.kind(), K::BASIC_NAME | K::FREQ_UNIT))
+            .find(|token| matches!(token.kind(), K::BASIC_NAME | K::FREQ_UNIT | K::UNTIMED_KW))
     }
 }

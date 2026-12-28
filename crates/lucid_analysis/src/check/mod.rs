@@ -370,6 +370,7 @@ fn check_module_inner<'db>(
             context.check_stat(stat);
         }
     }
+    context.check_attributes(&ast_module);
     let module_types = if record_types {
         context.collect_module_types(module.name(db).clone(), env.values(db).clone(), &ast_module)
     } else {
@@ -379,6 +380,131 @@ fn check_module_inner<'db>(
 }
 
 impl<'db> CheckContext<'db> {
+    fn check_attributes(&self, ast_module: &ast::Module) {
+        let mut valid_endpoints: HashSet<String> = HashSet::new();
+        for signal in &self.facts.signals {
+            match signal.kind {
+                SignalKind::Input | SignalKind::Output | SignalKind::InOut => {
+                    valid_endpoints.insert(signal.name.clone());
+                }
+                SignalKind::DffQ => {
+                    if let Some(base) = signal.name.strip_suffix(".q") {
+                        valid_endpoints.insert(base.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        for inst in &self.facts.instances {
+            valid_endpoints.insert(inst.instance_name.clone());
+        }
+
+        for attr in ast_module.attributes() {
+            let range = attr.syntax().text_range();
+            match attr.parse_timing() {
+                Ok(ast::TimingAttribute::AsyncReg) => {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        codes::INVALID_ATTRIBUTE,
+                        "`#[async_reg]` must be placed on a `dff` or module instance, not on a `module`",
+                        Vec::new(),
+                    );
+                }
+                Ok(
+                    ast::TimingAttribute::CdcMaxDelay { from, to, .. }
+                    | ast::TimingAttribute::FalsePath { from, to },
+                ) => {
+                    for endpoint in [&from, &to] {
+                        if !valid_endpoints.contains(&endpoint.name) {
+                            self.emit(
+                                range,
+                                Severity::Error,
+                                codes::INVALID_ATTRIBUTE,
+                                format!(
+                                    "unknown timing attribute endpoint `{}` (expected a port, `dff`, or module instance in this module)",
+                                    endpoint.name
+                                ),
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+                Err(ast::TimingAttributeError::UnknownAttribute(name)) => {
+                    self.emit(
+                        range,
+                        Severity::Warning,
+                        codes::INVALID_ATTRIBUTE,
+                        format!("unknown attribute `#[{name}]`"),
+                        Vec::new(),
+                    );
+                }
+                Err(ast::TimingAttributeError::InvalidSyntax(message)) => {
+                    self.emit(
+                        range,
+                        Severity::Error,
+                        codes::INVALID_ATTRIBUTE,
+                        message,
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+
+        if let Some(body) = ast_module.body() {
+            for node in body.syntax().descendants() {
+                let (attrs, is_instance): (Vec<ast::Attribute>, bool) =
+                    if let Some(dff) = ast::DffDec::cast(node.clone()) {
+                        (dff.attributes().collect(), false)
+                    } else if let Some(inst) = ast::ModuleInst::cast(node) {
+                        (inst.attributes().collect(), true)
+                    } else {
+                        continue;
+                    };
+                for attr in attrs {
+                    let range = attr.syntax().text_range();
+                    match attr.parse_timing() {
+                        Ok(ast::TimingAttribute::AsyncReg) => {}
+                        Ok(
+                            ast::TimingAttribute::CdcMaxDelay { .. }
+                            | ast::TimingAttribute::FalsePath { .. },
+                        ) => {
+                            self.emit(
+                                range,
+                                Severity::Error,
+                                codes::INVALID_ATTRIBUTE,
+                                "CDC path attributes (`#[cdc_max_delay]` / `#[false_path]`) must be placed on the `module` declaration",
+                                Vec::new(),
+                            );
+                        }
+                        Err(ast::TimingAttributeError::UnknownAttribute(name)) => {
+                            // Non-timing attributes on module instances (such as `#[allow(...)]`
+                            // and unknown instance attributes) are validated by
+                            // `parse_instance_allow_unconnected`.
+                            if !is_instance {
+                                self.emit(
+                                    range,
+                                    Severity::Warning,
+                                    codes::INVALID_ATTRIBUTE,
+                                    format!("unknown attribute `#[{name}]`"),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                        Err(ast::TimingAttributeError::InvalidSyntax(message)) => {
+                            self.emit(
+                                range,
+                                Severity::Error,
+                                codes::INVALID_ATTRIBUTE,
+                                message,
+                                Vec::new(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
     pub(crate) fn begin_driver_source(&mut self) -> u32 {
         let previous = self.current_source;
         self.current_source = self.next_source;

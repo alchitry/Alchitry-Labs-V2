@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use alchitry_build::BuildTimingStrategy;
 use alchitry_project::default_board_bitstream_xdc;
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt, input::RopeExt as _},
@@ -18,8 +19,8 @@ use gpui_kit::{
 use crate::{
     panels::{code_editor_style, code_gutter_style},
     services::settings::{
-        ScrollbarStyle, StaleBuildBehavior, ThemeMode, clean_input_path, icecube_license_status,
-        icecube_status, user_library_status, vivado_status,
+        FailedTimingLoadBehavior, ScrollbarStyle, StaleBuildBehavior, ThemeMode, clean_input_path,
+        icecube_license_status, icecube_status, user_library_status, vivado_status,
     },
     theme::{
         APP_FONT_SIZE, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_SCALE, MAX_EDITOR_FONT_SIZE,
@@ -74,7 +75,32 @@ impl SettingsWindow {
                             )
                         }),
                         cx,
-                    ));
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .pt_2()
+                            .child(
+                                Checkbox::new("settings-vivado-always-save-dcp")
+                                    .label("Always save Vivado checkpoint (routed.dcp)")
+                                    .checked(self.always_save_vivado_checkpoint)
+                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.always_save_vivado_checkpoint = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .pl_6()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(
+                                        "Checkpoints are always saved automatically when timing fails so you can inspect the routed design in Vivado. Enable this to also keep build/routed.dcp after passing builds.",
+                                    ),
+                            ),
+                    );
             }
             SettingsSection::IceCube => {
                 let path = clean_input_path(&self.icecube_path_input.read(cx).value());
@@ -236,6 +262,200 @@ impl SettingsWindow {
                                             .text_sm()
                                             .text_color(cx.theme().muted_foreground)
                                             .child("Load the stale .bin file without rebuilding."),
+                                    ),
+                            ),
+                    );
+            }
+            SettingsSection::Timing => {
+                form = form
+                    .child(section_description(
+                        "Configure how Alchitry Labs handles failed timing when loading a bitstream and the default timing-closure effort used during builds.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("When loading a bitstream that failed timing"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Radio::new("settings-failed-timing-ask")
+                                            .label("Ask (recommended)")
+                                            .checked(
+                                                self.failed_timing_load_behavior
+                                                    == FailedTimingLoadBehavior::Ask,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.failed_timing_load_behavior =
+                                                            FailedTimingLoadBehavior::Ask;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Warn that the bitstream may not run reliably on hardware and ask whether to load anyway or inspect timing.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Radio::new("settings-failed-timing-load")
+                                            .label("Always Load")
+                                            .checked(
+                                                self.failed_timing_load_behavior
+                                                    == FailedTimingLoadBehavior::Load,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.failed_timing_load_behavior =
+                                                            FailedTimingLoadBehavior::Load;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Load the bitstream without showing a failed-timing warning dialog.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Radio::new("settings-failed-timing-block")
+                                            .label("Block & Inspect Timing")
+                                            .checked(
+                                                self.failed_timing_load_behavior
+                                                    == FailedTimingLoadBehavior::Block,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.failed_timing_load_behavior =
+                                                            FailedTimingLoadBehavior::Block;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Prevent loading bitstreams that failed timing and open the Timing Analyzer instead.",
+                                            ),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .pt_3()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .child("Default build timing effort"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Radio::new("settings-timing-strategy-default")
+                                            .label("Default")
+                                            .checked(
+                                                self.build_timing_strategy
+                                                    == BuildTimingStrategy::Default,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.build_timing_strategy =
+                                                            BuildTimingStrategy::Default;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Standard build speed. Vivado runs post-place physical optimization on all builds and post-route optimization automatically on failure.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        Radio::new("settings-timing-strategy-high-effort")
+                                            .label("High Effort")
+                                            .checked(
+                                                self.build_timing_strategy
+                                                    == BuildTimingStrategy::HighEffort,
+                                            )
+                                            .on_change(cx.listener(
+                                                |this, checked: &bool, _, cx| {
+                                                    if *checked {
+                                                        this.build_timing_strategy =
+                                                            BuildTimingStrategy::HighEffort;
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .pl_6()
+                                            .text_sm()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(
+                                                "Uses aggressive synthesis retiming and placement/routing optimization directives to help close tight timing (longer builds).",
+                                            ),
                                     ),
                             ),
                     );

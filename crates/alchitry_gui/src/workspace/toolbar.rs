@@ -2,11 +2,11 @@ use std::sync::LazyLock;
 
 use super::{
     actions::{
-        FindInProject, ImportFiles, LaunchInteractiveSimulation, NewAcfFile, NewLucidFile,
-        NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
+        BuildHighEffort, FindInProject, ImportFiles, LaunchInteractiveSimulation, NewAcfFile,
+        NewLucidFile, NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
         NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenPinPlanner, OpenProject,
-        OpenSettings, PreviewGeneratedSystemVerilog, QuickOpen, ReplaceInProject, RunSimulation,
-        SaveFiles, SaveProjectCopy, SwitchToLoader,
+        OpenSettings, OpenTimingAnalyzer, PreviewGeneratedSystemVerilog, QuickOpen,
+        ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy, SwitchToLoader,
     },
     shell::WorkspaceShell,
 };
@@ -315,6 +315,13 @@ impl WorkspaceShell {
                                                 )),
                                         )
                                         .menu("Pin Planner", Box::new(OpenPinPlanner))
+                                        .submenu("Timing", window, cx, |sub, _, _| {
+                                            sub.menu(
+                                                "Timing Analyzer",
+                                                Box::new(OpenTimingAnalyzer),
+                                            )
+                                            .menu("Build (High Effort)", Box::new(BuildHighEffort))
+                                        })
                                         .separator()
                                         .menu("Settings…", Box::new(OpenSettings))
                                         .separator()

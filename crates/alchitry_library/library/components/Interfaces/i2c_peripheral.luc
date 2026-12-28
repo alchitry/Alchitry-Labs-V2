@@ -53,7 +53,9 @@ module i2c_peripheral #(
         .rst(rst) {
             dff state[$width(States)]
         }
+        #[async_reg]
         dff sda_sync[3]
+        #[async_reg]
         dff scl_sync[3]
         dff bit_ctr[3]
         dff data[8]

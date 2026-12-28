@@ -8,8 +8,9 @@ use std::{
 };
 
 use alchitry_build::{
-    Artix7Backend, BuildConfig, BuildError, Ice40Backend, detect_icecube_dir, detect_vivado_dir,
-    prepare as prepare_build, resolve_icecube_license, run_prepared,
+    Artix7Backend, BuildConfig, BuildError, BuildTimingStrategy, Ice40Backend, detect_icecube_dir,
+    detect_vivado_dir, prepare_with_config, read_build_reports, read_timing_history,
+    resolve_icecube_license, run_prepared,
 };
 use alchitry_toolchain::{
     CxxStatus, Platform, Store, Toolchain, detect_cxx, locate_openxc7, locate_ty,
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 
 use crate::{
     protocol::ToolOutcome,
-    resources::{timing_to_json, utilization_to_json},
+    resources::{timing_to_json, timing_to_json_filtered, utilization_to_json},
     state::{BuildJob, BuildJobSnapshot, BuildPhase, ServerState},
     tools::project::serialize_diagnostics,
 };
@@ -34,6 +35,10 @@ struct BuildStartArgs {
     icecube_path: Option<String>,
     icecube_license: Option<String>,
     jobs: Option<usize>,
+    strategy: Option<String>,
+    #[serde(default)]
+    save_dcp: bool,
+    seed: Option<u64>,
 }
 
 pub fn build_start(state: &mut ServerState, args: Value) -> ToolOutcome {
@@ -64,9 +69,18 @@ pub fn build_start(state: &mut ServerState, args: Value) -> ToolOutcome {
     if let Some(jobs) = args.jobs {
         config.jobs = jobs.max(1);
     }
+    if let Some(strategy) = args.strategy.as_deref() {
+        config.timing_strategy = match strategy {
+            "default" => BuildTimingStrategy::Default,
+            "high_effort" | "high-effort" => BuildTimingStrategy::HighEffort,
+            other => return ToolOutcome::error(format!("unknown strategy '{other}'")),
+        };
+    }
+    config.always_save_vivado_checkpoint = args.save_dcp;
+    config.nextpnr_seed = args.seed;
 
     let workspace = state.workspace_mut();
-    let prepared = match prepare_build(workspace, &build_dir) {
+    let prepared = match prepare_with_config(workspace, &build_dir, &config) {
         Ok(prepared) => prepared,
         Err(BuildError::Diagnostics(diagnostics)) => {
             return ToolOutcome::error_with(json!({
@@ -242,6 +256,61 @@ pub fn build_cancel(state: &mut ServerState, args: Value) -> ToolOutcome {
         "buildId": args.build_id,
         "cancellationRequested": true,
         "currentStatus": phase,
+    }))
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GetTimingReportArgs {
+    project: Option<String>,
+    max_paths: Option<usize>,
+    #[serde(default)]
+    failing_only: bool,
+    include_hops: Option<bool>,
+    module: Option<String>,
+}
+
+pub fn get_timing_report(state: &mut ServerState, args: Value) -> ToolOutcome {
+    let args: GetTimingReportArgs = match serde_json::from_value(args) {
+        Ok(parsed) => parsed,
+        Err(error) => return ToolOutcome::error(format!("invalid arguments: {error}")),
+    };
+    let project_path = match state.resolve_project_path(args.project.as_deref()) {
+        Ok(path) => path,
+        Err(error) => return ToolOutcome::error(error),
+    };
+    let info = match state.load_project(&project_path, &[]) {
+        Ok(info) => info,
+        Err(error) => return ToolOutcome::error(error),
+    };
+    let Some(board) = info.board else {
+        return ToolOutcome::error("project does not specify a board");
+    };
+    let build_dir = project_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("build");
+    let reports = read_build_reports(&build_dir, board, None);
+    let Some(timing) = reports.timing else {
+        return ToolOutcome::error(format!(
+            "no timing report found in '{}'",
+            build_dir.display()
+        ));
+    };
+    let max_paths = args.max_paths.unwrap_or(25).clamp(1, 200);
+    let include_hops = args.include_hops.unwrap_or(true);
+    let history = read_timing_history(&build_dir);
+    ToolOutcome::ok(json!({
+        "project": project_path.display().to_string(),
+        "board": board.name(),
+        "timing": timing_to_json_filtered(
+            &timing,
+            max_paths,
+            args.failing_only,
+            include_hops,
+            args.module.as_deref(),
+        ),
+        "history": history,
     }))
 }
 

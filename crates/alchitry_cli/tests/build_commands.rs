@@ -124,3 +124,46 @@ fn build_command_refuses_semantic_errors_before_creating_build_files() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("error(s)"));
     assert!(!directory.0.join("build").exists());
 }
+
+#[test]
+fn timing_command_reads_timing_report_json_and_supports_json_output() {
+    let directory = test_directory();
+    let project = write_project(&directory.0, "module top () {}\n");
+    let build_dir = directory.0.join("build");
+    fs::create_dir_all(&build_dir).unwrap();
+    fs::write(
+        build_dir.join("timing_summary_routed.rpt"),
+        "WNS(ns): -0.75 TNS(ns): -1.50 WHS(ns): 0.08 THS(ns): 0.0",
+    )
+    .unwrap();
+
+    let human = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args(["timing", project.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        human.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        stdout.contains("Timing constraints met: false") && stdout.contains("-0.750 ns"),
+        "{stdout}"
+    );
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args(["timing", project.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        json_out.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["timing"]["status"], "failed");
+    assert_eq!(parsed["timing"]["constraints_met"], false);
+}

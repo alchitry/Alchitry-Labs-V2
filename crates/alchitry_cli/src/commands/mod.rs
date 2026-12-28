@@ -29,6 +29,7 @@ pub(crate) fn run_with_args(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         Some(command) if command == OsStr::new("project") => project::run_project(&args[1..]),
         Some(command) if command == OsStr::new("translate") => build::run_translate(&args[1..]),
         Some(command) if command == OsStr::new("build") => build::run_build(&args[1..]),
+        Some(command) if command == OsStr::new("timing") => build::run_timing(&args[1..]),
         Some(command) if command == OsStr::new("load") => load::run_load(&args[1..]),
         Some(command) if command == OsStr::new("erase") => load::run_erase(&args[1..]),
         Some(command) if command == OsStr::new("boards") => load::run_boards(&args[1..]),

@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
 
-use lucid_analysis::{Db, ModuleRef, ModuleTypes, value::Width};
+use lucid_analysis::{
+    Db, ModuleRef, ModuleTypes,
+    value::{StructType, Width},
+};
 use lucid_syntax::ast;
 use num_traits::ToPrimitive;
 
 use crate::{
-    SignalName,
+    InstanceName, ModuleTimingConstraint, SignalName, SignalShape, StructFieldShape,
+    TimingEndpoint,
     names::{dff_name, instance_port_name, signal_name},
 };
 
@@ -33,32 +37,94 @@ pub(super) struct ModuleSections {
     pub(super) always: String,
 }
 
-pub(super) fn module_signals(types: &ModuleTypes) -> Vec<SignalName> {
+fn width_to_signal_shape(
+    width: &Width,
+    structs: &HashMap<u32, &StructType>,
+    visiting: &mut HashSet<u32>,
+) -> Option<SignalShape> {
+    match width {
+        Width::Bits(bits) => Some(SignalShape::Bits { width: *bits }),
+        Width::Array(len, elem) => {
+            let elem_shape = width_to_signal_shape(elem, structs, visiting)?;
+            Some(SignalShape::Array {
+                len: *len,
+                elem: Box::new(elem_shape),
+            })
+        }
+        Width::Struct(id) => {
+            if !visiting.insert(*id) {
+                return None;
+            }
+            let structure = structs.get(id)?;
+            let fields = structure
+                .members
+                .iter()
+                .map(|member| {
+                    let shape = width_to_signal_shape(&member.width, structs, visiting)?;
+                    Some(StructFieldShape {
+                        name: member.name.clone(),
+                        shape,
+                    })
+                })
+                .collect::<Option<Vec<_>>>();
+            visiting.remove(id);
+            Some(SignalShape::Struct { fields: fields? })
+        }
+        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+    }
+}
+
+fn has_struct_or_array(shape: &SignalShape) -> bool {
+    matches!(
+        shape,
+        SignalShape::Struct { .. } | SignalShape::Array { .. }
+    )
+}
+
+pub(super) fn module_signals(
+    types: &ModuleTypes,
+    signal_widths: &HashMap<String, Width>,
+    structs: &HashMap<u32, &StructType>,
+) -> Vec<SignalName> {
     use lucid_analysis::SignalKind;
     let mut result = types
         .declarations
         .iter()
-        .map(|declaration| SignalName {
-            lucid_name: declaration.name.clone(),
-            sv_name: match (declaration.kind, declaration.name.split_once('.')) {
-                (SignalKind::DffD | SignalKind::DffQ, Some((dff, field))) => dff_name(dff, field),
-                (
-                    SignalKind::InstanceInput
-                    | SignalKind::InstanceOutput
-                    | SignalKind::InstanceInOut,
-                    Some((instance, port)),
-                ) => instance_port_name(instance, port),
-                _ => signal_name(
-                    &declaration
-                        .name
-                        .split('.')
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>(),
-                ),
-            },
-            kind: format!("{:?}", declaration.kind),
-            start: declaration.start,
-            end: declaration.end,
+        .map(|declaration| {
+            let mut visiting = HashSet::new();
+            let shape = signal_widths
+                .get(&declaration.name)
+                .and_then(|w| width_to_signal_shape(w, structs, &mut visiting))
+                .or_else(|| {
+                    visiting.clear();
+                    width_to_signal_shape(&declaration.width, structs, &mut visiting)
+                })
+                .filter(has_struct_or_array);
+            SignalName {
+                lucid_name: declaration.name.clone(),
+                sv_name: match (declaration.kind, declaration.name.split_once('.')) {
+                    (SignalKind::DffD | SignalKind::DffQ, Some((dff, field))) => {
+                        dff_name(dff, field)
+                    }
+                    (
+                        SignalKind::InstanceInput
+                        | SignalKind::InstanceOutput
+                        | SignalKind::InstanceInOut,
+                        Some((instance, port)),
+                    ) => instance_port_name(instance, port),
+                    _ => signal_name(
+                        &declaration
+                            .name
+                            .split('.')
+                            .map(str::to_owned)
+                            .collect::<Vec<_>>(),
+                    ),
+                },
+                kind: format!("{:?}", declaration.kind),
+                start: declaration.start,
+                end: declaration.end,
+                shape,
+            }
         })
         .collect::<Vec<_>>();
     result.sort_by_key(|signal| (signal.start, signal.end, signal.lucid_name.clone()));
@@ -66,6 +132,149 @@ pub(super) fn module_signals(types: &ModuleTypes) -> Vec<SignalName> {
         left.start == right.start && left.end == right.end && left.lucid_name == right.lucid_name
     });
     result
+}
+
+pub(super) fn module_instances(
+    module: &ast::Module,
+    module_names: &HashMap<String, String>,
+) -> Vec<InstanceName> {
+    let Some(body) = module.body() else {
+        return Vec::new();
+    };
+    let mut result = Vec::new();
+    for inst in body
+        .syntax()
+        .descendants()
+        .filter_map(ast::ModuleInst::cast)
+    {
+        let Some(mod_name_node) = inst.module_name() else {
+            continue;
+        };
+        let lucid_module = mod_name_node.text();
+        if lucid_module.is_empty() {
+            continue;
+        }
+        let Some(inst_name_node) = inst.name() else {
+            continue;
+        };
+        let lucid_name = inst_name_node.text();
+        if lucid_name.is_empty() {
+            continue;
+        }
+        let range = inst_name_node.syntax().text_range();
+        let sv_module = module_names
+            .get(&lucid_module)
+            .cloned()
+            .unwrap_or_else(|| lucid_module.clone());
+        let sv_name = signal_name(std::slice::from_ref(&lucid_name));
+        let array_dims = inst.array_sizes().count();
+        result.push(InstanceName {
+            lucid_name,
+            sv_name,
+            lucid_module,
+            sv_module,
+            array_dims,
+            start: u32::from(range.start()),
+            end: u32::from(range.end()),
+        });
+    }
+    result.sort_by_key(|inst| (inst.start, inst.end, inst.lucid_name.clone()));
+    result.dedup_by(|left, right| {
+        left.start == right.start && left.end == right.end && left.lucid_name == right.lucid_name
+    });
+    result
+}
+
+pub(super) fn module_timing_constraints(module: &ast::Module) -> Vec<ModuleTimingConstraint> {
+    let mut dffs = HashSet::new();
+    let mut instances = HashSet::new();
+    let mut ports = HashSet::new();
+    let mut constraints = Vec::new();
+
+    if let Some(port_list) = module.port_list() {
+        for port in port_list.ports() {
+            if let Some(name) = port.name() {
+                ports.insert(name.text());
+            }
+        }
+    }
+
+    if let Some(body) = module.body() {
+        for node in body.syntax().descendants() {
+            if let Some(dff) = ast::DffDec::cast(node.clone())
+                && let Some(name) = dff.name()
+            {
+                let lucid_name = name.text();
+                let is_async = dff
+                    .attributes()
+                    .any(|attr| matches!(attr.parse_timing(), Ok(ast::TimingAttribute::AsyncReg)));
+                if is_async {
+                    constraints.push(ModuleTimingConstraint::AsyncReg {
+                        endpoint: TimingEndpoint::Register {
+                            sv_name: dff_name(&lucid_name, "q"),
+                            indices: Vec::new(),
+                        },
+                    });
+                }
+                dffs.insert(lucid_name);
+            } else if let Some(inst) = ast::ModuleInst::cast(node)
+                && let Some(name) = inst.name()
+            {
+                let lucid_name = name.text();
+                let is_async = inst
+                    .attributes()
+                    .any(|attr| matches!(attr.parse_timing(), Ok(ast::TimingAttribute::AsyncReg)));
+                if is_async {
+                    constraints.push(ModuleTimingConstraint::AsyncReg {
+                        endpoint: TimingEndpoint::Instance {
+                            sv_name: signal_name(std::slice::from_ref(&lucid_name)),
+                            indices: Vec::new(),
+                        },
+                    });
+                }
+                instances.insert(lucid_name);
+            }
+        }
+    }
+
+    let resolve = |ep: &ast::AttrEndpoint| -> Option<TimingEndpoint> {
+        if dffs.contains(&ep.name) {
+            Some(TimingEndpoint::Register {
+                sv_name: dff_name(&ep.name, "q"),
+                indices: ep.indices.clone(),
+            })
+        } else if instances.contains(&ep.name) {
+            Some(TimingEndpoint::Instance {
+                sv_name: signal_name(std::slice::from_ref(&ep.name)),
+                indices: ep.indices.clone(),
+            })
+        } else if ports.contains(&ep.name) {
+            Some(TimingEndpoint::Port {
+                sv_name: signal_name(std::slice::from_ref(&ep.name)),
+                indices: ep.indices.clone(),
+            })
+        } else {
+            None
+        }
+    };
+
+    for attr in module.attributes() {
+        match attr.parse_timing() {
+            Ok(ast::TimingAttribute::CdcMaxDelay { from, to, max_ps }) => {
+                if let (Some(from), Some(to)) = (resolve(&from), resolve(&to)) {
+                    constraints.push(ModuleTimingConstraint::CdcMaxDelay { from, to, max_ps });
+                }
+            }
+            Ok(ast::TimingAttribute::FalsePath { from, to }) => {
+                if let (Some(from), Some(to)) = (resolve(&from), resolve(&to)) {
+                    constraints.push(ModuleTimingConstraint::FalsePath { from, to });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    constraints
 }
 
 pub(super) fn instance_port_types<'db>(
@@ -420,16 +629,52 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 continue;
             };
             let qualified_name = names.join(".");
-            let Some(structure) = self.ctx.struct_layouts.values().find(|structure| {
-                structure.name == qualified_name || structure.name == *short_name
-            }) else {
+            let structure = if names.len() == 1 {
+                self.state
+                    .types
+                    .structs
+                    .iter()
+                    .find(|structure| structure.name == *short_name)
+                    .or_else(|| {
+                        self.ctx
+                            .struct_layouts
+                            .values()
+                            .find(|structure| structure.name == qualified_name)
+                    })
+                    .or_else(|| {
+                        self.ctx
+                            .struct_layouts
+                            .values()
+                            .find(|structure| structure.name == *short_name)
+                    })
+            } else {
+                self.ctx
+                    .struct_layouts
+                    .values()
+                    .find(|structure| structure.name == qualified_name)
+                    .or_else(|| {
+                        self.state
+                            .types
+                            .structs
+                            .iter()
+                            .find(|structure| structure.name == qualified_name)
+                    })
+                    .or_else(|| {
+                        self.ctx
+                            .struct_layouts
+                            .values()
+                            .find(|structure| structure.name == *short_name)
+                    })
+            };
+            let Some(structure) = structure else {
                 continue;
             };
+            let struct_id = structure.id;
             let dimensions = width
                 .array_sizes()
                 .filter_map(|dimension| dimension.expr())
                 .collect::<Vec<_>>();
-            let mut shape = Width::Struct(structure.id);
+            let mut shape = Width::Struct(struct_id);
             for dimension in dimensions.into_iter().rev() {
                 let size = self
                     .expression_info(&dimension)
@@ -608,9 +853,18 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             .get("INIT")
             .map(|connection| self.connection_value(connection, "INIT", true, SignalMode::Read))
             .unwrap_or_else(|| "'0".to_owned());
-        sections
-            .declarations
-            .push_str(&format!("    {ty} {d}, {q} = {init};\n"));
+        let is_async_reg = dff
+            .attributes()
+            .any(|attr| matches!(attr.parse_timing(), Ok(ast::TimingAttribute::AsyncReg)));
+        if is_async_reg {
+            sections.declarations.push_str(&format!(
+                "    {ty} {d};\n    (* ASYNC_REG = \"TRUE\" *) {ty} {q} = {init};\n"
+            ));
+        } else {
+            sections
+                .declarations
+                .push_str(&format!("    {ty} {d}, {q} = {init};\n"));
+        }
         let Some(clock) = ports
             .get("clk")
             .map(|connection| self.connection_value(connection, "clk", false, SignalMode::Read))

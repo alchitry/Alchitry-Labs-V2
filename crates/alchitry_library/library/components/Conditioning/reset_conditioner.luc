@@ -41,6 +41,7 @@
     for most applications.
 */
 
+#[false_path(in -> stage)]
 module reset_conditioner #(
     STAGES = 4 : STAGES > 1 // number of stages
 )(
@@ -49,6 +50,7 @@ module reset_conditioner #(
     output out  // sync reset
 ) {
 
+    #[async_reg]
     dff stage[STAGES] (.clk(clk), .arst(in), #INIT(STAGESx{1}))
 
     always {

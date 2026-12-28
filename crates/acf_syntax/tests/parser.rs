@@ -327,3 +327,58 @@ fn reports_missing_member_missing_port_missing_pin_and_unterminated_native() {
         "native { a { b }"
     );
 }
+
+#[test]
+fn parses_untimed_io_delays_and_clock_groups() {
+    let source = "\
+UNTIMED {
+    pin rst_n RESET
+    pin led[0] LED0
+}
+STANDARD(LVCMOS33), INPUT_DELAY(ft_clk, min=3.3ns, max=7.2ns), OUTPUT_DELAY(ft_clk, min=-4.5ns, max=1.5ns) {
+    pin ft_data[0] A2
+}
+pin btn A3 UNTIMED
+pin rx A5 INPUT_DELAY(clk, 2.5ns, edge=fall)
+clock_group async { clk, ft_clk, (pclk, pclk5x) }
+clock_group exclusive { clk_a, clk_b }
+";
+    let parsed = parse(source);
+    assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
+    assert_eq!(parsed.syntax_node().text().to_string(), source);
+
+    let tree = parsed.tree();
+    assert_eq!(tree.pins().count(), 5);
+    let groups: Vec<_> = tree.clock_groups().collect();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(
+        groups[0]
+            .kind_token()
+            .map(|t| t.text().to_owned())
+            .as_deref(),
+        Some("async")
+    );
+    let first_items: Vec<Vec<String>> = groups[0]
+        .items()
+        .map(|item| item.clocks().into_iter().map(|(name, _)| name).collect())
+        .collect();
+    assert_eq!(
+        first_items,
+        vec![
+            vec!["clk".to_owned()],
+            vec!["ft_clk".to_owned()],
+            vec!["pclk".to_owned(), "pclk5x".to_owned()],
+        ]
+    );
+    assert_eq!(
+        groups[1]
+            .kind_token()
+            .map(|t| t.text().to_owned())
+            .as_deref(),
+        Some("exclusive")
+    );
+
+    // Formatter should be idempotent on all new constructs.
+    let formatted = acf_syntax::format::format(source);
+    assert_eq!(acf_syntax::format::format(&formatted), formatted);
+}

@@ -1,3 +1,4 @@
+mod acf_hover;
 mod alp;
 mod code_actions;
 mod completion;

@@ -261,6 +261,7 @@ dependencies = [
  "alchitry_toolchain",
  "dirs 7.0.0",
  "lucid_sv",
+ "serde",
  "serde_json",
 ]
 

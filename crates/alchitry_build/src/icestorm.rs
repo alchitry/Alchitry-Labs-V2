@@ -15,6 +15,7 @@ const NEXT_PNR_REPORT: &str = "alchitry_nextpnr.json";
 
 pub(crate) fn build(
     prepared: &PreparedBuild,
+    config: &crate::BuildConfig,
     cancelled: &AtomicBool,
     output: &mut impl FnMut(&str),
 ) -> Result<ExitStatus, BuildError> {
@@ -45,10 +46,19 @@ pub(crate) fn build(
     let json = prepared.directory.join("alchitry.json");
     let asc = prepared.directory.join("alchitry.asc");
     let report = prepared.directory.join(NEXT_PNR_REPORT);
+    let timing_report = prepared.directory.join(crate::TIMING_REPORT_FILE);
     let pcf = prepared.directory.join("alchitry_nextpnr.pcf");
     let bitstream = board_bitstream_path(&prepared.directory, prepared.board);
     let build_meta = build_meta_path(&prepared.directory, prepared.board);
-    for path in [&json, &asc, &report, &pcf, &bitstream, &build_meta] {
+    for path in [
+        &json,
+        &asc,
+        &report,
+        &timing_report,
+        &pcf,
+        &bitstream,
+        &build_meta,
+    ] {
         remove_if_exists(path)?;
     }
 
@@ -73,9 +83,14 @@ pub(crate) fn build(
     ensure_success(status, "Yosys")?;
 
     output("Starting nextpnr-ice40...");
+    let mut nextpnr_arguments = nextpnr_args(prepared.board, &json, &pcf, &asc, &report)?;
+    if let Some(seed) = config.nextpnr_seed {
+        nextpnr_arguments.push("--seed".to_owned());
+        nextpnr_arguments.push(seed.to_string());
+    }
     let mut nextpnr = toolchain.command(Tool::NextpnrIce40);
     nextpnr
-        .args(nextpnr_args(prepared.board, &json, &pcf, &asc, &report)?)
+        .args(nextpnr_arguments)
         .current_dir(&prepared.directory);
     let status = run_tool(
         &mut nextpnr,
@@ -163,6 +178,7 @@ fn remove_stale_icecube_reports(directory: &Path) -> Result<(), std::io::Error> 
                 .unwrap_or_default();
             if name == "timing_summary_routed.rpt"
                 || name.ends_with("_timing_summary_routed.rpt")
+                || name.ends_with("_timing.rpt")
                 || name.ends_with(".srr")
                 || name == "utilization_routed.rpt"
                 || name == "placer.log"
@@ -465,6 +481,7 @@ create_clock -period 10 [get_ports unclosed
         let stale = [
             temp.path().join("timing_summary_routed.rpt"),
             nested.join("top_timing_summary_routed.rpt"),
+            nested.join("alchitry_top_timing.rpt"),
             nested.join("top.srr"),
             nested.join("utilization_routed.rpt"),
             nested.join("placer.log"),

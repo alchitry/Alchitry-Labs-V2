@@ -106,6 +106,18 @@ impl<'tokens> Parser<'tokens> {
             .filter(|kind| !kind.is_trivia())
     }
 
+    pub fn lookahead_tokens(&self) -> impl Iterator<Item = (SyntaxKind, &'tokens str)> + '_ {
+        (self.pos..self.tokens.len()).filter_map(|index| {
+            let kind = self.tokens[index].kind;
+            if kind.is_trivia() {
+                return None;
+            }
+            let start = u32::from(self.offsets[index]) as usize;
+            let end = u32::from(self.offsets[index + 1]) as usize;
+            Some((kind, self.text.get(start..end).unwrap_or("")))
+        })
+    }
+
     pub fn at(&self, kind: SyntaxKind) -> bool {
         self.nth(0) == Some(kind)
     }
@@ -252,6 +264,7 @@ impl<'tokens> Parser<'tokens> {
             match kind {
                 SyntaxKind::L_PAREN => closers.push(SyntaxKind::R_PAREN),
                 SyntaxKind::HASH_PAREN => closers.push(SyntaxKind::R_PAREN),
+                SyntaxKind::HASH_BRACKET => closers.push(SyntaxKind::R_BRACKET),
                 SyntaxKind::L_BRACKET => closers.push(SyntaxKind::R_BRACKET),
                 SyntaxKind::L_BRACE | SyntaxKind::C_OPEN | SyntaxKind::X_OPEN => {
                     closers.push(SyntaxKind::R_BRACE);

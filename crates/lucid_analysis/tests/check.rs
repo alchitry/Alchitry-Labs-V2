@@ -248,3 +248,61 @@ fn always_local_sig_scoping_and_initialization() {
     );
     assert!(leaked.iter().any(|d| d.code == "L0110"), "{leaked:#?}");
 }
+
+#[test]
+fn timing_attributes_validate_placement_and_endpoints() {
+    let valid = diagnostics(
+        "\
+#[cdc_max_delay(src_reg -> dst_reg[0])]
+#[false_path(in_sig -> dst_reg)]
+module m (input clk, input in_sig, output o) {
+    .clk(clk) {
+        dff src_reg
+        #[async_reg]
+        dff dst_reg[2]
+    }
+    always {
+        src_reg.d = in_sig
+        dst_reg.d[0] = src_reg.q
+        dst_reg.d[1] = dst_reg.q[0]
+        o = dst_reg.q[1]
+    }
+}
+",
+    );
+    assert!(valid.is_empty(), "{valid:#?}");
+
+    let unknown_endpoint = diagnostics(
+        "\
+#[cdc_max_delay(missing -> dst_reg)]
+module m (input clk, output o) {
+    .clk(clk) {
+        dff dst_reg
+    }
+    always {
+        dst_reg.d = 0
+        o = dst_reg.q
+    }
+}
+",
+    );
+    assert!(
+        unknown_endpoint.iter().any(|d| d.code == "L0305"),
+        "{unknown_endpoint:#?}"
+    );
+
+    let misplaced_async_reg = diagnostics(
+        "\
+#[async_reg]
+module m (output o) {
+    always {
+        o = 0
+    }
+}
+",
+    );
+    assert!(
+        misplaced_async_reg.iter().any(|d| d.code == "L0305"),
+        "{misplaced_async_reg:#?}"
+    );
+}

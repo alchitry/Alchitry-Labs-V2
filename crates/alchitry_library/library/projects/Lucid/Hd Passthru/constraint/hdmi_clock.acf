@@ -1,0 +1,4 @@
+// Constrain the HDMI sink pixel clock input to the configured MAX_CLK_FREQ (125 MHz)
+native {
+    create_clock -period 8.000 -name clk_hdmi_in [get_ports {acf_port(hdmi_clk_2_p)}]
+}

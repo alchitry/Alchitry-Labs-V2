@@ -615,6 +615,7 @@ fn every_corpus_cst_node_has_a_typed_wrapper() {
         lucid_syntax::ast::StructType::can_cast,
         lucid_syntax::ast::StructConst::can_cast,
         lucid_syntax::ast::StructMemberConst::can_cast,
+        lucid_syntax::ast::Attribute::can_cast,
         lucid_syntax::ast::ModuleBody::can_cast,
         lucid_syntax::ast::ConstDec::can_cast,
         lucid_syntax::ast::SigDec::can_cast,
@@ -715,6 +716,83 @@ fn node_ranges_exclude_leading_trivia() {
             }
         }
     }
+}
+
+#[test]
+fn parses_and_formats_cdc_attributes() {
+    use lucid_syntax::ast::{AttrEndpoint, TimingAttribute};
+    let source = "\
+#[cdc_max_delay(gwsync -> rsync[0])]
+#[cdc_max_delay(grsync -> wsync[0], 5ns)]
+#[false_path(in -> stage)]
+module sync_demo (
+    input clk,
+    input in,
+    output out
+) {
+    .clk(clk) {
+        #[async_reg]
+        dff stage[4]
+        #[async_reg]
+        dff rsync[2][5]
+        dff gwsync[5]
+        #[async_reg]
+        pipeline sync(#DEPTH(2))
+    }
+    always {
+        out = stage.q[0]
+    }
+}
+";
+    let parsed = parse(source);
+    assert!(parsed.errors().is_empty(), "{}", parsed.debug_tree());
+    assert_eq!(parsed.syntax_node().text().to_string(), source);
+
+    let module = module_from(source);
+    let mod_attrs: Vec<_> = module
+        .attributes()
+        .map(|attr| attr.parse_timing().unwrap())
+        .collect();
+    assert_eq!(
+        mod_attrs,
+        vec![
+            TimingAttribute::CdcMaxDelay {
+                from: AttrEndpoint {
+                    name: "gwsync".into(),
+                    indices: vec![],
+                },
+                to: AttrEndpoint {
+                    name: "rsync".into(),
+                    indices: vec![0],
+                },
+                max_ps: None,
+            },
+            TimingAttribute::CdcMaxDelay {
+                from: AttrEndpoint {
+                    name: "grsync".into(),
+                    indices: vec![],
+                },
+                to: AttrEndpoint {
+                    name: "wsync".into(),
+                    indices: vec![0],
+                },
+                max_ps: Some(5000),
+            },
+            TimingAttribute::FalsePath {
+                from: AttrEndpoint {
+                    name: "in".into(),
+                    indices: vec![],
+                },
+                to: AttrEndpoint {
+                    name: "stage".into(),
+                    indices: vec![],
+                },
+            },
+        ]
+    );
+
+    let formatted = lucid_syntax::format::format(source);
+    assert_eq!(lucid_syntax::format::format(&formatted), formatted);
 }
 
 fn corpus_directories() -> [PathBuf; 1] {

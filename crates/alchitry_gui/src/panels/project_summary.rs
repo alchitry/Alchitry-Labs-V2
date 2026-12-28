@@ -361,139 +361,176 @@ impl Render for ProjectSummaryPanel {
             .aria_label(format!("Build status: {build_status}"))
             .text_color(build_status_color)
             .child(format!("Build · {build_status}"));
-        let (timing_line, timing_path_line) = if let Some(timing) = timing {
-            let mut label = format!(
-                "Timing {}",
-                if timing.constraints_met {
-                    "met"
-                } else {
-                    "not met"
-                }
-            );
+        let (timing_line, timing_marginal_line, timing_path_line) = if let Some(timing) = timing {
+            let is_failed = timing.is_failed();
+            let is_marginal = timing.is_marginal();
+            let is_unconstrained = !is_failed && !timing.constraints_met;
+            let multi_clock = timing.has_multiple_clocks();
+            let mut label = if multi_clock {
+                format!(
+                    "Timing {}",
+                    if is_failed {
+                        "failed"
+                    } else if is_unconstrained {
+                        "unconstrained"
+                    } else if is_marginal {
+                        "passed (marginal)"
+                    } else {
+                        "passed"
+                    }
+                )
+            } else {
+                format!(
+                    "Timing {}",
+                    if is_failed {
+                        "not met"
+                    } else if is_unconstrained {
+                        "unconstrained"
+                    } else if is_marginal {
+                        "met (marginal)"
+                    } else {
+                        "met"
+                    }
+                )
+            };
+            if multi_clock {
+                label.push_str(&format!(" · {} clocks", timing.clocks.len()));
+            }
             if let Some(wns) = timing.wns_ns {
                 label.push_str(&format!(" · WNS {wns:.3} ns"));
             }
             if let Some(tns) = timing.tns_ns {
                 label.push_str(&format!(" · TNS {tns:.3} ns"));
             }
-            if let Some(fmax) = timing.estimated_fmax_mhz() {
+            if !multi_clock && let Some(fmax) = timing.estimated_fmax_mhz() {
                 label.push_str(&format!(" · Fmax {fmax:.1} MHz"));
             }
-            if let Some(failing) = timing.failing_endpoints.filter(|&count| count > 0) {
+            let failing_count = timing.total_failing_endpoints();
+            if failing_count > 0 {
                 label.push_str(&format!(
                     " · {} failing endpoint{}",
-                    failing,
-                    if failing == 1 { "" } else { "s" }
+                    failing_count,
+                    if failing_count == 1 { "" } else { "s" }
                 ));
             }
-            let path_line = timing.worst_path.as_ref().and_then(|path| {
-                let documents = self.shared.documents.borrow();
-                let root = self
-                    .shared
-                    .session
-                    .borrow()
-                    .as_ref()
-                    .and_then(|session| session.info.path.parent().map(Path::to_path_buf));
-                let format_endpoint =
-                    |mapped: Option<&alchitry_build::MappedTimingEndpoint>,
-                     raw: Option<&String>|
-                     -> Option<(String, Option<(FileId, usize)>)> {
-                        if let Some(ep) = mapped {
-                            let jump = ep.file.as_deref().and_then(|file_path| {
-                                let target = Path::new(file_path);
-                                documents
-                                    .iter()
-                                    .find(|doc| {
-                                        doc.path == target
-                                            || root
-                                                .as_deref()
-                                                .is_some_and(|r| r.join(target) == doc.path)
-                                            || doc.path.ends_with(target)
-                                    })
-                                    .map(|doc| {
-                                        let offset = ep.byte_start.unwrap_or(0) as usize;
-                                        let (line, _) = line_column(&doc.text, offset);
-                                        let short_file =
-                                            format_summary_path(&doc.path, root.as_deref());
-                                        (doc.id, offset, short_file, line)
-                                    })
-                            });
-                            let label = if let Some((_, _, short_file, line)) = &jump {
-                                format!("{} ({short_file}:{line})", ep.display)
-                            } else {
-                                ep.display.clone()
-                            };
-                            Some((label, jump.map(|(id, offset, _, _)| (id, offset))))
-                        } else {
-                            raw.map(|r| (r.clone(), None))
-                        }
-                    };
-                let src = format_endpoint(path.lucid_source.as_ref(), path.source.as_ref());
-                let dst =
-                    format_endpoint(path.lucid_destination.as_ref(), path.destination.as_ref());
-                let (endpoints, jump_target) = match (src, dst) {
-                    (Some((s, sj)), Some((d, dj))) => (format!("{s} → {d}"), sj.or(dj)),
-                    (Some((s, sj)), None) => (s, sj),
-                    (None, Some((d, dj))) => (d, dj),
-                    (None, None) => return None,
-                };
-                drop(documents);
-                let mut detail = format!("Critical path: {endpoints}");
-                if let Some(delay) = path.data_path_delay_ns {
-                    detail.push_str(&format!(" · {delay:.2} ns"));
-                }
-                if let Some(levels) = path.logic_levels {
-                    detail.push_str(&format!(
-                        " · {levels} logic level{}",
-                        if levels == 1 { "" } else { "s" }
-                    ));
-                }
-                let mut row = div()
-                    .id("summary-timing-path")
+            let timing_color = if is_failed {
+                theme.danger
+            } else if is_unconstrained {
+                muted
+            } else if is_marginal {
+                theme.warning
+            } else {
+                theme.success
+            };
+            let shell_for_timing = self.shell.clone();
+            let shell_for_path = self.shell.clone();
+            let marginal_line = timing.marginal_warning.as_ref().map(|warn| {
+                div()
+                    .id("summary-timing-marginal-warning")
                     .test_support()
-                    .aria_label(detail.clone())
+                    .aria_label(warn.clone())
                     .text_xs()
-                    .text_color(if timing.constraints_met {
-                        muted
-                    } else {
-                        theme.danger
-                    })
-                    .child(detail);
-                if let Some((file, offset)) = jump_target {
-                    let shell = self.shell.clone();
-                    let shared = self.shared.clone();
-                    row = row.cursor_pointer().on_click(move |_, window, cx| {
-                        let shell = shell.clone();
-                        let shared = shared.clone();
-                        window.defer(cx, move |window, cx| {
-                            let _ = shell.update(cx, |shell, cx| {
-                                *shared.active_file.borrow_mut() = Some(file);
-                                if let Some(panel) = shell.open_file(file, window, cx) {
-                                    let editor = panel.read(cx).editor.clone();
-                                    editor.update(cx, |state, cx| {
-                                        let offset = offset.min(state.text().len());
-                                        state.set_selected_range(offset..offset, cx);
-                                    });
-                                }
-                            });
-                        });
-                    });
-                }
-                Some(row)
+                    .text_color(theme.warning)
+                    .child(format!("⚠ {warn}"))
             });
+            let path_line = timing
+                .paths
+                .first()
+                .map(|path| {
+                    let endpoints =
+                        format!("{} → {}", path.display_source(), path.display_destination());
+                    (endpoints, path.data_path_delay_ns, path.logic_levels)
+                })
+                .or_else(|| {
+                    timing.worst_path.as_ref().and_then(|path| {
+                        let src = path
+                            .lucid_source
+                            .as_ref()
+                            .map(|ep| ep.display.as_str())
+                            .or(path.source.as_deref());
+                        let dst = path
+                            .lucid_destination
+                            .as_ref()
+                            .map(|ep| ep.display.as_str())
+                            .or(path.destination.as_deref());
+                        let endpoints = match (src, dst) {
+                            (Some(src), Some(dst)) => format!("{src} → {dst}"),
+                            (Some(src), None) => src.to_owned(),
+                            (None, Some(dst)) => dst.to_owned(),
+                            (None, None) => return None,
+                        };
+                        Some((endpoints, path.data_path_delay_ns, path.logic_levels))
+                    })
+                })
+                .map(|(endpoints, delay, levels)| {
+                    let mut detail = format!("Critical path: {endpoints}");
+                    if let Some(delay) = delay {
+                        detail.push_str(&format!(" · {delay:.2} ns"));
+                    }
+                    if let Some(levels) = levels {
+                        detail.push_str(&format!(
+                            " · {levels} logic level{}",
+                            if levels == 1 { "" } else { "s" }
+                        ));
+                    }
+                    div()
+                        .id("summary-timing-path")
+                        .test_support()
+                        .aria_label(detail.clone())
+                        .text_xs()
+                        .text_color(if is_failed { theme.danger } else { muted })
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(hover_bg))
+                        .rounded_sm()
+                        .px_1()
+                        .on_click(move |_, window, cx| {
+                            let shell = shell_for_path.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.open_timing_panel(window, cx);
+                                });
+                            });
+                        })
+                        .child(detail)
+                });
             (
                 Some(
                     div()
                         .id("summary-timing")
                         .test_support()
                         .aria_label(label.clone())
-                        .text_color(if timing.constraints_met {
-                            theme.success
-                        } else {
-                            theme.danger
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(move |row| row.bg(hover_bg))
+                        .rounded_sm()
+                        .px_1()
+                        .on_click(move |_, window, cx| {
+                            let shell = shell_for_timing.clone();
+                            window.defer(cx, move |window, cx| {
+                                let _ = shell.update(cx, |shell, cx| {
+                                    shell.open_timing_panel(window, cx);
+                                });
+                            });
                         })
-                        .child(label),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(timing_color)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(theme.primary)
+                                .child("Inspect Timing →"),
+                        ),
                 ),
+                marginal_line,
                 path_line,
             )
         } else if build_started && matches!(build_status.as_str(), "Succeeded" | "Previous build") {
@@ -507,9 +544,10 @@ impl Render for ProjectSummaryPanel {
                         .child("Timing report not found"),
                 ),
                 None,
+                None,
             )
         } else {
-            (None, None)
+            (None, None, None)
         };
         let utilization_rows = utilization
             .map(|summary| {
@@ -632,6 +670,7 @@ impl Render for ProjectSummaryPanel {
             .child(status_line.font_semibold())
             .children(sim_line)
             .children(timing_line)
+            .children(timing_marginal_line)
             .children(timing_path_line)
             .child(div().flex().flex_wrap().gap_2().children(utilization_rows));
 

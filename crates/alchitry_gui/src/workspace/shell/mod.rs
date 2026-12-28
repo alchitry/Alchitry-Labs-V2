@@ -25,7 +25,7 @@ use crate::{
     panels::{
         BoardSimulationPanel, EditorTabPanel, EmptyEditorPanel, GitPanel, OutputPanel,
         PinPlannerPanel, ProjectPanel, ProjectSearchPanel, ProjectSummaryPanel,
-        RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel, SvPreviewPanel,
+        RegisterInterfacePanel, SerialTerminalPanel, SimulationPanel, SvPreviewPanel, TimingPanel,
         simulation::SimulationModel,
     },
     services::{
@@ -106,6 +106,8 @@ pub(crate) struct WorkspaceShell {
     pub(crate) board_simulations: Vec<Entity<BoardSimulationPanel>>,
     pub(crate) sv_preview_panels: Vec<Entity<SvPreviewPanel>>,
     pub(crate) pin_planners: Vec<Entity<PinPlannerPanel>>,
+    pub(crate) timing_panels: Vec<Entity<TimingPanel>>,
+    pub(crate) nextpnr_seed_counter: u64,
     pub(crate) summary_panel: Entity<ProjectSummaryPanel>,
     pub(crate) output_panel: Entity<OutputPanel>,
     pub(crate) git_panel: Entity<GitPanel>,
@@ -214,6 +216,7 @@ impl WorkspaceShell {
             status: Rc::new(RefCell::new("Ready".to_owned())),
             job_output: Rc::new(RefCell::new(Vec::new())),
             last_build: Rc::new(RefCell::new(None)),
+            timing_highlight: Rc::new(RefCell::new(None)),
             simulation: Rc::new(RefCell::new(SimulationModel::default())),
             git: Rc::new(RefCell::new(GitWorkspaceState::default())),
             editor_line_wrap: Rc::new(Cell::new(settings_store.line_wrap(LineWrapTarget::Editor))),
@@ -285,6 +288,10 @@ impl WorkspaceShell {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else if let Some(tab) = PanelHandle::of(panel)
                 .and_then(|handle| handle.view().downcast::<PinPlannerPanel>().ok())
+            {
+                tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
+            } else if let Some(tab) = PanelHandle::of(panel)
+                .and_then(|handle| handle.view().downcast::<TimingPanel>().ok())
             {
                 tab.update(cx, |tab, _| tab.title_hovered.replace(is_hovered)) != is_hovered
             } else {
@@ -412,6 +419,8 @@ impl WorkspaceShell {
             board_simulations: Vec::new(),
             sv_preview_panels: Vec::new(),
             pin_planners: Vec::new(),
+            timing_panels: Vec::new(),
+            nextpnr_seed_counter: 0,
             summary_panel,
             output_panel,
             git_panel,
@@ -572,7 +581,7 @@ impl WorkspaceShell {
         self.dialog_window.is_some() || self.dialog_window_pending || self.external_tool_running
     }
 
-    pub(in crate::workspace) fn notify_panels(&self, cx: &mut Context<Self>) {
+    pub(crate) fn notify_panels(&self, cx: &mut Context<Self>) {
         self.project_panel.update(cx, |_, cx| cx.notify());
         for entry in &self.editor_panels {
             entry.panel.update(cx, |panel, cx| {
@@ -607,6 +616,12 @@ impl WorkspaceShell {
             });
         }
         for panel in &self.pin_planners {
+            panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
+        }
+        for panel in &self.timing_panels {
             panel.update(cx, |panel, cx| {
                 panel.notify_tab_group(cx);
                 cx.notify();

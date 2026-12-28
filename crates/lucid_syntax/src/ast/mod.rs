@@ -67,9 +67,11 @@ macro_rules! ast_enum {
     };
 }
 
+pub mod attrs;
 pub mod nodes;
 pub mod ops;
 
+pub use attrs::*;
 pub use nodes::*;
 pub use ops::*;
 

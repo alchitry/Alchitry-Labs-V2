@@ -706,6 +706,10 @@ impl CheckContext<'_> {
             };
             let name = name_node.text();
             let range = attr.syntax().text_range();
+            // Timing/CDC attributes are validated by `CheckContext::check_attributes`.
+            if matches!(name.as_str(), "async_reg" | "cdc_max_delay" | "false_path") {
+                continue;
+            }
             if name != "allow" {
                 self.emit(
                     range,

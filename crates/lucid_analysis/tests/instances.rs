@@ -262,3 +262,60 @@ fn multidim_instance_array_checks_2d_params_and_per_instance_constraints() {
         "{failing_constraint:#?}"
     );
 }
+
+#[test]
+fn fabric_clock_warning_fires_for_dff_and_combinational_clocks() {
+    let dff_clk = check(
+        "module top (input clk, output o) {\n    dff div[4] (.clk(clk))\n    dff slow (.clk(div.q[3]))\n    always {\n        div.d = div.q + 1\n        slow.d = ~slow.q\n        o = slow.q\n    }\n}\n",
+    );
+    assert!(
+        dff_clk.iter().any(|d| d.code == "L0701"),
+        "expected L0701 for DFF-driven clock: {dff_clk:#?}"
+    );
+
+    let comb_clk = check(
+        "module top (input clk, input en, output o) {\n    dff gated (.clk(clk & en))\n    always {\n        gated.d = ~gated.q\n        o = gated.q\n    }\n}\n",
+    );
+    assert!(
+        comb_clk.iter().any(|d| d.code == "L0701"),
+        "expected L0701 for combinational clock: {comb_clk:#?}"
+    );
+
+    let clean_clk = check(
+        "module top (input clk, output o) {\n    dff reg (.clk(clk))\n    always {\n        reg.d = ~reg.q\n        o = reg.q\n    }\n}\n",
+    );
+    assert!(
+        !clean_clk.iter().any(|d| d.code == "L0701"),
+        "unexpected L0701 on primary clock: {clean_clk:#?}"
+    );
+}
+
+#[test]
+fn fabric_clock_warning_allows_generic_parameters_and_constant_polarity_muxes() {
+    // Parameter without a default value has `Constness::Fixed` when checked standalone.
+    let generic_param = check(
+        "module spi #(CPOL) (input sclk, output o) {\n    dff shift (.clk(sclk ^ CPOL))\n    always {\n        shift.d = ~shift.q\n        o = shift.q\n    }\n}\n",
+    );
+    assert!(
+        !generic_param.iter().any(|d| d.code == "L0701"),
+        "unexpected L0701 for generic parameter XOR polarity: {generic_param:#?}"
+    );
+
+    // Compound compile-time constant expression and constant-condition ternary polarity mux.
+    let compound_and_ternary = check(
+        "module spi #(CPOL = 1) (input sclk, output o) {\n    dff a (.clk(sclk ^ (CPOL == 1)))\n    dff b (.clk(CPOL == 1 ? ~sclk : sclk))\n    always {\n        a.d = ~a.q\n        b.d = a.q\n        o = b.q\n    }\n}\n",
+    );
+    assert!(
+        !compound_and_ternary.iter().any(|d| d.code == "L0701"),
+        "unexpected L0701 on constant polarity expressions: {compound_and_ternary:#?}"
+    );
+
+    // Dynamic ternary clock mux in fabric MUST still warn L0701.
+    let dynamic_mux = check(
+        "module top (input clk_a, input clk_b, input sel, output o) {\n    dff r (.clk(sel ? clk_a : clk_b))\n    always {\n        r.d = ~r.q\n        o = r.q\n    }\n}\n",
+    );
+    assert!(
+        dynamic_mux.iter().any(|d| d.code == "L0701"),
+        "expected L0701 on dynamic clock mux: {dynamic_mux:#?}"
+    );
+}

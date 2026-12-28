@@ -235,6 +235,8 @@ pub(super) fn lucid_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> 
                     Kind::SEMICOLON => Some("punctuation"),
                     Kind::HASH
                     | Kind::HASH_PAREN
+                    | Kind::HASH_BRACKET
+                    | Kind::ARROW
                     | Kind::DOT
                     | Kind::COMMA
                     | Kind::L_PAREN
@@ -287,21 +289,40 @@ pub(super) fn acf_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
             offset += u32::from(token.len) as usize;
             let lexeme = &text[start..offset];
             let kind = match token.kind {
-                Kind::PIN_KW => Some("declaration"),
-                Kind::NATIVE_BLOCK => Some("string"),
+                Kind::PIN_KW | Kind::CLOCK_GROUP_KW => Some("declaration"),
+                Kind::UNTIMED_KW => Some("keyword"),
+                Kind::NATIVE_BLOCK | Kind::STRING => Some("string"),
                 Kind::FREQ_UNIT | Kind::INT => Some("number"),
                 Kind::REAL => Some("real"),
                 Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
                 Kind::BASIC_NAME => match lexeme {
                     "SIDE" | "PINOUT" | "PULL" | "STANDARD" | "DRIVE" | "SLEW" | "FREQUENCY"
-                    | "DIFF_TERM" => Some("keyword"),
-                    "TOP" | "BOTTOM" | "V1" | "V2" | "PT_ALPHA" | "UP" | "DOWN" | "KEEP"
-                    | "FAST" | "SLOW" | "TRUE" | "FALSE" => Some("constant"),
+                    | "DIFF_TERM" | "INPUT_DELAY" | "OUTPUT_DELAY" => Some("keyword"),
+                    "TOP"
+                    | "BOTTOM"
+                    | "V1"
+                    | "V2"
+                    | "PT_ALPHA"
+                    | "UP"
+                    | "DOWN"
+                    | "KEEP"
+                    | "FAST"
+                    | "SLOW"
+                    | "TRUE"
+                    | "FALSE"
+                    | "async"
+                    | "exclusive"
+                    | "physically_exclusive"
+                    | "rise"
+                    | "fall" => Some("constant"),
                     _ => None,
                 },
                 Kind::DOT
                 | Kind::COMMA
                 | Kind::SEMICOLON
+                | Kind::EQ
+                | Kind::MINUS
+                | Kind::PLUS
                 | Kind::L_PAREN
                 | Kind::R_PAREN
                 | Kind::L_BRACKET

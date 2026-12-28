@@ -259,7 +259,7 @@ fn build_completion_sets_concise_status_bar_message(cx: &mut TestAppContext) {
         if let Some(timing) = report {
             sender
                 .send_blocking(JobEvent::BuildReport {
-                    timing,
+                    timing: timing.map(Box::new),
                     utilization: None,
                 })
                 .unwrap();

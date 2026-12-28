@@ -49,6 +49,11 @@ fn collect_brackets(language: &str, text: &str) -> Vec<BracketToken> {
                                 kind: BracketKind::Bracket,
                                 open: true,
                             }),
+                            Kind::HASH_BRACKET if end > start => out.push(BracketToken {
+                                range: (end - 1)..end,
+                                kind: BracketKind::Bracket,
+                                open: true,
+                            }),
                             Kind::R_BRACKET => out.push(BracketToken {
                                 range: start..end,
                                 kind: BracketKind::Bracket,

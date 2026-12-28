@@ -63,6 +63,7 @@ pub struct ConstraintFile {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConstraintSet {
     pub pins: Vec<PinConstraint>,
+    pub clock_groups: Vec<ClockGroupConstraint>,
     pub native: Vec<NativeBlock>,
 }
 
@@ -80,6 +81,56 @@ pub enum PinPull {
     Keep,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ClockEdge {
+    #[default]
+    Rising,
+    Falling,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IoDelayConstraint {
+    pub clock: String,
+    /// Minimum delay in picoseconds (`-min` in XDC/SDC). May be negative (e.g. hold requirements).
+    pub min_ps: Option<i64>,
+    /// Maximum delay in picoseconds (`-max` in XDC/SDC).
+    pub max_ps: Option<i64>,
+    pub edge: ClockEdge,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockGroupKind {
+    Asynchronous,
+    LogicallyExclusive,
+    PhysicallyExclusive,
+}
+
+impl ClockGroupKind {
+    pub const fn sdc_flag(self) -> &'static str {
+        match self {
+            Self::Asynchronous => "-asynchronous",
+            Self::LogicallyExclusive => "-logically_exclusive",
+            Self::PhysicallyExclusive => "-physically_exclusive",
+        }
+    }
+
+    pub const fn acf_keyword(self) -> &'static str {
+        match self {
+            Self::Asynchronous => "async",
+            Self::LogicallyExclusive => "exclusive",
+            Self::PhysicallyExclusive => "physically_exclusive",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClockGroupConstraint {
+    pub kind: ClockGroupKind,
+    pub groups: Vec<Vec<String>>,
+    pub file: FileId,
+    pub range: TextRange,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PinAttributes {
     pub standard: Option<Located<String>>,
@@ -88,6 +139,9 @@ pub struct PinAttributes {
     pub slew: Option<Located<String>>,
     pub frequency_hz: Option<Located<u64>>,
     pub diff_term: Option<Located<bool>>,
+    pub untimed: Option<Located<bool>>,
+    pub input_delay: Option<Located<IoDelayConstraint>>,
+    pub output_delay: Option<Located<IoDelayConstraint>>,
 }
 
 impl PinAttributes {
