@@ -33,12 +33,16 @@ pub struct StagedDebugArtifacts {
 use alchitry_diagnostics::Severity;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{CONSTRAINT_DIR, FileRole, Workspace};
-use lucid_sv::{SvFile, debug_instrument::required_debugger_components};
+use lucid_sv::{
+    ExternalLucidInstance, SvFile,
+    debug_instrument::{debugger_external_instances, required_debugger_components},
+};
 
 fn merge_debugger_components_into_translation(
     translation: &mut Translation,
     board: Board,
     components: &[&str],
+    external_instances: Vec<ExternalLucidInstance>,
     library: &ComponentLibrary,
 ) -> Result<(), String> {
     let mut comp_ws = Workspace::new_empty();
@@ -69,7 +73,11 @@ fn merge_debugger_components_into_translation(
             err.code, err.message
         ));
     }
-    let comp_tr = comp_ws.translate_with(&lucid_sv::TranslateOptions { simulation: false });
+    let comp_tr = comp_ws.translate_with(&lucid_sv::TranslateOptions {
+        simulation: false,
+        external_instances,
+        ..Default::default()
+    });
     if let Some(err) = comp_tr
         .diagnostics
         .iter()
@@ -283,9 +291,6 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         DebugTransportChoice::Ft => InstrumentTransport::Ft,
     };
 
-    let required = required_debugger_components(inst_profile, inst_transport);
-    merge_debugger_components_into_translation(translation, board, &required, library)?;
-
     let spec = DebugInstrumentSpec {
         top_module: top_module.to_owned(),
         clock_lucid: domain.clock.clone(),
@@ -299,6 +304,16 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         schema_hash,
         signals: tapped_signals,
     };
+
+    let required = required_debugger_components(inst_profile, inst_transport);
+    let external_instances = debugger_external_instances(&spec, probe_width, capture_width);
+    merge_debugger_components_into_translation(
+        translation,
+        board,
+        &required,
+        external_instances,
+        library,
+    )?;
 
     let instrumented = instrument_translation(translation, &spec)?;
 
@@ -385,6 +400,7 @@ mod tests {
             }],
             name_map: NameMap::default(),
             diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
         }
         };
 
@@ -471,6 +487,7 @@ mod tests {
                             kind: "Output".into(),
                             start: 0,
                             end: 0,
+                            shape: None,
                             dims: vec![8],
                         },
                         lucid_sv::SignalName {
@@ -479,13 +496,16 @@ mod tests {
                             kind: "DffQ".into(),
                             start: 0,
                             end: 0,
+                            shape: None,
                             dims: vec![4],
                         },
                     ],
                     instances: Vec::new(),
+                    timing_constraints: Vec::new(),
                 }],
             },
             diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
         };
 
         let dir = std::env::temp_dir().join(format!(
@@ -535,6 +555,7 @@ mod tests {
             }],
             name_map: NameMap::default(),
             diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
         };
         assert!(
             stage_debug_instrumentation(

@@ -25,7 +25,7 @@ use alchitry_interface::debugger::{
 };
 use alchitry_project::{
     DebugConfig, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice, DebugTransportChoice,
-    DesignHierarchy, HierarchyNode, OutlineItem, OutlineKind, extract_file_outline,
+    DesignHierarchy, HierarchyNode, Language,
 };
 use alchitry_waveform::ValueRadix;
 use gpui_kit::{
@@ -2127,21 +2127,16 @@ fn build_signal_tree(
     let mut seen_local = HashSet::new();
     if let Some(def) = node.definition
         && let Some(doc) = documents.get(def.file)
+        && doc.language == Language::Lucid
     {
-        let outline = extract_file_outline(doc.language, &doc.path, &doc.text);
-        let module_item = outline
-            .iter()
-            .find(|item| item.kind == OutlineKind::Module && item.name == node.module_name)
-            .or_else(|| outline.iter().find(|item| item.kind == OutlineKind::Module));
-        if let Some(module_item) = module_item {
-            collect_outline_leaves(
-                &module_item.children,
-                prefix,
-                hierarchy,
-                &mut seen_local,
-                &mut signals,
-            );
-        }
+        let raw_signals = extract_lucid_module_signals(&doc.text, &node.module_name);
+        collect_module_signal_leaves(
+            &raw_signals,
+            prefix,
+            hierarchy,
+            &mut seen_local,
+            &mut signals,
+        );
     }
 
     let mut children = Vec::new();
@@ -2184,31 +2179,148 @@ fn build_signal_tree(
     })
 }
 
-fn collect_outline_leaves(
-    items: &[OutlineItem],
+#[derive(Clone, Debug)]
+struct RawModuleSignal {
+    name: String,
+    kind_label: &'static str,
+    suffix: &'static str,
+    raw_width: Option<String>,
+}
+
+fn format_lucid_width(width: Option<lucid_syntax::ast::SignalWidth>) -> Option<String> {
+    let width = width?;
+    let text = width.syntax().text().to_string();
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn collect_lucid_ports(port_list: lucid_syntax::ast::PortList, out: &mut Vec<RawModuleSignal>) {
+    for port in port_list.ports() {
+        let Some(pname) = port.name() else {
+            continue;
+        };
+        let name = pname.text();
+        if name.is_empty() {
+            continue;
+        }
+        let kind_label = match port
+            .direction()
+            .and_then(|dir| dir.token())
+            .map(|tok| tok.kind())
+        {
+            Some(lucid_syntax::SyntaxKind::INPUT_KW) => "in",
+            Some(lucid_syntax::SyntaxKind::OUTPUT_KW) => "out",
+            Some(lucid_syntax::SyntaxKind::INOUT_KW) => "inout",
+            _ => "port",
+        };
+        out.push(RawModuleSignal {
+            name,
+            kind_label,
+            suffix: "",
+            raw_width: format_lucid_width(port.width()),
+        });
+    }
+}
+
+fn collect_lucid_body_signals(syntax: &lucid_syntax::SyntaxNode, out: &mut Vec<RawModuleSignal>) {
+    for child in syntax.children() {
+        if let Some(sig) = lucid_syntax::ast::SigDec::cast(child.clone()) {
+            if let Some(name) = sig.name() {
+                let text = name.text();
+                if !text.is_empty() {
+                    out.push(RawModuleSignal {
+                        name: text,
+                        kind_label: "sig",
+                        suffix: "",
+                        raw_width: format_lucid_width(sig.width()),
+                    });
+                }
+            }
+        } else if let Some(dff) = lucid_syntax::ast::DffDec::cast(child.clone()) {
+            if let Some(name) = dff.name() {
+                let text = name.text();
+                if !text.is_empty() {
+                    out.push(RawModuleSignal {
+                        name: text,
+                        kind_label: "dff",
+                        suffix: ".q",
+                        raw_width: format_lucid_width(dff.width()),
+                    });
+                }
+            }
+        } else if let Some(block) = lucid_syntax::ast::AssignBlock::cast(child) {
+            collect_lucid_body_signals(block.syntax(), out);
+        }
+    }
+}
+
+fn extract_lucid_module_signals(text: &str, module_name: &str) -> Vec<RawModuleSignal> {
+    let parsed = lucid_syntax::parse(text);
+    let mut modules: Vec<(
+        String,
+        Option<lucid_syntax::ast::PortList>,
+        Option<lucid_syntax::SyntaxNode>,
+    )> = Vec::new();
+    for item in parsed.tree().items() {
+        match item {
+            lucid_syntax::ast::Item::Module(module) => {
+                if let Some(name) = module.name().map(|n| n.text())
+                    && !name.is_empty()
+                {
+                    modules.push((
+                        name,
+                        module.port_list(),
+                        module.body().map(|b| b.syntax().clone()),
+                    ));
+                }
+            }
+            lucid_syntax::ast::Item::HlsModule(module) => {
+                if let Some(name) = module.name().map(|n| n.text())
+                    && !name.is_empty()
+                {
+                    modules.push((
+                        name,
+                        module.port_list(),
+                        module.body().map(|b| b.syntax().clone()),
+                    ));
+                }
+            }
+            lucid_syntax::ast::Item::Global(_) => {}
+        }
+    }
+    let chosen = modules
+        .iter()
+        .find(|(name, _, _)| name == module_name)
+        .or_else(|| modules.first());
+    let Some((_, port_list, body)) = chosen else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(port_list) = port_list {
+        collect_lucid_ports(port_list.clone(), &mut out);
+    }
+    if let Some(body) = body {
+        collect_lucid_body_signals(body, &mut out);
+    }
+    out
+}
+
+fn collect_module_signal_leaves(
+    items: &[RawModuleSignal],
     prefix: &str,
     hierarchy: &DesignHierarchy,
     seen: &mut HashSet<String>,
     out: &mut Vec<SignalTreeLeaf>,
 ) {
     for item in items {
-        let (kind_label, suffix) = match item.kind {
-            OutlineKind::PortInput => ("in", ""),
-            OutlineKind::PortOutput => ("out", ""),
-            OutlineKind::PortInOut => ("inout", ""),
-            OutlineKind::Port => ("port", ""),
-            OutlineKind::Signal => ("sig", ""),
-            OutlineKind::Dff => ("dff", ".q"),
-            _ => continue,
-        };
-        let local_name = format!("{}{suffix}", item.name);
+        let local_name = format!("{}{}", item.name, item.suffix);
         let full_path = if prefix.is_empty() {
             local_name.clone()
         } else {
             format!("{prefix}.{local_name}")
         };
         let resolved = hierarchy.resolved_signal_width(prefix, &local_name);
-        let width_hint = match (resolved, item.detail.as_deref()) {
+        let width_hint = match (resolved, item.raw_width.as_deref()) {
             // Keep scalar 1-bit declarations (e.g. `input clk`, `sig rst`) uncluttered.
             (Some("[1]"), None) => None,
             // Always prefer elaborated widths (including `[1]` when parameterized, e.g. `out[OUT_SIZE]` with OUT_SIZE = 1).
@@ -2220,7 +2332,7 @@ fn collect_outline_leaves(
             out.push(SignalTreeLeaf {
                 local_name,
                 full_path,
-                kind_label,
+                kind_label: item.kind_label,
                 width_hint,
             });
         }
@@ -2317,11 +2429,11 @@ fn flatten_visible_signal_tree(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, path::Path};
+    use std::collections::HashSet;
 
-    use alchitry_project::{FileRole, Language, OutlineKind, Workspace, extract_file_outline};
+    use alchitry_project::{FileRole, Workspace};
 
-    use super::{SignalTreeLeaf, collect_outline_leaves};
+    use super::{SignalTreeLeaf, collect_module_signal_leaves, extract_lucid_module_signals};
 
     #[test]
     fn signal_tree_uses_resolved_widths_per_instance() {
@@ -2363,22 +2475,11 @@ module top (
         ws.set_top(Some("top".to_owned()));
 
         let hierarchy = ws.design_hierarchy_with_resolved_widths();
-        let outline =
-            extract_file_outline(Language::Lucid, Path::new("source/child.luc"), child_src);
-        let module = outline
-            .iter()
-            .find(|item| item.kind == OutlineKind::Module && item.name == "child")
-            .expect("child module outline");
+        let raw_signals = extract_lucid_module_signals(child_src, "child");
 
         let mut seen_c8 = HashSet::new();
         let mut leaves_c8: Vec<SignalTreeLeaf> = Vec::new();
-        collect_outline_leaves(
-            &module.children,
-            "c8",
-            &hierarchy,
-            &mut seen_c8,
-            &mut leaves_c8,
-        );
+        collect_module_signal_leaves(&raw_signals, "c8", &hierarchy, &mut seen_c8, &mut leaves_c8);
         assert_eq!(
             leaves_c8
                 .iter()
@@ -2389,13 +2490,7 @@ module top (
 
         let mut seen_c1 = HashSet::new();
         let mut leaves_c1: Vec<SignalTreeLeaf> = Vec::new();
-        collect_outline_leaves(
-            &module.children,
-            "c1",
-            &hierarchy,
-            &mut seen_c1,
-            &mut leaves_c1,
-        );
+        collect_module_signal_leaves(&raw_signals, "c1", &hierarchy, &mut seen_c1, &mut leaves_c1);
         assert_eq!(
             leaves_c1
                 .iter()

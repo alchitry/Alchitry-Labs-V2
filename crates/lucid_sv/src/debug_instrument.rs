@@ -702,6 +702,129 @@ pub fn required_debugger_components(
     required_components
 }
 
+fn param_min_u64(val: u64) -> lucid_analysis::value::Value {
+    let int = num_bigint::BigInt::from(val);
+    let width = lucid_analysis::value::BitList::minimum_bits(&int);
+    lucid_analysis::value::Value::Bits(lucid_analysis::value::BitList::from_bigint(
+        &int, width, false,
+    ))
+}
+
+fn param_u32(val: u32) -> lucid_analysis::value::Value {
+    let int = num_bigint::BigInt::from(val);
+    lucid_analysis::value::Value::Bits(lucid_analysis::value::BitList::from_bigint(&int, 32, false))
+}
+
+/// Returns the concrete [`crate::ExternalLucidInstance`] descriptors for the
+/// debugger core and transport that [`instrument_translation`] will instantiate
+/// in `spec.top_module`, so `lucid_sv` monomorphization emits matching
+/// specializations and SystemVerilog dispatch wrappers.
+pub fn debugger_external_instances(
+    spec: &DebugInstrumentSpec,
+    probe_width: u32,
+    capture_width: u32,
+) -> Vec<crate::ExternalLucidInstance> {
+    let hash_lo = (spec.schema_hash & 0xFFFF_FFFF) as u32;
+    let hash_hi = (spec.schema_hash >> 32) as u32;
+
+    let core = match spec.profile {
+        InstrumentProfile::Simple => crate::ExternalLucidInstance {
+            module: "dbg_core_simple".to_owned(),
+            params: vec![
+                (
+                    "PROBE_WIDTH".to_owned(),
+                    param_min_u64(u64::from(probe_width)),
+                ),
+                (
+                    "RAM_DEPTH".to_owned(),
+                    param_min_u64(u64::from(spec.ram_depth)),
+                ),
+                ("SCHEMA_HASH_LO".to_owned(), param_u32(hash_lo)),
+                ("SCHEMA_HASH_HI".to_owned(), param_u32(hash_hi)),
+            ],
+        },
+        InstrumentProfile::Balanced => crate::ExternalLucidInstance {
+            module: "dbg_core_balanced".to_owned(),
+            params: vec![
+                (
+                    "PROBE_WIDTH".to_owned(),
+                    param_min_u64(u64::from(probe_width)),
+                ),
+                (
+                    "RAM_DEPTH".to_owned(),
+                    param_min_u64(u64::from(spec.ram_depth)),
+                ),
+                (
+                    "TAG_WIDTH".to_owned(),
+                    param_min_u64(u64::from(
+                        spec.ram_width.saturating_sub(probe_width).clamp(4, 16),
+                    )),
+                ),
+                ("SCHEMA_HASH_LO".to_owned(), param_u32(hash_lo)),
+                ("SCHEMA_HASH_HI".to_owned(), param_u32(hash_hi)),
+            ],
+        },
+        InstrumentProfile::Full => crate::ExternalLucidInstance {
+            module: "dbg_core_full".to_owned(),
+            params: vec![
+                (
+                    "PROBE_WIDTH".to_owned(),
+                    param_min_u64(u64::from(probe_width)),
+                ),
+                (
+                    "CAPTURE_WIDTH".to_owned(),
+                    param_min_u64(u64::from(capture_width)),
+                ),
+                (
+                    "RAM_WIDTH".to_owned(),
+                    param_min_u64(u64::from(spec.ram_width)),
+                ),
+                (
+                    "RAM_DEPTH".to_owned(),
+                    param_min_u64(u64::from(spec.ram_depth)),
+                ),
+                (
+                    "PAGE_WORDS".to_owned(),
+                    param_min_u64(u64::from(spec.page_words)),
+                ),
+                ("SCHEMA_HASH_LO".to_owned(), param_u32(hash_lo)),
+                ("SCHEMA_HASH_HI".to_owned(), param_u32(hash_hi)),
+            ],
+        },
+    };
+
+    let cfg_fifo_depth = recommended_cfg_fifo_depth(spec.profile, probe_width);
+    let transport = match spec.transport {
+        InstrumentTransport::Jtag { chain } => crate::ExternalLucidInstance {
+            module: "dbg_transport_jtag".to_owned(),
+            params: vec![
+                ("JTAG_CHAIN".to_owned(), param_min_u64(u64::from(chain))),
+                (
+                    "CFG_FIFO_DEPTH".to_owned(),
+                    param_min_u64(u64::from(cfg_fifo_depth)),
+                ),
+            ],
+        },
+        InstrumentTransport::Uart { clk_freq_hz, baud } => crate::ExternalLucidInstance {
+            module: "dbg_transport_uart".to_owned(),
+            params: vec![
+                ("CLK_FREQ".to_owned(), param_min_u64(clk_freq_hz)),
+                ("BAUD".to_owned(), param_min_u64(u64::from(baud))),
+            ],
+        },
+        InstrumentTransport::Spi => crate::ExternalLucidInstance {
+            module: "dbg_transport_spi".to_owned(),
+            params: Vec::new(),
+        },
+        InstrumentTransport::Ft => crate::ExternalLucidInstance {
+            module: "dbg_transport_ft".to_owned(),
+            params: Vec::new(),
+        },
+    };
+
+    vec![core, transport]
+}
+
 /// Applies signal bubbling and top-level hardware debugger instantiation to a
 /// [`Translation`] in-place.
 pub fn instrument_translation(
@@ -1041,13 +1164,19 @@ mod tests {
                             kind: "DffQ".into(),
                             start: 0,
                             end: 0,
+                            shape: None,
                             dims: vec![8],
                         }],
                         instances: vec![crate::InstanceName {
                             lucid_name: "sub".into(),
                             sv_name: "sub".into(),
+                            lucid_module: "child_mod".into(),
                             sv_module: "child_mod".into(),
+                            array_dims: 0,
+                            start: 0,
+                            end: 0,
                         }],
+                        timing_constraints: Vec::new(),
                     },
                     ModuleName {
                         lucid_module: "child_mod".into(),
@@ -1060,13 +1189,16 @@ mod tests {
                             kind: "DffQ".into(),
                             start: 0,
                             end: 0,
+                            shape: None,
                             dims: vec![4],
                         }],
                         instances: Vec::new(),
+                        timing_constraints: Vec::new(),
                     },
                 ],
             },
             diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
         };
 
         let spec = DebugInstrumentSpec {
@@ -1137,6 +1269,7 @@ mod tests {
             ],
             name_map: NameMap::default(),
             diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
         };
 
         // Signal order (LSB -> MSB):
@@ -1203,6 +1336,7 @@ mod tests {
             ],
             name_map: NameMap::default(),
             diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
         };
 
         let spec = DebugInstrumentSpec {
@@ -1269,6 +1403,7 @@ mod tests {
             ],
             name_map: NameMap::default(),
             diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
         };
 
         let spec = DebugInstrumentSpec {
@@ -1349,6 +1484,7 @@ mod tests {
             }],
             name_map: NameMap::default(),
             diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
         }
         };
 

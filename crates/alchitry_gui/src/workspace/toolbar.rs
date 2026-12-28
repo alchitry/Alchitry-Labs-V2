@@ -6,8 +6,8 @@ use super::{
         NewLucidFile, NewPcfFile, NewProject, NewPythonTestbench, NewSdcFile, NewSystemVerilogFile,
         NewSystemVerilogTestbench, NewXdcFile, OpenCommandPalette, OpenHardwareDebugger,
         OpenPinPlanner, OpenProject, OpenSettings, OpenTimingAnalyzer,
-        PreviewGeneratedSystemVerilog, QuickOpen,
-        ReplaceInProject, RunSimulation, SaveFiles, SaveProjectCopy, SwitchToLoader,
+        PreviewGeneratedSystemVerilog, QuickOpen, ReplaceInProject, RunSimulation, SaveFiles,
+        SaveProjectCopy, SwitchToLoader,
     },
     shell::WorkspaceShell,
 };

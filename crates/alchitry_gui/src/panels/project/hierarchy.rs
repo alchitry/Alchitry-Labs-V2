@@ -440,6 +440,7 @@ mod tests {
             top_module: Some("top".to_owned()),
             root: Some(root),
             unreferenced: vec![orphan],
+            resolved_signal_widths: Default::default(),
         };
 
         let mut keys = HashSet::new();

@@ -386,7 +386,7 @@ fn emit_dispatch_body(
                         clauses.push(format!("($signed({sv_param}) == -{width}'sd{mag})"));
                     } else if let Some(int) = bits.to_bigint(false) {
                         let width = bits.bits.len();
-                        if width <= 32 {
+                        if width <= 32 && int <= BigInt::from(i32::MAX) {
                             clauses.push(format!("({sv_param} == {int})"));
                         } else {
                             clauses.push(format!("({sv_param} == {width}'d{int})"));
