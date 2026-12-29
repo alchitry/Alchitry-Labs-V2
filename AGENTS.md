@@ -92,7 +92,7 @@ Whenever a change (or rework) is "done" and local verification checks pass, **au
 3. **Handle the verdict:**
    - **`APPROVE`:** Proceed to commit (recording the review in the `Reviewed-By:` trailer) and publish.
    - **`CHANGES_REQUESTED`:** Fix all valid blocking issues, re-run the relevant local verification checks, and invoke a **fresh** `alchitry-reviewer` (`Model: "pro"`) pass on the updated diff. If you believe a blocking finding is a false positive, verify it in code and note your concrete rationale when launching pass 2 so the fresh reviewer can evaluate it independently.
-   - **Loop cap:** Run at most **2 review passes** (initial review + 1 re-review after fixes). If any blocking issue remains unresolved after 2 passes, do not mark `APPROVE` or push to `refs/review/ready/*`—report the remaining findings (and any disputed rationale) to the user.
+   - **Loop cap:** Run at most **3 review passes** (initial review + 2 re-review after fixes). If any blocking issue remains unresolved after 3 passes, do not mark `APPROVE` or push to `refs/review/ready/*`—report the remaining findings (and any disputed rationale) to the user.
 4. **Exceptions & recursion guard:**
    - Intermediate `refs/review/wip/<slug>` checkpoints do not require an independent review; the review is required before marking work ready (`refs/review/ready/<slug>`) or completing a local-only change, unless the user explicitly opts out.
    - This step applies **only** to the implementing agent. Any subagent acting as a reviewer must never spawn another reviewer, edit files, or push Git refs.
