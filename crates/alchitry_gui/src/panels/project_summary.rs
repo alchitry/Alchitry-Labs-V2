@@ -392,6 +392,7 @@ impl Render for ProjectSummaryPanel {
                     }
                 )
             };
+            let status_len = label.len();
             if multi_clock {
                 label.push_str(&format!(" · {} clocks", timing.clocks.len()));
             }
@@ -453,13 +454,12 @@ impl Render for ProjectSummaryPanel {
                                 });
                             });
                         })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_color(timing_color)
-                                .child(label),
-                        )
+                        .child(div().flex_1().min_w_0().text_color(theme.foreground).child(
+                            StyledText::new(label).with_highlights([(
+                                0..status_len,
+                                HighlightStyle::color(timing_color),
+                            )]),
+                        ))
                         .child(
                             div()
                                 .flex_shrink_0()
