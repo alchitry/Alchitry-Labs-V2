@@ -12,7 +12,7 @@ on:
           - beta
           - stable
       action:
-        description: "Conveyor target: site (build artifact only), copied-site (GitHub Release + gh-pages), or publish (+ MS Store + AUR; disallowed for nightly)"
+        description: "Conveyor target: site (build artifact only), copied-site (GitHub Release + gh-pages; also updates AUR for nightly when AUR_SSH_PRIVATE_KEY is set), or publish (+ MS Store + AUR; disallowed for nightly)"
         type: choice
         default: site
         options:
@@ -91,7 +91,7 @@ jobs:
               ;;
           esac
           if [ "$INPUT_CHANNEL" = "nightly" ] && [ "$INPUT_ACTION" = "publish" ]; then
-            echo "Error: nightly channel only supports 'site' and 'copied-site' (never MS Store or AUR)." >&2
+            echo "Error: nightly channel only supports 'site' and 'copied-site' (never Microsoft Store)." >&2
             exit 1
           fi
       - uses: actions/checkout@v7
@@ -193,7 +193,7 @@ jobs:
               CONFIG_FILE="nightly.conf"
               LOCAL_CONF="conveyor-local-nightly.conf"
               if [ "$INPUT_ACTION" = "publish" ]; then
-                echo "Error: nightly channel only supports 'site' and 'copied-site' (never MS Store or AUR)." >&2
+                echo "Error: nightly channel only supports 'site' and 'copied-site' (never Microsoft Store)." >&2
                 exit 1
               fi
               ;;
@@ -517,7 +517,7 @@ jobs:
   update-aur:
     name: Update AUR (${{ needs.package.outputs.channel }})
     needs: [package]
-    if: inputs.action == 'publish' && needs.package.outputs.channel != 'nightly'
+    if: inputs.action == 'publish' || (needs.package.outputs.channel == 'nightly' && inputs.action == 'copied-site')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: ${{ inputs.channel || 'beta' }}
@@ -536,13 +536,24 @@ jobs:
             exit 0
           fi
 
-          if [ "$CHANNEL" = "stable" ]; then
-            PKG="alchitry-labs-bin"
-            URL="https://github.com/alchitry/Alchitry-Labs-V2/releases/download/${VERSION}/alchitry-labs-${VERSION}-linux-amd64.tar.gz"
-          else
-            PKG="alchitry-labs-beta-bin"
-            URL="https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/${VERSION}/alchitry-labs-beta-${VERSION}-linux-amd64.tar.gz"
-          fi
+          case "$CHANNEL" in
+            stable)
+              PKG="alchitry-labs-bin"
+              URL="https://github.com/alchitry/Alchitry-Labs-V2/releases/download/${VERSION}/alchitry-labs-${VERSION}-linux-amd64.tar.gz"
+              ;;
+            beta)
+              PKG="alchitry-labs-beta-bin"
+              URL="https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/${VERSION}/alchitry-labs-beta-${VERSION}-linux-amd64.tar.gz"
+              ;;
+            nightly)
+              PKG="alchitry-labs-nightly-bin"
+              URL="https://github.com/alchitry/Alchitry-Labs-V2-Nightly/releases/download/${VERSION}/alchitry-labs-nightly-${VERSION}-linux-amd64.tar.gz"
+              ;;
+            *)
+              echo "Error: unsupported release channel '$CHANNEL'" >&2
+              exit 1
+              ;;
+          esac
 
           echo "Downloading $URL to compute SHA256..."
           SHA256="$(curl -fsSL "$URL" | sha256sum | awk '{print $1}')"
@@ -558,6 +569,11 @@ jobs:
           git clone "ssh://aur@aur.archlinux.org/${PKG}.git" aur-repo
           cd aur-repo
 
+          if [ ! -f PKGBUILD ]; then
+            echo "Error: PKGBUILD not found in AUR repo '${PKG}'. Push an initial PKGBUILD and .SRCINFO to ssh://aur@aur.archlinux.org/${PKG}.git first." >&2
+            exit 1
+          fi
+
           python3 - "$VERSION" "$SHA256" "$URL" <<'PY'
           import pathlib, re, sys
 
@@ -565,9 +581,17 @@ jobs:
 
           pkgbuild = pathlib.Path("PKGBUILD")
           text = pkgbuild.read_text(encoding="utf-8")
-          text = re.sub(r"(?m)^pkgver=.*$", f"pkgver={version}", text)
-          text = re.sub(r"(?m)^pkgrel=.*$", "pkgrel=1", text)
-          text = re.sub(r'(?m)^sha256sums=\(".*"\)', f'sha256sums=("{sha256}")', text)
+          text, pkgver_count = re.subn(r"(?m)^pkgver=.*$", f"pkgver={version}", text)
+          text, pkgrel_count = re.subn(r"(?m)^pkgrel=.*$", "pkgrel=1", text)
+          text, sha_count = re.subn(
+              r"""(?m)^sha256sums=\(["'][^"']*["']\)$""",
+              f'sha256sums=("{sha256}")',
+              text,
+          )
+          if pkgver_count != 1 or pkgrel_count != 1 or sha_count != 1:
+              raise SystemExit(
+                  f"Unexpected PKGBUILD replacements: pkgver={pkgver_count}, pkgrel={pkgrel_count}, sha256sums={sha_count}"
+              )
           pkgbuild.write_text(text, encoding="utf-8")
 
           srcinfo = pathlib.Path(".SRCINFO")
