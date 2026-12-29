@@ -137,11 +137,17 @@ pub(crate) fn debugger_worker(
     events: async_channel::Sender<DebuggerEvent>,
 ) {
     let result = (|| -> Result<(), String> {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let channel = match mode {
             DebuggerTransportMode::Uart { .. } => UsbChannel::Serial,
             DebuggerTransportMode::Jtag { .. } | DebuggerTransportMode::Spi => UsbChannel::Jtag,
         };
         let lease = connections.acquire_channel_lease(board, index, channel)?;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         let transport = open_transport(&connections, &lease, mode)?;
         let mut client = DebugClient::new(transport);
         run_client_loop(

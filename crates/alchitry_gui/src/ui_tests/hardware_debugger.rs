@@ -551,6 +551,63 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
         window.render_frame(cx);
         assert!(window.try_find(("dbg-bit-row", bit0_id)).is_none());
 
+        // Reconnecting after a bitstream load must NOT panic with a re-entrant entity update.
+        {
+            use crate::panels::debugger::PausedForLoad;
+            use crate::services::board_connections::{BoardSnapshot, ConnectedBoard};
+            use alchitry_boards::Board;
+            use alchitry_interface::UsbBackend;
+
+            let present_snap = BoardSnapshot::from_connected_boards(
+                vec![ConnectedBoard::new(Board::Au, 0)],
+                UsbBackend::LibUsb,
+                1,
+            );
+            panel.update(cx, |panel, cx| {
+                panel.finish_reconnect_after_load(
+                    PausedForLoad {
+                        board: Board::Au,
+                        device_index: 0,
+                    },
+                    &present_snap,
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                panel.read(cx).state.status_message,
+                "Connecting to Alchitry Au…"
+            );
+            assert!(panel.read(cx).last_error.is_none());
+            panel.update(cx, |panel, cx| {
+                panel.disconnect(None, cx);
+            });
+            window.render_frame(cx);
+
+            // Missing board after load reports a clear reconnect error without panicking.
+            let empty_snap = BoardSnapshot::from_connected_boards(vec![], UsbBackend::LibUsb, 2);
+            panel.update(cx, |panel, cx| {
+                panel.finish_reconnect_after_load(
+                    PausedForLoad {
+                        board: Board::Au,
+                        device_index: 0,
+                    },
+                    &empty_snap,
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                panel.read(cx).last_error.as_deref(),
+                Some("Reconnect failed: Alchitry Au · 1 is no longer available")
+            );
+            panel.update(cx, |panel, cx| {
+                panel.disconnect(None, cx);
+            });
+            window.render_frame(cx);
+        }
+
         // Switching to a fresh project with no manifest must clear prior capture/manifest state
         // and return to Probe Setup instead of leaking the old project's probes and waveform.
         let (_other_dir, other_project_path) = project();

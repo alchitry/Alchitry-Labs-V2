@@ -125,9 +125,10 @@ struct ActiveDebuggerConnection {
     commands: async_channel::Sender<DebuggerCommand>,
 }
 
-struct PausedForLoad {
-    board: Board,
-    device_index: usize,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PausedForLoad {
+    pub(crate) board: Board,
+    pub(crate) device_index: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,7 +181,7 @@ pub(crate) struct HardwareDebuggerPanel {
     /// Tracks an in-flight Arm (`Some(false)`) or Start Stream (`Some(true)`) request so
     /// the action button flips immediately to Cancel / Stop before the next status poll.
     pending_capture_mode: Option<bool>,
-    last_error: Option<String>,
+    pub(crate) last_error: Option<String>,
     last_capture_samples: Option<u64>,
     last_capture_dropped: u32,
     show_more_options: bool,
@@ -735,88 +736,94 @@ impl HardwareDebuggerPanel {
         let mode = self.transport_mode_for_board(board);
 
         let stop = Arc::new(AtomicBool::new(false));
-        let streaming_frame_pending = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (evt_tx, evt_rx) = async_channel::unbounded();
+        let streaming_frame_pending = Arc::new(AtomicBool::new(false));
 
-        let connections = self.board_connections.read(cx).handle();
-        let worker_stop = stop.clone();
-        let worker_frame_pending = streaming_frame_pending.clone();
-        thread::Builder::new()
-            .name("alchitry-hw-debugger".to_owned())
-            .spawn(move || {
-                debugger_worker(
-                    connections,
-                    board,
-                    device_index,
-                    mode,
-                    worker_stop,
-                    worker_frame_pending,
-                    cmd_rx,
-                    evt_tx,
-                );
-            })
-            .expect("spawn hardware debugger worker");
+        // Skip spawning real USB hardware threads under `cargo test` while keeping
+        // the worker pipeline compiled and type-checked in all targets.
+        if !cfg!(test) {
+            let connections = self.board_connections.read(cx).handle();
+            let worker_stop = stop.clone();
+            let worker_frame_pending = streaming_frame_pending.clone();
+            thread::Builder::new()
+                .name("alchitry-hw-debugger".to_owned())
+                .spawn(move || {
+                    debugger_worker(
+                        connections,
+                        board,
+                        device_index,
+                        mode,
+                        worker_stop,
+                        worker_frame_pending,
+                        cmd_rx,
+                        evt_tx,
+                    );
+                })
+                .expect("spawn hardware debugger worker");
+        }
 
-        let task_stop = stop.clone();
         self.connection = Some(ActiveDebuggerConnection {
             board,
             device_index,
-            stop,
+            stop: stop.clone(),
             commands: cmd_tx,
         });
         self.state.status_message = format!("Connecting to {}…", board.name());
         self.active_tab = DebuggerViewTab::Capture;
 
-        let panel = cx.entity().downgrade();
-        cx.spawn_in(window, async move |_, cx| {
-            while let Ok(first) = evt_rx.recv().await {
-                let mut batch = vec![first];
-                while let Ok(next) = evt_rx.try_recv() {
-                    match (batch.last(), &next) {
-                        (
-                            Some(DebuggerEvent::CaptureComplete {
-                                streaming_update: true,
-                                ..
-                            }),
-                            DebuggerEvent::CaptureComplete {
-                                streaming_update: true,
-                                ..
-                            },
-                        )
-                        | (Some(DebuggerEvent::Status(_)), DebuggerEvent::Status(_)) => {
-                            if let Some(last) = batch.last_mut() {
-                                *last = next;
+        if !cfg!(test) {
+            let task_stop = stop;
+            let panel = cx.entity().downgrade();
+            cx.spawn_in(window, async move |_, cx| {
+                while let Ok(first) = evt_rx.recv().await {
+                    let mut batch = vec![first];
+                    while let Ok(next) = evt_rx.try_recv() {
+                        match (batch.last(), &next) {
+                            (
+                                Some(DebuggerEvent::CaptureComplete {
+                                    streaming_update: true,
+                                    ..
+                                }),
+                                DebuggerEvent::CaptureComplete {
+                                    streaming_update: true,
+                                    ..
+                                },
+                            )
+                            | (Some(DebuggerEvent::Status(_)), DebuggerEvent::Status(_)) => {
+                                if let Some(last) = batch.last_mut() {
+                                    *last = next;
+                                }
                             }
+                            _ => batch.push(next),
                         }
-                        _ => batch.push(next),
+                    }
+                    let had_capture_event = batch
+                        .iter()
+                        .any(|ev| matches!(ev, DebuggerEvent::CaptureComplete { .. }));
+                    let keep_going = panel.update_in(cx, |panel, window, cx| {
+                        if task_stop.load(Ordering::Relaxed) {
+                            return false;
+                        }
+                        for event in batch {
+                            panel.handle_worker_event(event, window, cx);
+                        }
+                        true
+                    });
+                    if had_capture_event {
+                        streaming_frame_pending.store(false, Ordering::Release);
+                    }
+                    if !matches!(keep_going, Ok(true)) {
+                        break;
                     }
                 }
-                let had_capture_event = batch
-                    .iter()
-                    .any(|ev| matches!(ev, DebuggerEvent::CaptureComplete { .. }));
-                let keep_going = panel.update_in(cx, |panel, window, cx| {
-                    if task_stop.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    for event in batch {
-                        panel.handle_worker_event(event, window, cx);
-                    }
-                    true
-                });
-                if had_capture_event {
-                    streaming_frame_pending.store(false, Ordering::Release);
-                }
-                if !matches!(keep_going, Ok(true)) {
-                    break;
-                }
-            }
-        })
-        .detach();
+            })
+            .detach();
+        }
         cx.notify();
     }
 
-    fn disconnect(&mut self, reason: Option<&str>, cx: &mut Context<Self>) {
+    pub(crate) fn disconnect(&mut self, reason: Option<&str>, cx: &mut Context<Self>) {
         if let Some(conn) = self.connection.take() {
             conn.stop.store(true, Ordering::Relaxed);
         }
@@ -877,42 +884,12 @@ impl HardwareDebuggerPanel {
                         async move { connections.refresh_and_snapshot(Duration::from_millis(600)) },
                     )
                     .await;
-                let _ = panel.update(cx, |panel, cx| {
-                    if panel.connection.is_some()
-                        || !panel.auto_reconnect_on_load
-                        || panel.paused_for_load.is_some()
-                    {
-                        panel.reconnecting_after_load = false;
-                        return;
-                    }
-                    if let Some(error) = &snapshot.last_error {
-                        panel.reconnecting_after_load = false;
-                        panel.last_error = Some(format!("Reconnect failed: {error}"));
-                        panel.notify_tab_group(cx);
-                        cx.notify();
-                        return;
-                    }
-                    let target = (paused.board, paused.device_index);
-                    let target_present = snapshot.has_board_at(paused.board, paused.device_index);
-                    panel.board_connection.apply_snapshot(&snapshot);
-                    if target_present {
-                        panel.board_connection.select(Some(target));
-                        let entity = cx.entity();
-                        let _ = window_handle.update(cx, |_, window, cx| {
-                            entity.update(cx, |panel, cx| {
-                                panel.connect_with(paused.board, paused.device_index, window, cx);
-                            });
-                        });
-                    } else {
-                        panel.reconnecting_after_load = false;
-                        panel.last_error = Some(format!(
-                            "Reconnect failed: {} · {} is no longer available",
-                            paused.board.name(),
-                            paused.device_index + 1
-                        ));
-                        panel.notify_tab_group(cx);
-                        cx.notify();
-                    }
+                // Update the window BEFORE updating `panel` so `connect_with` runs
+                // inside a single non-reentrant `panel.update` borrow.
+                let _ = window_handle.update(cx, |_, window, cx| {
+                    let _ = panel.update(cx, |panel, cx| {
+                        panel.finish_reconnect_after_load(paused, &snapshot, window, cx);
+                    });
                 });
             })
             .detach();
@@ -925,10 +902,53 @@ impl HardwareDebuggerPanel {
         }
     }
 
+    pub(crate) fn finish_reconnect_after_load(
+        &mut self,
+        paused: PausedForLoad,
+        snapshot: &BoardSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection.is_some()
+            || !self.auto_reconnect_on_load
+            || self.paused_for_load.is_some()
+        {
+            self.reconnecting_after_load = false;
+            cx.notify();
+            return;
+        }
+        if let Some(error) = &snapshot.last_error {
+            self.reconnecting_after_load = false;
+            self.last_error = Some(format!("Reconnect failed: {error}"));
+            self.notify_tab_group(cx);
+            cx.notify();
+            return;
+        }
+        let target = (paused.board, paused.device_index);
+        let target_present = snapshot.has_board_at(paused.board, paused.device_index);
+        self.board_connection.apply_snapshot(snapshot);
+        if target_present {
+            self.board_connection.select(Some(target));
+            self.connect_with(paused.board, paused.device_index, window, cx);
+        } else {
+            self.reconnecting_after_load = false;
+            self.last_error = Some(format!(
+                "Reconnect failed: {} · {} is no longer available",
+                paused.board.name(),
+                paused.device_index + 1
+            ));
+            self.notify_tab_group(cx);
+            cx.notify();
+        }
+    }
+
     fn toggle_auto_reconnect(&mut self, cx: &mut Context<Self>) {
         self.auto_reconnect_on_load = !self.auto_reconnect_on_load;
-        if !self.auto_reconnect_on_load && self.paused_for_load.take().is_some() {
-            self.state.status_message = "Disconnected".to_owned();
+        if !self.auto_reconnect_on_load {
+            self.reconnecting_after_load = false;
+            if self.paused_for_load.take().is_some() {
+                self.state.status_message = "Disconnected".to_owned();
+            }
         }
         cx.notify();
     }
