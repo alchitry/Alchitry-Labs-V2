@@ -466,9 +466,20 @@ impl Workspace {
         diag: &Diagnostic,
         actions: &mut Vec<WorkspaceCodeAction>,
     ) {
-        let Some(module) = root.items().find_map(|item| match item {
+        let Some(candidates) = root.items().find_map(|item| match item {
             ast::Item::Module(m) if ranges_intersect(m.syntax().text_range(), diag.range) => {
-                Some(m)
+                Some(collect_all_module_identifiers(
+                    m.param_list(),
+                    m.port_list(),
+                    m.body().as_ref().map(ast::AstNode::syntax),
+                ))
+            }
+            ast::Item::HlsModule(m) if ranges_intersect(m.syntax().text_range(), diag.range) => {
+                Some(collect_all_module_identifiers(
+                    m.param_list(),
+                    m.port_list(),
+                    m.body().as_ref().map(ast::AstNode::syntax),
+                ))
             }
             _ => None,
         }) else {
@@ -489,7 +500,6 @@ impl Workspace {
             }
             (diag.range, raw.to_owned())
         };
-        let candidates = collect_all_module_identifiers(&module);
         for (idx, suggestion) in best_name_suggestions(&bad_name, &candidates, 2)
             .into_iter()
             .enumerate()
@@ -676,16 +686,40 @@ fn collect_unused_output_actions(
                 .last()
                 .map(|t| t.text_range().start())
         {
+            let trailing_comma_end = call_node
+                .syntax()
+                .children_with_tokens()
+                .filter(|e| e.text_range().end() <= r_paren_start)
+                .filter(|e| match e.as_token() {
+                    Some(t) => !t.kind().is_trivia(),
+                    None => true,
+                })
+                .last()
+                .and_then(|e| e.into_token())
+                .filter(|t| t.kind() == SyntaxKind::COMMA)
+                .map(|t| t.text_range().end());
             let joined = to_add.join(", ");
-            let insert_text = if existing_ports.is_empty() {
-                joined.clone()
+            let (edit_range, insert_text) = if existing_ports.is_empty() {
+                (TextRange::empty(r_paren_start), joined.clone())
+            } else if let Some(comma_end) = trailing_comma_end {
+                let between = text
+                    .get(usize::from(comma_end)..usize::from(r_paren_start))
+                    .unwrap_or_default();
+                if between.bytes().all(|b| matches!(b, b' ' | b'\t')) {
+                    (
+                        TextRange::new(comma_end, r_paren_start),
+                        format!(" {joined}"),
+                    )
+                } else {
+                    (TextRange::empty(comma_end), format!(" {joined}"))
+                }
             } else {
-                format!(", {joined}")
+                (TextRange::empty(r_paren_start), format!(", {joined}"))
             };
             actions.push(WorkspaceCodeAction {
                 title: format!("Add '{joined}' to #[allow(unconnected(...))]"),
                 kind: CodeActionKind::QuickFix,
-                edits: vec![(file, TextRange::empty(r_paren_start), insert_text)],
+                edits: vec![(file, edit_range, insert_text)],
                 is_preferred: true,
                 diagnostic_code: Some(codes::INSTANCE_OUTPUT_UNCONNECTED.to_owned()),
             });
@@ -1345,26 +1379,38 @@ fn insert_struct_const_members_edit(
     ))
 }
 
-fn collect_all_module_identifiers(module: &ast::Module) -> Vec<String> {
+fn collect_all_module_identifiers(
+    param_list: Option<ast::ParamList>,
+    port_list: Option<ast::PortList>,
+    body: Option<&SyntaxNode>,
+) -> Vec<String> {
     let mut names = Vec::new();
-    if let Some(params) = module.param_list() {
+    if let Some(params) = param_list {
         for p in params.params() {
             if let Some(n) = p.name() {
                 names.push(n.text());
             }
         }
     }
-    if let Some(ports) = module.port_list() {
+    if let Some(ports) = port_list {
         for p in ports.ports() {
             if let Some(n) = p.name() {
                 names.push(n.text());
             }
         }
     }
-    if let Some(body) = module.body() {
-        for node in body.syntax().descendants() {
+    if let Some(body) = body {
+        for node in body.descendants() {
             if let Some(s) = ast::SigDec::cast(node.clone())
                 && let Some(n) = s.name()
+            {
+                names.push(n.text());
+            } else if let Some(v) = ast::VarDec::cast(node.clone())
+                && let Some(n) = v.name()
+            {
+                names.push(n.text());
+            } else if let Some(m) = ast::MemDec::cast(node.clone())
+                && let Some(n) = m.name()
             {
                 names.push(n.text());
             } else if let Some(d) = ast::DffDec::cast(node.clone())

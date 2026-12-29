@@ -178,7 +178,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 rhs_range,
                 Severity::Warning,
                 INVALID_CONSTANT,
-                "Division by a value other than a constant power of 2 synthesizes into expensive hardware logic. Consider right-shifting ('>>') by a power of 2 or using an HLS module.",
+                "Division by a value other than a constant power of 2 synthesizes into expensive hardware logic. Consider using a constant power-of-2 divisor or an HLS module.",
             );
         }
         match (&left.value, &right.value, &width, right_number) {

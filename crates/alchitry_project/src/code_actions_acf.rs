@@ -191,14 +191,15 @@ impl Workspace {
                         {
                             let current = value_node.text().to_string();
                             let current = current.trim();
-                            for (idx, choice) in parse_quoted_list(rest).into_iter().enumerate() {
+                            for choice in parse_quoted_list(rest) {
                                 if choice != current {
+                                    let is_preferred = !offered_value_fix;
                                     offered_value_fix = true;
                                     actions.push(WorkspaceCodeAction {
                                         title: format!("Change to 'SLEW({choice})'"),
                                         kind: CodeActionKind::QuickFix,
                                         edits: vec![(file, value_node.text_range(), choice)],
-                                        is_preferred: idx == 0,
+                                        is_preferred,
                                         diagnostic_code: Some(diag.code.to_owned()),
                                     });
                                 }

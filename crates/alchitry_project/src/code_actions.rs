@@ -3023,4 +3023,54 @@ module top (output out[4]) {
             "{fixed_acf}"
         );
     }
+
+    #[test]
+    fn quick_fix_handles_hls_signal_typo_and_allow_unconnected_trailing_comma() {
+        let source = "\
+module child (input clk, output used, output unused_a, output unused_b) {
+    always {
+        used = clk
+        unused_a = 0
+        unused_b = 0
+    }
+}
+module top (input clk, output out) {
+    #[allow(unconnected(unused_a, ))]
+    child u (.clk(clk))
+    always {
+        out = u.used
+    }
+}
+hls module hls_add (input clk, input a[8], output res[8]) {
+    var total[8] = a
+    res = totla
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+
+        // 1. Existing `#[allow(unconnected(unused_a, ))]` with trailing comma appends cleanly.
+        let allow_actions = workspace.code_actions(file, offset_of(source, "u (.clk"));
+        let allow_fix = allow_actions
+            .iter()
+            .find(|a| a.title == "Add 'unused_b' to #[allow(unconnected(...))]")
+            .expect("expected append to #[allow(unconnected(...))] fix");
+        let after_allow = apply_edits(source, file, allow_fix);
+        assert!(
+            after_allow.contains("#[allow(unconnected(unused_a, unused_b))]"),
+            "{after_allow}"
+        );
+        assert!(!after_allow.contains(", ,"), "{after_allow}");
+
+        // 2. Typo inside an `hls module` suggests `total` for `totla`.
+        let hls_actions = workspace.code_actions(file, offset_of(source, "totla"));
+        let hls_fix = hls_actions
+            .iter()
+            .find(|a| a.title == "Replace 'totla' with 'total'")
+            .expect("expected HLS signal typo fix");
+        let after_hls = apply_edits(source, file, hls_fix);
+        assert!(after_hls.contains("res = total"), "{after_hls}");
+    }
 }
