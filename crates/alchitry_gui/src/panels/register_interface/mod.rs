@@ -270,11 +270,8 @@ impl RegisterInterfacePanel {
             input.set_value(DEFAULT_BAUD_RATE.to_string(), window, cx);
         });
 
-        let address_state = NumberFieldState::new(0, 0, false, Radix::Decimal);
+        let address_state = NumberFieldState::empty(0, false, Radix::Decimal);
         let address_input = cx.new(|cx| InputState::new(window, cx).placeholder("Address"));
-        address_input.update(cx, |input, cx| {
-            input.set_value(address_state.text.clone(), window, cx);
-        });
 
         let addr_sub = cx.subscribe_in(
             &address_input,
@@ -397,6 +394,16 @@ impl RegisterInterfacePanel {
     #[cfg(test)]
     pub(crate) fn toolbar_scroll_handle(&self) -> &ScrollHandle {
         self.toolbar_scroll.scroll_handle()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn address_input(&self) -> Entity<InputState> {
+        self.address_input.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn address_is_invalid(&self) -> bool {
+        self.address_state.is_invalid_non_empty()
     }
 
     fn sync_connected_boards(&mut self, snapshot: &BoardSnapshot, cx: &mut Context<Self>) {
@@ -2587,7 +2594,7 @@ impl Render for RegisterInterfacePanel {
         };
 
         let address_input_view = text_input(&self.address_input)
-            .invalid(!self.address_state.valid)
+            .invalid(self.address_state.is_invalid_non_empty())
             .prefix(
                 div()
                     .flex()

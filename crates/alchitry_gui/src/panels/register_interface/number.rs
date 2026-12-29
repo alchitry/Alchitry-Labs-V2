@@ -65,6 +65,27 @@ impl NumberFieldState {
         }
     }
 
+    /// Creates an empty field with no parsed value (`valid == false`) so an
+    /// input's placeholder text is visible by default.
+    pub(crate) fn empty(fractional_bits: u32, signed: bool, radix: Radix) -> Self {
+        Self {
+            value: 0,
+            fractional_bits: fractional_bits.min(MAX_FRACTIONAL_BITS),
+            signed,
+            radix,
+            text: String::new(),
+            valid: false,
+        }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.text.trim().is_empty()
+    }
+
+    pub(crate) fn is_invalid_non_empty(&self) -> bool {
+        !self.valid && !self.is_empty()
+    }
+
     pub(crate) fn with_new_value(&self, value: i32) -> Self {
         Self {
             value,
@@ -518,5 +539,32 @@ mod tests {
         assert_eq!(invalid.toggle_bit(0), 0x05);
         assert!(invalid.valid);
         assert_eq!(invalid.text, "5");
+    }
+
+    #[test]
+    fn empty_field_is_not_invalid_and_stays_empty_across_radix_switches() {
+        let mut field = NumberFieldState::empty(0, false, Radix::Decimal);
+        assert!(field.is_empty());
+        assert!(!field.valid);
+        assert!(!field.is_invalid_non_empty());
+
+        field.set_radix(Radix::Hex);
+        assert!(field.is_empty());
+        assert!(!field.valid);
+        assert!(!field.is_invalid_non_empty());
+
+        field.set_text("xyz".to_owned());
+        assert!(!field.valid);
+        assert!(field.is_invalid_non_empty());
+
+        field.set_text("1a".to_owned());
+        assert!(field.valid);
+        assert_eq!(field.value, 0x1A);
+        assert!(!field.is_invalid_non_empty());
+
+        field.set_text(String::new());
+        assert!(field.is_empty());
+        assert!(!field.valid);
+        assert!(!field.is_invalid_non_empty());
     }
 }

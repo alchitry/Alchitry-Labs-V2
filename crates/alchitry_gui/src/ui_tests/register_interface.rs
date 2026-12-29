@@ -517,6 +517,81 @@ fn register_interface_animated_visibility_slides_horizontally_and_unmounts_when_
 }
 
 #[gpui_kit::test]
+fn register_address_input_defaults_empty_without_error_state(cx: &mut TestAppContext) {
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
+    let address_input = cx.update(|cx| panel.read(cx).address_input());
+
+    // Starts empty without showing an error state so the "Address" placeholder is visible,
+    // and Add stays disabled.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(address_input.read(cx).value().as_ref(), "");
+        assert!(!panel.read(cx).address_is_invalid());
+        assert_eq!(window.find("register-add-address").disabled(), Some(true));
+
+        // Switching radix while empty preserves the empty non-error state.
+        window.click("register-address-radix", cx);
+        window.render_frame(cx);
+        window.click(
+            window
+                .find_by_label("h  Hex")
+                .path()
+                .last()
+                .unwrap()
+                .clone(),
+            cx,
+        );
+        window.render_frame(cx);
+        assert_eq!(address_input.read(cx).value().as_ref(), "");
+        assert!(!panel.read(cx).address_is_invalid());
+        assert_eq!(window.find("register-add-address").disabled(), Some(true));
+
+        // Type invalid hex text.
+        address_input.update(cx, |input, cx| {
+            input.set_value("xyz", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(panel.read(cx).address_is_invalid());
+        assert_eq!(window.find("register-add-address").disabled(), Some(true));
+
+        // Type valid hex text: clears error and enables Add.
+        address_input.update(cx, |input, cx| {
+            input.set_value("1a", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(!panel.read(cx).address_is_invalid());
+        assert_ne!(window.find("register-add-address").disabled(), Some(true));
+
+        // Clearing back to empty clears the error state and disables Add.
+        address_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(address_input.read(cx).value().as_ref(), "");
+        assert!(!panel.read(cx).address_is_invalid());
+        assert_eq!(window.find("register-add-address").disabled(), Some(true));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppContext) {
     let (window_handle, _shell, panel) = open_register_interface_panel(cx);
     let parse_slider_pos = |label: Option<&str>| -> f32 {
