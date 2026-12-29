@@ -22,6 +22,7 @@ pub(crate) mod slider;
 pub(crate) mod smooth_scroll;
 pub mod svg_image;
 pub(crate) mod switch;
+pub(crate) mod tooltip;
 pub(crate) mod tree_view;
 pub(crate) mod waveform_graph;
 
@@ -32,8 +33,8 @@ pub(crate) use board_connection::{
 #[allow(unused_imports)]
 pub(crate) use buttons::WIDGET_SHADOW_INTENSITY;
 pub(crate) use buttons::{
-    LabsButtonExt, danger_button, dropdown_button, fading_tab_close_button, ghost_button,
-    icon_button, overlay_shadow, popup_shadow, pressed_button_shadow, primary_button,
+    LabsButton, LabsButtonExt, danger_button, dropdown_button, fading_tab_close_button,
+    ghost_button, icon_button, overlay_shadow, popup_shadow, pressed_button_shadow, primary_button,
     raised_button_shadow, recessed_container_shadow, scaled_shadow_alpha, secondary_button,
     secondary_icon_button, subtle_danger_button, tab_close_button, titlebar_close_button,
     toggle_button, toggle_icon_button, toolbar_action_button, toolbar_icon_button,
@@ -70,4 +71,5 @@ pub(crate) use smooth_scroll::{
     SmoothUniformListExt, SmoothUniformListScrollHandle, smooth_vertical_scroll_region,
 };
 pub(crate) use switch::{SwitchChangeHandler, labs_switch};
+pub(crate) use tooltip::labs_tooltip;
 pub(crate) use tree_view::{TreeItem, TreeView, TreeViewState};

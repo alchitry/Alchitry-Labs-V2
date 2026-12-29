@@ -1,6 +1,6 @@
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
-    component::{ActiveTheme, IconName, Sizable, tooltip::Tooltip},
+    component::{ActiveTheme, IconName, Sizable},
     prelude::FluentBuilder as _,
     *,
 };
@@ -127,7 +127,7 @@ impl WorkspaceShell {
             .hover(move |pill| pill.bg(hover_bg))
             .active(move |pill| pill.shadow(pressed))
             .tooltip(|window, cx| {
-                Tooltip::new("Click to inspect board loader progress").build(window, cx)
+                crate::ui::labs_tooltip("Click to inspect board loader progress", window, cx)
             })
             .on_click(cx.listener(|this, _, _, cx| {
                 this.board_picker_open = false;

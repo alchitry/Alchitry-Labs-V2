@@ -788,6 +788,11 @@ fn paint_cursor_value_pill(
         point(plot_bounds.origin.x + px(local_x), px(pill_y)),
         size(px(pill_w), px(pill_h)),
     );
+    window.paint_drop_shadows(
+        pill_bounds,
+        Corners::all(px(4.0)),
+        &crate::ui::popup_shadow(theme.is_dark()),
+    );
     window.paint_quad(quad(
         pill_bounds,
         px(4.0),

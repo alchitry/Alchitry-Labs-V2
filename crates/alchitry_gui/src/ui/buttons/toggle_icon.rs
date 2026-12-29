@@ -2,12 +2,12 @@ use gpui_kit::{
     App, ElementId, SharedString, Styled,
     component::{
         Icon,
-        button::{Button, ButtonRounded, ButtonVariants},
+        button::{ButtonRounded, ButtonVariants},
     },
     prelude::FluentBuilder as _,
 };
 
-use super::style::LabsButtonExt;
+use super::{labs_button::LabsButton, style::LabsButtonExt};
 
 /// A reusable borderless square icon toggle button:
 /// - **Inactive:** raised neutral surface with an outer drop shadow.
@@ -23,10 +23,10 @@ pub(crate) fn toggle_icon_button(
     tooltip: impl Into<SharedString>,
     active: bool,
     cx: &App,
-) -> Button {
+) -> LabsButton {
     let tooltip = tooltip.into();
 
-    Button::new(id)
+    LabsButton::new(id)
         .toggled(active)
         .rounded(ButtonRounded::Medium)
         .flex_shrink_0()

@@ -23,7 +23,6 @@ use gpui_kit::{
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{InputEvent, InputState},
         scroll::ScrollableElement,
-        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
@@ -750,7 +749,9 @@ impl TimingPanel {
                     .font_family(mono.clone())
                     .text_color(fg)
                     .when_some(pair_tooltip, |el, tip| {
-                        el.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                        el.tooltip(move |window, cx| {
+                            crate::ui::labs_tooltip(tip.clone(), window, cx)
+                        })
                     })
                     .child(SelectableText::new(
                         ("timing-clock-rel-pair-txt", i),
@@ -1676,7 +1677,7 @@ impl TimingPanel {
                 .flex_col()
                 .gap_1()
                 .cursor_text()
-                .tooltip(move |window, cx| Tooltip::new(tip).build(window, cx))
+                .tooltip(move |window, cx| crate::ui::labs_tooltip(tip, window, cx))
                 .child(
                     div()
                         .w_full()
@@ -1835,7 +1836,7 @@ impl TimingPanel {
                             .text_color(theme.foreground)
                             .when_some(name_tooltip, |el, tip| {
                                 el.tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
+                                    crate::ui::labs_tooltip(tip.clone(), window, cx)
                                 })
                             })
                             .child(SelectableText::new(
@@ -2150,7 +2151,7 @@ impl TimingPanel {
                                             .text_ellipsis()
                                             .when_some(pair_tooltip, |el, tip| {
                                                 el.tooltip(move |window, cx| {
-                                                    Tooltip::new(tip.clone()).build(window, cx)
+                                                    crate::ui::labs_tooltip(tip.clone(), window, cx)
                                                 })
                                             })
                                             .child(SelectableText::new(
@@ -2508,7 +2509,7 @@ impl TimingPanel {
                                     .when(!is_selected, |el| el.hover(move |el| el.bg(hover_bg)))
                                     .when_some(route_tooltip, |el, tip| {
                                         el.tooltip(move |window, cx| {
-                                            Tooltip::new(tip.clone()).build(window, cx)
+                                            crate::ui::labs_tooltip(tip.clone(), window, cx)
                                         })
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3076,7 +3077,7 @@ impl TimingPanel {
                                 .font_family(mono.clone());
                             if let Some(tip) = hop_tooltip {
                                 row = row.tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
+                                    crate::ui::labs_tooltip(tip.clone(), window, cx)
                                 });
                             }
                             if let Some(loc) = hop_loc {
@@ -3557,7 +3558,7 @@ impl TimingPanel {
                                         .cursor_text()
                                         .when_some(title_tooltip, |el, tip| {
                                             el.tooltip(move |window, cx| {
-                                                Tooltip::new(tip.clone()).build(window, cx)
+                                                crate::ui::labs_tooltip(tip.clone(), window, cx)
                                             })
                                         })
                                         .child(SelectableText::new(

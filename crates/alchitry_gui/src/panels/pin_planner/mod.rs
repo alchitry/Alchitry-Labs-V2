@@ -15,7 +15,6 @@ use gpui_kit::{
         menu::PopupMenuItem,
         resizable::{ResizableState, h_resizable, resizable_panel},
         scroll::ScrollableElement,
-        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
@@ -994,7 +993,9 @@ impl PinPlannerPanel {
                 .items_center()
                 .justify_center()
                 .overflow_hidden()
-                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .tooltip(move |window, cx| {
+                    crate::ui::labs_tooltip(tooltip_text.clone(), window, cx)
+                })
                 .child(
                     div()
                         .overflow_hidden()
@@ -1032,7 +1033,7 @@ impl PinPlannerPanel {
             .gap_1()
             .overflow_hidden()
             .cursor_pointer()
-            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .tooltip(move |window, cx| crate::ui::labs_tooltip(tooltip_text.clone(), window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(pending) = this.pending_assign_signal.clone() {
                     this.assign_signal_to_pin(&pending, &pin_name, window, cx);
@@ -1324,7 +1325,7 @@ impl PinPlannerPanel {
             .border_color(if is_selected { theme.primary } else { border })
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
-            .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+            .tooltip(move |window, cx| crate::ui::labs_tooltip(tooltip_text.clone(), window, cx))
             .on_click(cx.listener(move |this, _, window, cx| {
                 if let Some(pending) = this.pending_assign_signal.clone() {
                     this.assign_signal_to_pin(&pending, &pin_name, window, cx);
@@ -2390,7 +2391,7 @@ fn render_board_preview_card(snap: &PinPlannerSnapshot, cx: &App) -> AnyElement 
                     .font_weight(FontWeight::BOLD)
                     .text_color(style.text_color())
                     .tooltip(move |window, cx| {
-                        Tooltip::new(style.legend_tooltip()).build(window, cx)
+                        crate::ui::labs_tooltip(style.legend_tooltip(), window, cx)
                     })
                     .child(style.legend_label());
                 if style == PinPillStyle::Ground {

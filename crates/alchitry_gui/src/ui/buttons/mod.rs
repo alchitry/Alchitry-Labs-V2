@@ -1,9 +1,11 @@
+pub(crate) mod labs_button;
 pub(crate) mod style;
 pub(crate) mod tab_close;
 pub(crate) mod toggle;
 pub(crate) mod toggle_icon;
 pub(crate) mod toolbar;
 
+pub(crate) use labs_button::LabsButton;
 pub(crate) use style::{
     LabsButtonExt, WIDGET_SHADOW_INTENSITY, danger_button, dropdown_button, ghost_button,
     icon_button, overlay_shadow, popup_shadow, pressed_button_shadow, primary_button,

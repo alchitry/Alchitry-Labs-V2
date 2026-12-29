@@ -17,7 +17,6 @@ use gpui_kit::{
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Editor, EditorState, InputEvent, InputState, TabSize, default_context_menu},
         scroll::ScrollableElement,
-        tooltip::Tooltip,
     },
     *,
 };
@@ -1020,7 +1019,7 @@ impl SvPreviewPanel {
                             .font_family(mono_font_family.clone())
                             .text_xs()
                             .tooltip(move |window, cx| {
-                                Tooltip::new(tooltip_text.clone()).build(window, cx)
+                                crate::ui::labs_tooltip(tooltip_text.clone(), window, cx)
                             })
                             .child(
                                 div()

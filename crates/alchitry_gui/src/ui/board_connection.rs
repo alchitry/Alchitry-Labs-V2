@@ -10,14 +10,17 @@ use std::rc::Rc;
 use alchitry_boards::Board;
 use gpui_kit::{
     base::Disableable as _,
-    component::{Icon, Sizable as _, input::InputState, menu::PopupMenuItem},
+    component::{Icon, input::InputState, menu::PopupMenuItem},
     prelude::FluentBuilder as _,
     *,
 };
 
 use crate::{
     services::board_connections::{BoardSnapshot, ConnectedBoard},
-    ui::{LabsButtonExt, LabsDropdownMenu, dropdown_button, text_input, toggle_icon_button},
+    ui::{
+        LabsButtonExt, LabsDropdownMenu, dropdown_button, labs_tooltip, text_input,
+        toggle_icon_button,
+    },
 };
 
 /// Panel-local selection state synchronized with the central
@@ -153,7 +156,6 @@ impl<V: 'static> BoardConnectionControls<V> {
         let entity_for_menu = self.entity.clone();
         let on_select = self.on_select;
         let device_button = dropdown_button(self.device_selector_id, device_label, cx)
-            .small()
             .flex_shrink_0()
             .disabled_flat(connected)
             .dropdown_menu(move |mut menu, window, _cx| {
@@ -253,9 +255,11 @@ impl<V: 'static> SerialBoardConnectionControls<V> {
     pub(crate) fn render(self, cx: &mut Context<V>) -> AnyElement {
         let connected = self.connection.connected;
         let baud_input = div()
+            .id(("baud-rate-input", self.baud_input.entity_id()))
             .w(BAUD_INPUT_WIDTH)
             .flex_shrink_0()
-            .child(text_input(&self.baud_input).small().disabled(connected));
+            .tooltip(|window, cx| labs_tooltip("Baud rate", window, cx))
+            .child(text_input(&self.baud_input).disabled(connected));
 
         div()
             .flex_none()

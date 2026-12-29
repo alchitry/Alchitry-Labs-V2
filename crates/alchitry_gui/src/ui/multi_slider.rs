@@ -10,7 +10,7 @@ use std::{
 use gpui_base::{Spring, motion::spring};
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
-    component::{ActiveTheme, tooltip::Tooltip},
+    component::ActiveTheme,
     prelude::FluentBuilder as _,
     *,
 };
@@ -769,7 +769,7 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
                         })
                         .when_some(tooltip, |this, text| {
                             this.tooltip(move |window, cx| {
-                                Tooltip::new(text.clone()).build(window, cx)
+                                crate::ui::labs_tooltip(text.clone(), window, cx)
                             })
                         })
                         .when(stop_mouse_down_propagation, |this| {

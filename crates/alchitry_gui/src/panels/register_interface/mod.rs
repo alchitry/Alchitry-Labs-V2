@@ -22,7 +22,7 @@ use gpui_kit::{
     base::{Disableable as _, StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Icon, Sizable as _,
-        button::{Button, ButtonRounded, ButtonVariants},
+        button::{ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{InputEvent, InputState},
         menu::PopupMenuItem,
@@ -40,7 +40,7 @@ use crate::{
     },
     ui::{
         ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
-        DragSessionListener, LabsButtonExt, LabsDropdownMenu, MultiSliderOption,
+        DragSessionListener, LabsButton, LabsButtonExt, LabsDropdownMenu, MultiSliderOption,
         ReorderBoundsRegistry, SerialBoardConnectionControls, SmoothScrollExt, SmoothScrollHandle,
         SwitchChangeHandler, VisibilityTransition, animated_visibility, dropdown_button,
         fading_tab_close_button, icon_button, labs_switch, multi_slider, popup_shadow,
@@ -1727,12 +1727,12 @@ fn register_wide_toggle_button(
     tooltip: impl Into<SharedString>,
     active: bool,
     cx: &App,
-) -> Button {
+) -> LabsButton {
     let tooltip = tooltip.into();
 
     // Match the old Compose RegisterRow toggle buttons (70dp x 45dp ≈ 1.56:1)
     // at the exact same `h_8()` height as the adjacent Read / Write buttons.
-    Button::new(id)
+    LabsButton::new(id)
         .toggled(active)
         .rounded(ButtonRounded::Medium)
         .flex_shrink_0()
@@ -2563,7 +2563,7 @@ impl Render for RegisterInterfacePanel {
 
         let address_radix_btn = {
             let panel_for_menu = panel_entity.clone();
-            Button::new("register-address-radix")
+            LabsButton::new("register-address-radix")
                 .secondary()
                 .xsmall()
                 .compact()
@@ -2743,7 +2743,6 @@ impl Render for RegisterInterfacePanel {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .child(map_menu_btn)
                             .child(
                                 toggle_icon_button(
                                     "register-toggle-labels",
@@ -2772,6 +2771,7 @@ impl Render for RegisterInterfacePanel {
                                     },
                                 )),
                             )
+                            .child(map_menu_btn)
                             .when(any_graph_samples, |this| {
                                 this.child(
                                     secondary_icon_button(

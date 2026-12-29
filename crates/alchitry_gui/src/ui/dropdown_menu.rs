@@ -10,7 +10,7 @@ use gpui_kit::{
     component::{ActiveTheme, Selectable, button::Button, menu::PopupMenu, popover::Popover},
 };
 
-use super::buttons::popup_shadow;
+use super::buttons::{LabsButton, popup_shadow};
 
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
@@ -40,6 +40,7 @@ pub(crate) trait LabsDropdownMenu:
 }
 
 impl LabsDropdownMenu for Button {}
+impl LabsDropdownMenu for LabsButton {}
 
 /// Popover-backed dropdown menu carrying Alchitry Labs' [`popup_shadow`].
 #[derive(IntoElement)]

@@ -4,13 +4,13 @@ use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Theme,
-        button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
+        button::{ButtonCustomVariant, ButtonRounded, ButtonVariants},
     },
     prelude::FluentBuilder as _,
     *,
 };
 
-use crate::ui::LabsButtonExt;
+use crate::ui::{LabsButton, LabsButtonExt};
 
 /// Minimum text size in the bitfield UI (`0.75rem`, matching `text_xs` / the prior 0/1 button text).
 pub(crate) const BITFIELD_LABEL_TEXT_REMS: f32 = 0.75;
@@ -99,7 +99,7 @@ pub(crate) fn render_bitfield_strip(
                 let label = format!("Bit {bit}: {}", if is_set { 1 } else { 0 });
                 let on_toggle = on_toggle_bit.clone();
 
-                let bit_btn = Button::new(bit_id)
+                let bit_btn = LabsButton::new(bit_id)
                     .toggled(is_set)
                     .custom(
                         ButtonCustomVariant::new(cx)

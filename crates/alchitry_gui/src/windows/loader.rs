@@ -20,7 +20,6 @@ use gpui_kit::{
         ActiveTheme, Colorize, Icon, TitleBar,
         input::{InputEvent, InputState},
         menu::PopupMenuItem,
-        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
@@ -1245,7 +1244,7 @@ impl LoaderWindow {
                                 }))
                         })
                         .tooltip(move |window, cx| {
-                            Tooltip::new(tooltip_path.clone()).build(window, cx)
+                            crate::ui::labs_tooltip(tooltip_path.clone(), window, cx)
                         })
                         .child(chip_label),
                 );
@@ -1303,7 +1302,7 @@ impl LoaderWindow {
                             .text_color(meta_color)
                             .when_some(meta_tooltip, |el, tip| {
                                 el.tooltip(move |window, cx| {
-                                    Tooltip::new(tip.clone()).build(window, cx)
+                                    crate::ui::labs_tooltip(tip.clone(), window, cx)
                                 })
                             })
                             .child(meta_text),

@@ -15,7 +15,6 @@ use gpui_kit::{
         ActiveTheme, Icon, IconName, Sizable,
         input::{EditorState, InputEvent, InputState},
         label::Label,
-        tooltip::Tooltip,
     },
     div,
     prelude::FluentBuilder as _,
@@ -722,7 +721,7 @@ impl Render for EditorSearchBar {
                                     .text_sm()
                                     .when_some(regex_error, |this, err| {
                                         this.tooltip(move |window, cx| {
-                                            Tooltip::new(err.clone()).build(window, cx)
+                                            crate::ui::labs_tooltip(err.clone(), window, cx)
                                         })
                                     })
                                     .child(Label::new(label).text_color(if has_error {

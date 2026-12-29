@@ -5,7 +5,7 @@ mod load_popover;
 use alchitry_diagnostics::Severity;
 use gpui_kit::{
     base::TestSupportExt,
-    component::{ActiveTheme, Icon, IconName, tooltip::Tooltip},
+    component::{ActiveTheme, Icon, IconName},
     *,
 };
 
@@ -149,7 +149,9 @@ impl WorkspaceShell {
                 .cursor_pointer()
                 .hover(move |pill| pill.bg(hover_bg))
                 .active(move |pill| pill.shadow(pressed))
-                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .tooltip(move |window, cx| {
+                    crate::ui::labs_tooltip(tooltip_text.clone(), window, cx)
+                })
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(load) = this.load_status.as_mut() {
                         load.popover_open = false;
@@ -326,7 +328,9 @@ impl WorkspaceShell {
                 .cursor_pointer()
                 .hover(move |pill| pill.bg(hover_bg))
                 .active(move |pill| pill.shadow(pressed))
-                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .tooltip(move |window, cx| {
+                    crate::ui::labs_tooltip(tooltip_text.clone(), window, cx)
+                })
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(load) = this.load_status.as_mut() {
                         load.popover_open = false;
@@ -372,7 +376,7 @@ impl WorkspaceShell {
                 .font_family(mono_font.clone())
                 .text_color(fps_color)
                 .aria_label(fps.clone())
-                .tooltip(move |window, cx| Tooltip::new(fps_tooltip.clone()).build(window, cx))
+                .tooltip(move |window, cx| crate::ui::labs_tooltip(fps_tooltip.clone(), window, cx))
                 .child(fps)
         });
 
@@ -400,7 +404,7 @@ impl WorkspaceShell {
                         .font_family(mono_font.clone())
                         .text_color(muted_fg)
                         .tooltip(move |window, cx| {
-                            Tooltip::new(tooltip_text.clone()).build(window, cx)
+                            crate::ui::labs_tooltip(tooltip_text.clone(), window, cx)
                         })
                         .child(label)
                 });

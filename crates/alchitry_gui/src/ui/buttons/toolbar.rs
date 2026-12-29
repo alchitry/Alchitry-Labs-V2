@@ -2,10 +2,12 @@ use gpui_kit::{
     App, ElementId, Hsla, ParentElement, SharedString, Styled,
     component::{
         ActiveTheme, Colorize, Icon,
-        button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
+        button::{ButtonCustomVariant, ButtonRounded, ButtonVariants},
     },
     relative, rgb,
 };
+
+use super::labs_button::LabsButton;
 
 /// A titlebar window-control icon button (e.g. minimize, maximize) that fills
 /// the bar's height with a 1:1 aspect ratio and a subtle hover/active fill.
@@ -14,7 +16,7 @@ pub(crate) fn toolbar_icon_button(
     id: impl Into<ElementId>,
     icon_path: &'static str,
     tooltip: impl Into<SharedString>,
-) -> Button {
+) -> LabsButton {
     let theme = cx.theme();
     let foreground = theme.foreground;
     let (hover, active) = toolbar_button_colors(theme.title_bar, foreground);
@@ -38,7 +40,7 @@ pub(crate) fn toolbar_action_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
-) -> Button {
+) -> LabsButton {
     let theme = cx.theme();
     let foreground = theme.foreground;
     let (hover, active) = toolbar_button_colors(theme.title_bar, foreground);
@@ -47,7 +49,7 @@ pub(crate) fn toolbar_action_button(
 
 /// The standard titlebar close button with a red hover/active state matching
 /// both the main window and dialog windows.
-pub(crate) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> Button {
+pub(crate) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> LabsButton {
     let theme = cx.theme();
     let danger = theme.danger;
     let hover_foreground: Hsla = rgb(0xffffff).into();
@@ -76,9 +78,9 @@ pub(crate) fn toolbar_icon_button_with_colors(
     hover: Hsla,
     active: Hsla,
     foreground: Hsla,
-) -> Button {
+) -> LabsButton {
     let tooltip = tooltip.into();
-    Button::new(id)
+    LabsButton::new(id)
         .custom(
             ButtonCustomVariant::new(cx)
                 .foreground(foreground)

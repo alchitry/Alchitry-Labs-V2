@@ -22,7 +22,6 @@ use gpui_kit::{
         input::{InputEvent, InputState},
         label::Label,
         scroll::ScrollableElement,
-        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
@@ -991,8 +990,11 @@ impl Render for ProjectSearchPanel {
                                                     .text_sm()
                                                     .when_some(regex_error.clone(), |this, err| {
                                                         this.tooltip(move |window, cx| {
-                                                            Tooltip::new(err.clone())
-                                                                .build(window, cx)
+                                                            crate::ui::labs_tooltip(
+                                                                err.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
                                                         })
                                                     })
                                                     .child(Label::new(status_label).text_color(

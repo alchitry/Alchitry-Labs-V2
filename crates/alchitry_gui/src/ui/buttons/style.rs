@@ -8,6 +8,8 @@ use gpui_kit::{
     px, rgb,
 };
 
+use super::labs_button::LabsButton;
+
 /// Global multiplier applied to all tactile widget drop and inset shadow
 /// opacities (`1.0` matches the original calibrated shadow intensity).
 pub(crate) const WIDGET_SHADOW_INTENSITY: f32 = 0.6;
@@ -193,8 +195,8 @@ pub(crate) fn primary_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     cx: &App,
-) -> Button {
-    Button::new(id).primary().label(label).raised(cx)
+) -> LabsButton {
+    LabsButton::new(id).primary().label(label).raised(cx)
 }
 
 /// Borderless elevated secondary action button (neutral surface, raised outer
@@ -203,8 +205,8 @@ pub(crate) fn secondary_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     cx: &App,
-) -> Button {
-    Button::new(id).secondary().label(label).raised(cx)
+) -> LabsButton {
+    LabsButton::new(id).secondary().label(label).raised(cx)
 }
 
 /// Solid red destructive / active-abort button (borderless, raised outer
@@ -213,8 +215,8 @@ pub(crate) fn danger_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     cx: &App,
-) -> Button {
-    Button::new(id).danger().label(label).raised(cx)
+) -> LabsButton {
+    LabsButton::new(id).danger().label(label).raised(cx)
 }
 
 /// Soft red-tinted borderless button for inline or secondary destructive
@@ -223,7 +225,7 @@ pub(crate) fn subtle_danger_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     cx: &App,
-) -> Button {
+) -> LabsButton {
     let is_dark = cx.theme().is_dark();
     let (bg, hover, active, fg): (Hsla, Hsla, Hsla, Hsla) = if is_dark {
         (
@@ -244,7 +246,7 @@ pub(crate) fn subtle_danger_button(
     // lets the outer drop shadow bleed through. Setting `.bg(bg)` gives an
     // opaque resting fill while hover/active states override it cleanly and
     // `disabled_flat(true)` clears it for the dimmed disabled fill.
-    Button::new(id)
+    LabsButton::new(id)
         .custom(
             ButtonCustomVariant::new(cx)
                 .color(bg)
@@ -260,8 +262,8 @@ pub(crate) fn subtle_danger_button(
 
 /// Flat transparent ghost action button for low-emphasis actions (3-button
 /// dialog Cancel, Dismiss, inline row links).
-pub(crate) fn ghost_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).ghost().label(label)
+pub(crate) fn ghost_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> LabsButton {
+    LabsButton::new(id).ghost().label(label)
 }
 
 /// Raised borderless dropdown trigger button with a trailing dropdown caret.
@@ -269,7 +271,7 @@ pub(crate) fn dropdown_button(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     cx: &App,
-) -> Button {
+) -> LabsButton {
     secondary_button(id, label, cx).dropdown_caret(true)
 }
 
@@ -279,9 +281,9 @@ pub(crate) fn icon_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
-) -> Button {
+) -> LabsButton {
     let tooltip = tooltip.into();
-    Button::new(id)
+    LabsButton::new(id)
         .ghost()
         .icon(icon.into())
         .accessibility_label(tooltip.clone())
@@ -296,9 +298,9 @@ pub(crate) fn secondary_icon_button(
     icon: impl Into<Icon>,
     tooltip: impl Into<SharedString>,
     cx: &App,
-) -> Button {
+) -> LabsButton {
     let tooltip = tooltip.into();
-    Button::new(id)
+    LabsButton::new(id)
         .secondary()
         .icon(icon.into())
         .accessibility_label(tooltip.clone())

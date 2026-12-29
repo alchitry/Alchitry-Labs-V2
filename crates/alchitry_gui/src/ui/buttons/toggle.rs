@@ -1,10 +1,8 @@
 use gpui_kit::{
-    App, ElementId, SharedString,
-    component::button::{Button, ButtonVariants},
-    prelude::FluentBuilder as _,
+    App, ElementId, SharedString, component::button::ButtonVariants, prelude::FluentBuilder as _,
 };
 
-use super::style::LabsButtonExt;
+use super::{labs_button::LabsButton, style::LabsButtonExt};
 
 /// A reusable borderless labeled toggle button:
 /// - **Inactive:** raised neutral surface with an outer drop shadow (dips into
@@ -18,8 +16,8 @@ pub(crate) fn toggle_button(
     label: impl Into<SharedString>,
     active: bool,
     cx: &App,
-) -> Button {
-    Button::new(id)
+) -> LabsButton {
+    LabsButton::new(id)
         .label(label)
         .toggled(active)
         .when(active, |button| button.primary().pressed_in(cx))

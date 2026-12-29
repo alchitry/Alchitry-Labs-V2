@@ -14,7 +14,7 @@ use gpui_kit::{
     AnyElement, App, BoxShadow, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
     RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window,
     base::{Disableable, StyledExt},
-    component::{ActiveTheme, Icon, IconName, Selectable, Sizable, Size, Theme, tooltip::Tooltip},
+    component::{ActiveTheme, Icon, IconName, Selectable, Sizable, Size, Theme},
     div,
     prelude::FluentBuilder as _,
     px, relative, rems, rgb,
@@ -300,7 +300,7 @@ impl RenderOnce for LabsCheckbox {
                 })
             })
             .when_some(tooltip, |this, tip| {
-                this.tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                this.tooltip(move |window, cx| crate::ui::labs_tooltip(tip.clone(), window, cx))
             })
             .flex()
             .flex_row()

@@ -31,7 +31,6 @@ use gpui_kit::{
         menu::{ContextMenuExt, PopupMenuItem},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         scroll::ScrollableElement,
-        tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
     *,
@@ -1699,8 +1698,9 @@ impl SimulationPanel {
                         .text_color(value_color)
                         .child(live_value);
                     if let Some(tip) = value_tooltip {
-                        value_el = value_el
-                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx));
+                        value_el = value_el.tooltip(move |window, cx| {
+                            crate::ui::labs_tooltip(tip.clone(), window, cx)
+                        });
                     }
 
                     signal_row_elements.push(
@@ -1914,7 +1914,7 @@ impl SimulationPanel {
                                         } else {
                                             "Pin signal"
                                         };
-                                        Tooltip::new(msg).build(window, cx)
+                                        crate::ui::labs_tooltip(msg, window, cx)
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();

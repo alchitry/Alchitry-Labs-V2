@@ -1,7 +1,7 @@
 use alchitry_boards::FpgaFamily;
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
-    component::{ActiveTheme, tooltip::Tooltip},
+    component::ActiveTheme,
     prelude::FluentBuilder as _,
     *,
 };
@@ -166,7 +166,7 @@ impl WorkspaceShell {
                 .hover(move |pill| pill.bg(hover_bg))
                 .active(move |pill| pill.shadow(pressed))
                 .tooltip(|window, cx| {
-                    Tooltip::new("Build backend · Click to switch").build(window, cx)
+                    crate::ui::labs_tooltip("Build backend · Click to switch", window, cx)
                 })
                 .on_click(cx.listener(|this, _, _, cx| {
                     if let Some(load) = this.load_status.as_mut() {
@@ -322,7 +322,7 @@ impl WorkspaceShell {
                     if let Some(reason) = disabled_reason.filter(|_| !selected) {
                         base.cursor_default()
                             .hover(move |row| row.bg(disabled_hover_bg))
-                            .tooltip(move |window, cx| Tooltip::new(reason).build(window, cx))
+                            .tooltip(move |window, cx| crate::ui::labs_tooltip(reason, window, cx))
                             .into_any_element()
                     } else {
                         base.cursor_pointer()
