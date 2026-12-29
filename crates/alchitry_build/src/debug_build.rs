@@ -139,7 +139,7 @@ fn merge_debugger_components_into_translation(
 
 /// Looks up the constrained frequency (in Hz) for `clock_signal` from the project's
 /// parsed constraint set (e.g. `pin clk CLOCK FREQUENCY(100MHz)` in ACF).
-pub(crate) fn resolve_clock_freq_from_constraints(
+pub fn resolve_clock_freq_from_constraints(
     clock_signal: &str,
     constraints: &alchitry_constraints::ConstraintSet,
 ) -> Option<u64> {
@@ -181,7 +181,9 @@ pub(crate) fn update_manifest_clock_freq_from_timing(
     }
 }
 
-fn resolve_clock_freq_from_timing(
+/// Resolves the frequency (in Hz) of `clock_signal` from a post-build [`crate::TimingSummary`]
+/// (covering PLL / Clocking Wizard generated clocks and native XDC/SDC clocks).
+pub fn resolve_clock_freq_from_timing(
     clock_signal: &str,
     timing: &crate::TimingSummary,
 ) -> Option<u64> {
@@ -190,8 +192,6 @@ fn resolve_clock_freq_from_timing(
         return None;
     }
     let target_slash = target_full.replace('.', "/");
-    let is_hierarchical = target_slash.contains('/');
-    let target_leaf = target_slash.rsplit('/').next().unwrap_or(&target_slash);
 
     let clock_to_hz = |period_ns: Option<f64>| -> Option<u64> {
         let p = period_ns.filter(|p| p.is_finite() && *p > 0.0)?;
@@ -241,13 +241,24 @@ fn resolve_clock_freq_from_timing(
     }
 
     // 3. For hierarchical targets (e.g. `u_pll.clk_25m` whose wrapper adds an `inst/` level
-    //    like `u_pll/inst/clk_25m`), fall back to an unambiguous leaf match on `/` boundaries.
-    //    Unqualified top-level names never use loose suffix matching so `clk` won't silently
-    //    bind to `sys_clk` or `mem_clk`.
-    if is_hierarchical {
+    //    like `u_pll/inst/clk_25m` or `top/u_pll/inst/clk_25m`), require BOTH the leaf name
+    //    and the target's parent hierarchy to match on `/` boundaries. Never fall back to
+    //    bare leaf matching so `reset_cond.clk` won't silently bind to top-level `clk` and
+    //    `pll_c.clk_out1` won't bind to an unrelated `pll_a/clk_out1`.
+    if let Some((target_parent, target_leaf)) = target_slash.rsplit_once('/') {
         let slash_leaf = format!("/{target_leaf}");
-        if let Some(res) = resolve_tier(&|norm| norm == target_leaf || norm.ends_with(&slash_leaf))
-        {
+        let parent_prefix = format!("{target_parent}/");
+        let slash_parent_slash = format!("/{target_parent}/");
+        let slash_parent = format!("/{target_parent}");
+        if let Some(res) = resolve_tier(&|norm| {
+            let Some(norm_parent) = norm.strip_suffix(&slash_leaf) else {
+                return false;
+            };
+            norm_parent == target_parent
+                || norm_parent.ends_with(&slash_parent)
+                || norm_parent.starts_with(&parent_prefix)
+                || norm_parent.contains(&slash_parent_slash)
+        }) {
             return res;
         }
     }
@@ -1001,6 +1012,40 @@ mod tests {
         };
         assert_eq!(
             resolve_clock_freq_from_timing("pll_c.clk_out1", &timing_ambiguous),
+            None
+        );
+
+        // Wrapper-inserted intermediate levels (`u_pll/inst/clk_25m`, `top/u_pll/inst/clk_25m`)
+        // still resolve when parent hierarchy matches on `/` boundaries, while unrelated
+        // hierarchical signals (`reset_cond.clk` vs `clk`, `pll_c.clk_out1` vs single
+        // `pll_a/clk_out1` or `pll_a/inst/clk_out1`) must NOT falsely match.
+        let timing_wrapped = crate::TimingSummary {
+            clocks: vec![
+                make_clk("clk", 10.0),
+                make_clk("u_pll/inst/clk_25m", 40.0),
+                make_clk("top/u_pll2/inst/clk_50m", 20.0),
+                make_clk("pll_a/clk_out1", 40.0),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_clock_freq_from_timing("u_pll.clk_25m", &timing_wrapped),
+            Some(25_000_000)
+        );
+        assert_eq!(
+            resolve_clock_freq_from_timing("u_pll2.clk_50m", &timing_wrapped),
+            Some(50_000_000)
+        );
+        assert_eq!(
+            resolve_clock_freq_from_timing("reset_cond.clk", &timing_wrapped),
+            None
+        );
+        assert_eq!(
+            resolve_clock_freq_from_timing("pll_c.clk_out1", &timing_wrapped),
+            None
+        );
+        assert_eq!(
+            resolve_clock_freq_from_timing("pll.clk_25m", &timing_wrapped),
             None
         );
 

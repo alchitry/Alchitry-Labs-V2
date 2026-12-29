@@ -21,13 +21,18 @@ use std::{
 };
 
 use alchitry_boards::{Board, FpgaFamily};
-use alchitry_build::load_debug_manifest;
+use alchitry_build::{
+    TimingSummary, load_debug_manifest, resolve_clock_freq_from_constraints,
+    resolve_clock_freq_from_timing,
+};
+use alchitry_diagnostics::FileId;
 use alchitry_interface::debugger::{
     CaptureState, CoreStatus, DEFAULT_DEBUG_TCK_HZ, DebugProfile, TriggerRule,
 };
 use alchitry_project::{
     DebugConfig, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice, DesignHierarchy,
     HierarchyNode, Language, ResolvedDebugProfile,
+    constraints::{ConstraintFile, ConstraintSet, PortDirection, TopPorts, check_acf},
 };
 use alchitry_waveform::{MAX_EXPANDABLE_BIT_CHILDREN, ValueRadix, format_time_ps};
 use gpui_kit::{
@@ -63,7 +68,7 @@ use crate::{
         popup_shadow, primary_button, sash_handle_appearance, secondary_button, tab_close_button,
         text_input, toggle_button, waveform_graph::DragPanInteraction,
     },
-    workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
+    workspace::{BuildState, SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
 
 const RAM_DEPTH_OPTIONS: &[u32] = &[256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
@@ -140,6 +145,22 @@ struct ClockCandidate {
     likely_clock: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CachedLiveConstraintsKey {
+    generation: u64,
+    top_ports_revision: u64,
+    board: Option<Board>,
+    acf_revisions: Vec<(FileId, u64)>,
+    has_native_constraint_files: bool,
+}
+
+struct CachedLiveConstraints {
+    key: CachedLiveConstraintsKey,
+    constraints: Rc<Option<ConstraintSet>>,
+    top_ports: Rc<Option<TopPorts>>,
+    has_native_constraint_files: bool,
+}
+
 struct ActiveDebuggerConnection {
     board: Board,
     device_index: usize,
@@ -182,6 +203,7 @@ pub(crate) struct HardwareDebuggerPanel {
     signal_filter: String,
     cached_hierarchy_rev: u64,
     cached_signal_tree: Option<SignalTreeNode>,
+    cached_live_constraints: Option<CachedLiveConstraints>,
     expanded_tree_nodes: HashSet<String>,
     setup_split_state: Entity<ResizableState>,
     signal_tree_width_tier: Rc<Cell<SignalTreeWidthTier>>,
@@ -414,6 +436,7 @@ impl HardwareDebuggerPanel {
             signal_filter: String::new(),
             cached_hierarchy_rev: u64::MAX,
             cached_signal_tree: None,
+            cached_live_constraints: None,
             expanded_tree_nodes: HashSet::from([String::new()]),
             setup_split_state,
             signal_tree_width_tier: Rc::new(Cell::new(SignalTreeWidthTier::Full)),
@@ -519,6 +542,7 @@ impl HardwareDebuggerPanel {
         self.state = HardwareDebuggerState::default();
         self.cached_hierarchy_rev = u64::MAX;
         self.cached_signal_tree = None;
+        self.cached_live_constraints = None;
         self.expanded_tree_nodes.clear();
         self.expanded_tree_nodes.insert(String::new());
         self.config_error = None;
@@ -1241,8 +1265,95 @@ impl HardwareDebuggerPanel {
             .into_any_element()
     }
 
+    fn live_constraints(&mut self) -> (Rc<Option<ConstraintSet>>, Rc<Option<TopPorts>>, bool) {
+        let generation = self.shared.generation.get();
+        let (board, top_ports_revision) = {
+            let session = self.shared.session.borrow();
+            let Some(session) = session.as_ref() else {
+                self.cached_live_constraints = None;
+                return (Rc::new(None), Rc::new(None), false);
+            };
+            (session.info.board, session.analysis.top_ports_revision())
+        };
+        let (acf_revisions, has_native_constraint_files) = {
+            let docs = self.shared.documents.borrow();
+            let mut acf_revisions = Vec::new();
+            let mut has_native = false;
+            for doc in docs.iter() {
+                match doc.language {
+                    Language::Acf => acf_revisions.push((doc.id, doc.revision)),
+                    Language::NativeConstraint(_) => has_native = true,
+                    _ => {}
+                }
+            }
+            (acf_revisions, has_native)
+        };
+        let key = CachedLiveConstraintsKey {
+            generation,
+            top_ports_revision,
+            board,
+            acf_revisions,
+            has_native_constraint_files,
+        };
+        if let Some(cached) = &self.cached_live_constraints
+            && cached.key == key
+        {
+            return (
+                cached.constraints.clone(),
+                cached.top_ports.clone(),
+                cached.has_native_constraint_files,
+            );
+        }
+        let top_ports = {
+            let session = self.shared.session.borrow();
+            session
+                .as_ref()
+                .and_then(|session| session.analysis.top_ports())
+        };
+        let files: Vec<ConstraintFile> = {
+            let docs = self.shared.documents.borrow();
+            docs.iter()
+                .filter(|doc| doc.language == Language::Acf)
+                .map(|doc| ConstraintFile {
+                    file: doc.id,
+                    path: doc.path.clone(),
+                    text: doc.text.clone(),
+                    library: doc.read_only,
+                })
+                .collect()
+        };
+        let set = if files.is_empty() {
+            None
+        } else {
+            let (set, _) = check_acf(&files, board, top_ports.as_ref());
+            Some(set)
+        };
+        let constraints = Rc::new(set);
+        let top_ports = Rc::new(top_ports);
+        self.cached_live_constraints = Some(CachedLiveConstraints {
+            key,
+            constraints: constraints.clone(),
+            top_ports: top_ports.clone(),
+            has_native_constraint_files,
+        });
+        (constraints, top_ports, has_native_constraint_files)
+    }
+
+    fn resolve_clock_freq_hz(&mut self, clock_signal: &str) -> Option<u64> {
+        let (constraints, top_ports, has_native_constraint_files) = self.live_constraints();
+        let last_build = self.shared.last_build.borrow();
+        let timing = build_timing_summary(last_build.as_ref());
+        resolve_selected_clock_freq_hz(
+            clock_signal,
+            constraints.as_ref().as_ref(),
+            top_ports.as_ref().as_ref(),
+            has_native_constraint_files,
+            timing,
+        )
+    }
+
     fn render_clock_picker_popover(
-        &self,
+        &mut self,
         _window: &Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -1252,6 +1363,9 @@ impl HardwareDebuggerPanel {
         let theme = cx.theme().clone();
         let trigger = self.clock_picker_bounds.get();
         let current_clock = self.current_clock_signal();
+        let (live_constraints, top_ports, has_native_constraint_files) = self.live_constraints();
+        let last_build = self.shared.last_build.borrow();
+        let build_timing = build_timing_summary(last_build.as_ref());
         let query = self.clock_search_query.trim().to_ascii_lowercase();
         let clock_candidates = self
             .cached_signal_tree
@@ -1300,6 +1414,46 @@ impl HardwareDebuggerPanel {
                 let active = cand.full_path == current_clock;
                 let path = cand.full_path.clone();
                 let kind_label = cand.kind_label;
+                let cand_freq = resolve_selected_clock_freq_hz(
+                    &cand.full_path,
+                    live_constraints.as_ref().as_ref(),
+                    top_ports.as_ref().as_ref(),
+                    has_native_constraint_files,
+                    build_timing,
+                );
+                let row_tooltip = match cand_freq {
+                    Some(hz) => format!("{} ({})", cand.full_path, format_clock_freq_hz(hz)),
+                    None => format!(
+                        "{} — timing unknown (not constrained in .acf or last build timing report)",
+                        cand.full_path
+                    ),
+                };
+                let timing_badge: AnyElement = match cand_freq {
+                    Some(hz) => div()
+                        .id(("dbg-clock-option-freq", idx))
+                        .test_support()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(theme.muted.alpha(0.45))
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .text_color(theme.muted_foreground)
+                        .child(format_clock_freq_hz(hz))
+                        .into_any_element(),
+                    None => div()
+                        .id(("dbg-clock-option-unknown", idx))
+                        .test_support()
+                        .flex()
+                        .items_center()
+                        .child(
+                            Icon::new(IconName::TriangleAlert)
+                                .xsmall()
+                                .text_color(theme.warning),
+                        )
+                        .into_any_element(),
+                };
                 list = list.child(
                     div()
                         .id(("dbg-clock-option", idx))
@@ -1313,6 +1467,7 @@ impl HardwareDebuggerPanel {
                         .items_center()
                         .justify_between()
                         .gap_2()
+                        .tooltip(move |window, cx| labs_tooltip(row_tooltip.clone(), window, cx))
                         .when(active, |el| {
                             el.bg(theme.primary.alpha(0.16))
                                 .text_color(theme.primary)
@@ -1337,20 +1492,29 @@ impl HardwareDebuggerPanel {
                         )
                         .child(
                             div()
-                                .px_1p5()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(theme.background)
-                                .border_1()
-                                .border_color(theme.border)
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
+                                .flex()
+                                .items_center()
+                                .gap_1()
                                 .flex_shrink_0()
-                                .child(kind_label),
+                                .child(timing_badge)
+                                .child(
+                                    div()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded_sm()
+                                        .bg(theme.background)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .flex_shrink_0()
+                                        .child(kind_label),
+                                ),
                         ),
                 );
             }
         }
+        drop(last_build);
 
         if opt_idx == 0 {
             list = list.child(
@@ -1365,7 +1529,7 @@ impl HardwareDebuggerPanel {
         let card = div()
             .id("dbg-clock-popover")
             .test_support()
-            .w(px(288.))
+            .w(px(320.))
             .occlude()
             .flex()
             .flex_col()
@@ -1490,10 +1654,27 @@ impl HardwareDebuggerPanel {
 
         // 1. Rich searchable Clock picker button (popover anchored below)
         let current_clock = self.current_clock_signal();
+        let selected_clock_freq_hz = if project_info.is_some() && !current_clock.is_empty() {
+            self.resolve_clock_freq_hz(&current_clock)
+        } else {
+            None
+        };
+        let clock_timing_unknown =
+            project_info.is_some() && !current_clock.is_empty() && selected_clock_freq_hz.is_none();
         let clock_label = if current_clock.is_empty() {
             "Select clock…".to_owned()
         } else {
             format!("Clk: {current_clock}")
+        };
+        let clock_tooltip = match selected_clock_freq_hz {
+            Some(hz) => format!(
+                "Capture clock: {current_clock} ({}) — click to select from 1-bit design signals",
+                format_clock_freq_hz(hz)
+            ),
+            None if clock_timing_unknown => format!(
+                "Capture clock: {current_clock} (timing unknown) — constrain with FREQUENCY(...) in .acf or build to detect PLL/generated clocks"
+            ),
+            None => "Select capture clock from 1-bit signals in the design".to_owned(),
         };
         let clock_disabled = project_info.is_none();
         let clock_bounds = self.clock_picker_bounds.clone();
@@ -1506,9 +1687,12 @@ impl HardwareDebuggerPanel {
             .child(
                 dropdown_button("dbg-clock-picker", clock_label, cx)
                     .flex_shrink_0()
+                    .when(clock_timing_unknown, |btn| {
+                        btn.icon(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
+                    })
                     .selected(self.clock_picker_open)
                     .disabled_flat(clock_disabled)
-                    .tooltip("Select capture clock from 1-bit signals in the design")
+                    .tooltip(clock_tooltip)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clock_picker_open = !this.clock_picker_open;
                         if this.clock_picker_open {
@@ -1668,6 +1852,37 @@ impl HardwareDebuggerPanel {
                     )
                     .horizontal_scrollbar(self.setup_toolbar_scroll.scroll_handle()),
             );
+
+        let clock_timing_warning_banner = clock_timing_unknown.then(|| {
+            div()
+                .id("dbg-setup-clock-freq-warning")
+                .test_support()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .bg(theme.warning.alpha(0.14))
+                .border_b_1()
+                .border_color(theme.warning.alpha(0.35))
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .xsmall()
+                        .flex_shrink_0()
+                        .text_color(theme.warning),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .text_xs()
+                        .text_color(theme.warning)
+                        .child(format!(
+                            "Clock timing for '{current_clock}' is unknown — constrain it with FREQUENCY(...) in .acf (or build to detect PLL/generated clocks), otherwise captures will display in cycles."
+                        )),
+                )
+        });
 
         let error_banner = self.config_error.clone().map(|msg| {
             div()
@@ -1919,15 +2134,20 @@ impl HardwareDebuggerPanel {
                                                 })),
                                         )
                                         .when(is_clock, |el| {
+                                            let badge_color = if clock_timing_unknown {
+                                                theme.warning
+                                            } else {
+                                                theme.primary
+                                            };
                                             el.child(
                                                 div()
                                                     .flex_shrink_0()
                                                     .px_1()
                                                     .rounded_sm()
-                                                    .bg(theme.primary.alpha(0.14))
+                                                    .bg(badge_color.alpha(0.14))
                                                     .text_xs()
                                                     .whitespace_nowrap()
-                                                    .text_color(theme.primary)
+                                                    .text_color(badge_color)
                                                     .child("clock"),
                                             )
                                         }),
@@ -2234,6 +2454,7 @@ impl HardwareDebuggerPanel {
             .min_h_0()
             .w_full()
             .child(config_bar)
+            .children(clock_timing_warning_banner)
             .children(error_banner)
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
@@ -3579,6 +3800,79 @@ impl Render for HardwareDebuggerPanel {
     }
 }
 
+fn build_timing_summary(last_build: Option<&BuildState>) -> Option<&TimingSummary> {
+    match last_build {
+        Some(
+            BuildState::Succeeded {
+                timing: Some(t), ..
+            }
+            | BuildState::Previous {
+                timing: Some(t), ..
+            },
+        ) => Some(t),
+        _ => None,
+    }
+}
+
+fn resolve_selected_clock_freq_hz(
+    clock_signal: &str,
+    constraints: Option<&ConstraintSet>,
+    top_ports: Option<&TopPorts>,
+    has_native_constraint_files: bool,
+    timing: Option<&TimingSummary>,
+) -> Option<u64> {
+    let trimmed = clock_signal.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(set) = constraints
+        && let Some(hz) = resolve_clock_freq_from_constraints(trimmed, set)
+    {
+        return Some(hz);
+    }
+    // If this signal is a top-level ACF pin or top-level input port without a FREQUENCY(...)
+    // attribute and the project has no native constraint files or `native { ... }` blocks that
+    // could declare a `create_clock` for it, do not fall back to a stale post-build timing
+    // summary (e.g. after removing FREQUENCY(...) or deleting/commenting out the pin line).
+    let has_native_constraints =
+        has_native_constraint_files || constraints.is_some_and(|set| !set.native.is_empty());
+    if !has_native_constraints {
+        let is_unconstrained_acf_pin = constraints.is_some_and(|set| {
+            set.pins.iter().any(|pin| {
+                pin.port.to_string() == trimmed || pin.resolved_port.as_deref() == Some(trimmed)
+            })
+        });
+        let root_name = trimmed.split(['[', '.']).next().unwrap_or(trimmed);
+        let is_top_input_port = top_ports.is_some_and(|ports| {
+            ports
+                .get(root_name)
+                .is_some_and(|port| port.direction == PortDirection::Input)
+        });
+        if is_unconstrained_acf_pin || is_top_input_port {
+            return None;
+        }
+    }
+    timing.and_then(|summary| resolve_clock_freq_from_timing(trimmed, summary))
+}
+
+fn format_clock_freq_hz(freq_hz: u64) -> String {
+    let format_scaled = |val: f64, unit: &str| -> String {
+        let rounded = (val * 100.0).round() / 100.0;
+        let s = format!("{rounded:.2}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed} {unit}")
+    };
+    if freq_hz >= 999_995_000 {
+        format_scaled(freq_hz as f64 / 1_000_000_000.0, "GHz")
+    } else if freq_hz >= 999_995 {
+        format_scaled(freq_hz as f64 / 1_000_000.0, "MHz")
+    } else if freq_hz >= 1_000 {
+        format_scaled(freq_hz as f64 / 1_000.0, "kHz")
+    } else {
+        format!("{freq_hz} Hz")
+    }
+}
+
 fn profile_max_probe_bits(profile: ResolvedDebugProfile) -> u32 {
     match profile {
         ResolvedDebugProfile::Simple => 255,
@@ -4082,12 +4376,165 @@ fn flatten_visible_signal_tree(
 mod tests {
     use std::collections::HashSet;
 
+    use alchitry_boards::Board;
+    use alchitry_build::{ClockTiming, TimingSummary};
     use alchitry_project::{FileRole, Workspace};
 
     use super::{
         SignalTreeLeaf, collect_module_signal_leaves, extract_lucid_module_signals,
-        parse_width_hint_bits,
+        format_clock_freq_hz, parse_width_hint_bits, resolve_selected_clock_freq_hz,
     };
+
+    #[test]
+    fn formats_clock_frequencies_with_clean_units() {
+        assert_eq!(format_clock_freq_hz(100), "100 Hz");
+        assert_eq!(format_clock_freq_hz(999), "999 Hz");
+        assert_eq!(format_clock_freq_hz(500_000), "500 kHz");
+        assert_eq!(format_clock_freq_hz(32_768), "32.77 kHz");
+        assert_eq!(format_clock_freq_hz(999_999), "1 MHz");
+        assert_eq!(format_clock_freq_hz(12_500_000), "12.5 MHz");
+        assert_eq!(format_clock_freq_hz(25_175_000), "25.18 MHz");
+        assert_eq!(format_clock_freq_hz(100_000_000), "100 MHz");
+        assert_eq!(format_clock_freq_hz(999_999_999), "1 GHz");
+        assert_eq!(format_clock_freq_hz(1_000_000_000), "1 GHz");
+    }
+
+    #[test]
+    fn resolves_selected_clock_freq_from_acf_and_build_timing_without_stale_pin_fallback() {
+        let mut ws = Workspace::new_empty();
+        ws.set_board(Some(Board::Au));
+        ws.upsert_file(
+            "source/top.luc",
+            "module top (input clk, input rst_n, output clk_out) { always { clk_out = clk & rst_n } }\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.set_top(Some("top".to_owned()));
+        ws.upsert_file(
+            "constraint/alchitry.acf",
+            "STANDARD(LVCMOS33) {\n    pin clk CLOCK FREQUENCY(100MHz)\n    pin rst_n RESET\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        let constrained = ws.constraint_set();
+        let top_ports = ws.top_ports();
+
+        assert_eq!(
+            resolve_selected_clock_freq_hz(
+                "clk",
+                Some(&constrained),
+                top_ports.as_ref(),
+                false,
+                None
+            ),
+            Some(100_000_000)
+        );
+        assert_eq!(
+            resolve_selected_clock_freq_hz(
+                "rst_n",
+                Some(&constrained),
+                top_ports.as_ref(),
+                false,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_selected_clock_freq_hz("", Some(&constrained), top_ports.as_ref(), false, None),
+            None
+        );
+
+        let timing = TimingSummary {
+            clocks: vec![
+                ClockTiming {
+                    name: "clk".to_owned(),
+                    period_ns: Some(10.0),
+                    ..Default::default()
+                },
+                ClockTiming {
+                    name: "u_pll/clk_25m".to_owned(),
+                    period_ns: Some(40.0),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Generated PLL clock is unknown before a build, and known once timing reports it.
+        assert_eq!(
+            resolve_selected_clock_freq_hz(
+                "u_pll.clk_25m",
+                Some(&constrained),
+                top_ports.as_ref(),
+                false,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_selected_clock_freq_hz(
+                "u_pll.clk_25m",
+                Some(&constrained),
+                top_ports.as_ref(),
+                false,
+                Some(&timing)
+            ),
+            Some(25_000_000)
+        );
+
+        // Submodule signal named `reset_cond.clk` must NOT falsely match top-level `clk`.
+        assert_eq!(
+            resolve_selected_clock_freq_hz(
+                "reset_cond.clk",
+                Some(&constrained),
+                top_ports.as_ref(),
+                false,
+                Some(&timing)
+            ),
+            None
+        );
+
+        // Removing FREQUENCY(...) from an ACF pin — or deleting the pin line entirely —
+        // must immediately report unknown timing rather than falling back to a stale
+        // post-build timing summary when no native constraints exist.
+        let mut ws_unconstrained = Workspace::new_empty();
+        ws_unconstrained.set_board(Some(Board::Au));
+        ws_unconstrained
+            .upsert_file(
+                "constraint/alchitry.acf",
+                "STANDARD(LVCMOS33) {\n    pin clk CLOCK\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        let unconstrained = ws_unconstrained.constraint_set();
+        assert_eq!(
+            resolve_selected_clock_freq_hz(
+                "clk",
+                Some(&unconstrained),
+                top_ports.as_ref(),
+                false,
+                Some(&timing)
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_selected_clock_freq_hz("clk", None, top_ports.as_ref(), false, Some(&timing)),
+            None
+        );
+
+        // When native constraint files (e.g. .xdc/.sdc) are present, post-build timing
+        // can still supply the clock frequency.
+        assert_eq!(
+            resolve_selected_clock_freq_hz(
+                "clk",
+                Some(&unconstrained),
+                top_ports.as_ref(),
+                true,
+                Some(&timing)
+            ),
+            Some(100_000_000)
+        );
+    }
 
     #[test]
     fn parses_scalar_and_multidimensional_width_hints() {

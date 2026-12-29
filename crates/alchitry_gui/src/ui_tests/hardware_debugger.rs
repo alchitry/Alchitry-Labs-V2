@@ -1168,3 +1168,178 @@ module alchitry_top (
         let _ = (top_file, child_file, solo_file);
     }
 }
+
+#[gpui_kit::test]
+fn hardware_debugger_warns_immediately_for_unknown_clock_timing(cx: &mut TestAppContext) {
+    use alchitry_build::{ClockTiming, TimingSummary};
+    use alchitry_project::{DebugProbeDomain, NewFileKind, create_project_file};
+
+    use crate::workspace::BuildState;
+
+    let (_directory, project_path) = project();
+    let top_path = project_path
+        .parent()
+        .unwrap()
+        .join("source")
+        .join("alchitry_top.luc");
+    let top_src = std::fs::read_to_string(&top_path).unwrap();
+    std::fs::write(
+        &top_path,
+        top_src.replace(
+            "input clk,              // 100MHz clock",
+            "input clk,              // 100MHz clock\n    input ext_clk,",
+        ),
+    )
+    .unwrap();
+    let custom_acf_path = create_project_file(
+        &project_path,
+        "constraint/custom_clk.acf",
+        NewFileKind::Acf,
+        "",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+
+        // Open Hardware Debugger (starts in Probe Setup with default `clk`, which is constrained
+        // to 100 MHz in `alchitry.acf`).
+        window.click("hardware-debugger", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-clock-picker").is_some());
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_none());
+
+        // Opening the clock picker shows known frequency for `clk` and unknown-timing warning
+        // indicators for unconstrained 1-bit signals (e.g. `ext_clk` at option index 1).
+        window.click("dbg-clock-picker", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-clock-popover").is_some());
+        assert!(window.try_find(("dbg-clock-option-freq", 0usize)).is_some());
+        assert!(
+            window
+                .try_find(("dbg-clock-option-unknown", 0usize))
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find(("dbg-clock-option-unknown", 1usize))
+                .is_some()
+        );
+        assert!(window.try_find(("dbg-clock-option-freq", 1usize)).is_none());
+
+        // Selecting an unconstrained signal immediately shows the Probe Setup warning banner,
+        // even before enabling Include in Build or building.
+        window.click(("dbg-clock-option", 1usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-clock-popover").is_none());
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_some());
+
+        // Switching back to the ACF-constrained `clk` clears the warning immediately.
+        window.click("dbg-clock-picker", cx);
+        window.render_frame(cx);
+        window.click(("dbg-clock-option", 0usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_none());
+
+        // A PLL/generated clock shows the warning when no build timing report knows its period,
+        // and clears immediately once build timing provides it.
+        let panel = shell.read(cx).hardware_debuggers[0].clone();
+        panel.update(cx, |panel, cx| {
+            panel.config.domains = vec![DebugProbeDomain {
+                clock: "u_pll.clk_25m".to_owned(),
+                reset: None,
+                clock_freq_hz: None,
+                signals: Vec::new(),
+            }];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_some());
+
+        shell.update(cx, |shell, cx| {
+            *shell.shared.last_build.borrow_mut() = Some(BuildState::Succeeded {
+                timing: Some(TimingSummary {
+                    clocks: vec![
+                        ClockTiming {
+                            name: "clk".to_owned(),
+                            period_ns: Some(10.0),
+                            ..Default::default()
+                        },
+                        ClockTiming {
+                            name: "u_pll/clk_25m".to_owned(),
+                            period_ns: Some(40.0),
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }),
+                utilization: None,
+            });
+            shell.notify_panels(cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_none());
+
+        // A submodule signal sharing the `clk` leaf name (`reset_cond.clk`) must still warn
+        // rather than falsely matching top-level `clk` in the build timing summary.
+        panel.update(cx, |panel, cx| {
+            panel.config.domains[0].clock = "reset_cond.clk".to_owned();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_some());
+
+        // Selecting an unconstrained ACF pin (`rst_n`) warns immediately even when a previous
+        // build timing report exists.
+        panel.update(cx, |panel, cx| {
+            panel.config.domains[0].clock = "rst_n".to_owned();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_some());
+
+        // Selecting an unconstrained port (`ext_clk`) warns immediately, adding a FREQUENCY(...)
+        // constraint in a writable ACF file clears the warning on live document update, and
+        // removing FREQUENCY(...) brings the warning back immediately.
+        panel.update(cx, |panel, cx| {
+            panel.config.domains[0].clock = "ext_clk".to_owned();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_some());
+
+        let acf_id = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .iter()
+            .find(|doc| doc.path == custom_acf_path)
+            .expect("custom_clk.acf loaded")
+            .id;
+        shell.update(cx, |shell, cx| {
+            assert!(shell.shared.documents.borrow_mut().update_text(
+                acf_id,
+                "STANDARD(LVCMOS33) {\n    pin ext_clk A2 FREQUENCY(50MHz)\n}\n".to_owned(),
+            ));
+            shell.notify_panels(cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_none());
+
+        shell.update(cx, |shell, cx| {
+            assert!(shell.shared.documents.borrow_mut().update_text(
+                acf_id,
+                "STANDARD(LVCMOS33) {\n    pin ext_clk A2\n}\n".to_owned(),
+            ));
+            shell.notify_panels(cx);
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-clock-freq-warning").is_some());
+    })
+    .unwrap();
+}

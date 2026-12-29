@@ -252,6 +252,9 @@ impl WorkspaceShell {
                         utilization: reports.utilization,
                     });
                     shell.summary_panel.update(cx, |_, cx| cx.notify());
+                    for panel in &shell.hardware_debuggers {
+                        panel.update(cx, |_, cx| cx.notify());
+                    }
                     cx.notify();
                 });
             })

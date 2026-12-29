@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 
 pub use debug_build::{
     DEBUG_MANIFEST_FILE, DEBUG_XDC_FILE, StagedDebugArtifacts, load_debug_manifest,
+    resolve_clock_freq_from_constraints, resolve_clock_freq_from_timing,
     stage_debug_instrumentation,
 };
 pub use freshness::{
