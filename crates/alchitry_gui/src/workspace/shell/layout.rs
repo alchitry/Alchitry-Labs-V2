@@ -105,6 +105,8 @@ impl WorkspaceShell {
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
         self.timing_panels
             .retain(|panel| area.panel(PanelId::from(panel.entity_id())).is_some());
+        self.non_editor_focus_subscriptions
+            .retain(|panel_id, _| area.panel(PanelId::from(*panel_id)).is_some());
         if self.timing_panels.is_empty() {
             *self.shared.timing_highlight.borrow_mut() = None;
         }
@@ -315,6 +317,13 @@ impl WorkspaceShell {
                         SavedTab::SerialTerminal => {
                             let shell = cx.entity().downgrade();
                             let panel = cx.new(|cx| SerialTerminalPanel::new(shell, window, cx));
+                            let focus = panel.read(cx).panel_focus_handle();
+                            self.register_non_editor_panel_focus(
+                                panel.entity_id(),
+                                focus,
+                                window,
+                                cx,
+                            );
                             self.serial_terminals.push(panel.clone());
                             Some(panel_handle(panel))
                         }
@@ -323,6 +332,13 @@ impl WorkspaceShell {
                             let shared = self.shared.clone();
                             let panel =
                                 cx.new(|cx| RegisterInterfacePanel::new(shared, shell, window, cx));
+                            let focus = panel.read(cx).focus_handle(cx);
+                            self.register_non_editor_panel_focus(
+                                panel.entity_id(),
+                                focus,
+                                window,
+                                cx,
+                            );
                             self.register_interfaces.push(panel.clone());
                             Some(panel_handle(panel))
                         }
@@ -331,6 +347,13 @@ impl WorkspaceShell {
                             let shared = self.shared.clone();
                             let panel =
                                 cx.new(|cx| HardwareDebuggerPanel::new(shared, shell, window, cx));
+                            let focus = panel.read(cx).focus_handle(cx);
+                            self.register_non_editor_panel_focus(
+                                panel.entity_id(),
+                                focus,
+                                window,
+                                cx,
+                            );
                             self.hardware_debuggers.push(panel.clone());
                             Some(panel_handle(panel))
                         }
@@ -339,6 +362,13 @@ impl WorkspaceShell {
                             let shared = self.shared.clone();
                             let panel =
                                 cx.new(|cx| SimulationPanel::new(shared, shell, window, cx));
+                            let focus = panel.read(cx).focus_handle(cx);
+                            self.register_non_editor_panel_focus(
+                                panel.entity_id(),
+                                focus,
+                                window,
+                                cx,
+                            );
                             self.simulation_panels.push(panel.clone());
                             Some(panel_handle(panel))
                         }
@@ -347,6 +377,13 @@ impl WorkspaceShell {
                             let shared = self.shared.clone();
                             let panel =
                                 cx.new(|cx| PinPlannerPanel::new(shared, shell, window, cx));
+                            let focus = panel.read(cx).focus_handle(cx);
+                            self.register_non_editor_panel_focus(
+                                panel.entity_id(),
+                                focus,
+                                window,
+                                cx,
+                            );
                             self.pin_planners.push(panel.clone());
                             Some(panel_handle(panel))
                         }
@@ -354,6 +391,13 @@ impl WorkspaceShell {
                             let shell = cx.entity().downgrade();
                             let shared = self.shared.clone();
                             let panel = cx.new(|cx| TimingPanel::new(shared, shell, window, cx));
+                            let focus = panel.read(cx).focus_handle(cx);
+                            self.register_non_editor_panel_focus(
+                                panel.entity_id(),
+                                focus,
+                                window,
+                                cx,
+                            );
                             self.timing_panels.push(panel.clone());
                             Some(panel_handle(panel))
                         }
@@ -384,7 +428,10 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let was_suppressing = self.suppressing_navigation_history;
+        self.suppressing_navigation_history = true;
         let Some(center) = self.restore_saved_pane(&layout.center, window, cx) else {
+            self.suppressing_navigation_history = was_suppressing;
             self.reset_editor_tabs(window, cx);
             return false;
         };
@@ -420,6 +467,8 @@ impl WorkspaceShell {
                     .map(|entry| entry.panel.read(cx).file)
             });
         *self.shared.active_file.borrow_mut() = active;
+        let mut restored_editor_panel = None;
+        let mut restored_non_editor_panel = None;
         if let Some(file) = active
             && let Some(panel) = self
                 .editor_panels
@@ -431,12 +480,31 @@ impl WorkspaceShell {
                 area.select_panel(PanelId::from(panel.entity_id()), window, cx);
             });
             panel.read(cx).editor.focus_handle(cx).focus(window, cx);
+            restored_editor_panel = Some(panel);
         } else if let Some(panel) = self.serial_terminals.first() {
             panel.read(cx).focus_handle(cx).focus(window, cx);
+            restored_non_editor_panel = Some(panel.entity_id());
         } else if let Some(panel) = self.register_interfaces.first() {
             panel.read(cx).focus_handle(cx).focus(window, cx);
+            restored_non_editor_panel = Some(panel.entity_id());
         } else if let Some(panel) = self.hardware_debuggers.first() {
             panel.read(cx).focus_handle(cx).focus(window, cx);
+            restored_non_editor_panel = Some(panel.entity_id());
+        } else if let Some(panel) = self.simulation_panels.first() {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            restored_non_editor_panel = Some(panel.entity_id());
+        } else if let Some(panel) = self.pin_planners.first() {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            restored_non_editor_panel = Some(panel.entity_id());
+        } else if let Some(panel) = self.timing_panels.first() {
+            panel.read(cx).focus_handle(cx).focus(window, cx);
+            restored_non_editor_panel = Some(panel.entity_id());
+        }
+        self.suppressing_navigation_history = was_suppressing;
+        if let Some(panel) = restored_editor_panel {
+            self.record_editor_panel_visit(None, &panel, false, cx);
+        } else if let Some(panel_id) = restored_non_editor_panel {
+            self.record_non_editor_panel_visit(None, panel_id);
         }
         cx.notify();
         true
@@ -996,6 +1064,7 @@ impl WorkspaceShell {
             return None;
         };
 
+        let departure = self.snapshot_current_editor_departure(window, cx);
         if let Some(existing) = self.sv_preview_panels.first().cloned() {
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(PanelId::from(existing.entity_id()), window, cx);
@@ -1004,6 +1073,7 @@ impl WorkspaceShell {
                 panel.set_source_file(Some(target_file), window, cx);
             });
             existing.read(cx).focus_handle(cx).focus(window, cx);
+            self.record_non_editor_panel_visit(departure, existing.entity_id());
             cx.notify();
             return Some(existing);
         }
@@ -1011,6 +1081,8 @@ impl WorkspaceShell {
         let shell = cx.entity().downgrade();
         let shared = self.shared.clone();
         let panel = cx.new(|cx| SvPreviewPanel::new(shared, Some(target_file), shell, window, cx));
+        let focus = panel.read(cx).panel_focus_handle();
+        self.register_non_editor_panel_focus(panel.entity_id(), focus, window, cx);
         let source_node = active_panel
             .as_ref()
             .and_then(|active_panel| {
@@ -1070,6 +1142,7 @@ impl WorkspaceShell {
         });
         self.sv_preview_panels.push(panel.clone());
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
         cx.notify();
         Some(panel)
     }
@@ -1085,6 +1158,7 @@ impl WorkspaceShell {
     ) -> Entity<BoardSimulationPanel> {
         self.prune_closed_editor_panels(cx);
         if let Some(panel) = self.board_simulations.first().cloned() {
+            let departure = self.snapshot_current_editor_departure(window, cx);
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(PanelId::from(panel.entity_id()), window, cx);
             });
@@ -1092,6 +1166,7 @@ impl WorkspaceShell {
                 panel.reload_project(project_path, board, component_library, window, cx);
             });
             panel.read(cx).focus_handle(cx).focus(window, cx);
+            self.record_non_editor_panel_visit(departure, panel.entity_id());
             cx.notify();
             return panel;
         }
@@ -1118,6 +1193,9 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let departure = self.snapshot_current_editor_departure(window, cx);
+        let focus = panel.read(cx).focus_handle(cx);
+        self.register_non_editor_panel_focus(panel.entity_id(), focus, window, cx);
         let target_group = self.find_editor_target_group(window, cx);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
@@ -1154,6 +1232,7 @@ impl WorkspaceShell {
         });
         self.board_simulations.push(panel.clone());
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
         cx.notify();
     }
 
@@ -1163,12 +1242,14 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) -> Entity<SimulationPanel> {
         self.prune_closed_editor_panels(cx);
+        let departure = self.snapshot_current_editor_departure(window, cx);
         if let Some(panel) = self.simulation_panels.first().cloned() {
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(PanelId::from(panel.entity_id()), window, cx);
             });
             panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
             panel.read(cx).focus_handle(cx).focus(window, cx);
+            self.record_non_editor_panel_visit(departure, panel.entity_id());
             cx.notify();
             return panel;
         }
@@ -1176,6 +1257,8 @@ impl WorkspaceShell {
         let shell = cx.entity().downgrade();
         let shared = self.shared.clone();
         let panel = cx.new(|cx| SimulationPanel::new(shared, shell, window, cx));
+        let focus = panel.read(cx).focus_handle(cx);
+        self.register_non_editor_panel_focus(panel.entity_id(), focus, window, cx);
         let target_group = self.find_editor_target_group(window, cx);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
@@ -1212,6 +1295,7 @@ impl WorkspaceShell {
         });
         self.simulation_panels.push(panel.clone());
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
         cx.notify();
         panel
     }
@@ -1223,6 +1307,7 @@ impl WorkspaceShell {
     ) -> Entity<PinPlannerPanel> {
         alchitry_analytics::track("open_pin_planner");
         self.prune_closed_editor_panels(cx);
+        let departure = self.snapshot_current_editor_departure(window, cx);
         if let Some(panel) = self.pin_planners.first().cloned() {
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(PanelId::from(panel.entity_id()), window, cx);
@@ -1232,6 +1317,7 @@ impl WorkspaceShell {
                 panel.notify_tab_group(cx);
                 cx.notify();
             });
+            self.record_non_editor_panel_visit(departure, panel.entity_id());
             cx.notify();
             return panel;
         }
@@ -1239,6 +1325,8 @@ impl WorkspaceShell {
         let shell = cx.entity().downgrade();
         let shared = self.shared.clone();
         let panel = cx.new(|cx| PinPlannerPanel::new(shared, shell, window, cx));
+        let focus = panel.read(cx).focus_handle(cx);
+        self.register_non_editor_panel_focus(panel.entity_id(), focus, window, cx);
         let target_group = self.find_editor_target_group(window, cx);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
@@ -1275,6 +1363,7 @@ impl WorkspaceShell {
         });
         self.pin_planners.push(panel.clone());
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
         cx.notify();
         panel
     }
@@ -1286,6 +1375,7 @@ impl WorkspaceShell {
     ) -> Entity<TimingPanel> {
         alchitry_analytics::track("open_timing_analyzer");
         self.prune_closed_editor_panels(cx);
+        let departure = self.snapshot_current_editor_departure(window, cx);
         if let Some(panel) = self.timing_panels.first().cloned() {
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(PanelId::from(panel.entity_id()), window, cx);
@@ -1295,6 +1385,7 @@ impl WorkspaceShell {
                 panel.notify_tab_group(cx);
                 cx.notify();
             });
+            self.record_non_editor_panel_visit(departure, panel.entity_id());
             cx.notify();
             return panel;
         }
@@ -1302,6 +1393,8 @@ impl WorkspaceShell {
         let shell = cx.entity().downgrade();
         let shared = self.shared.clone();
         let panel = cx.new(|cx| TimingPanel::new(shared, shell, window, cx));
+        let focus = panel.read(cx).focus_handle(cx);
+        self.register_non_editor_panel_focus(panel.entity_id(), focus, window, cx);
         let target_group = self.find_editor_target_group(window, cx);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
@@ -1338,6 +1431,7 @@ impl WorkspaceShell {
         });
         self.timing_panels.push(panel.clone());
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
         cx.notify();
         panel
     }
@@ -1349,7 +1443,8 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<EditorTabPanel>> {
-        let panel = self.open_file(file, window, cx)?;
+        let departure = self.snapshot_current_editor_departure(window, cx);
+        let panel = self.open_file_internal(file, false, window, cx)?;
         let editor = panel.read(cx).editor.clone();
         editor.update(cx, |state, cx| {
             let text = state.value();
@@ -1359,6 +1454,7 @@ impl WorkspaceShell {
             }
             state.set_selected_range(target..target, cx);
         });
+        self.record_editor_panel_visit(departure, &panel, true, cx);
         Some(panel)
     }
 
@@ -1396,7 +1492,8 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(panel) = self.open_file(file, window, cx) {
+        let departure = self.snapshot_current_editor_departure(window, cx);
+        if let Some(panel) = self.open_file_internal(file, false, window, cx) {
             let editor = panel.read(cx).editor.clone();
             editor.update(cx, |state, cx| {
                 let text = state.value().to_string();
@@ -1423,6 +1520,7 @@ impl WorkspaceShell {
                 let offset = offset.min(state.text().len());
                 state.set_selected_range(offset..offset, cx);
             });
+            self.record_editor_panel_visit(departure, &panel, true, cx);
         }
     }
 
@@ -1432,23 +1530,25 @@ impl WorkspaceShell {
         range: Range<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        if let Some(panel) = self.open_file(file, window, cx) {
-            let editor = panel.read(cx).editor.clone();
-            editor.update(cx, |state, cx| {
-                let text = state.value().to_string();
-                let mut start = range.start.min(text.len());
-                while start > 0 && !text.is_char_boundary(start) {
-                    start -= 1;
-                }
-                let mut end = range.end.min(text.len()).max(start);
-                while end > start && !text.is_char_boundary(end) {
-                    end -= 1;
-                }
-                state.set_selected_range(start..end, cx);
-            });
-            editor.focus_handle(cx).focus(window, cx);
-        }
+    ) -> Option<Entity<EditorTabPanel>> {
+        let departure = self.snapshot_current_editor_departure(window, cx);
+        let panel = self.open_file_internal(file, false, window, cx)?;
+        let editor = panel.read(cx).editor.clone();
+        editor.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let mut start = range.start.min(text.len());
+            while start > 0 && !text.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = range.end.min(text.len()).max(start);
+            while end > start && !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            state.set_selected_range(start..end, cx);
+        });
+        editor.focus_handle(cx).focus(window, cx);
+        self.record_editor_panel_visit(departure, &panel, true, cx);
+        Some(panel)
     }
 
     pub(crate) fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1513,10 +1613,12 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<String, String> {
+        let prior_texts = self.snapshot_tracked_document_texts();
         let outcome = {
             let mut documents = self.shared.documents.borrow_mut();
             replace_all_in_documents(&mut documents, query, replacement, options)?
         };
+        self.remap_navigation_history_from_snapshots(&prior_texts, &outcome.modified_files);
 
         for &file in &outcome.modified_files {
             if let Some(document) = self.shared.documents.borrow().get(file).cloned()
@@ -1597,52 +1699,8 @@ impl WorkspaceShell {
                 })
                 .and_then(|entry| tree.find_panel_node(PanelId::from(entry.panel.entity_id())))
                 .or_else(|| {
-                    self.serial_terminals
-                        .iter()
-                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
-                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
-                })
-                .or_else(|| {
-                    self.register_interfaces
-                        .iter()
-                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
-                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
-                })
-                .or_else(|| {
-                    self.hardware_debuggers
-                        .iter()
-                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
-                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
-                })
-                .or_else(|| {
-                    self.simulation_panels
-                        .iter()
-                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
-                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
-                })
-                .or_else(|| {
-                    self.board_simulations
-                        .iter()
-                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
-                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
-                })
-                .or_else(|| {
-                    self.sv_preview_panels
-                        .iter()
-                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
-                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
-                })
-                .or_else(|| {
-                    self.pin_planners
-                        .iter()
-                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
-                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
-                })
-                .or_else(|| {
-                    self.timing_panels
-                        .iter()
-                        .find(|panel| panel.read(cx).focus_handle(cx).contains_focused(window, cx))
-                        .and_then(|panel| tree.find_panel_node(PanelId::from(panel.entity_id())))
+                    self.focused_non_editor_panel_id(window, cx)
+                        .and_then(|panel_id| tree.find_panel_node(PanelId::from(panel_id)))
                 })
                 .or_else(|| self.find_editor_target_group(window, cx))
         };
@@ -1666,71 +1724,32 @@ impl WorkspaceShell {
             let next_ix = (active_ix as isize + delta).rem_euclid(panels.len() as isize) as usize;
             panels[next_ix]
         };
+        let departure = self.snapshot_current_editor_departure(window, cx);
         self.dock_area.update(cx, |area, cx| {
             area.select_panel(next_panel, window, cx);
         });
-        if let Some(entry) = self
+        if let Some(panel) = self
             .editor_panels
             .iter()
             .find(|entry| PanelId::from(entry.panel.entity_id()) == next_panel)
+            .map(|entry| entry.panel.clone())
         {
-            let file = entry.panel.read(cx).file;
+            let file = panel.read(cx).file;
             *self.shared.active_file.borrow_mut() = Some(file);
-            entry
-                .panel
-                .read(cx)
-                .editor
-                .focus_handle(cx)
-                .focus(window, cx);
+            panel.read(cx).editor.focus_handle(cx).focus(window, cx);
             self.on_active_file_changed(file, window, cx);
-        } else if let Some(panel) = self
-            .serial_terminals
-            .iter()
-            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
+            self.record_editor_panel_visit(departure, &panel, false, cx);
+        } else if let Some((panel_id, focus_handle)) = self
+            .open_non_editor_panel_ids(cx)
+            .into_iter()
+            .find(|id| PanelId::from(*id) == next_panel)
+            .and_then(|id| {
+                self.non_editor_panel_focus_handle(id, cx)
+                    .map(|focus| (id, focus))
+            })
         {
-            panel.read(cx).focus_handle(cx).focus(window, cx);
-        } else if let Some(panel) = self
-            .register_interfaces
-            .iter()
-            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
-        {
-            panel.read(cx).focus_handle(cx).focus(window, cx);
-        } else if let Some(panel) = self
-            .hardware_debuggers
-            .iter()
-            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
-        {
-            panel.read(cx).focus_handle(cx).focus(window, cx);
-        } else if let Some(panel) = self
-            .simulation_panels
-            .iter()
-            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
-        {
-            panel.read(cx).focus_handle(cx).focus(window, cx);
-        } else if let Some(panel) = self
-            .board_simulations
-            .iter()
-            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
-        {
-            panel.read(cx).focus_handle(cx).focus(window, cx);
-        } else if let Some(panel) = self
-            .sv_preview_panels
-            .iter()
-            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
-        {
-            panel.read(cx).focus_handle(cx).focus(window, cx);
-        } else if let Some(panel) = self
-            .pin_planners
-            .iter()
-            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
-        {
-            panel.read(cx).focus_handle(cx).focus(window, cx);
-        } else if let Some(panel) = self
-            .timing_panels
-            .iter()
-            .find(|panel| PanelId::from(panel.entity_id()) == next_panel)
-        {
-            panel.read(cx).focus_handle(cx).focus(window, cx);
+            focus_handle.focus(window, cx);
+            self.record_non_editor_panel_visit(departure, panel_id);
         }
         self.save_editor_layout(cx);
         self.notify_panels(cx);
@@ -1890,6 +1909,21 @@ impl WorkspaceShell {
             &panel,
             window,
             |this, _, event: &DocumentChanged, window, cx| {
+                if let Some((ref changed, replacement_len)) = event.edit
+                    && let Some(new_text) = this
+                        .shared
+                        .documents
+                        .borrow()
+                        .get(event.file)
+                        .map(|doc| doc.text.clone())
+                {
+                    this.navigation_history.apply_text_edit(
+                        event.file,
+                        changed,
+                        replacement_len,
+                        &new_text,
+                    );
+                }
                 this.schedule_autosave(window, cx);
                 this.sync_document_views(event.file, window, cx);
                 this.notify_panels(cx);
@@ -1916,7 +1950,20 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Entity<EditorTabPanel>> {
+        self.open_file_internal(file, true, window, cx)
+    }
+
+    pub(super) fn open_file_internal(
+        &mut self,
+        file: FileId,
+        record_history: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<EditorTabPanel>> {
         self.prune_closed_editor_panels(cx);
+        let departure = record_history
+            .then(|| self.snapshot_current_editor_departure(window, cx))
+            .flatten();
         if let Some(existing) = self
             .editor_panels
             .iter()
@@ -1943,6 +1990,9 @@ impl WorkspaceShell {
                 area.select_panel(panel_id, window, cx);
             });
             existing.read(cx).editor.focus_handle(cx).focus(window, cx);
+            if record_history {
+                self.record_editor_panel_visit(departure, &existing, false, cx);
+            }
             cx.notify();
             return Some(existing);
         }
@@ -1989,6 +2039,9 @@ impl WorkspaceShell {
             }
         });
         panel.read(cx).editor.focus_handle(cx).focus(window, cx);
+        if record_history {
+            self.record_editor_panel_visit(departure, &panel, false, cx);
+        }
         cx.notify();
         Some(panel)
     }
@@ -1996,17 +2049,21 @@ impl WorkspaceShell {
     pub(crate) fn open_serial_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         alchitry_analytics::track("open_serial_terminal");
         self.prune_closed_editor_panels(cx);
+        let departure = self.snapshot_current_editor_departure(window, cx);
         if let Some(panel) = self.serial_terminals.first().cloned() {
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(PanelId::from(panel.entity_id()), window, cx);
             });
             panel.read(cx).focus_handle(cx).focus(window, cx);
+            self.record_non_editor_panel_visit(departure, panel.entity_id());
             cx.notify();
             return;
         }
 
         let shell = cx.entity().downgrade();
         let panel = cx.new(|cx| SerialTerminalPanel::new(shell, window, cx));
+        let focus = panel.read(cx).panel_focus_handle();
+        self.register_non_editor_panel_focus(panel.entity_id(), focus, window, cx);
         let target_group = self.find_editor_target_group(window, cx);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
@@ -2043,17 +2100,20 @@ impl WorkspaceShell {
         });
         self.serial_terminals.push(panel.clone());
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
         cx.notify();
     }
 
     pub(crate) fn open_register_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         alchitry_analytics::track("open_register_interface");
         self.prune_closed_editor_panels(cx);
+        let departure = self.snapshot_current_editor_departure(window, cx);
         if let Some(panel) = self.register_interfaces.first().cloned() {
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(PanelId::from(panel.entity_id()), window, cx);
             });
             panel.read(cx).focus_handle(cx).focus(window, cx);
+            self.record_non_editor_panel_visit(departure, panel.entity_id());
             cx.notify();
             return;
         }
@@ -2061,6 +2121,8 @@ impl WorkspaceShell {
         let shell = cx.entity().downgrade();
         let shared = self.shared.clone();
         let panel = cx.new(|cx| RegisterInterfacePanel::new(shared, shell, window, cx));
+        let focus = panel.read(cx).focus_handle(cx);
+        self.register_non_editor_panel_focus(panel.entity_id(), focus, window, cx);
         let target_group = self.find_editor_target_group(window, cx);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
@@ -2097,17 +2159,20 @@ impl WorkspaceShell {
         });
         self.register_interfaces.push(panel.clone());
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
         cx.notify();
     }
 
     pub(crate) fn open_hardware_debugger(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         alchitry_analytics::track("open_hardware_debugger");
         self.prune_closed_editor_panels(cx);
+        let departure = self.snapshot_current_editor_departure(window, cx);
         if let Some(panel) = self.hardware_debuggers.first().cloned() {
             self.dock_area.update(cx, |area, cx| {
                 area.select_panel(PanelId::from(panel.entity_id()), window, cx);
             });
             panel.read(cx).focus_handle(cx).focus(window, cx);
+            self.record_non_editor_panel_visit(departure, panel.entity_id());
             cx.notify();
             return;
         }
@@ -2115,6 +2180,8 @@ impl WorkspaceShell {
         let shell = cx.entity().downgrade();
         let shared = self.shared.clone();
         let panel = cx.new(|cx| HardwareDebuggerPanel::new(shared, shell, window, cx));
+        let focus = panel.read(cx).focus_handle(cx);
+        self.register_non_editor_panel_focus(panel.entity_id(), focus, window, cx);
         let target_group = self.find_editor_target_group(window, cx);
         let empty_id = PanelId::from(self.empty_editor_panel.entity_id());
         let empty_panel = self.empty_editor_panel.clone();
@@ -2151,6 +2218,7 @@ impl WorkspaceShell {
         });
         self.hardware_debuggers.push(panel.clone());
         panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
         cx.notify();
     }
 
@@ -2195,6 +2263,7 @@ impl WorkspaceShell {
         let Some(source_node) = source_node else {
             return;
         };
+        let departure = self.snapshot_current_editor_departure(window, cx);
         let Some(panel) = self.create_editor_panel(file, window, cx) else {
             return;
         };
@@ -2220,6 +2289,7 @@ impl WorkspaceShell {
         });
         *self.shared.active_file.borrow_mut() = Some(file);
         panel.read(cx).editor.focus_handle(cx).focus(window, cx);
+        self.record_editor_panel_visit(departure, &panel, false, cx);
         cx.notify();
     }
 }

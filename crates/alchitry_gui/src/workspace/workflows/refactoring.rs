@@ -234,24 +234,11 @@ impl WorkspaceShell {
             return;
         };
         self.references_overlay = None;
-        if let Some(panel) = self.open_file(reference.file, window, cx) {
-            let editor = panel.read(cx).editor.clone();
-            editor.update(cx, |state, cx| {
-                let len = state.text().len();
-                let mut start = usize::from(reference.range.start()).min(len);
-                while start > 0 && !state.text().is_char_boundary(start) {
-                    start -= 1;
-                }
-                let mut end = usize::from(reference.range.end()).min(len).max(start);
-                while end < len && !state.text().is_char_boundary(end) {
-                    end += 1;
-                }
-                state.set_selected_range(start..end, cx);
-            });
+        let range = usize::from(reference.range.start())..usize::from(reference.range.end());
+        if let Some(panel) = self.open_file_at_range(reference.file, range, window, cx) {
             panel.update(cx, |panel, cx| {
                 panel.refresh_symbol_highlights(cx);
             });
-            panel.read(cx).editor.focus_handle(cx).focus(window, cx);
         }
         let file_label = reference
             .path

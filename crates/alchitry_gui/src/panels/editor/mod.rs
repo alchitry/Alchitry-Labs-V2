@@ -64,6 +64,7 @@ use crate::{
             PreviewGeneratedSystemVerilog, RenameSymbol, RenameSymbolAt, ShowCodeActions,
             SplitEditorRight, ToggleEditorLineWrap, ToggleLineComment,
         },
+        navigation::NavigationLocation,
         workflows::project::find_module_declaration,
     },
 };
@@ -71,10 +72,8 @@ use crate::{
 use code_actions::{CodeActionsMenu, PanelCodeActionProvider};
 use commenting::{compute_toggle_line_comment, line_comment_prefix};
 use diagnostics::severity_rank;
-pub(crate) use formatting::minimal_text_edit;
-use formatting::{
-    editor_language, map_offset_across_edit, map_offset_across_format, word_at_offset,
-};
+use formatting::{editor_language, map_offset_across_format, word_at_offset};
+pub(crate) use formatting::{map_offset_across_edit, minimal_text_edit};
 use git_diff::build_git_decorations;
 use hover::{PanelHoverProvider, SymbolHover};
 use rename::RenameSymbolSession;
@@ -125,6 +124,7 @@ pub(crate) struct EditorTabPanel {
     _symbol_highlight_task: Option<Task<()>>,
     analysis_epoch: u64,
     last_cursor_state: Option<(usize, usize, usize)>,
+    pending_click_origin: Option<NavigationLocation>,
     pub(crate) symbol_hover: Option<SymbolHover>,
     pub(crate) code_actions_menu: Option<CodeActionsMenu>,
     pub(crate) code_actions_focus: FocusHandle,
@@ -152,9 +152,10 @@ impl EventEmitter<PanelEvent> for EditorTabPanel {}
 impl EventEmitter<DocumentChanged> for EditorTabPanel {}
 impl EventEmitter<DocumentFocusLost> for EditorTabPanel {}
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct DocumentChanged {
     pub(crate) file: FileId,
+    pub(crate) edit: Option<(std::ops::Range<usize>, usize)>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -187,9 +188,10 @@ impl BasePanel for EditorTabPanel {
             *self.shared.active_file.borrow_mut() = Some(self.file);
             let shell = self.shell.clone();
             let file = self.file;
+            let panel_id = cx.entity_id();
             window.defer(cx, move |window, cx| {
                 let _ = shell.update(cx, |shell, cx| {
-                    shell.on_active_file_changed(file, window, cx);
+                    shell.on_editor_panel_activated(panel_id, file, window, cx);
                     if changed {
                         cx.notify();
                     }
@@ -416,9 +418,10 @@ impl EditorTabPanel {
                 }
                 let shell = this.shell.clone();
                 let file = this.file;
+                let panel_id = cx.entity_id();
                 window.defer(cx, move |window, cx| {
                     let _ = shell.update(cx, |shell, cx| {
-                        shell.on_active_file_changed(file, window, cx);
+                        shell.on_editor_panel_activated(panel_id, file, window, cx);
                         if changed {
                             cx.notify();
                         }
@@ -468,6 +471,7 @@ impl EditorTabPanel {
             _symbol_highlight_task: None,
             analysis_epoch: 0,
             last_cursor_state: None,
+            pending_click_origin: None,
             symbol_hover: None,
             code_actions_menu: None,
             code_actions_focus: cx.focus_handle(),
@@ -524,6 +528,10 @@ impl EditorTabPanel {
         });
     }
 
+    pub(crate) fn stop_smooth_scroll(&self) {
+        self.smooth_scroll.stop();
+    }
+
     pub(crate) fn notify_tab_group(&self, cx: &mut App) {
         if let Some(group) = &self.tab_group {
             let _ = group.update(cx, |_, cx| cx.notify());
@@ -531,6 +539,21 @@ impl EditorTabPanel {
     }
 
     fn update_document(&mut self, text: String, cx: &mut Context<Self>) {
+        let should_track_edit = self
+            .shell
+            .upgrade()
+            .is_some_and(|shell| shell.read(cx).navigation_history.has_file(self.file));
+        let edit = should_track_edit
+            .then(|| {
+                self.shared
+                    .documents
+                    .borrow()
+                    .get(self.file)
+                    .filter(|doc| !doc.read_only && doc.text != text)
+                    .and_then(|doc| minimal_text_edit(&doc.text, &text))
+                    .map(|(range, replacement)| (range, replacement.len()))
+            })
+            .flatten();
         if !self
             .shared
             .documents
@@ -571,7 +594,10 @@ impl EditorTabPanel {
         self.update_git_gutter(cx);
         self.refresh_symbol_highlights(cx);
         self.notify_tab_group(cx);
-        cx.emit(DocumentChanged { file: self.file });
+        cx.emit(DocumentChanged {
+            file: self.file,
+            edit,
+        });
         cx.notify();
     }
 
@@ -1533,7 +1559,71 @@ impl Render for EditorTabPanel {
                     },
                 ))
             })
-            .child(div().flex_1().h_full().child(editor_view));
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .capture_any_mouse_down(cx.listener(
+                        |this, event: &MouseDownEvent, window, cx| {
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
+                            if event.click_count > 1 {
+                                this.pending_click_origin = None;
+                                return;
+                            }
+                            let panel_id = cx.entity_id();
+                            let own_origin = this
+                                .editor
+                                .focus_handle(cx)
+                                .contains_focused(window, cx)
+                                .then(|| {
+                                    let state = this.editor.read(cx);
+                                    NavigationLocation {
+                                        file: this.file,
+                                        panel_id: Some(panel_id),
+                                        offset: state.cursor(),
+                                        line: state.cursor_position().line as usize,
+                                        explicit: true,
+                                    }
+                                });
+                            let other_origin = this.shell.upgrade().and_then(|shell| {
+                                shell.read(cx).snapshot_focused_editor_excluding(
+                                    Some(panel_id),
+                                    window,
+                                    cx,
+                                )
+                            });
+                            this.pending_click_origin = other_origin.or(own_origin);
+                        },
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            let origin = this.pending_click_origin.take();
+                            if event.click_count > 1
+                                || !this.editor.focus_handle(cx).contains_focused(window, cx)
+                            {
+                                return;
+                            }
+                            let panel_id = cx.entity_id();
+                            let target = {
+                                let state = this.editor.read(cx);
+                                NavigationLocation {
+                                    file: this.file,
+                                    panel_id: Some(panel_id),
+                                    offset: state.cursor(),
+                                    line: state.cursor_position().line as usize,
+                                    explicit: true,
+                                }
+                            };
+                            let _ = this.shell.update(cx, |shell, _| {
+                                shell.record_editor_click(origin, target);
+                            });
+                        }),
+                    )
+                    .child(editor_view),
+            );
         if let (Some(minimap), Some(width)) = (minimap, minimap_width) {
             editor_row = editor_row.child(
                 div()

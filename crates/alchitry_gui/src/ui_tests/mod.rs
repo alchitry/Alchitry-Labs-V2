@@ -11,6 +11,7 @@ mod hardware_debugger;
 mod ip_cores;
 mod language_features;
 mod loader;
+mod navigation;
 mod output_and_summary;
 mod pin_planner;
 mod project_creation;

@@ -53,19 +53,29 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let updated_doc = {
+        let (old_text, updated_doc) = {
             let mut documents = self.shared.documents.borrow_mut();
-            if documents.get(file).is_none_or(|doc| doc.read_only) {
+            let Some(existing) = documents.get(file) else {
+                return false;
+            };
+            if existing.read_only {
                 return false;
             }
+            let old_text = self
+                .navigation_history
+                .has_file(file)
+                .then(|| existing.text.clone());
             if !documents.update_text(file, new_text) {
                 return false;
             }
-            documents.get(file).cloned()
+            (old_text, documents.get(file).cloned())
         };
         let Some(document) = updated_doc else {
             return false;
         };
+        if let Some(old_text) = old_text {
+            self.remap_navigation_history_for_text_change(file, &old_text, &document.text);
+        }
         if let Some(session) = self.shared.session.borrow_mut().as_mut() {
             let _ = session.analysis.update_document(
                 document.id,
@@ -204,6 +214,13 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let old_text = self.navigation_history.has_file(file).then(|| {
+            self.shared
+                .documents
+                .borrow()
+                .get(file)
+                .map(|doc| doc.text.clone())
+        });
         let scan = self
             .shared
             .documents
@@ -211,6 +228,19 @@ impl WorkspaceShell {
             .scan_external_change_for(file, false);
         if scan.is_empty() {
             return true;
+        }
+        if scan.reloaded.contains(&file)
+            && let Some(Some(old_text)) = old_text
+        {
+            let new_text = self
+                .shared
+                .documents
+                .borrow()
+                .get(file)
+                .map(|doc| doc.text.clone());
+            if let Some(new_text) = new_text {
+                self.remap_navigation_history_for_text_change(file, &old_text, &new_text);
+            }
         }
         for id in scan.resolved.iter().chain(scan.deleted.iter()) {
             self.dismissed_external_hashes.remove(id);
@@ -280,6 +310,7 @@ impl WorkspaceShell {
         }
 
         let open_files = self.open_editor_files(cx);
+        let prior_texts = self.snapshot_tracked_document_texts();
         let scan = self
             .shared
             .documents
@@ -288,6 +319,7 @@ impl WorkspaceShell {
         if scan.is_empty() {
             return;
         }
+        self.remap_navigation_history_from_snapshots(&prior_texts, &scan.reloaded);
 
         for id in scan.resolved.iter().chain(scan.deleted.iter()) {
             self.dismissed_external_hashes.remove(id);
@@ -404,6 +436,13 @@ impl WorkspaceShell {
         let mut all_ok = true;
         let mut last_name = None;
         for id in ids {
+            let old_text = (reload && self.navigation_history.has_file(*id)).then(|| {
+                self.shared
+                    .documents
+                    .borrow()
+                    .get(*id)
+                    .map(|doc| doc.text.clone())
+            });
             let result = if reload {
                 self.shared.documents.borrow_mut().reload_from_disk(*id)
             } else {
@@ -419,6 +458,19 @@ impl WorkspaceShell {
                     self.dismissed_external_hashes.remove(id);
                     last_name = Some(self.document_file_name(*id));
                     if reload {
+                        if let Some(Some(old_text)) = old_text {
+                            let new_text = self
+                                .shared
+                                .documents
+                                .borrow()
+                                .get(*id)
+                                .map(|doc| doc.text.clone());
+                            if let Some(new_text) = new_text {
+                                self.remap_navigation_history_for_text_change(
+                                    *id, &old_text, &new_text,
+                                );
+                            }
+                        }
                         self.push_document_to_analysis(*id);
                         self.sync_document_views(*id, window, cx);
                     }
@@ -539,6 +591,7 @@ impl WorkspaceShell {
                     format!("Could not update project file after external deletion: {error}");
             }
             self.shared.documents.borrow_mut().remove(*id);
+            self.navigation_history.remove_file(*id);
             self.dismissed_external_hashes.remove(id);
             if let Some(session) = self.shared.session.borrow_mut().as_mut() {
                 session.info.files.retain(|entry| entry.id != *id);
@@ -749,11 +802,13 @@ impl WorkspaceShell {
             *self.shared.status.borrow_mut() = format!("Could not save files: {error}");
         }
         let open_files = self.open_editor_files(cx);
+        let prior_texts = self.snapshot_tracked_document_texts();
         let scan = self
             .shared
             .documents
             .borrow_mut()
             .scan_external_changes(&open_files);
+        self.remap_navigation_history_from_snapshots(&prior_texts, &scan.reloaded);
         for id in &scan.reloaded {
             self.push_document_to_analysis(*id);
             self.sync_document_views(*id, window, cx);

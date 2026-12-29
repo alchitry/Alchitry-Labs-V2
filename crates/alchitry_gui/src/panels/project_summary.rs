@@ -766,13 +766,7 @@ impl Render for ProjectSummaryPanel {
                                     return;
                                 }
                                 *shared.active_file.borrow_mut() = Some(file);
-                                if let Some(panel) = shell.open_file(file, window, cx) {
-                                    let editor = panel.read(cx).editor.clone();
-                                    editor.update(cx, |state, cx| {
-                                        let offset = offset.min(state.text().len());
-                                        state.set_selected_range(offset..offset, cx);
-                                    });
-                                }
+                                shell.open_file_at_offset(file, offset, window, cx);
                             });
                         });
                     })

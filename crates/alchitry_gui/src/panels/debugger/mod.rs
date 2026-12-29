@@ -172,10 +172,18 @@ impl BasePanel for HardwareDebuggerPanel {
         false
     }
 
-    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_in_group != active {
             self.active_in_group = active;
             self.notify_tab_group(cx);
+        }
+        if active {
+            WorkspaceShell::notify_non_editor_panel_activated(
+                self.shell.clone(),
+                cx.entity_id(),
+                window,
+                cx,
+            );
         }
     }
 

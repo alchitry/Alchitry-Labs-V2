@@ -84,6 +84,7 @@ pub(crate) struct SvPreviewPanel {
     last_requested_key: Option<(u64, FileId, u64, u64, u64)>,
     translation_task: Option<Task<()>>,
     shell: WeakEntity<WorkspaceShell>,
+    panel_focus_handle: FocusHandle,
     tab_group: Option<WeakEntity<TabGroup>>,
     active_in_group: bool,
     pub(crate) title_hovered: Rc<Cell<bool>>,
@@ -93,7 +94,11 @@ impl EventEmitter<PanelEvent> for SvPreviewPanel {}
 
 impl Focusable for SvPreviewPanel {
     fn focus_handle(&self, cx: &App) -> FocusHandle {
-        self.editor.focus_handle(cx)
+        if self.displayed_sv_text().is_some() {
+            self.editor.focus_handle(cx)
+        } else {
+            self.panel_focus_handle.clone()
+        }
     }
 }
 
@@ -110,10 +115,18 @@ impl BasePanel for SvPreviewPanel {
         false
     }
 
-    fn set_active(&mut self, active: bool, _: &mut Window, cx: &mut Context<Self>) {
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_in_group != active {
             self.active_in_group = active;
             self.notify_tab_group(cx);
+        }
+        if active {
+            WorkspaceShell::notify_non_editor_panel_activated(
+                self.shell.clone(),
+                cx.entity_id(),
+                window,
+                cx,
+            );
         }
     }
 
@@ -221,12 +234,17 @@ impl SvPreviewPanel {
             last_requested_key: None,
             translation_task: None,
             shell,
+            panel_focus_handle: cx.focus_handle(),
             tab_group: None,
             active_in_group: true,
             title_hovered: Rc::new(Cell::new(false)),
         };
         panel.ensure_translation_current(window, cx);
         panel
+    }
+
+    pub(crate) fn panel_focus_handle(&self) -> FocusHandle {
+        self.panel_focus_handle.clone()
     }
 
     pub(crate) fn notify_tab_group(&self, cx: &mut App) {
@@ -1339,6 +1357,7 @@ impl Render for SvPreviewPanel {
         div()
             .id(("sv-preview-panel", entity_id))
             .test_support()
+            .track_focus(&self.panel_focus_handle)
             .flex()
             .flex_col()
             .size_full()

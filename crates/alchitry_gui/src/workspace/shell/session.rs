@@ -123,6 +123,7 @@ impl WorkspaceShell {
         let project_revision = self.project_revision;
         self.pending_dialog = None;
         self.dismiss_references_overlay();
+        self.navigation_history.clear();
         self.board_picker_open = false;
         self.backend_picker_open = false;
         self.load_status = None;

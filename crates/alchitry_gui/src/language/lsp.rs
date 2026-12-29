@@ -463,20 +463,15 @@ pub(crate) fn show_document_handler(
             };
             let _ = shell.update(cx, |shell, cx| {
                 *shared.active_file.borrow_mut() = Some(file);
-                if let Some(editor_panel) = shell.open_file(file, window, cx)
-                    && let Some(selection) = selection.as_ref()
-                {
-                    let index = LineIndex::new(&document.text);
-                    if let Some(offset) = index.offset_utf16(
+                if let Some(selection) = selection.as_ref()
+                    && let Some(offset) = LineIndex::new(&document.text).offset_utf16(
                         selection.start.line as usize,
                         selection.start.character as usize,
-                    ) {
-                        let editor = editor_panel.read(cx).editor.clone();
-                        editor.update(cx, |state, cx| {
-                            let offset = usize::from(offset);
-                            state.set_selected_range(offset..offset, cx);
-                        });
-                    }
+                    )
+                {
+                    shell.open_file_at_offset(file, usize::from(offset), window, cx);
+                } else {
+                    shell.open_file(file, window, cx);
                 }
             });
         });

@@ -373,14 +373,24 @@ impl EditorTabPanel {
                         let _ = session.analysis.update_document(
                             updated_doc.id,
                             updated_doc.path.clone(),
-                            new_text,
+                            new_text.clone(),
                             updated_doc.role,
                             updated_doc.revision,
                         );
                     }
+                    let old_text = self
+                        .shell
+                        .upgrade()
+                        .is_some_and(|shell| shell.read(cx).navigation_history.has_file(file))
+                        .then_some(doc.text);
                     let shell = self.shell.clone();
                     window.defer(cx, move |window, cx| {
                         let _ = shell.update(cx, |shell, cx| {
+                            if let Some(old_text) = old_text {
+                                shell.remap_navigation_history_for_text_change(
+                                    file, &old_text, &new_text,
+                                );
+                            }
                             shell.sync_document_views(file, window, cx);
                             shell.schedule_autosave(window, cx);
                         });

@@ -87,8 +87,9 @@ pub(crate) fn export_log_to_path(path: &Path, content: &str) -> std::io::Result<
 
 pub(crate) struct SerialTerminalPanel {
     pub(crate) editor: Entity<EditorState>,
+    panel_focus_handle: FocusHandle,
     search_bar: Entity<EditorSearchBar>,
-    baud_input: Entity<InputState>,
+    pub(crate) baud_input: Entity<InputState>,
     shell: WeakEntity<WorkspaceShell>,
     board_connections: Entity<BoardConnections>,
     _board_connections_subscription: Subscription,
@@ -131,6 +132,17 @@ impl BasePanel for SerialTerminalPanel {
 
     fn zoomable(&self, _: &App) -> bool {
         false
+    }
+
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if active {
+            WorkspaceShell::notify_non_editor_panel_activated(
+                self.shell.clone(),
+                cx.entity_id(),
+                window,
+                cx,
+            );
+        }
     }
 
     fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
@@ -225,6 +237,7 @@ impl SerialTerminalPanel {
         let initial_snapshot = board_connections.read(cx).snapshot().clone();
         let mut panel = Self {
             editor,
+            panel_focus_handle: cx.focus_handle(),
             search_bar,
             baud_input,
             shell,
@@ -251,6 +264,10 @@ impl SerialTerminalPanel {
         };
         panel.sync_connected_boards(&initial_snapshot, cx);
         panel
+    }
+
+    pub(crate) fn panel_focus_handle(&self) -> FocusHandle {
+        self.panel_focus_handle.clone()
     }
 
     #[cfg(test)]
@@ -846,6 +863,7 @@ impl Render for SerialTerminalPanel {
 
         div()
             .id("serial-terminal-panel")
+            .track_focus(&self.panel_focus_handle)
             .key_context(SERIAL_TERMINAL_CONTEXT)
             .on_action(cx.listener(|panel, _: &ClearSerialTerminal, _, cx| {
                 panel.clear_terminal(cx);

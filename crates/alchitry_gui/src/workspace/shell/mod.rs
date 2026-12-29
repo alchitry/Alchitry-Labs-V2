@@ -1,5 +1,6 @@
 mod documents;
 mod layout;
+mod navigation;
 mod session;
 
 use std::{
@@ -45,7 +46,8 @@ use crate::{
     },
     workspace::{
         SharedWorkspace, command_palette::CommandPalette, load_status::LoadUiState,
-        shortcuts::apply_keybindings, workflows::refactoring::ReferencesOverlayState,
+        navigation::NavigationHistory, shortcuts::apply_keybindings,
+        workflows::refactoring::ReferencesOverlayState,
     },
 };
 
@@ -124,6 +126,9 @@ pub(crate) struct WorkspaceShell {
     pub(crate) references_overlay: Option<ReferencesOverlayState>,
     pub(crate) references_focus: FocusHandle,
     pub(crate) references_scroll: SmoothScrollHandle,
+    pub(crate) navigation_history: NavigationHistory,
+    pub(super) suppressing_navigation_history: bool,
+    pub(super) non_editor_focus_subscriptions: std::collections::HashMap<EntityId, Subscription>,
     pub(crate) settings_store: SettingsStore,
     pub(crate) board_connections: Entity<BoardConnections>,
     _board_connections_subscription: Subscription,
@@ -447,6 +452,9 @@ impl WorkspaceShell {
             references_overlay: None,
             references_focus,
             references_scroll: SmoothScrollHandle::default(),
+            navigation_history: NavigationHistory::default(),
+            suppressing_navigation_history: false,
+            non_editor_focus_subscriptions: std::collections::HashMap::new(),
             settings_store,
             board_connections,
             _board_connections_subscription: board_connections_subscription,
@@ -745,6 +753,34 @@ impl Render for WorkspaceShell {
         };
         let radii = gpui_kit::component::window_corner_radii(window, cx);
         let dialog_modal_blocked = self.dialog_modal_blocked();
+        let shell_for_mouse_nav = cx.entity().downgrade();
+        let mouse_nav_listener = canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                let shell = shell_for_mouse_nav.clone();
+                window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let MouseButton::Navigate(direction) = event.button else {
+                        return;
+                    };
+                    let Some(shell) = shell.upgrade() else {
+                        return;
+                    };
+                    if !shell.read(cx).can_handle_mouse_navigation(cx) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    shell.update(cx, |shell, cx| match direction {
+                        NavigationDirection::Back => shell.navigate_back(window, cx),
+                        NavigationDirection::Forward => shell.navigate_forward(window, cx),
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_0();
         self.bind_actions(
             div()
                 .absolute()
@@ -762,6 +798,7 @@ impl Render for WorkspaceShell {
                 .rounded_br(radii.bottom_right),
             cx,
         )
+        .child(mouse_nav_listener)
         .child(self.render_titlebar(cx))
         .child(body)
         .child(self.render_status_bar(window, cx))

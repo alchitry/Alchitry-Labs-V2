@@ -69,7 +69,7 @@ pub(super) fn map_offset_across_format(old: &str, new: &str, offset: usize) -> u
         .map_or(new.len(), |(start, _)| start)
 }
 
-pub(super) fn map_offset_across_edit(
+pub(crate) fn map_offset_across_edit(
     changed: &std::ops::Range<usize>,
     replacement_len: usize,
     new: &str,

@@ -195,6 +195,17 @@ impl BasePanel for RegisterInterfacePanel {
         false
     }
 
+    fn set_active(&mut self, active: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if active {
+            WorkspaceShell::notify_non_editor_panel_activated(
+                self.shell.clone(),
+                cx.entity_id(),
+                window,
+                cx,
+            );
+        }
+    }
+
     fn on_added_to(&mut self, group: WeakEntity<TabGroup>, _: &mut Window, _: &mut Context<Self>) {
         self.tab_group = Some(group);
     }
