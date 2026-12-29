@@ -44,8 +44,8 @@ Run **Actions -> Release** (`.github/workflows/release.yml`) with:
 
 | Secret | Required | Purpose |
 |---|---|---|
-| `CONVEYOR_SIGNING_KEY` | Yes | Conveyor root signing key from `defaults.conf` (`app.signing-key`, e.g. `<24 words>/YYYY-MM-DDTHH:MM:SSZ` or encrypted key blob). |
-| `CONVEYOR_PASSPHRASE` | Optional | Passphrase for decrypting an encrypted root signing key or `.p12`/`.pfx` key (passed via `--passphrase=env:CONVEYOR_PASSPHRASE`). |
+| `CONVEYOR_SIGNING_KEY` | Yes | Raw Conveyor `app.signing-key` value (`<24 words>/YYYY-MM-DDTHH:MM:SSZ`, without surrounding quotes) from Conveyor's per-user `defaults.conf` (or exported from macOS Keychain Access under `Hydraulic Conveyor Root Key` when `defaults.conf` uses `"keyring"`). Note: this is **not** `conveyorRootKey` from `secrets.properties`. |
+| `CONVEYOR_PASSPHRASE` | Optional | Passphrase for decrypting a passphrase-protected root signing key or `.p12`/`.pfx` key (passed via `--passphrase=env:CONVEYOR_PASSPHRASE`). Matches `conveyorRootKey` in local `secrets.properties`. |
 | `CONVEYOR_GITHUB_TOKEN` | Required for `beta` and `nightly` (optional for `stable`) | GitHub PAT with `repo` scope to publish releases and `gh-pages` (falls back to `GITHUB_TOKEN` for `stable`). |
 | `CONVEYOR_LOCAL_CONF` | Optional | Raw contents of your existing `conveyor-local.conf` (`stable`), `conveyor-local-beta.conf` (`beta`), or `conveyor-local-nightly.conf` (`nightly`). For `nightly`, omit `app.windows.store`. |
 | `MAC_CERTIFICATE`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD` | Optional | Apple Developer ID certificate and notarization credentials (alternative to setting them in `CONVEYOR_LOCAL_CONF`). |
@@ -82,5 +82,5 @@ cargo xtask publish --beta
 ```
 
 Local secrets follow the same gitignored files as `kotlin-v2.0.x`:
-- `secrets.properties`: `conveyorRootKey=YOUR_ROOT_KEY` (or set `CONVEYOR_SIGNING_KEY` env var), plus optional telemetry fallbacks (`ALCHITRY_APTABASE_KEY`, `ALCHITRY_APTABASE_HOST`, `ALCHITRY_SENTRY_DSN`, `ALCHITRY_RELEASE_CHANNEL`, `ALCHITRY_APP_VERSION`, `ALCHITRY_BUILD_DATE`) read by `crates/alchitry_analytics/build.rs` when the corresponding env vars are unset
+- `secrets.properties`: `conveyorRootKey=YOUR_CONVEYOR_PASSPHRASE` (passed by `cargo xtask conveyor` as `--passphrase=...` to unlock the `app.signing-key` in Conveyor's per-user `defaults.conf`; if unset, `cargo xtask conveyor` falls back to passing `CONVEYOR_SIGNING_KEY` via `-Kapp.signing-key=...`), plus optional telemetry fallbacks (`ALCHITRY_APTABASE_KEY`, `ALCHITRY_APTABASE_HOST`, `ALCHITRY_SENTRY_DSN`, `ALCHITRY_RELEASE_CHANNEL`, `ALCHITRY_APP_VERSION`, `ALCHITRY_BUILD_DATE`) read by `crates/alchitry_analytics/build.rs` when the corresponding env vars are unset
 - `conveyor-local.conf` / `conveyor-local-beta.conf` / `conveyor-local-nightly.conf`: `app.site.github.oauth-token`, signing settings, and (for `stable`/`beta`) `app.windows.store`.
