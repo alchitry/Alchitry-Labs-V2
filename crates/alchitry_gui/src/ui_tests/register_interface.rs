@@ -592,15 +592,8 @@ fn register_address_input_defaults_empty_without_error_state(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
-fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppContext) {
+fn register_value_and_address_inputs_use_embedded_radix_dropdowns(cx: &mut TestAppContext) {
     let (window_handle, _shell, panel) = open_register_interface_panel(cx);
-    let parse_slider_pos = |label: Option<&str>| -> f32 {
-        label
-            .and_then(|value| value.strip_prefix("multi-slider:"))
-            .and_then(|value| value.split(':').next())
-            .and_then(|value| value.parse::<f32>().ok())
-            .expect("expected multi-slider aria label with animated index")
-    };
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         // Address radix selector is embedded inside the Address input well.
@@ -612,61 +605,38 @@ fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppCont
         });
         window.render_frame(cx);
 
-        let initial = parse_slider_pos(window.find("register-row-0-radix-slider").label());
-        assert!((initial - 0.0).abs() < 0.001, "initial={initial}");
+        // Row value radix selector is embedded inside the Value input well, not a separate slider.
+        assert!(window.try_find("register-row-0-radix").is_some());
+        assert!(window.try_find("register-row-0-radix-slider").is_none());
+        assert_eq!(panel.read(cx).rows[0].value_state.radix, Radix::Decimal);
 
-        // Hovering 'b' highlights the skewed slot where the slider will land.
-        let b_center = window.find("register-row-0-radix-b").bounds().center();
-        let _ = window.dispatch_event(
-            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseMoveEvent {
-                position: b_center,
-                pressed_button: None,
-                modifiers: gpui_kit::Modifiers::default(),
-            }),
+        // Switch row 0 to Binary via the embedded radix dropdown.
+        window.click("register-row-0-radix", cx);
+        window.render_frame(cx);
+        window.click(
+            window
+                .find_by_label("b  Binary")
+                .path()
+                .last()
+                .unwrap()
+                .clone(),
             cx,
         );
         window.render_frame(cx);
-        assert!(
+        assert_eq!(panel.read(cx).rows[0].value_state.radix, Radix::Binary);
+
+        // Switch row 0 to Hex via the embedded radix dropdown.
+        window.click("register-row-0-radix", cx);
+        window.render_frame(cx);
+        window.click(
             window
-                .find("register-row-0-radix-slider")
-                .label()
-                .is_some_and(|label| label.ends_with(":hover=2")),
-            "expected hovering 'b' to highlight skewed slot 2, got {:?}",
-            window.find("register-row-0-radix-slider").label()
+                .find_by_label("h  Hex")
+                .path()
+                .last()
+                .unwrap()
+                .clone(),
+            cx,
         );
-
-        // Click 'b' (index 2) to slide across from 'd' (0) -> 'b' (2).
-        window.click("register-row-0-radix-b", cx);
-        window.render_frame(cx);
-    })
-    .unwrap();
-
-    cx.executor().advance_clock(Duration::from_millis(60));
-    cx.run_until_parked();
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.simulate_next_frame(cx);
-        window.render_frame(cx);
-        let mid = parse_slider_pos(window.find("register-row-0-radix-slider").label());
-        assert!(
-            mid > 0.05 && mid < 1.95,
-            "expected slider highlight to be mid-transition between 0 and 2, got {mid}"
-        );
-    })
-    .unwrap();
-
-    cx.executor().advance_clock(Duration::from_secs(2));
-    cx.run_until_parked();
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.simulate_next_frame(cx);
-        window.render_frame(cx);
-        let settled = parse_slider_pos(window.find("register-row-0-radix-slider").label());
-        assert!(
-            (settled - 2.0).abs() < 0.01,
-            "expected slider highlight to settle at index 2, got {settled}"
-        );
-
-        // Verify clicking 'h' on the row's radix slider updates that row's radix.
-        window.click("register-row-0-radix-h", cx);
         window.render_frame(cx);
         assert_eq!(panel.read(cx).rows[0].value_state.radix, Radix::Hex);
     })
@@ -1227,7 +1197,18 @@ fn register_interface_auto_saves_reloads_and_imports_project_register_maps(
             });
             window.render_frame(cx);
 
-            window.click("register-row-0-radix-h", cx);
+            window.click("register-row-0-radix", cx);
+            window.render_frame(cx);
+            window.click(
+                window
+                    .find_by_label("h  Hex")
+                    .path()
+                    .last()
+                    .unwrap()
+                    .clone(),
+                cx,
+            );
+            window.render_frame(cx);
             window.click(("register-signed", 4usize), cx);
             let (label0, label1, frac1) = {
                 let state = panel.read(cx);
@@ -1363,7 +1344,17 @@ fn register_interface_bitfield_strip_toggles_bits_and_writes_to_device(cx: &mut 
         window.render_frame(cx);
 
         // Switch row 0 to Hex and verify the bitfield strip starts collapsed.
-        window.click("register-row-0-radix-h", cx);
+        window.click("register-row-0-radix", cx);
+        window.render_frame(cx);
+        window.click(
+            window
+                .find_by_label("h  Hex")
+                .path()
+                .last()
+                .unwrap()
+                .clone(),
+            cx,
+        );
         window.render_frame(cx);
         assert!(
             window

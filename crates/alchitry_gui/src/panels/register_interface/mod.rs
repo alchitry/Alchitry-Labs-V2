@@ -40,10 +40,10 @@ use crate::{
     },
     ui::{
         ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
-        DragSessionListener, LabsButton, LabsButtonExt, LabsDropdownMenu, MultiSliderOption,
-        ReorderBoundsRegistry, SerialBoardConnectionControls, SmoothScrollExt, SmoothScrollHandle,
-        SwitchChangeHandler, VisibilityTransition, animated_visibility, dropdown_button,
-        fading_tab_close_button, icon_button, labs_switch, multi_slider, popup_shadow,
+        DragSessionListener, LabsButton, LabsButtonExt, LabsDropdownMenu, RadixInput,
+        RadixInputOption, ReorderBoundsRegistry, SerialBoardConnectionControls, SmoothScrollExt,
+        SmoothScrollHandle, SwitchChangeHandler, VisibilityTransition, animated_visibility,
+        dropdown_button, fading_tab_close_button, icon_button, labs_switch, popup_shadow,
         secondary_button, secondary_icon_button, tab_close_button, text_input, toggle_icon_button,
         waveform_graph::DragPanInteraction,
     },
@@ -1777,46 +1777,11 @@ fn register_wide_toggle_button(
         .when(!active, |btn| btn.secondary().raised(cx))
 }
 
-fn radix_selector(
-    id_prefix: String,
-    active_radix: Radix,
-    window: &mut Window,
-    cx: &mut App,
-    on_select: impl Fn(Radix, &mut Window, &mut App) + Clone + 'static,
-) -> Div {
-    let title_color = cx.theme().foreground;
-    let options = Radix::ALL
+fn register_radix_options() -> Vec<RadixInputOption<Radix>> {
+    Radix::ALL
         .into_iter()
-        .map(|radix| {
-            MultiSliderOption::new(
-                radix,
-                radix.prefix(),
-                format!("{id_prefix}-radix-{}", radix.prefix()),
-            )
-            .tooltip(radix.name())
-        })
-        .collect();
-    div()
-        .flex()
-        .flex_col()
-        .flex_none()
-        .items_center()
-        .gap_1()
-        .child(
-            div()
-                .text_sm()
-                .font_semibold()
-                .text_color(title_color)
-                .child("Radix"),
-        )
-        .child(multi_slider(
-            format!("{id_prefix}-radix-slider"),
-            options,
-            active_radix,
-            window,
-            cx,
-            on_select,
-        ))
+        .map(|radix| RadixInputOption::new(radix, radix.prefix(), radix.name()))
+        .collect()
 }
 
 fn labeled_field(
@@ -1886,18 +1851,23 @@ impl RegisterInterfacePanel {
             format!("register-row-{address}")
         };
 
-        let mut value_input_view = text_input(&value_input)
-            .invalid(!row_valid)
-            .disabled(running || is_overlay);
-        if row_radix != Radix::Decimal {
-            value_input_view = value_input_view.prefix(
-                div()
-                    .text_sm()
-                    .font_family(theme.mono_font_family.clone())
-                    .text_color(theme.muted_foreground)
-                    .child(row_radix.prefix()),
-            );
-        }
+        let value_input_view = RadixInput::new(
+            cx.entity(),
+            format!("{id_prefix}-radix"),
+            value_input,
+            register_radix_options(),
+            row_radix,
+            move |panel, radix, _, cx| {
+                panel.set_row_radix(address, radix, cx);
+            },
+        )
+        .tooltip(format!(
+            "Value radix: {} · Click to switch",
+            row_radix.name()
+        ))
+        .invalid(!row_valid)
+        .disabled(running || is_overlay)
+        .render(cx);
 
         let label_slot = if is_overlay {
             show_labels.then(|| {
@@ -1941,13 +1911,6 @@ impl RegisterInterfacePanel {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child(radix_selector(
-                        id_prefix.clone(),
-                        row_radix,
-                        window,
-                        cx,
-                        |_, _, _| {},
-                    ))
                     .child(
                         div()
                             .flex_none()
@@ -1997,14 +1960,6 @@ impl RegisterInterfacePanel {
                         .flex()
                         .items_center()
                         .gap_3()
-                        .child(radix_selector(id_prefix.clone(), row_radix, window, cx, {
-                            let view = panel_weak.clone();
-                            move |radix, _, cx| {
-                                let _ = view.update(cx, |panel, cx| {
-                                    panel.set_row_radix(address, radix, cx);
-                                });
-                            }
-                        }))
                         .child(
                             div()
                                 .flex_none()
@@ -2492,7 +2447,7 @@ impl RegisterInterfacePanel {
                             .children(config_slot)
                             .child(div().flex_none().pl_3().child(labeled_field(
                                 "Value",
-                                px(160.),
+                                px(190.),
                                 !row_valid,
                                 value_input_view,
                                 cx,
@@ -2592,53 +2547,22 @@ impl Render for RegisterInterfacePanel {
         let show_config = self.show_config;
         let address_radix = self.address_state.radix;
 
-        let address_radix_btn = {
-            let panel_for_menu = panel_entity.clone();
-            LabsButton::new("register-address-radix")
-                .secondary()
-                .xsmall()
-                .compact()
-                .dropdown_caret(true)
-                .px_1p5()
-                .font_family(theme.mono_font_family.clone())
-                .label(address_radix.prefix())
-                .tooltip(format!(
-                    "Address radix: {} · Click to switch",
-                    address_radix.name()
-                ))
-                .dropdown_menu(move |mut menu, window, _cx| {
-                    for radix in Radix::ALL {
-                        let panel_view = panel_for_menu.clone();
-                        menu = menu.item(
-                            PopupMenuItem::new(format!("{}  {}", radix.prefix(), radix.name()))
-                                .checked(address_radix == radix)
-                                .on_click(window.listener_for(
-                                    &panel_view,
-                                    move |panel, _, _, cx| {
-                                        panel.set_address_radix(radix, cx);
-                                    },
-                                )),
-                        );
-                    }
-                    menu
-                })
-        };
-
-        let address_input_view = text_input(&self.address_input)
-            .invalid(self.address_state.is_invalid_non_empty())
-            .prefix(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .ml(px(-4.))
-                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    })
-                    .child(address_radix_btn)
-                    .child(div().w(px(1.)).h(px(16.)).bg(theme.border)),
-            );
+        let address_input_view = RadixInput::new(
+            panel_entity.clone(),
+            "register-address-radix",
+            self.address_input.clone(),
+            register_radix_options(),
+            address_radix,
+            |panel, radix, _, cx| {
+                panel.set_address_radix(radix, cx);
+            },
+        )
+        .tooltip(format!(
+            "Address radix: {} · Click to switch",
+            address_radix.name()
+        ))
+        .invalid(self.address_state.is_invalid_non_empty())
+        .render(cx);
 
         let mut add_btn = secondary_button("register-add-address", "Add", cx)
             .icon(Icon::default().path("alchitry/icons/add.svg"))

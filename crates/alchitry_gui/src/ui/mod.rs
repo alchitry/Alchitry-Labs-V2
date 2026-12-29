@@ -18,6 +18,7 @@ pub(crate) mod frame_rate;
 pub(crate) mod inputs;
 pub(crate) mod multi_slider;
 pub(crate) mod panel_toolbar;
+pub(crate) mod radix_input;
 pub(crate) mod slider;
 pub(crate) mod smooth_scroll;
 pub mod svg_image;
@@ -65,6 +66,7 @@ pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};
 pub(crate) use inputs::{input_well_background, number_input, text_input};
 pub(crate) use multi_slider::{MultiSlider, MultiSliderOption, multi_slider, multi_slider_compact};
 pub(crate) use panel_toolbar::PanelToolbar;
+pub(crate) use radix_input::{RadixInput, RadixInputOption};
 pub(crate) use slider::LabsSlider;
 pub(crate) use smooth_scroll::{
     SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
