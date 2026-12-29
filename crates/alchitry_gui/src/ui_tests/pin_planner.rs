@@ -109,7 +109,7 @@ fn pin_planner_opens_shows_conflicts_assigns_on_map_and_clears_conflict(cx: &mut
     // Open the Pin Planner through the application menu.
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.click("application-menu", cx);
-        let item = window.find_by_label("Pin Planner");
+        let item = window.within("popup-menu").find_by_label("Pin Planner");
         window.click(item.path().last().unwrap().clone(), cx);
         window.render_frame(cx);
     })
@@ -1342,6 +1342,40 @@ fn pin_planner_right_pane_medium_actions_fit_without_clipping_at_1400px_and_scal
 
         LabsTheme::dark().apply(cx);
         window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pin_planner_toolbar_button_launches_pin_planner(cx: &mut TestAppContext) {
+    let (_directory, project_path, _custom_acf_path) = pin_planner_test_project();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("pin-planner-region").is_none(),
+            "Pin Planner should not be open before clicking the toolbar button"
+        );
+        let component_bounds = window.find("component-library").bounds();
+        let pin_planner_btn_bounds = window.find("pin-planner").bounds();
+        assert!(
+            pin_planner_btn_bounds.left() >= component_bounds.right() - gpui_kit::px(1.0),
+            "Pin Planner toolbar button should sit to the right of Component Library: component={component_bounds:?}, pin_planner={pin_planner_btn_bounds:?}"
+        );
+
+        window.click("pin-planner", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        assert!(
+            window.try_find("pin-planner-region").is_some(),
+            "clicking the Pin Planner toolbar button must open Pin Planner"
+        );
     })
     .unwrap();
 }

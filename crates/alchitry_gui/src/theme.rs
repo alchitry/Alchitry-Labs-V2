@@ -515,6 +515,18 @@ mod tests {
                 .unwrap()
                 .starts_with(b"<")
         );
+        assert!(
+            paths
+                .iter()
+                .any(|path| path.as_ref() == "alchitry/icons/pin_planner.svg")
+        );
+        assert!(
+            assets
+                .load("alchitry/icons/pin_planner.svg")
+                .unwrap()
+                .unwrap()
+                .starts_with(b"<")
+        );
         assert!(assets.load("alchitry/icons/missing.svg").unwrap().is_none());
         let built_in = gpui_kit::assets::Assets.list("icons/").unwrap();
         assert!(!built_in.is_empty());
