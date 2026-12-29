@@ -346,6 +346,7 @@ pub(crate) fn run_prepared(
         Some(&prepared.sv_top),
     );
     if let Some(timing) = reports.timing.as_ref() {
+        crate::debug_build::update_manifest_clock_freq_from_timing(&prepared.directory, timing);
         timing.write_to_build_dir(&prepared.directory);
         record_timing_history(
             &prepared.directory,

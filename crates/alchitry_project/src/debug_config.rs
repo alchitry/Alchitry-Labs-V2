@@ -135,7 +135,7 @@ impl DebugTransportChoice {
         match self {
             Self::Auto => match board.family() {
                 FpgaFamily::Artix7 => Self::Jtag,
-                FpgaFamily::Ice40 => Self::Uart,
+                FpgaFamily::Ice40 => Self::Spi,
             },
             other => other,
         }
@@ -275,7 +275,8 @@ pub struct DebugManifest {
     pub page_words: u32,
     pub jtag_chain: u8,
     pub clock_signal: String,
-    pub clock_freq_hz: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_freq_hz: Option<u64>,
     pub signals: Vec<ManifestSignal>,
 }
 

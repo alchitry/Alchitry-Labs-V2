@@ -527,7 +527,7 @@ impl WaveformCanvas {
     }
 }
 
-fn snap_to_nearest_edge(
+pub(crate) fn snap_to_nearest_edge(
     signal: &WaveSignal,
     viewport: &WaveformViewport,
     click_x: f32,
@@ -551,7 +551,7 @@ fn snap_to_nearest_edge(
     best.map(|(_, t)| t)
 }
 
-fn signal_color(signal: &WaveSignal, theme: &gpui_kit::component::Theme) -> Hsla {
+pub(crate) fn signal_color(signal: &WaveSignal, theme: &gpui_kit::component::Theme) -> Hsla {
     match signal.role {
         SignalRole::Clock => theme.muted_foreground.alpha(0.75),
         SignalRole::Input => theme.info,
@@ -561,7 +561,7 @@ fn signal_color(signal: &WaveSignal, theme: &gpui_kit::component::Theme) -> Hsla
     }
 }
 
-fn paint_ruler(
+pub(crate) fn paint_ruler(
     bounds: Bounds<Pixels>,
     viewport: &WaveformViewport,
     mono_font: &Font,
@@ -626,7 +626,7 @@ fn paint_clock_gridlines(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_signal_row(
+pub(crate) fn paint_signal_row(
     row_bounds: Bounds<Pixels>,
     signal: &WaveSignal,
     radix: ValueRadix,
@@ -714,8 +714,9 @@ fn paint_single_bit_trace(
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
     let width_px = f32::from(row_bounds.size.width);
+    let row_h = f32::from(row_bounds.size.height);
     let y_hi = origin_y + 5.0;
-    let y_lo = origin_y + ROW_HEIGHT_PX - 5.0;
+    let y_lo = origin_y + row_h - 5.0;
     let y_mid = (y_hi + y_lo) * 0.5;
 
     let mut stroke = PathBuilder::stroke(px(if is_clock { 1.1 } else { 1.5 }));
@@ -725,13 +726,12 @@ fn paint_single_bit_trace(
     let mut i = 0usize;
     while i < slice.len() {
         let (x0, mut x1) = segment_x_span(slice, i, viewport, width_px);
-        if x1 <= x0 {
-            i += 1;
-            continue;
-        }
+        let seg_w = x1 - x0;
 
-        // Collapse ultra-dense toggles (< 2px per transition) into a clean activity band.
-        if x1 - x0 < 2.0 && i + 1 < slice.len() {
+        // Collapse ultra-dense or sub-pixel transitions (< 2px per segment,
+        // including short UART/pin pulses in multi-second captures) into a
+        // guaranteed-visible activity marker/band so pin changes never vanish.
+        if seg_w < 2.0 && (i + 1 < slice.len() || (i > 0 && seg_w > 0.0)) {
             let band_start = x0;
             let mut band_end = x1;
             let mut j = i + 1;
@@ -740,20 +740,32 @@ fn paint_single_bit_trace(
                 if nx1 - nx0 >= 2.5 {
                     break;
                 }
-                band_end = nx1;
+                band_end = band_end.max(nx1);
                 j += 1;
             }
-            if band_end > band_start {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(origin_x + band_start), px(y_hi)),
-                        size(px(band_end - band_start), px(y_lo - y_hi)),
-                    ),
-                    color.alpha(if is_clock { 0.16 } else { 0.28 }),
-                ));
-                prev_y = None;
-            }
+            let raw_w = (band_end - band_start).max(0.0);
+            let draw_w = raw_w.max(2.0).min(width_px);
+            let draw_x = band_start.min((width_px - draw_w).max(0.0));
+            let alpha = if is_clock {
+                0.16
+            } else if raw_w < 3.0 {
+                0.65
+            } else {
+                0.30
+            };
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(origin_x + draw_x), px(y_hi)),
+                    size(px(draw_w), px(y_lo - y_hi)),
+                ),
+                color.alpha(alpha),
+            ));
+            prev_y = None;
             i = j;
+            continue;
+        }
+        if x1 <= x0 {
+            i += 1;
             continue;
         }
 
@@ -854,21 +866,19 @@ fn paint_bus_trace(
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
     let width_px = f32::from(row_bounds.size.width);
+    let row_h = f32::from(row_bounds.size.height);
     let y_top = origin_y + 4.0;
-    let y_bot = origin_y + ROW_HEIGHT_PX - 4.0;
+    let y_bot = origin_y + row_h - 4.0;
     let y_mid = (y_top + y_bot) * 0.5;
 
     let mut i = 0usize;
     while i < slice.len() {
         let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
         let seg_w = x1 - x0;
-        if seg_w <= 0.1 {
-            i += 1;
-            continue;
-        }
 
-        // Coalesce ultra-dense bus transitions (< 4.5 px) into a crisp shaded band.
-        if seg_w < 4.5 && i + 1 < slice.len() {
+        // Coalesce ultra-dense or sub-pixel bus transitions (< 4.5 px, including
+        // zero-pixel bursts in multi-second traces) into a visible activity band.
+        if seg_w < 4.5 && (i + 1 < slice.len() || (i > 0 && seg_w > 0.0)) {
             let band_start = x0;
             let mut band_end = x1;
             let mut any_x = slice[i].value.has_x();
@@ -879,18 +889,26 @@ fn paint_bus_trace(
                     break;
                 }
                 any_x |= slice[j].value.has_x();
-                band_end = nx1;
+                band_end = band_end.max(nx1);
                 j += 1;
             }
+            let raw_w = (band_end - band_start).max(0.0);
+            let draw_w = raw_w.max(2.0).min(width_px);
+            let draw_x = band_start.min((width_px - draw_w).max(0.0));
             let band_color = if any_x { theme.danger } else { color };
+            let alpha = if raw_w < 3.0 { 0.65 } else { 0.28 };
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(origin_x + band_start), px(y_top)),
-                    size(px((band_end - band_start).max(1.5)), px(y_bot - y_top)),
+                    point(px(origin_x + draw_x), px(y_top)),
+                    size(px(draw_w), px(y_bot - y_top)),
                 ),
-                band_color.alpha(0.28),
+                band_color.alpha(alpha),
             ));
             i = j;
+            continue;
+        }
+        if seg_w <= 0.1 {
+            i += 1;
             continue;
         }
 
@@ -979,8 +997,9 @@ fn paint_bus_trace(
                 let text_w = f32::from(shaped.width());
                 if text_w <= inner_w + 2.0 {
                     let center_x = left_x + slope + 3.0 + (inner_w - text_w) * 0.5;
+                    let text_y = origin_y + (row_h - 14.0) * 0.5;
                     let _ = shaped.paint(
-                        point(px(center_x), px(origin_y + 5.5)),
+                        point(px(center_x), px(text_y)),
                         px(14.0),
                         TextAlign::Left,
                         None,
@@ -1007,8 +1026,9 @@ fn paint_analog_trace(
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
     let width_px = f32::from(row_bounds.size.width);
+    let row_h = f32::from(row_bounds.size.height);
     let y_top = origin_y + 4.0;
-    let y_bot = origin_y + ROW_HEIGHT_PX - 4.0;
+    let y_bot = origin_y + row_h - 4.0;
     let (min_v, max_v) = signal.numeric_range().unwrap_or((0.0, 1.0));
     let segments = slice.iter().enumerate().map(|(i, transition)| {
         let (x0, x1) = segment_x_span(slice, i, viewport, width_px);

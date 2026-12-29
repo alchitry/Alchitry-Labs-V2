@@ -137,6 +137,124 @@ fn merge_debugger_components_into_translation(
     Ok(())
 }
 
+/// Looks up the constrained frequency (in Hz) for `clock_signal` from the project's
+/// parsed constraint set (e.g. `pin clk CLOCK FREQUENCY(100MHz)` in ACF).
+pub(crate) fn resolve_clock_freq_from_constraints(
+    clock_signal: &str,
+    constraints: &alchitry_constraints::ConstraintSet,
+) -> Option<u64> {
+    constraints.pins.iter().find_map(|pin| {
+        let matches = pin.port.to_string() == clock_signal
+            || pin.resolved_port.as_deref() == Some(clock_signal);
+        if !matches {
+            return None;
+        }
+        pin.attributes
+            .frequency_hz
+            .as_ref()
+            .map(|f| f.value)
+            .filter(|&hz| hz > 0)
+    })
+}
+
+/// If `build_dir/debug_manifest.json` exists with an unknown `clock_freq_hz`, attempts
+/// to resolve its clock period from the post-build [`crate::TimingSummary`] (covering
+/// PLL / Clocking Wizard generated clocks not directly constrained in ACF) and updates
+/// the manifest on disk.
+pub(crate) fn update_manifest_clock_freq_from_timing(
+    build_dir: &Path,
+    timing: &crate::TimingSummary,
+) {
+    let manifest_path = build_dir.join(DEBUG_MANIFEST_FILE);
+    let Ok(mut manifest) = load_debug_manifest(build_dir) else {
+        return;
+    };
+    if manifest.clock_freq_hz.is_some_and(|hz| hz > 0) {
+        return;
+    }
+    let Some(freq_hz) = resolve_clock_freq_from_timing(&manifest.clock_signal, timing) else {
+        return;
+    };
+    manifest.clock_freq_hz = Some(freq_hz);
+    if let Ok(json) = serde_json::to_string_pretty(&manifest) {
+        let _ = fs::write(&manifest_path, json);
+    }
+}
+
+fn resolve_clock_freq_from_timing(
+    clock_signal: &str,
+    timing: &crate::TimingSummary,
+) -> Option<u64> {
+    let target_full = clock_signal.trim().to_ascii_lowercase();
+    if target_full.is_empty() {
+        return None;
+    }
+    let target_slash = target_full.replace('.', "/");
+    let is_hierarchical = target_slash.contains('/');
+    let target_leaf = target_slash.rsplit('/').next().unwrap_or(&target_slash);
+
+    let clock_to_hz = |period_ns: Option<f64>| -> Option<u64> {
+        let p = period_ns.filter(|p| p.is_finite() && *p > 0.0)?;
+        let hz = (1_000_000_000.0 / p).round() as u64;
+        (hz > 0).then_some(hz)
+    };
+
+    // Resolves a candidate list of clock frequencies for a single matching tier.
+    // Returns `Some(Some(hz))` when all matching clocks agree on one frequency,
+    // `Some(None)` when multiple matching clocks disagree (ambiguous — stop searching),
+    // or `None` when no clocks matched this tier.
+    let resolve_tier = |predicate: &dyn Fn(&str) -> bool| -> Option<Option<u64>> {
+        let mut matched_hz: Option<u64> = None;
+        let mut any_match = false;
+        for clk in &timing.clocks {
+            let norm = clk.name.trim().to_ascii_lowercase().replace('.', "/");
+            if norm == "alchitry_dbg_tck" || norm.ends_with("/alchitry_dbg_tck") {
+                continue;
+            }
+            if !predicate(&norm) {
+                continue;
+            }
+            let Some(hz) = clock_to_hz(clk.period_ns) else {
+                continue;
+            };
+            if let Some(prev) = matched_hz {
+                if prev != hz {
+                    return Some(None);
+                }
+            } else {
+                matched_hz = Some(hz);
+                any_match = true;
+            }
+        }
+        any_match.then_some(matched_hz)
+    };
+
+    // 1. Exact full-path match (normalizing `.` and `/` hierarchy separators)
+    if let Some(res) = resolve_tier(&|norm| norm == target_slash) {
+        return res;
+    }
+
+    // 2. Full-path suffix match under an enclosing hierarchy (e.g. `top/u_pll/clk_25m`)
+    let slash_full = format!("/{target_slash}");
+    if let Some(res) = resolve_tier(&|norm| norm.ends_with(&slash_full)) {
+        return res;
+    }
+
+    // 3. For hierarchical targets (e.g. `u_pll.clk_25m` whose wrapper adds an `inst/` level
+    //    like `u_pll/inst/clk_25m`), fall back to an unambiguous leaf match on `/` boundaries.
+    //    Unqualified top-level names never use loose suffix matching so `clk` won't silently
+    //    bind to `sys_clk` or `mem_clk`.
+    if is_hierarchical {
+        let slash_leaf = format!("/{target_leaf}");
+        if let Some(res) = resolve_tier(&|norm| norm == target_leaf || norm.ends_with(&slash_leaf))
+        {
+            return res;
+        }
+    }
+
+    None
+}
+
 /// Builds a [`DebugManifest`] from a project's [`DebugConfig`] and [`Board`],
 /// translates and merges the required built-in debugger RTL components, applies
 /// the `lucid_sv` signal-bubbling & top-level wrapper pass, and writes
@@ -149,6 +267,7 @@ pub fn stage_debug_instrumentation(
     config: &DebugConfig,
     build_dir: &Path,
 ) -> Result<Option<StagedDebugArtifacts>, String> {
+    let fallback_freq_hz = config.domains.first().and_then(|d| d.clock_freq_hz);
     stage_debug_instrumentation_with_library(
         translation,
         top_module,
@@ -156,6 +275,7 @@ pub fn stage_debug_instrumentation(
         config,
         build_dir,
         &ComponentLibrary::default(),
+        fallback_freq_hz,
     )
 }
 
@@ -166,6 +286,7 @@ pub(crate) fn stage_debug_instrumentation_with_library(
     config: &DebugConfig,
     build_dir: &Path,
     library: &ComponentLibrary,
+    resolved_clock_freq_hz: Option<u64>,
 ) -> Result<Option<StagedDebugArtifacts>, String> {
     if !config.enabled {
         return Ok(None);
@@ -262,7 +383,7 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         }
         _ => 0,
     };
-    let clock_freq_hz = domain.clock_freq_hz.unwrap_or(100_000_000);
+    let clock_freq_hz = resolved_clock_freq_hz.filter(|&hz| hz > 0);
 
     let schema_hash = DebugManifest::compute_schema_hash(
         profile,
@@ -283,10 +404,18 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         DebugTransportChoice::Auto | DebugTransportChoice::Jtag => InstrumentTransport::Jtag {
             chain: config.jtag_chain.clamp(1, 4),
         },
-        DebugTransportChoice::Uart => InstrumentTransport::Uart {
-            clk_freq_hz: clock_freq_hz,
-            baud: 1_000_000,
-        },
+        DebugTransportChoice::Uart => {
+            let clk_freq_hz = clock_freq_hz.ok_or_else(|| {
+                format!(
+                    "UART hardware debugger transport requires a known clock frequency for `{}`; constrain the clock in ACF",
+                    domain.clock
+                )
+            })?;
+            InstrumentTransport::Uart {
+                clk_freq_hz,
+                baud: 1_000_000,
+            }
+        }
         DebugTransportChoice::Spi => InstrumentTransport::Spi,
         DebugTransportChoice::Ft => InstrumentTransport::Ft,
     };
@@ -424,7 +553,7 @@ mod tests {
         assert!(tr_au.files[0].text.contains("dbg_core_balanced"));
         assert!(tr_au.files[0].text.contains("dbg_transport_jtag"));
 
-        // iCE40 (Cu) -> Auto resolves to Simple + Uart (no Vivado XDC)
+        // iCE40 (Cu) -> Auto resolves to Simple + Spi (no Vivado XDC)
         let cu_dir = dir.join("cu");
         let mut tr_cu = make_translation();
         let staged_cu =
@@ -432,10 +561,10 @@ mod tests {
                 .unwrap()
                 .expect("expected staged debug artifacts for Cu");
         assert_eq!(staged_cu.manifest.profile, ResolvedDebugProfile::Simple);
-        assert_eq!(staged_cu.manifest.transport, DebugTransportChoice::Uart);
+        assert_eq!(staged_cu.manifest.transport, DebugTransportChoice::Spi);
         assert!(staged_cu.xdc_path.is_none());
         assert!(tr_cu.files[0].text.contains("dbg_core_simple"));
-        assert!(tr_cu.files[0].text.contains("dbg_transport_uart"));
+        assert!(tr_cu.files[0].text.contains("dbg_transport_spi"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -673,6 +802,8 @@ mod tests {
         assert!(prepared.source_directory.join("lucid_globals.sv").is_file());
         assert!(prepared.source_directory.join("bscane2.v").is_file());
         let manifest = load_debug_manifest(&build_dir).unwrap();
+        // Legacy `clock_freq_hz` stored in debug.json must not override missing ACF constraints.
+        assert_eq!(manifest.clock_freq_hz, None);
         assert_eq!(manifest.signals[0].width, 8);
         assert_eq!(manifest.signals[1].width, 4);
         assert_eq!(manifest.signals[2].width, 3);
@@ -701,5 +832,218 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_clock_freq_from_constraints_and_post_build_timing_or_leaves_unknown() {
+        let dir = std::env::temp_dir().join(format!(
+            "alchitry_dbg_clk_freq_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Unconstrained clock -> clock_freq_hz stays None
+        let mut config = DebugConfig {
+            enabled: true,
+            ..DebugConfig::default()
+        };
+        config.domains.push(DebugProbeDomain {
+            clock: "u_pll.clk_25m".to_owned(),
+            reset: None,
+            clock_freq_hz: None,
+            signals: vec![DebugProbeSignal {
+                path: "led".to_owned(),
+                width: Some(8),
+                radix: None,
+            }],
+        });
+        let mut tr = Translation {
+            files: vec![SvFile {
+                name: "alchitry_top.sv".into(),
+                text: "module alchitry_top (\n    input logic clk,\n    output logic [7:0] led\n);\n    logic u_pll_clk_25m;\nendmodule\n"
+                    .into(),
+            }],
+            name_map: NameMap::default(),
+            diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
+        };
+        let staged = stage_debug_instrumentation_with_library(
+            &mut tr,
+            "alchitry_top",
+            Board::Au,
+            &config,
+            &dir,
+            &ComponentLibrary::default(),
+            None,
+        )
+        .unwrap()
+        .expect("staged");
+        assert_eq!(staged.manifest.clock_freq_hz, None);
+
+        // 2. Post-build timing resolves generated clock `clk_25m` (period 40 ns -> 25 MHz)
+        let mut timing = crate::TimingSummary::default();
+        timing.clocks.push(crate::ClockTiming {
+            name: "alchitry_dbg_tck".to_owned(),
+            period_ns: Some(33.333),
+            wns_ns: None,
+            tns_ns: None,
+            whs_ns: None,
+            ths_ns: None,
+            failing_endpoints: None,
+            total_endpoints: None,
+            achieved_mhz: None,
+            constraints_met: true,
+        });
+        timing.clocks.push(crate::ClockTiming {
+            name: "u_pll/clk_25m".to_owned(),
+            period_ns: Some(40.0),
+            wns_ns: None,
+            tns_ns: None,
+            whs_ns: None,
+            ths_ns: None,
+            failing_endpoints: None,
+            total_endpoints: None,
+            achieved_mhz: None,
+            constraints_met: true,
+        });
+        update_manifest_clock_freq_from_timing(&dir, &timing);
+        let updated = load_debug_manifest(&dir).unwrap();
+        assert_eq!(updated.clock_freq_hz, Some(25_000_000));
+
+        // 3. Constraint-provided frequency is resolved directly from ACF and persisted during staging
+        let mut ws = Workspace::new_empty();
+        ws.set_board(Some(Board::Au));
+        ws.upsert_file(
+            "constraint/alchitry.acf",
+            "STANDARD(LVCMOS33) {\n    pin clk CLOCK FREQUENCY(100MHz)\n    pin rst_n RESET\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        let acf_constraints = ws.constraint_set();
+        assert_eq!(
+            resolve_clock_freq_from_constraints("clk", &acf_constraints),
+            Some(100_000_000)
+        );
+        assert_eq!(
+            resolve_clock_freq_from_constraints("rst_n", &acf_constraints),
+            None
+        );
+
+        let dir2 = dir.join("constrained");
+        let mut tr2 = Translation {
+            files: vec![SvFile {
+                name: "alchitry_top.sv".into(),
+                text: "module alchitry_top (\n    input logic clk,\n    output logic [7:0] led\n);\nendmodule\n"
+                    .into(),
+            }],
+            name_map: NameMap::default(),
+            diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
+        };
+        config.domains[0].clock = "clk".to_owned();
+        let resolved_hz = resolve_clock_freq_from_constraints("clk", &acf_constraints);
+        let staged2 = stage_debug_instrumentation_with_library(
+            &mut tr2,
+            "alchitry_top",
+            Board::Au,
+            &config,
+            &dir2,
+            &ComponentLibrary::default(),
+            resolved_hz,
+        )
+        .unwrap()
+        .expect("staged2");
+        assert_eq!(staged2.manifest.clock_freq_hz, Some(100_000_000));
+
+        // 4. Timing resolution disambiguates hierarchy separators and rejects ambiguous/unrelated clocks
+        let make_clk = |name: &str, period_ns: f64| crate::ClockTiming {
+            name: name.to_owned(),
+            period_ns: Some(period_ns),
+            wns_ns: None,
+            tns_ns: None,
+            whs_ns: None,
+            ths_ns: None,
+            failing_endpoints: None,
+            total_endpoints: None,
+            achieved_mhz: None,
+            constraints_met: true,
+        };
+        let timing_hier = crate::TimingSummary {
+            clocks: vec![
+                make_clk("clk_out1", 10.0),         // 100 MHz (unrelated top-level)
+                make_clk("u_pll_b/clk_out1", 40.0), // 25 MHz (exact normalized match)
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_clock_freq_from_timing("u_pll_b.clk_out1", &timing_hier),
+            Some(25_000_000)
+        );
+
+        let timing_unqualified = crate::TimingSummary {
+            clocks: vec![make_clk("sys_clk", 20.0), make_clk("mem_clk", 5.0)],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_clock_freq_from_timing("clk", &timing_unqualified),
+            None
+        );
+
+        let timing_ambiguous = crate::TimingSummary {
+            clocks: vec![
+                make_clk("pll_a/clk_out1", 40.0),
+                make_clk("pll_b/clk_out1", 20.0),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_clock_freq_from_timing("pll_c.clk_out1", &timing_ambiguous),
+            None
+        );
+
+        // 5. Read-only `read_build_reports` must not mutate debug_manifest.json on disk,
+        //    even when a nextpnr report is present.
+        let dir3 = dir.join("nextpnr_ro");
+        let mut tr3 = Translation {
+            files: vec![SvFile {
+                name: "alchitry_top.sv".into(),
+                text: "module alchitry_top (\n    input logic clk,\n    output logic [7:0] led\n);\nendmodule\n"
+                    .into(),
+            }],
+            name_map: NameMap::default(),
+            diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
+        };
+        let staged3 = stage_debug_instrumentation_with_library(
+            &mut tr3,
+            "alchitry_top",
+            Board::Cu,
+            &config,
+            &dir3,
+            &ComponentLibrary::default(),
+            None,
+        )
+        .unwrap()
+        .expect("staged3");
+        assert_eq!(staged3.manifest.clock_freq_hz, None);
+        fs::write(
+            dir3.join("alchitry_nextpnr.json"),
+            r#"{"fmax":{"clk":{"achieved":120.0,"constraint":100.0}},"utilization":{}}"#,
+        )
+        .unwrap();
+        let reports = crate::read_build_reports(&dir3, Board::Cu, None);
+        assert!(reports.timing.is_some());
+        assert_eq!(load_debug_manifest(&dir3).unwrap().clock_freq_hz, None);
+        // Explicit post-build update (called by `run_prepared`) populates the manifest from nextpnr timing.
+        update_manifest_clock_freq_from_timing(&dir3, reports.timing.as_ref().unwrap());
+        assert_eq!(
+            load_debug_manifest(&dir3).unwrap().clock_freq_hz,
+            Some(100_000_000)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

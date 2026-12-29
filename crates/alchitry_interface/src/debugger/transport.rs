@@ -65,6 +65,10 @@ pub struct JtagDebugTransport {
 
 impl JtagDebugTransport {
     pub fn new(mut jtag: XilinxJtag) -> Result<Self> {
+        // Minimize FTDI USB latency timer (Mpsse::init defaults to 16 ms) so
+        // live JTAG register polls and streaming bursts run at full wire speed.
+        jtag.jtag_mut().ftdi_mut().set_latency_timer(1)?;
+        jtag.jtag_mut().ftdi_mut().usb_purge_buffers()?;
         jtag.jtag_mut().set_freq(DEFAULT_DEBUG_TCK_HZ)?;
         Ok(Self {
             jtag,

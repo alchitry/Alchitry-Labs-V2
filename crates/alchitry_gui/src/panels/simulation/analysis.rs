@@ -168,6 +168,16 @@ impl ProjectWaveformIndex {
         signal: &WaveSignal,
         target_module: Option<&str>,
     ) -> Option<Arc<EnumStateTable>> {
+        let fits_width = |table: &EnumStateTable| -> bool {
+            if signal.bits == 0 {
+                return false;
+            }
+            if signal.bits >= 64 {
+                return true;
+            }
+            let max_val = (1u64 << signal.bits) - 1;
+            table.states.iter().all(|(v, _)| *v <= max_val)
+        };
         let (scopes, candidates) = extract_scope_and_signal_candidates(signal);
         let module_candidates = self.resolve_candidate_modules(&scopes, target_module);
 
@@ -176,6 +186,7 @@ impl ProjectWaveformIndex {
                 if let Some(table) = self
                     .fsm_by_module_signal
                     .get(&(module.clone(), sig_name.clone()))
+                    && fits_width(table)
                 {
                     return Some(table.clone());
                 }
@@ -184,7 +195,9 @@ impl ProjectWaveformIndex {
 
         // Fallback to unambiguous unique match if scope hierarchy was wrapped/renamed.
         for sig_name in &candidates {
-            if let Some(table) = self.fsm_by_signal_unique.get(sig_name) {
+            if let Some(table) = self.fsm_by_signal_unique.get(sig_name)
+                && fits_width(table)
+            {
                 return Some(table.clone());
             }
         }

@@ -14,7 +14,7 @@ use alchitry_interface::{
     SerialDevice, group_contiguous_ranges, read_register, read_registers, write_register,
 };
 
-use crate::services::board_connections::BoardConnectionsHandle;
+use crate::services::board_connections::{BoardConnectionsHandle, UsbChannel};
 
 #[derive(Debug)]
 pub(super) enum RegisterCommand {
@@ -63,8 +63,8 @@ pub(super) fn register_worker(
     events: async_channel::Sender<RegisterEvent>,
 ) {
     let result = (|| -> Result<(), String> {
-        let session = connections.acquire_exclusive_session();
-        let device = connections.open_serial_in_session(&session, board, index)?;
+        let lease = connections.acquire_channel_lease(board, index, UsbChannel::Serial)?;
+        let device = connections.open_serial_in_session(&lease)?;
         run_worker_loop(
             device,
             baud,

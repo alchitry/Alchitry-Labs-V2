@@ -2222,30 +2222,6 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    pub(crate) fn open_hardware_capture_waveform(
-        &mut self,
-        label: String,
-        waveform: std::sync::Arc<alchitry_waveform::LoadedWaveform>,
-        update_existing_key: Option<&str>,
-        focus_waveform: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.shared.simulation.borrow_mut().push_hardware_capture(
-            label,
-            waveform,
-            update_existing_key,
-        );
-        if focus_waveform || self.simulation_panels.is_empty() {
-            self.open_simulation_panel(window, cx);
-        } else {
-            for panel in &self.simulation_panels {
-                panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
-            }
-        }
-        cx.notify();
-    }
-
     pub(in crate::workspace) fn split_editor(
         &mut self,
         window: &mut Window,

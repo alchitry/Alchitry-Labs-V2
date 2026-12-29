@@ -1,8 +1,11 @@
 use alchitry_interface::debugger::{
-    CAP_COMPACTOR, CAP_POW2_PACK, CAP_PRETRIGGER, CoreInfo, DebugProfile, DecodedCapture,
-    DecodedSample,
+    CAP_COMPACTOR, CAP_POW2_PACK, CAP_PRETRIGGER, CaptureState, CoreInfo, CoreStatus, DebugProfile,
+    DecodedCapture, DecodedSample, TriggerRule,
 };
-use alchitry_project::{DebugConfig, DebugManifest, DebugProfileChoice, ResolvedDebugProfile};
+use alchitry_project::{
+    DebugConfig, DebugManifest, DebugProbeSignal, DebugProfileChoice, ResolvedDebugProfile,
+};
+use alchitry_waveform::ValueRadix;
 use gpui_kit::{
     AppContext, TestAppContext,
     test::{TestQueryExt, TestWindowExt},
@@ -18,9 +21,7 @@ use crate::{
 };
 
 #[gpui_kit::test]
-fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_waveform(
-    cx: &mut TestAppContext,
-) {
+fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut TestAppContext) {
     let (_directory, project_path) = project();
     let (window_handle, shell) = workspace(cx);
 
@@ -31,6 +32,7 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
             });
             window.render_frame(cx);
             assert!(shell.read(cx).hardware_debuggers.is_empty());
+            assert!(!shell.read(cx).shared.hardware_debugger_enabled.get());
 
             // Clicking the toolbar button opens the singleton Hardware Debugger tab.
             window.click("hardware-debugger", cx);
@@ -54,15 +56,53 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
             assert!(tabs.contains(&SavedTab::HardwareDebugger));
 
             // Probe Setup tab is active initially when no manifest exists yet.
-            // The hierarchical project signal tree starts with the top-level module expanded
-            // (and child modules collapsed), so root signal checkboxes are immediately visible.
+            // Main toolbar must NOT contain board connection or trigger buttons.
+            assert!(window.try_find("dbg-device-picker").is_none());
+            assert!(window.try_find("dbg-arm-capture").is_none());
+            assert!(window.try_find("dbg-force-trigger").is_none());
+            assert!(window.try_find("dbg-tr-slider").is_none());
+
+            // Probe Setup has split panes, design-signal clock picker (with no manual frequency
+            // text box), single-select RAM depth dropdown, and Profile MultiSlider.
+            assert!(window.try_find("dbg-setup-signals-pane").is_some());
+            assert!(window.try_find("dbg-setup-selected-pane").is_some());
+            assert!(window.try_find("dbg-clock-picker").is_some());
+            assert!(window.try_find("dbg-freq-input").is_none());
+            assert!(window.try_find("dbg-ram-depth-picker").is_some());
+            assert!(window.try_find("dbg-include-in-build").is_some());
+
+            // Select RAM depth from the single-select dropdown.
+            window.click("dbg-ram-depth-picker", cx);
+            window.render_frame(cx);
+            let ram_item = window.find_by_label("2048 words");
+            window.click(ram_item.path().last().unwrap().clone(), cx);
+            layout
+        })
+        .unwrap();
+    // Flush `DismissEvent` effects so the RAM depth PopupMenu closes before clicking next controls.
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
+
+            // Rich searchable Clock picker popover lists detected clocks and 1-bit design signals.
+            window.click("dbg-clock-picker", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("dbg-clock-popover").is_some());
+            assert!(window.try_find("dbg-clock-search").is_some());
+            assert!(window.try_find(("dbg-clock-option", 0usize)).is_some());
+            window.click(("dbg-clock-option", 0usize), cx);
+            window.render_frame(cx);
+            assert!(window.try_find("dbg-clock-popover").is_none());
+
+            // Select Balanced profile via the MultiSlider.
             window.click("dbg-prof-balanced", cx);
             window.render_frame(cx);
             assert!(window.try_find(("dbg-tree-node", 0usize)).is_some());
             assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());
 
-            // Clicking the top-level module node collapses it and hides its signal rows;
-            // clicking it again re-expands it so signal checkboxes can be toggled.
+            // Clicking the top-level module node collapses and re-expands it cleanly.
             window.click(("dbg-tree-node", 0usize), cx);
             window.render_frame(cx);
             assert!(window.try_find(("dbg-signal-row", 0usize)).is_none());
@@ -71,13 +111,30 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
             window.render_frame(cx);
             assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());
 
+            // Checking a signal adds it to Selected Probes, enables debugger builds, and highlights
+            // the main toolbar debug icon. Radix controls must NOT appear in Probe Setup.
             window.click(("dbg-signal-check", 0usize), cx);
             window.render_frame(cx);
+            assert!(shell.read(cx).shared.hardware_debugger_enabled.get());
+            assert!(window.try_find(("dbg-cfg-radix", 0usize)).is_none());
             let saved_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert!(saved_cfg.enabled);
             assert_eq!(saved_cfg.profile, DebugProfileChoice::Balanced);
+            assert_eq!(saved_cfg.ram_depth, 2048);
             assert_eq!(saved_cfg.domains.len(), 1);
             assert_eq!(saved_cfg.domains[0].signals.len(), 1);
+
+            // Toggling Include in Build off updates both debug.json and toolbar highlight state.
+            window.click("dbg-include-in-build", cx);
+            window.render_frame(cx);
+            assert!(!shell.read(cx).shared.hardware_debugger_enabled.get());
+            let disabled_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
+            assert!(!disabled_cfg.enabled);
+
+            // Re-enable Include in Build.
+            window.click("dbg-include-in-build", cx);
+            window.render_frame(cx);
+            assert!(shell.read(cx).shared.hardware_debugger_enabled.get());
 
             // Unchecking removes the probe cleanly, and checking again re-adds it.
             window.click(("dbg-signal-check", 0usize), cx);
@@ -90,11 +147,174 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
             let rechecked_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert_eq!(rechecked_cfg.domains[0].signals.len(), 1);
 
-            // Switch to Live Capture tab, verify board picker auto-populates with no Refresh item,
-            // attach a simulated Balanced core, verify depth reclamation and waveform handoff into SimulationPanel.
-            window.click("dbg-tab-live", cx);
+            // Verify Full profile >128b warning and >256b error notices in Selected Probes header.
+            let panel = shell.read(cx).hardware_debuggers[0].clone();
+            panel.update(cx, |panel, cx| {
+                panel.config.profile = DebugProfileChoice::Full;
+                panel.config.domains[0].signals = vec![DebugProbeSignal {
+                    path: "wide_a".into(),
+                    width: Some(130),
+                    radix: None,
+                }];
+                cx.notify();
+            });
             window.render_frame(cx);
-            layout
+            assert!(window.try_find("dbg-probe-limit-warning").is_some());
+            assert!(window.try_find("dbg-probe-limit-error").is_none());
+
+            panel.update(cx, |panel, cx| {
+                panel.config.domains[0].signals.push(DebugProbeSignal {
+                    path: "wide_b".into(),
+                    width: Some(130),
+                    radix: None,
+                });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("dbg-probe-limit-error").is_some());
+            assert!(window.try_find("dbg-probe-limit-warning").is_none());
+
+            // Switch to Capture tab: unified toolbar swaps to board connection & trigger controls
+            // with NO separate Stop button (Arm/Start Stream toggles to Cancel/Stop) and keeps
+            // the exact same height as Probe Setup across both default and elevated UI scales.
+            let setup_toolbar_bounds = window.find("hardware-debugger-toolbar").bounds();
+            let setup_toolbar_height = f32::from(setup_toolbar_bounds.size.height);
+            // Primary Probe Setup controls use full-sized (Medium) height rather than compact/small,
+            // and fit cleanly at 1.0x (1400px window) without horizontal overflow.
+            let setup_scroll_max_x_default = f32::from(
+                shell.read(cx).hardware_debuggers[0]
+                    .read(cx)
+                    .setup_toolbar_scroll
+                    .scroll_handle()
+                    .max_offset()
+                    .x,
+            );
+            assert!(
+                setup_scroll_max_x_default <= 0.5,
+                "Probe Setup toolbar should fit at default 1400px width without horizontal overflow (got {setup_scroll_max_x_default})"
+            );
+            let signals_pane_bounds = window.find("dbg-setup-signals-pane").bounds();
+            let collapse_bounds = window.find("dbg-tree-collapse-all").bounds();
+            assert!(
+                collapse_bounds.left() >= signals_pane_bounds.left()
+                    && collapse_bounds.right() <= signals_pane_bounds.right(),
+                "Collapse All button must fit inside Project Signals pane without clipping"
+            );
+            for id in ["dbg-clock-picker", "dbg-ram-depth-picker", "dbg-build-project"] {
+                let bounds = window.find(id).bounds();
+                let h = f32::from(bounds.size.height);
+                assert!(
+                    h >= 28.0
+                        && bounds.top() >= setup_toolbar_bounds.top()
+                        && bounds.bottom() <= setup_toolbar_bounds.bottom(),
+                    "{id} should be full-sized and fit inside the toolbar (got {h}px)"
+                );
+            }
+            window.click("dbg-tab-capture", cx);
+            window.render_frame(cx);
+            let capture_toolbar_bounds = window.find("hardware-debugger-toolbar").bounds();
+            let capture_toolbar_height = f32::from(capture_toolbar_bounds.size.height);
+            assert!(
+                (setup_toolbar_height - capture_toolbar_height).abs() < 0.5,
+                "toolbar height must stay identical across Probe Setup ({setup_toolbar_height}px) and Capture ({capture_toolbar_height}px)"
+            );
+            let picker_bounds = window.find("dbg-device-picker").bounds();
+            assert!(
+                picker_bounds.top() >= capture_toolbar_bounds.top()
+                    && picker_bounds.bottom() <= capture_toolbar_bounds.bottom(),
+                "BoardConnectionControls must fit vertically inside the toolbar without clipping"
+            );
+            for id in ["dbg-arm-capture", "dbg-force-trigger"] {
+                let bounds = window.find(id).bounds();
+                let h = f32::from(bounds.size.height);
+                assert!(
+                    h >= 28.0
+                        && bounds.top() >= capture_toolbar_bounds.top()
+                        && bounds.bottom() <= capture_toolbar_bounds.bottom(),
+                    "{id} should be full-sized and fit inside the toolbar (got {h}px)"
+                );
+            }
+            let pre_trig_h = f32::from(window.find("dbg-pre-trigger-picker").bounds().size.height);
+            assert!(
+                pre_trig_h >= 28.0,
+                "dbg-pre-trigger-picker should be full-sized (got {pre_trig_h}px)"
+            );
+
+            // Verify elevated UI scale (1.25x -> 22.5px rem) genuinely scales both toolbars
+            // identically without clipping medium buttons, wraps Project Signals cleanly,
+            // and activates horizontal scrolling when the toolbar overflows.
+            let mut scaled_theme = crate::theme::LabsTheme::dark();
+            scaled_theme.ui_scale = 1.25;
+            scaled_theme.apply(cx);
+            window.render_frame(cx);
+            let scaled_capture_bounds = window.find("hardware-debugger-toolbar").bounds();
+            assert!(
+                f32::from(scaled_capture_bounds.size.height) > capture_toolbar_height + 4.0,
+                "1.25x UI scale must visibly increase toolbar height"
+            );
+            let scaled_picker_bounds = window.find("dbg-device-picker").bounds();
+            assert!(
+                scaled_picker_bounds.top() >= scaled_capture_bounds.top()
+                    && scaled_picker_bounds.bottom() <= scaled_capture_bounds.bottom(),
+                "toolbar must scale with rem_size so controls do not clip at 1.25x"
+            );
+            window.click("dbg-tab-setup", cx);
+            window.render_frame(cx);
+            let scaled_setup_height = f32::from(
+                window
+                    .find("hardware-debugger-toolbar")
+                    .bounds()
+                    .size
+                    .height,
+            );
+            assert!(
+                (scaled_setup_height - f32::from(scaled_capture_bounds.size.height)).abs() < 0.5,
+                "toolbar height must match across tabs at 1.25x scale"
+            );
+            let scaled_signals_pane = window.find("dbg-setup-signals-pane").bounds();
+            let scaled_collapse = window.find("dbg-tree-collapse-all").bounds();
+            assert!(
+                scaled_collapse.left() >= scaled_signals_pane.left()
+                    && scaled_collapse.right() <= scaled_signals_pane.right(),
+                "Collapse All must wrap cleanly inside Project Signals pane at 1.25x scale"
+            );
+            let setup_scroll_max_x = f32::from(
+                panel
+                    .read(cx)
+                    .setup_toolbar_scroll
+                    .scroll_handle()
+                    .max_offset()
+                    .x,
+            );
+            assert!(
+                setup_scroll_max_x > 0.0,
+                "overflowing toolbar at 1.25x must have non-zero horizontal scroll range (got {setup_scroll_max_x})"
+            );
+            // Restore default 1.0x UI scale and switch back to Capture tab.
+            crate::theme::LabsTheme::dark().apply(cx);
+            window.render_frame(cx);
+            window.click("dbg-tab-capture", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .within("hardware-debugger-toolbar")
+                    .try_find("dbg-device-picker")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("hardware-debugger-toolbar")
+                    .try_find("dbg-arm-capture")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("hardware-debugger-toolbar")
+                    .try_find("dbg-force-trigger")
+                    .is_some()
+            );
+            assert!(window.try_find("dbg-stop-capture").is_none());
+            assert!(window.try_find("dbg-include-in-build").is_none());
         })
         .unwrap();
 
@@ -113,30 +333,30 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
         window.render_frame(cx);
 
         let panel = shell.read(cx).hardware_debuggers[0].clone();
-        let wave = panel.update(cx, |panel, cx| {
-            let sigs = manifest_signals_from_specs(&[("a", 1), ("b", 1)]);
+        panel.update(cx, |panel, cx| {
+            let sigs = manifest_signals_from_specs(&[("a", 1), ("bus", 8)]);
             let manifest = DebugManifest {
                 schema_hash: 0x1234_5678,
                 board: "Au".into(),
                 profile: ResolvedDebugProfile::Balanced,
                 transport: alchitry_project::DebugTransportChoice::Jtag,
-                probe_width: 2,
-                capture_width: 2,
-                ram_width: 10,
+                probe_width: 16,
+                capture_width: 16,
+                ram_width: 24,
                 ram_depth: 1024,
                 page_words: 0,
                 jtag_chain: 4,
                 clock_signal: "clk".into(),
-                clock_freq_hz: 100_000_000,
+                clock_freq_hz: Some(100_000_000),
                 signals: sigs,
             };
             let info = CoreInfo {
                 protocol_version: 1,
                 schema_hash: 0x1234_5678,
                 profile: DebugProfile::Balanced,
-                probe_width: 2,
-                capture_width: 2,
-                ram_width: 10,
+                probe_width: 16,
+                capture_width: 16,
+                ram_width: 24,
                 ram_depth: 1024,
                 page_words: 0,
                 capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_PRETRIGGER,
@@ -144,24 +364,26 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
             panel.state.attach(info, Some(manifest));
             assert_eq!(panel.state.effective_uncompressed_depth(), 1024);
 
-            // Disabling 1 of 2 bits doubles capture depth to 2048.
+            // Disabling the 8-bit bus leaves 1 active bit (bucket 1 of 16 -> 16x depth).
             panel.state.toggle_signal_enabled(1);
-            assert_eq!(panel.state.effective_uncompressed_depth(), 2048);
+            assert_eq!(panel.state.effective_uncompressed_depth(), 16_384);
+            panel.state.toggle_signal_enabled(1);
+            assert_eq!(panel.state.effective_uncompressed_depth(), 1024);
 
             let capture = DecodedCapture {
-                probe_width: 2,
+                probe_width: 16,
                 samples: vec![
                     DecodedSample {
                         cycle: 0,
-                        words: vec![0b01],
+                        words: vec![0x0155],
                     },
                     DecodedSample {
                         cycle: 1,
-                        words: vec![0b00],
+                        words: vec![0x00AA],
                     },
                     DecodedSample {
                         cycle: 2,
-                        words: vec![0b01],
+                        words: vec![0x01FF],
                     },
                 ],
                 trigger_index: Some(1),
@@ -169,32 +391,300 @@ fn hardware_debugger_opens_from_toolbar_edits_debug_json_and_opens_captured_wave
                 total_samples: 3,
                 dropped_cycles: 0,
             };
-            let w = panel.state.apply_decoded_capture(&capture);
+            let had_waveform = panel.state.last_waveform.is_some();
+            panel.state.apply_decoded_capture(&capture);
+            // First streaming update (no prior waveform) must fit duration and initialize cursor.
+            panel.sync_viewport_for_capture(true, had_waveform);
+            assert!(panel.waveform_viewport.borrow().cursor_ps.is_some());
+            // While fitted to the full span, subsequent streaming updates auto-expand to show growing duration.
+            let grown_capture = DecodedCapture {
+                probe_width: 16,
+                samples: vec![
+                    DecodedSample {
+                        cycle: 0,
+                        words: vec![0x0003],
+                    },
+                    DecodedSample {
+                        cycle: 999_999_999,
+                        words: vec![0x0003],
+                    },
+                ],
+                trigger_index: None,
+                wrapped: false,
+                total_samples: 1_000_000_000,
+                dropped_cycles: 0,
+            };
+            panel.state.apply_decoded_capture(&grown_capture);
+            panel.sync_viewport_for_capture(true, true);
+            assert_eq!(
+                panel.waveform_viewport.borrow().duration_ps,
+                10_000_000_000_000
+            );
+            assert!(
+                panel.waveform_viewport.borrow().view_end_ps >= 10_000_000_000_000.0,
+                "fitted streaming viewport must auto-follow growing 10s duration"
+            );
+            // Restore original capture, zoom in, and verify subsequent streaming updates preserve user zoom/pan.
+            panel.state.apply_decoded_capture(&capture);
+            panel.sync_viewport_for_capture(false, true);
+            panel.waveform_viewport.borrow_mut().zoom_around(0.5, 0.5);
+            let zoomed_start = panel.waveform_viewport.borrow().view_start_ps;
+            let zoomed_end = panel.waveform_viewport.borrow().view_end_ps;
+            panel.sync_viewport_for_capture(true, true);
+            assert!(
+                (panel.waveform_viewport.borrow().view_start_ps - zoomed_start).abs() < 1e-6
+                    && (panel.waveform_viewport.borrow().view_end_ps - zoomed_end).abs() < 1e-6
+            );
+            // Fresh triggered capture resets viewport cleanly.
+            panel.sync_viewport_for_capture(false, true);
             cx.notify();
-            w
         });
 
-        shell.update(cx, |shell, cx| {
-            shell.open_hardware_capture_waveform(
-                "Hardware Capture #1".to_owned(),
-                wave,
-                None,
-                true,
-                window,
-                cx,
-            );
+        window.render_frame(cx);
+        // Captured waveform renders inside Capture without opening a separate Simulation tab!
+        assert!(shell.read(cx).simulation_panels.is_empty());
+        assert!(window.try_find("dbg-capture-waveform-pane").is_some());
+        assert!(window.try_find("dbg-waveform-empty-overlay").is_none());
+        assert!(window.try_find("dbg-clock-freq-warning").is_none());
+
+        // When clock frequency could not be determined by the build, Capture shows a warning
+        // banner and keeps the previously captured 100 MHz waveform in wall-clock units until
+        // a new capture runs in cycle mode.
+        panel.update(cx, |panel, cx| {
+            if let Some(manifest) = panel.state.manifest.as_mut() {
+                manifest.clock_freq_hz = None;
+            }
+            cx.notify();
         });
         window.render_frame(cx);
-        assert_eq!(shell.read(cx).simulation_panels.len(), 1);
-        assert!(
-            shell
+        assert!(panel.read(cx).state.is_cycle_mode());
+        assert!(!panel.read(cx).state.last_waveform_cycle_mode);
+        assert!(window.try_find("dbg-clock-freq-warning").is_some());
+
+        // A capture taken with unknown frequency switches the rendered waveform to cycle mode.
+        panel.update(cx, |panel, cx| {
+            let capture = DecodedCapture {
+                probe_width: 16,
+                samples: vec![
+                    DecodedSample {
+                        cycle: 0,
+                        words: vec![0x0155],
+                    },
+                    DecodedSample {
+                        cycle: 1,
+                        words: vec![0x00AA],
+                    },
+                ],
+                trigger_index: Some(1),
+                wrapped: false,
+                total_samples: 2,
+                dropped_cycles: 0,
+            };
+            panel.state.apply_decoded_capture(&capture);
+            panel.sync_viewport_for_capture(false, true);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(panel.read(cx).state.last_waveform_cycle_mode);
+        assert_eq!(
+            panel
                 .read(cx)
-                .shared
-                .simulation
-                .borrow()
-                .selected_waveform()
-                .is_some()
+                .state
+                .last_waveform
+                .as_ref()
+                .and_then(|w| w.trigger_marker.as_ref())
+                .map(|m| m.time_ps),
+            Some(1)
         );
+
+        // Arm/Start Stream toggles to Cancel (armed) and Stop (streaming) without a separate Stop button.
+        panel.update(cx, |panel, cx| {
+            panel.live_status = Some(CoreStatus {
+                state: CaptureState::Armed,
+                wrapped: false,
+                overflow_seen: false,
+                fifo_avail_words: 0,
+                write_ptr: 0,
+                last_fill: 0,
+                sample_count: 0,
+                trigger_pos: 0,
+                dropped_cycles: 0,
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Cancel").is_some());
+        assert!(window.try_find("dbg-stop-capture").is_none());
+
+        panel.update(cx, |panel, cx| {
+            if let Some(status) = panel.live_status.as_mut() {
+                status.state = CaptureState::Streaming;
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Stop").is_some());
+        assert!(window.try_find("dbg-stop-capture").is_none());
+
+        panel.update(cx, |panel, cx| {
+            panel.live_status = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // Radix dropdown uses "Dec" (not "Uint"/"Int"), with independent Signed (±) and Analog (∿) toggles.
+        assert!(window.try_find(("dbg-radix", 1usize)).is_some());
+        window.click(("dbg-radix", 1usize), cx);
+        window.render_frame(cx);
+        let dec_item = window.find_by_label("Dec");
+        window.click(dec_item.path().last().unwrap().clone(), cx);
+        window.render_frame(cx);
+        assert_eq!(panel.read(cx).state.rows[1].radix, ValueRadix::UnsignedDec);
+        assert!(!panel.read(cx).state.rows[1].signed);
+        assert!(!panel.read(cx).state.rows[1].analog);
+
+        window.click(("dbg-signed", 1usize), cx);
+        window.render_frame(cx);
+        assert!(panel.read(cx).state.rows[1].signed);
+        assert_eq!(
+            panel.read(cx).state.rows[1].effective_value_radix(),
+            ValueRadix::SignedDec
+        );
+
+        window.click(("dbg-analog", 1usize), cx);
+        window.render_frame(cx);
+        assert!(panel.read(cx).state.rows[1].analog);
+        assert_eq!(
+            panel.read(cx).state.rows[1].effective_value_radix(),
+            ValueRadix::SignedDec
+        );
+        assert_eq!(
+            panel.read(cx).state.rows[1].effective_canvas_radix(),
+            ValueRadix::Analog
+        );
+
+        // Clicking a multi-bit row's Trig summary expands individual bits so per-bit triggers can be set.
+        assert!(window.try_find(("dbg-row-expand", 0usize)).is_none()); // 1-bit `a`
+        assert!(window.try_find(("dbg-row-expand", 1usize)).is_some()); // 8-bit `bus`
+        let bit0_id = 1u64 << 16;
+        let bit7_id = (1u64 << 16) | 7;
+        assert!(window.try_find(("dbg-bit-row", bit0_id)).is_none());
+        window.click(("dbg-trig", 1usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("dbg-bit-row", bit0_id)).is_some());
+        assert!(window.try_find(("dbg-bit-row", bit7_id)).is_some());
+
+        // Set per-bit trigger on `bus[0]` (DontCare -> Low -> High -> Rising) and verify hardware rules.
+        window.click(("dbg-bit-trig", bit0_id), cx);
+        window.click(("dbg-bit-trig", bit0_id), cx);
+        window.click(("dbg-bit-trig", bit0_id), cx);
+        window.render_frame(cx);
+        let rules = panel.read(cx).state.build_trigger_rules();
+        assert_eq!(rules[1], TriggerRule::Rising); // bus.lsb == 1, bit 0 => hardware bit 1
+        assert_eq!(rules[2], TriggerRule::DontCare);
+
+        // Clicking an individual bit row selects that bit for edge navigation.
+        window.click(("dbg-bit-row", bit0_id), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            panel.read(cx).selected_capture_row,
+            Some(crate::panels::debugger::CaptureRowKey::Bit {
+                path: "bus".to_owned(),
+                bit: 0,
+            })
+        );
+        // Edge navigation on `bus[0]` (0x55 bit 0 = 1 at cyc 0 -> 0xAA bit 0 = 0 at cyc 1)
+        // jumps directly between bit 0's edges.
+        panel.update(cx, |panel, cx| {
+            panel.waveform_viewport.borrow_mut().cursor_ps = Some(0);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("dbg-wave-next-edge", cx);
+        window.render_frame(cx);
+        assert_eq!(panel.read(cx).waveform_viewport.borrow().cursor_ps, Some(1));
+        window.click("dbg-wave-prev-edge", cx);
+        window.render_frame(cx);
+        assert_eq!(panel.read(cx).waveform_viewport.borrow().cursor_ps, Some(0));
+
+        // Collapsing hides the bit rows again.
+        window.click(("dbg-row-expand", 1usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("dbg-bit-row", bit0_id)).is_none());
+
+        // Reconnecting after a bitstream load must NOT panic with a re-entrant entity update.
+        {
+            use crate::panels::debugger::PausedForLoad;
+            use crate::services::board_connections::{BoardSnapshot, ConnectedBoard};
+            use alchitry_boards::Board;
+            use alchitry_interface::UsbBackend;
+
+            let present_snap = BoardSnapshot::from_connected_boards(
+                vec![ConnectedBoard::new(Board::Au, 0)],
+                UsbBackend::LibUsb,
+                1,
+            );
+            panel.update(cx, |panel, cx| {
+                panel.finish_reconnect_after_load(
+                    PausedForLoad {
+                        board: Board::Au,
+                        device_index: 0,
+                    },
+                    &present_snap,
+                    window,
+                    cx,
+                );
+            });
+            assert_eq!(
+                panel.read(cx).state.status_message,
+                "Connecting to Alchitry Au…"
+            );
+            assert!(panel.read(cx).last_error.is_none());
+            panel.update(cx, |panel, cx| {
+                panel.disconnect(None, cx);
+            });
+            window.render_frame(cx);
+
+            // Missing board after load reports a clear reconnect error without panicking.
+            let empty_snap = BoardSnapshot::from_connected_boards(vec![], UsbBackend::LibUsb, 2);
+            panel.update(cx, |panel, cx| {
+                panel.finish_reconnect_after_load(
+                    PausedForLoad {
+                        board: Board::Au,
+                        device_index: 0,
+                    },
+                    &empty_snap,
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                panel.read(cx).last_error.as_deref(),
+                Some("Reconnect failed: Alchitry Au · 1 is no longer available")
+            );
+            panel.update(cx, |panel, cx| {
+                panel.disconnect(None, cx);
+            });
+            window.render_frame(cx);
+        }
+
+        // Switching to a fresh project with no manifest must clear prior capture/manifest state
+        // and return to Probe Setup instead of leaking the old project's probes and waveform.
+        let (_other_dir, other_project_path) = project();
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, other_project_path, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(panel.read(cx).state.manifest.is_none());
+        assert!(panel.read(cx).state.last_waveform.is_none());
+        assert!(panel.read(cx).state.rows.is_empty());
+        assert!(!shell.read(cx).shared.hardware_debugger_enabled.get());
+        // Focus the Hardware Debugger tab again (opening the new project activated its source tab)
+        // and confirm it reset to Probe Setup rather than showing the old project's Capture view.
+        window.click("hardware-debugger", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("dbg-setup-signals-pane").is_some());
 
         // Close and restore layout preserves Hardware Debugger tab.
         let panel_id = shell.read(cx).hardware_debuggers[0].entity_id();

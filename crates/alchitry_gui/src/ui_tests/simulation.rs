@@ -2210,3 +2210,44 @@ fn waveform_jump_to_source_opens_lucid_declaration_in_editor(cx: &mut TestAppCon
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn simulation_panel_expands_multibit_signal_into_individual_bits(cx: &mut TestAppContext) {
+    let (_project_dir, _wave_dir, window_handle, shell) = stream_two_test_simulation_run(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Select the Python test (3 Ports: clk 1b, rst 1b, value 4b).
+        window.click(("sim-test-row", 0usize), cx);
+        window.render_frame(cx);
+
+        // Ports group header is row 0; clk (1b) = row 1, rst (1b) = row 2, value (4b) = row 3.
+        assert!(window.try_find(("sim-signal-expand", 1usize)).is_none());
+        assert!(window.try_find(("sim-signal-expand", 2usize)).is_none());
+        assert!(window.try_find(("sim-signal-expand", 3usize)).is_some());
+        assert!(window.try_find(("sim-signal-row", 4usize)).is_none());
+
+        // Clicking expand on `value` reveals its 4 individual bit rows (rows 4..=7).
+        window.click(("sim-signal-expand", 3usize), cx);
+        window.render_frame(cx);
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .simulation
+                .borrow()
+                .viewport
+                .expanded_signals
+                .contains("ports/value")
+        );
+        assert!(window.try_find(("sim-signal-row", 4usize)).is_some());
+        assert!(window.try_find(("sim-signal-row", 7usize)).is_some());
+        assert!(window.try_find(("sim-signal-row", 8usize)).is_none());
+
+        // Clicking expand again collapses the bit rows.
+        window.click(("sim-signal-expand", 3usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("sim-signal-row", 4usize)).is_none());
+    })
+    .unwrap();
+}
