@@ -167,7 +167,70 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(window.try_find("dbg-probe-limit-warning").is_none());
 
             // Switch to Capture tab: unified toolbar swaps to board connection & trigger controls
-            // with NO separate Stop button (Arm/Start Stream toggles to Cancel/Stop).
+            // with NO separate Stop button (Arm/Start Stream toggles to Cancel/Stop) and keeps
+            // the exact same height as Probe Setup across both default and elevated UI scales.
+            let setup_toolbar_height = f32::from(
+                window
+                    .find("hardware-debugger-toolbar")
+                    .bounds()
+                    .size
+                    .height,
+            );
+            window.click("dbg-tab-capture", cx);
+            window.render_frame(cx);
+            let capture_toolbar_bounds = window.find("hardware-debugger-toolbar").bounds();
+            let capture_toolbar_height = f32::from(capture_toolbar_bounds.size.height);
+            assert!(
+                (setup_toolbar_height - capture_toolbar_height).abs() < 0.5,
+                "toolbar height must stay identical across Probe Setup ({setup_toolbar_height}px) and Capture ({capture_toolbar_height}px)"
+            );
+            let picker_bounds = window.find("dbg-device-picker").bounds();
+            assert!(
+                picker_bounds.top() >= capture_toolbar_bounds.top()
+                    && picker_bounds.bottom() <= capture_toolbar_bounds.bottom(),
+                "BoardConnectionControls must fit vertically inside the toolbar without clipping"
+            );
+
+            // Verify elevated UI scale (1.25x -> 22.5px rem) scales both toolbars identically
+            // without clipping medium buttons, and that narrow widths remain scrollable.
+            let orig_rem = window.rem_size();
+            window.set_rem_size(gpui_kit::px(22.5));
+            window.render_frame(cx);
+            let scaled_capture_bounds = window.find("hardware-debugger-toolbar").bounds();
+            let scaled_picker_bounds = window.find("dbg-device-picker").bounds();
+            assert!(
+                scaled_picker_bounds.top() >= scaled_capture_bounds.top()
+                    && scaled_picker_bounds.bottom() <= scaled_capture_bounds.bottom(),
+                "toolbar must scale with rem_size so controls do not clip at 1.25x"
+            );
+            window.click("dbg-tab-setup", cx);
+            window.render_frame(cx);
+            let scaled_setup_height = f32::from(
+                window
+                    .find("hardware-debugger-toolbar")
+                    .bounds()
+                    .size
+                    .height,
+            );
+            assert!(
+                (scaled_setup_height - f32::from(scaled_capture_bounds.size.height)).abs() < 0.5,
+                "toolbar height must match across tabs at 1.25x scale"
+            );
+            // At 1.25x in the test window width, verify horizontal scrolling activates (content > viewport).
+            let setup_scroll_max_x = f32::from(
+                panel
+                    .read(cx)
+                    .setup_toolbar_scroll
+                    .scroll_handle()
+                    .max_offset()
+                    .x,
+            );
+            assert!(
+                setup_scroll_max_x > 0.0,
+                "overflowing toolbar must have non-zero horizontal scroll range (got {setup_scroll_max_x})"
+            );
+            // Restore original rem size and switch back to Capture tab.
+            window.set_rem_size(orig_rem);
             window.click("dbg-tab-capture", cx);
             window.render_frame(cx);
             assert!(

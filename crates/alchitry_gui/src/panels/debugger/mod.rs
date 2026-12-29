@@ -72,6 +72,15 @@ const PRE_TRIGGER_PRESETS: &[u8] = &[0, 25, 50, 75, 90];
 const MAX_HIERARCHY_DEPTH: usize = 6;
 const FULL_CAPTURE_WARN_BITS: u32 = 128;
 
+/// Shared single-row height for the Probe Setup and Capture main toolbars.
+/// Scales with `window.rem_size()` so medium-sized `BoardConnectionControls`
+/// (`2rem` tall + drop shadow) and the fixed-px `30px` `MultiSlider` fit
+/// cleanly without vertical clipping across all UI scales (`0.5x..=2.0x`).
+fn debugger_toolbar_height(window: &Window) -> Pixels {
+    let rem = window.rem_size();
+    (rem * 2.0).max(px(30.0)) + (rem * 0.75).max(px(12.0)) + px(1.0)
+}
+
 const RADIX_CHOICES: &[(ValueRadix, &str)] = &[
     (ValueRadix::Hex, "Hex"),
     (ValueRadix::UnsignedDec, "Dec"),
@@ -154,6 +163,8 @@ pub(crate) struct HardwareDebuggerPanel {
     setup_split_state: Entity<ResizableState>,
     signal_tree_scroll: SmoothScrollHandle,
     selected_probes_scroll: SmoothScrollHandle,
+    pub(crate) setup_toolbar_scroll: SmoothScrollHandle,
+    capture_toolbar_scroll: SmoothScrollHandle,
 
     // Capture + Embedded Waveform state
     #[cfg_attr(test, allow(dead_code))]
@@ -383,6 +394,8 @@ impl HardwareDebuggerPanel {
             setup_split_state,
             signal_tree_scroll: SmoothScrollHandle::default(),
             selected_probes_scroll: SmoothScrollHandle::default(),
+            setup_toolbar_scroll: SmoothScrollHandle::default(),
+            capture_toolbar_scroll: SmoothScrollHandle::default(),
             window_handle: window.window_handle(),
             board_connections,
             board_connection: BoardConnectionState::default(),
@@ -1552,34 +1565,28 @@ impl HardwareDebuggerPanel {
             || exceeds_cap;
 
         let tab_slider = self.render_tab_slider(window, cx);
-        let config_bar = div()
-            .id("hardware-debugger-toolbar")
-            .test_support()
-            .w_full()
+        let setup_toolbar_content = div()
             .flex_none()
+            .min_w_full()
+            .h_full()
             .flex()
-            .flex_wrap()
+            .flex_row()
             .items_center()
             .justify_between()
-            .gap_x_3()
-            .gap_y_2()
+            .gap_3()
             .px_2p5()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .font_family(theme.font_family.clone())
             .child(
                 div()
+                    .flex_none()
                     .flex()
-                    .flex_wrap()
+                    .flex_row()
                     .items_center()
-                    .gap_x_3()
-                    .gap_y_2()
+                    .gap_3()
                     .child(tab_slider)
-                    .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
+                    .child(div().w(px(1.)).h(px(20.)).flex_none().bg(theme.border))
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_2()
@@ -1588,19 +1595,22 @@ impl HardwareDebuggerPanel {
                                 div()
                                     .text_xs()
                                     .font_semibold()
+                                    .whitespace_nowrap()
                                     .text_color(theme.foreground)
                                     .child("Include in Build"),
                             ),
                     )
-                    .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
+                    .child(div().w(px(1.)).h(px(16.)).flex_none().bg(theme.border))
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
+                                    .whitespace_nowrap()
                                     .text_color(theme.muted_foreground)
                                     .child("Clock"),
                             )
@@ -1608,12 +1618,14 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
+                                    .whitespace_nowrap()
                                     .text_color(theme.muted_foreground)
                                     .child("RAM Depth"),
                             )
@@ -1621,12 +1633,14 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_1p5()
                             .child(
                                 div()
                                     .text_xs()
+                                    .whitespace_nowrap()
                                     .text_color(theme.muted_foreground)
                                     .child("Profile"),
                             )
@@ -1643,6 +1657,35 @@ impl HardwareDebuggerPanel {
                         window.dispatch_action(Box::new(BuildProject), cx);
                     })),
             );
+        let config_bar = div()
+            .id("hardware-debugger-toolbar")
+            .test_support()
+            .relative()
+            .w_full()
+            .h(debugger_toolbar_height(window))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .font_family(theme.font_family.clone())
+            .child(
+                div()
+                    .id("dbg-setup-toolbar-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(setup_toolbar_content)
+                    .smooth_scroll(&self.setup_toolbar_scroll)
+                    .map_vertical_wheel_to_horizontal(),
+            )
+            .horizontal_scrollbar(self.setup_toolbar_scroll.scroll_handle());
 
         let disabled_banner = (!self.config.enabled && project_info.is_some()).then(|| {
             div()
@@ -2335,32 +2378,27 @@ impl HardwareDebuggerPanel {
         };
 
         let tab_slider = self.render_tab_slider(window, cx);
-        let row1 = div()
-            .id("hardware-debugger-toolbar")
-            .test_support()
-            .w_full()
+        let capture_toolbar_content = div()
             .flex_none()
+            .min_w_full()
+            .h_full()
             .flex()
-            .flex_wrap()
+            .flex_row()
             .items_center()
             .justify_between()
             .gap_2()
             .px_2p5()
-            .py_1p5()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.title_bar)
-            .font_family(theme.font_family.clone())
             .child(
                 div()
+                    .flex_none()
                     .flex()
-                    .flex_wrap()
+                    .flex_row()
                     .items_center()
                     .gap_2()
                     .child(tab_slider)
-                    .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
+                    .child(div().w(px(1.)).h(px(20.)).flex_none().bg(theme.border))
                     .child(connection_controls)
-                    .child(div().w(px(1.)).h(px(18.)).bg(theme.border))
+                    .child(div().w(px(1.)).h(px(18.)).flex_none().bg(theme.border))
                     .children(capture_mode_slider)
                     .child(arm_or_stop_btn)
                     .child(force_btn),
@@ -2369,6 +2407,7 @@ impl HardwareDebuggerPanel {
                 div()
                     .id("dbg-fsm-state")
                     .test_support()
+                    .flex_none()
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -2380,10 +2419,40 @@ impl HardwareDebuggerPanel {
                     .bg(status_color.alpha(0.14))
                     .text_xs()
                     .font_semibold()
+                    .whitespace_nowrap()
                     .text_color(status_color)
                     .child(div().size(px(6.)).rounded_full().bg(status_color))
                     .child(status_text),
             );
+        let row1 = div()
+            .id("hardware-debugger-toolbar")
+            .test_support()
+            .relative()
+            .w_full()
+            .h(debugger_toolbar_height(window))
+            .flex_none()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .font_family(theme.font_family.clone())
+            .child(
+                div()
+                    .id("dbg-capture-toolbar-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(capture_toolbar_content)
+                    .smooth_scroll(&self.capture_toolbar_scroll)
+                    .map_vertical_wheel_to_horizontal(),
+            )
+            .horizontal_scrollbar(self.capture_toolbar_scroll.scroll_handle());
 
         let mismatch_banner = self.state.schema_mismatch.then(|| {
             div()
