@@ -6,7 +6,7 @@ use gpui_kit::{
     *,
 };
 
-use crate::workspace::WorkspaceShell;
+use crate::{ui::popup_shadow, workspace::WorkspaceShell};
 
 use super::fallback_anchor_bounds;
 
@@ -230,7 +230,7 @@ impl WorkspaceShell {
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius)
-            .shadow_md()
+            .shadow(popup_shadow(theme.is_dark()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 if !trigger.contains(&event.position) {

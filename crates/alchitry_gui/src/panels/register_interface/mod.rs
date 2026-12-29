@@ -26,7 +26,7 @@ use gpui_kit::{
         button::{Button, ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::PopupMenuItem,
         scroll::{ScrollableElement, ScrollbarAxis},
     },
     prelude::FluentBuilder as _,
@@ -40,11 +40,11 @@ use crate::{
     services::settings::{load_project_workspace, update_project_workspace},
     ui::{
         ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
-        DragSessionListener, LabsButtonExt, MultiSliderOption, ReorderBoundsRegistry,
-        SmoothScrollExt, SmoothScrollHandle, VisibilityTransition, animated_visibility,
-        dropdown_button, fading_tab_close_button, icon_button, multi_slider, secondary_button,
-        secondary_icon_button, tab_close_button, text_input, toggle_button, toggle_icon_button,
-        waveform_graph::DragPanInteraction,
+        DragSessionListener, LabsButtonExt, LabsDropdownMenu, MultiSliderOption,
+        ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, VisibilityTransition,
+        animated_visibility, dropdown_button, fading_tab_close_button, icon_button, multi_slider,
+        popup_shadow, secondary_button, secondary_icon_button, tab_close_button, text_input,
+        toggle_button, toggle_icon_button, waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -3007,7 +3007,7 @@ impl Render for RegisterInterfacePanel {
                         .left(scroll_x)
                         .w(px(drag.dragged_width))
                         .opacity(overlay_alpha)
-                        .shadow_md()
+                        .shadow(popup_shadow(theme.is_dark()))
                         .border_1()
                         .border_color(theme.border)
                         .child(content),

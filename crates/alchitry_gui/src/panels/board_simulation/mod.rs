@@ -30,7 +30,7 @@ use gpui_kit::{
         input::{
             Editor, EditorState, GutterStyle, InputEvent, InputState, RopeExt, default_context_menu,
         },
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::PopupMenuItem,
         resizable::{ResizableState, h_resizable, resizable_panel},
     },
     prelude::FluentBuilder as _,
@@ -44,10 +44,10 @@ use crate::{
     },
     services::project::load_saved_workspace_with_library,
     ui::{
-        LabsButtonExt, PanelToolbar, danger_button, dropdown_button, fading_tab_close_button,
-        icon_button, primary_button, sash_handle_appearance, secondary_button,
-        secondary_icon_button, svg_image::ScalableSvgLayer, tab_close_button, text_input,
-        toggle_button,
+        LabsButtonExt, LabsDropdownMenu, PanelToolbar, danger_button, dropdown_button,
+        fading_tab_close_button, icon_button, primary_button, sash_handle_appearance,
+        secondary_button, secondary_icon_button, svg_image::ScalableSvgLayer, tab_close_button,
+        text_input, toggle_button,
     },
     workspace::WorkspaceShell,
 };

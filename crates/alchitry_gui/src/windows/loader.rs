@@ -19,7 +19,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Colorize, Icon, TitleBar,
         input::{InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::PopupMenuItem,
         tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
@@ -36,10 +36,10 @@ use crate::{
     },
     theme::LabsTheme,
     ui::{
-        AlchitryDialogOptions, LabsButtonExt, MultiSlider, MultiSliderOption, SmoothScrollHandle,
-        card, danger_button, dropdown_button, modal_backdrop, multi_slider_compact,
-        open_alchitry_dialog, path_input_state, primary_button, secondary_button,
-        smooth_vertical_scroll_region, subtle_danger_button,
+        AlchitryDialogOptions, LabsButtonExt, LabsDropdownMenu, MultiSlider, MultiSliderOption,
+        SmoothScrollHandle, card, danger_button, dropdown_button, modal_backdrop,
+        multi_slider_compact, open_alchitry_dialog, path_input_state, primary_button,
+        secondary_button, smooth_vertical_scroll_region, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
         text_input, titlebar_close_button, toolbar_action_button, toolbar_icon_button,
     },

@@ -28,7 +28,7 @@ use gpui_kit::{
             Editor, EditorState, InputEvent, InputState, TextDecoration, TextDecorationCollection,
             default_context_menu,
         },
-        menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+        menu::{ContextMenuExt, PopupMenuItem},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         scroll::ScrollableElement,
         tooltip::Tooltip,
@@ -40,7 +40,7 @@ use gpui_kit::{
 use crate::{
     services::jobs::SimulationJobConfig,
     ui::{
-        BoundsObserver, DragSessionListener, MultiSliderOption, PanelToolbar,
+        BoundsObserver, DragSessionListener, LabsDropdownMenu, MultiSliderOption, PanelToolbar,
         ReorderBoundsRegistry, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt,
         SmoothScrollHandle, danger_button,
         drag_reorder::{DRAG_ALPHA, pick_drop_slot},

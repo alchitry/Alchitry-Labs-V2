@@ -14,6 +14,7 @@ use super::{
 use crate::services::jobs::LoadTarget;
 use crate::theme::LabsTheme;
 use crate::ui::{
+    LabsDropdownMenu,
     svg_image::{SvgSource, svg_image},
     titlebar_close_button, toolbar_action_button, toolbar_icon_button,
 };
@@ -24,10 +25,7 @@ static LOGO_SVG: LazyLock<SvgSource> = LazyLock::new(|| {
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_library::mig_project;
 use gpui_kit::{
-    component::{
-        ActiveTheme, Icon, TitleBar,
-        menu::{DropdownMenu, PopupMenuItem},
-    },
+    component::{ActiveTheme, Icon, TitleBar, menu::PopupMenuItem},
     prelude::FluentBuilder as _,
     px, *,
 };

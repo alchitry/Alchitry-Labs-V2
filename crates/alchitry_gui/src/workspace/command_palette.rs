@@ -19,7 +19,10 @@ use gpui_kit::{
 
 use crate::{
     services::search::{file_display_name, format_project_relative_path},
-    ui::{MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, text_input},
+    ui::{
+        MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, overlay_shadow,
+        text_input,
+    },
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::WORKSPACE_CONTEXT,
@@ -748,7 +751,8 @@ impl Render for CommandPalette {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        let scrim = if theme.is_dark() {
+        let is_dark = theme.is_dark();
+        let scrim = if is_dark {
             hsla(0., 0., 0., 0.45)
         } else {
             hsla(0., 0., 0., 0.22)
@@ -1036,7 +1040,7 @@ impl Render for CommandPalette {
                     .border_1()
                     .border_color(border)
                     .rounded(px(10.))
-                    .shadow_xl()
+                    .shadow(overlay_shadow(is_dark))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();

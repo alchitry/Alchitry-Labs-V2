@@ -5,8 +5,9 @@ pub(crate) mod toggle_icon;
 pub(crate) mod toolbar;
 
 pub(crate) use style::{
-    LabsButtonExt, danger_button, dropdown_button, ghost_button, icon_button, primary_button,
-    recessed_container_shadow, secondary_button, secondary_icon_button, subtle_danger_button,
+    LabsButtonExt, danger_button, dropdown_button, ghost_button, icon_button, overlay_shadow,
+    popup_shadow, primary_button, recessed_container_shadow, secondary_button,
+    secondary_icon_button, subtle_danger_button,
 };
 pub(crate) use tab_close::{fading_tab_close_button, tab_close_button};
 pub(crate) use toggle::toggle_button;

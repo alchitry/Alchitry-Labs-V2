@@ -10,6 +10,7 @@ pub(crate) mod card;
 pub(crate) mod dialog;
 pub(crate) mod dock_skin;
 pub(crate) mod drag_reorder;
+pub(crate) mod dropdown_menu;
 pub(crate) mod editor;
 pub(crate) mod expand_shrink;
 pub(crate) mod frame_rate;
@@ -27,9 +28,10 @@ pub(crate) use board_connection::spawn_board_scan;
 pub(crate) use board_connection::{BoardConnectionControls, BoardConnectionState};
 pub(crate) use buttons::{
     LabsButtonExt, danger_button, dropdown_button, fading_tab_close_button, ghost_button,
-    icon_button, primary_button, recessed_container_shadow, secondary_button,
-    secondary_icon_button, subtle_danger_button, tab_close_button, titlebar_close_button,
-    toggle_button, toggle_icon_button, toolbar_action_button, toolbar_icon_button,
+    icon_button, overlay_shadow, popup_shadow, primary_button, recessed_container_shadow,
+    secondary_button, secondary_icon_button, subtle_danger_button, tab_close_button,
+    titlebar_close_button, toggle_button, toggle_icon_button, toolbar_action_button,
+    toolbar_icon_button,
 };
 pub(crate) use card::{card, selectable_card};
 pub(crate) use dialog::{
@@ -45,6 +47,7 @@ pub(crate) use dock_skin::{
 pub(crate) use drag_reorder::{
     ActiveReorderDrag, BoundsObserver, DragSessionListener, ReorderBoundsRegistry,
 };
+pub(crate) use dropdown_menu::LabsDropdownMenu;
 pub(crate) use editor::{
     CodeActionRow, CodeActionsPopover, EditorChrome, EditorSearchBar, HoverQuickFix,
     MarkdownHoverPopover, Minimap, MinimapState, RenameSymbolPopover,

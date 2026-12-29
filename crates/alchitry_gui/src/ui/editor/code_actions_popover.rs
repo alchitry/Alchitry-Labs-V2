@@ -14,6 +14,8 @@ use gpui_kit::{
     px,
 };
 
+use crate::ui::popup_shadow;
+
 pub(crate) struct CodeActionRow {
     pub(crate) title: SharedString,
     pub(crate) kind: CodeActionKind,
@@ -201,7 +203,7 @@ impl CodeActionsPopover {
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius)
-            .shadow_md()
+            .shadow(popup_shadow(theme.is_dark()))
             .on_key_down(on_key_down)
             .on_mouse_down_out(on_click_out)
             .on_scroll(|_, _, cx| cx.stop_propagation())

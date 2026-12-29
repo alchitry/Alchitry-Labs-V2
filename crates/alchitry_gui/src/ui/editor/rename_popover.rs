@@ -11,7 +11,7 @@ use gpui_kit::{
     px,
 };
 
-use crate::ui::{ghost_button, primary_button, text_input};
+use crate::ui::{ghost_button, popup_shadow, primary_button, text_input};
 
 type RenameCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -74,7 +74,7 @@ impl RenameSymbolPopover {
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius)
-            .shadow_md()
+            .shadow(popup_shadow(theme.is_dark()))
             .on_action(move |_: &Escape, window: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
                 on_dismiss_action(window, cx);

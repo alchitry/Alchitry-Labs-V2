@@ -45,6 +45,45 @@ pub(crate) fn recessed_container_shadow(is_dark: bool) -> Vec<BoxShadow> {
     ]
 }
 
+/// Three-layer outer drop shadow for floating popups and anchored popovers
+/// (board loader, board/backend pickers, hover/rename/code-actions popovers,
+/// and drag overlays), calibrated for crisp visibility in both Dark and Light themes.
+pub(crate) fn popup_shadow(is_dark: bool) -> Vec<BoxShadow> {
+    let (ambient_alpha, mid_alpha, contact_alpha) = if is_dark {
+        (0.55, 0.45, 0.35)
+    } else {
+        (0.18, 0.14, 0.10)
+    };
+    vec![
+        BoxShadow::new(px(0.), px(8.), black().alpha(ambient_alpha))
+            .blur_radius(px(14.))
+            .spread_radius(px(-2.)),
+        BoxShadow::new(px(0.), px(4.), black().alpha(mid_alpha))
+            .blur_radius(px(6.))
+            .spread_radius(px(-1.)),
+        BoxShadow::new(px(0.), px(1.5), black().alpha(contact_alpha)).blur_radius(px(2.5)),
+    ]
+}
+
+/// Deep three-layer outer drop shadow for high-elevation floating overlays
+/// (Command Palette and References overlay).
+pub(crate) fn overlay_shadow(is_dark: bool) -> Vec<BoxShadow> {
+    let (ambient_alpha, mid_alpha, contact_alpha) = if is_dark {
+        (0.65, 0.48, 0.36)
+    } else {
+        (0.22, 0.16, 0.10)
+    };
+    vec![
+        BoxShadow::new(px(0.), px(14.), black().alpha(ambient_alpha))
+            .blur_radius(px(24.))
+            .spread_radius(px(-4.)),
+        BoxShadow::new(px(0.), px(6.), black().alpha(mid_alpha))
+            .blur_radius(px(10.))
+            .spread_radius(px(-2.)),
+        BoxShadow::new(px(0.), px(2.), black().alpha(contact_alpha)).blur_radius(px(3.)),
+    ]
+}
+
 /// Extension helpers for applying Alchitry Labs' borderless tactile shadow
 /// treatments and flat disabled state to `gpui_kit` [`Button`]s.
 pub(crate) trait LabsButtonExt: Sized {
@@ -214,8 +253,8 @@ mod tests {
     use crate::ui::toggle_button;
 
     use super::{
-        LabsButtonExt, pressed_button_shadow, raised_button_shadow, recessed_container_shadow,
-        secondary_button, subtle_danger_button,
+        LabsButtonExt, overlay_shadow, popup_shadow, pressed_button_shadow, raised_button_shadow,
+        recessed_container_shadow, secondary_button, subtle_danger_button,
     };
 
     #[test]
@@ -232,7 +271,18 @@ mod tests {
             let recessed = recessed_container_shadow(is_dark);
             assert!(!recessed.is_empty());
             assert!(recessed.iter().all(|s| s.inset));
+
+            let popup = popup_shadow(is_dark);
+            assert!(!popup.is_empty());
+            assert!(popup.iter().all(|s| !s.inset));
+
+            let overlay = overlay_shadow(is_dark);
+            assert!(!overlay.is_empty());
+            assert!(overlay.iter().all(|s| !s.inset));
         }
+
+        assert!(popup_shadow(true)[0].color.a > popup_shadow(false)[0].color.a);
+        assert!(overlay_shadow(true)[0].color.a > overlay_shadow(false)[0].color.a);
     }
 
     #[gpui_kit::test]

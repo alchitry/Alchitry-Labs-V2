@@ -7,7 +7,7 @@ use gpui_kit::{
 
 use crate::{
     services::jobs::{LoadFailureKind, LoadTarget},
-    ui::{ghost_button, icon_button, primary_button},
+    ui::{ghost_button, icon_button, popup_shadow, primary_button},
     workspace::{
         WorkspaceShell,
         load_status::{
@@ -486,7 +486,7 @@ impl WorkspaceShell {
                 theme.border
             })
             .rounded(theme.radius)
-            .shadow_md()
+            .shadow(popup_shadow(theme.is_dark()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
                 if !trigger.contains(&event.position) {

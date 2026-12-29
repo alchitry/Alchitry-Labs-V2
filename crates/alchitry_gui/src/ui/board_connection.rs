@@ -14,13 +14,13 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable as _,
         button::{Button, ButtonVariants},
         input::InputState,
-        menu::{DropdownMenu, PopupMenuItem},
+        menu::PopupMenuItem,
     },
     prelude::FluentBuilder as _,
     *,
 };
 
-use crate::ui::{LabsButtonExt, dropdown_button, text_input};
+use crate::ui::{LabsButtonExt, LabsDropdownMenu, dropdown_button, text_input};
 
 /// Shared state for tracking detected Alchitry boards and the active selection.
 #[derive(Clone, Debug, Default)]
