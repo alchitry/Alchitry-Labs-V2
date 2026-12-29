@@ -5,6 +5,8 @@
 pub(crate) mod state;
 pub(crate) mod worker;
 
+#[cfg(not(test))]
+use std::time::Duration;
 use std::{
     cell::Cell,
     collections::HashSet,
@@ -50,9 +52,10 @@ use crate::ui::spawn_board_scan;
 use crate::{
     ui::{
         BoardConnectionControls, BoardConnectionState, LabsButtonExt, LabsCheckbox as Checkbox,
-        MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle,
-        fading_tab_close_button, ghost_button, icon_button, multi_slider_compact, primary_button,
-        secondary_button, tab_close_button, text_input, toggle_button,
+        MultiSlider, MultiSliderOption, SerialBoardConnectionControls, SmoothScrollExt,
+        SmoothScrollHandle, fading_tab_close_button, ghost_button, icon_button,
+        multi_slider_compact, primary_button, secondary_button, tab_close_button, text_input,
+        toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -130,10 +133,13 @@ pub(crate) struct HardwareDebuggerPanel {
     expanded_tree_nodes: HashSet<String>,
 
     // Live hardware connection state
+    #[cfg_attr(test, allow(dead_code))]
+    window_handle: AnyWindowHandle,
     board_connection: BoardConnectionState,
     selected_transport: ActiveTransportChoice,
     baud_input: Entity<InputState>,
     connection: Option<ActiveDebuggerConnection>,
+    auto_reconnect_on_load: bool,
     paused_for_load: Option<PausedForLoad>,
     live_status: Option<CoreStatus>,
     capture_seq: u64,
@@ -316,10 +322,12 @@ impl HardwareDebuggerPanel {
             cached_hierarchy_rev: u64::MAX,
             cached_signal_tree: None,
             expanded_tree_nodes: HashSet::from([String::new()]),
+            window_handle: window.window_handle(),
             board_connection: BoardConnectionState::default(),
             selected_transport: ActiveTransportChoice::Jtag,
             baud_input,
             connection: None,
+            auto_reconnect_on_load: true,
             paused_for_load: None,
             live_status: None,
             capture_seq: 0,
@@ -723,6 +731,9 @@ impl HardwareDebuggerPanel {
     }
 
     pub(crate) fn pause_for_load(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_reconnect_on_load {
+            return;
+        }
         if let Some(conn) = self.connection.take() {
             conn.stop.store(true, Ordering::Relaxed);
             self.paused_for_load = Some(PausedForLoad {
@@ -740,19 +751,88 @@ impl HardwareDebuggerPanel {
     }
 
     pub(crate) fn resume_after_load(&mut self, cx: &mut Context<Self>) {
-        if let Some(paused) = self.paused_for_load.take() {
-            self.reload_manifest_from_build_dir();
-            self.board_connection
-                .select(Some((paused.board, paused.device_index)));
-            self.selected_transport = paused.transport;
-            self.state.status_message = format!(
-                "Load complete — click Connect to re-attach to {} #{}.",
-                paused.board.name(),
-                paused.device_index + 1
+        let Some(paused) = self.paused_for_load.take() else {
+            return;
+        };
+        if !self.auto_reconnect_on_load || self.connection.is_some() {
+            return;
+        }
+        self.reload_manifest_from_build_dir();
+        self.board_connection
+            .select(Some((paused.board, paused.device_index)));
+        self.selected_transport = paused.transport;
+
+        #[cfg(not(test))]
+        {
+            let window_handle = self.window_handle;
+            self.state.status_message = "Reconnecting…".to_owned();
+            self.notify_tab_group(cx);
+            cx.notify();
+
+            spawn_board_scan(
+                Some(Duration::from_millis(150)),
+                cx,
+                move |panel, result, cx| {
+                    if panel.connection.is_some()
+                        || !panel.auto_reconnect_on_load
+                        || panel.paused_for_load.is_some()
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(devices) => {
+                            let target = (paused.board, paused.device_index);
+                            let target_present = devices.contains(&target);
+                            panel.board_connection.apply_devices(devices);
+                            if target_present {
+                                panel.board_connection.select(Some(target));
+                                let entity = cx.entity();
+                                let _ = window_handle.update(cx, |_, window, cx| {
+                                    entity.update(cx, |panel, cx| {
+                                        panel.connect_with(
+                                            paused.board,
+                                            paused.device_index,
+                                            paused.transport,
+                                            paused.baud,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                });
+                            } else {
+                                panel.state.status_message = format!(
+                                    "Reconnect failed: {} · {} is no longer available",
+                                    paused.board.name(),
+                                    paused.device_index + 1
+                                );
+                                panel.notify_tab_group(cx);
+                                cx.notify();
+                            }
+                        }
+                        Err(error) => {
+                            panel.state.status_message = format!("Reconnect failed: {error}");
+                            panel.notify_tab_group(cx);
+                            cx.notify();
+                        }
+                    }
+                },
             );
+        }
+
+        #[cfg(test)]
+        {
             let _ = paused.baud;
+            self.state.status_message = "Reconnected".to_owned();
             cx.notify();
         }
+    }
+
+    fn toggle_auto_reconnect(&mut self, cx: &mut Context<Self>) {
+        self.auto_reconnect_on_load = !self.auto_reconnect_on_load;
+        if !self.auto_reconnect_on_load && self.paused_for_load.take().is_some() {
+            self.state.status_message = "Disconnected".to_owned();
+        }
+        cx.notify();
     }
 
     fn handle_worker_event(
@@ -906,12 +986,14 @@ impl HardwareDebuggerPanel {
         .disabled(connected)
         .render(window, cx);
 
-        let mut connection_controls = BoardConnectionControls::new(
+        let base_connection_controls = BoardConnectionControls::new(
             cx.entity(),
             "dbg-device-picker",
             "dbg-connect-toggle",
+            "dbg-auto-reconnect-toggle",
             &self.board_connection,
             connected,
+            self.auto_reconnect_on_load,
             |panel, device, _, cx| {
                 panel.board_connection.select(Some(device));
                 if device.0.family() != FpgaFamily::Artix7 {
@@ -922,13 +1004,14 @@ impl HardwareDebuggerPanel {
             |panel, _, cx| panel.refresh_devices(cx),
             |panel, window, cx| panel.connect(window, cx),
             |panel, _, cx| panel.disconnect(None, cx),
-        )
-        .small()
-        .middle_control(transport_slider);
-        if self.selected_transport == ActiveTransportChoice::Uart {
-            connection_controls = connection_controls.baud_input(self.baud_input.clone(), px(92.));
-        }
-        let connection_controls = connection_controls.render(cx);
+            |panel, _, cx| panel.toggle_auto_reconnect(cx),
+        );
+        let connection_controls = if self.selected_transport == ActiveTransportChoice::Uart {
+            SerialBoardConnectionControls::new(base_connection_controls, self.baud_input.clone())
+                .render(cx)
+        } else {
+            base_connection_controls.render(cx)
+        };
 
         let arm_btn = primary_button(
             "dbg-arm-capture",
@@ -1009,6 +1092,7 @@ impl HardwareDebuggerPanel {
                     .gap_1p5()
                     .child(tab_slider)
                     .child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme.border))
+                    .child(transport_slider)
                     .child(connection_controls),
             )
             .child(

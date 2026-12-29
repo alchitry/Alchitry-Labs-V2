@@ -36,8 +36,8 @@ use crate::{
     panels::editor::minimal_text_edit,
     ui::{
         BoardConnectionControls, BoardConnectionState, EditorSearchBar, MultiSliderOption,
-        fading_tab_close_button, multi_slider_compact, secondary_button, tab_close_button,
-        toggle_button,
+        SerialBoardConnectionControls, fading_tab_close_button, multi_slider_compact,
+        secondary_button, tab_close_button, toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -813,24 +813,26 @@ impl Render for SerialTerminalPanel {
         let local_echo = self.local_echo;
         let auto_scroll = self.auto_scroll;
         let auto_reconnect_on_load = self.auto_reconnect_on_load;
-        let connection_controls = BoardConnectionControls::new(
-            cx.entity(),
-            "serial-device-selector",
-            "serial-connect-toggle",
-            &self.board_connection,
-            connected,
-            |panel, device, _, cx| {
-                panel.board_connection.select(Some(device));
-                cx.notify();
-            },
-            |panel, _, cx| panel.refresh_devices(cx),
-            |panel, _, cx| panel.connect(cx),
-            |panel, _, cx| panel.disconnect(cx),
+        let connection_controls = SerialBoardConnectionControls::new(
+            BoardConnectionControls::new(
+                cx.entity(),
+                "serial-device-selector",
+                "serial-connect-toggle",
+                "serial-auto-reconnect-toggle",
+                &self.board_connection,
+                connected,
+                auto_reconnect_on_load,
+                |panel, device, _, cx| {
+                    panel.board_connection.select(Some(device));
+                    cx.notify();
+                },
+                |panel, _, cx| panel.refresh_devices(cx),
+                |panel, _, cx| panel.connect(cx),
+                |panel, _, cx| panel.disconnect(cx),
+                |panel, _, cx| panel.toggle_auto_reconnect(cx),
+            ),
+            self.baud_input.clone(),
         )
-        .small()
-        .baud_input(self.baud_input.clone(), px(116.))
-        .disable_connect_when_none(false)
-        .primary_when_connected(false)
         .render(cx);
         let theme = cx.theme();
         let border_color = theme.border;
@@ -890,19 +892,6 @@ impl Render for SerialTerminalPanel {
                     .border_b_1()
                     .border_color(border_color)
                     .child(connection_controls)
-                    .child(
-                        toggle_button(
-                            "serial-auto-reconnect-toggle",
-                            "Reconnect on load",
-                            auto_reconnect_on_load,
-                            cx,
-                        )
-                        .small()
-                        .tooltip(
-                            "Automatically pause serial connection during FPGA load and reconnect afterward",
-                        )
-                        .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_reconnect(cx))),
-                    )
                     .child(
                         div()
                             .id("serial-terminal-status")

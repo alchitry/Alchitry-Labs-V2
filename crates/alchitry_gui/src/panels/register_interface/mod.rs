@@ -40,10 +40,10 @@ use crate::{
     ui::{
         ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
         DragSessionListener, LabsButtonExt, LabsDropdownMenu, MultiSliderOption,
-        ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, SwitchChangeHandler,
-        VisibilityTransition, animated_visibility, dropdown_button, fading_tab_close_button,
-        icon_button, labs_switch, multi_slider, popup_shadow, secondary_button,
-        secondary_icon_button, tab_close_button, text_input, toggle_button, toggle_icon_button,
+        ReorderBoundsRegistry, SerialBoardConnectionControls, SmoothScrollExt, SmoothScrollHandle,
+        SwitchChangeHandler, VisibilityTransition, animated_visibility, dropdown_button,
+        fading_tab_close_button, icon_button, labs_switch, multi_slider, popup_shadow,
+        secondary_button, secondary_icon_button, tab_close_button, text_input, toggle_icon_button,
         waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -2530,24 +2530,28 @@ impl Render for RegisterInterfacePanel {
         self.advance_drag_settle(window, cx);
         let theme = cx.theme().clone();
         let connected = self.connection.is_some();
+        let auto_reconnect_on_load = self.auto_reconnect_on_load;
         let panel_entity = cx.entity();
-        let connection_controls = BoardConnectionControls::new(
-            panel_entity.clone(),
-            "register-device-selector",
-            "register-connect-toggle",
-            &self.board_connection,
-            connected,
-            |panel, device, _, cx| {
-                panel.board_connection.select(Some(device));
-                cx.notify();
-            },
-            |panel, _, cx| panel.refresh_devices(cx),
-            |panel, _, cx| panel.connect(cx),
-            |panel, _, cx| panel.disconnect(cx),
+        let connection_controls = SerialBoardConnectionControls::new(
+            BoardConnectionControls::new(
+                panel_entity.clone(),
+                "register-device-selector",
+                "register-connect-toggle",
+                "register-auto-reconnect-toggle",
+                &self.board_connection,
+                connected,
+                auto_reconnect_on_load,
+                |panel, device, _, cx| {
+                    panel.board_connection.select(Some(device));
+                    cx.notify();
+                },
+                |panel, _, cx| panel.refresh_devices(cx),
+                |panel, _, cx| panel.connect(cx),
+                |panel, _, cx| panel.disconnect(cx),
+                |panel, _, cx| panel.toggle_auto_reconnect(cx),
+            ),
+            self.baud_input.clone(),
         )
-        .labeled()
-        .icon_only_connect()
-        .baud_input(self.baud_input.clone(), px(116.))
         .render(cx);
 
         let can_add = self.can_add_address();
@@ -2559,7 +2563,6 @@ impl Render for RegisterInterfacePanel {
         let collecting = self.collecting_values;
         let show_labels = self.show_labels;
         let show_config = self.show_config;
-        let auto_reconnect_on_load = self.auto_reconnect_on_load;
         let address_radix = self.address_state.radix;
 
         let address_input_view = {
@@ -2696,19 +2699,6 @@ impl Render for RegisterInterfacePanel {
             .px_3()
             .py_2()
             .child(connection_controls)
-            .child(
-                toggle_button(
-                    "register-auto-reconnect-toggle",
-                    "Reconnect on load",
-                    auto_reconnect_on_load,
-                    cx,
-                )
-                .flex_shrink_0()
-                .tooltip(
-                    "Automatically pause register interface connection during FPGA load and reconnect afterward",
-                )
-                .on_click(cx.listener(|panel, _, _, cx| panel.toggle_auto_reconnect(cx))),
-            )
             .child(address_radix_slider)
             .child(labeled_field(
                 "Address",

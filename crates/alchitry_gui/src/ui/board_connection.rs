@@ -10,17 +10,12 @@ use alchitry_boards::Board;
 use alchitry_interface::UsbUtil;
 use gpui_kit::{
     base::Disableable as _,
-    component::{
-        ActiveTheme, Icon, Sizable as _,
-        button::{Button, ButtonVariants},
-        input::InputState,
-        menu::PopupMenuItem,
-    },
+    component::{Icon, Sizable as _, input::InputState, menu::PopupMenuItem},
     prelude::FluentBuilder as _,
     *,
 };
 
-use crate::ui::{LabsButtonExt, LabsDropdownMenu, dropdown_button, text_input};
+use crate::ui::{LabsButtonExt, LabsDropdownMenu, dropdown_button, text_input, toggle_icon_button};
 
 /// Shared state for tracking detected Alchitry boards and the active selection.
 #[derive(Clone, Debug, Default)]
@@ -150,26 +145,26 @@ pub(crate) fn spawn_board_scan<V: 'static>(
 type SelectHandler<V> = Rc<dyn Fn(&mut V, (Board, usize), &mut Window, &mut Context<V>)>;
 type ActionHandler<V> = Rc<dyn Fn(&mut V, &mut Window, &mut Context<V>)>;
 
-/// Reusable board picker dropdown, optional baud rate field, optional middle
-/// control (e.g. transport switcher), and Connect/Disconnect toggle button.
+/// Width of the baud rate input field inside [`SerialBoardConnectionControls`].
+const BAUD_INPUT_WIDTH: Pixels = px(108.);
+
+/// Reusable board picker dropdown, icon-only Connect/Disconnect toggle button,
+/// and icon-only Reconnect-on-load toggle button with a single consistent UI
+/// across all panels.
 pub(crate) struct BoardConnectionControls<V: 'static> {
     entity: Entity<V>,
     device_selector_id: ElementId,
     connect_button_id: ElementId,
+    reconnect_button_id: ElementId,
     devices: Vec<(Board, usize)>,
     selected: Option<(Board, usize)>,
     connected: bool,
-    small: bool,
-    labeled: bool,
-    icon_only_connect: bool,
-    disable_connect_when_none: bool,
-    primary_when_connected: bool,
-    baud_input: Option<(Entity<InputState>, Pixels)>,
-    middle_control: Option<AnyElement>,
+    auto_reconnect_on_load: bool,
     on_select: SelectHandler<V>,
     on_refresh: ActionHandler<V>,
     on_connect: ActionHandler<V>,
     on_disconnect: ActionHandler<V>,
+    on_toggle_reconnect: ActionHandler<V>,
 }
 
 impl<V: 'static> BoardConnectionControls<V> {
@@ -178,71 +173,34 @@ impl<V: 'static> BoardConnectionControls<V> {
         entity: Entity<V>,
         device_selector_id: impl Into<ElementId>,
         connect_button_id: impl Into<ElementId>,
+        reconnect_button_id: impl Into<ElementId>,
         state: &BoardConnectionState,
         connected: bool,
+        auto_reconnect_on_load: bool,
         on_select: impl Fn(&mut V, (Board, usize), &mut Window, &mut Context<V>) + 'static,
         on_refresh: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
         on_connect: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
         on_disconnect: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+        on_toggle_reconnect: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
     ) -> Self {
         Self {
             entity,
             device_selector_id: device_selector_id.into(),
             connect_button_id: connect_button_id.into(),
+            reconnect_button_id: reconnect_button_id.into(),
             devices: state.devices.clone(),
             selected: state.selected_device,
             connected,
-            small: false,
-            labeled: false,
-            icon_only_connect: false,
-            disable_connect_when_none: true,
-            primary_when_connected: true,
-            baud_input: None,
-            middle_control: None,
+            auto_reconnect_on_load,
             on_select: Rc::new(on_select),
             on_refresh: Rc::new(on_refresh),
             on_connect: Rc::new(on_connect),
             on_disconnect: Rc::new(on_disconnect),
+            on_toggle_reconnect: Rc::new(on_toggle_reconnect),
         }
     }
 
-    pub(crate) fn small(mut self) -> Self {
-        self.small = true;
-        self
-    }
-
-    pub(crate) fn labeled(mut self) -> Self {
-        self.labeled = true;
-        self
-    }
-
-    pub(crate) fn icon_only_connect(mut self) -> Self {
-        self.icon_only_connect = true;
-        self
-    }
-
-    pub(crate) fn disable_connect_when_none(mut self, disable: bool) -> Self {
-        self.disable_connect_when_none = disable;
-        self
-    }
-
-    pub(crate) fn primary_when_connected(mut self, primary: bool) -> Self {
-        self.primary_when_connected = primary;
-        self
-    }
-
-    pub(crate) fn baud_input(mut self, input: Entity<InputState>, width: Pixels) -> Self {
-        self.baud_input = Some((input, width));
-        self
-    }
-
-    pub(crate) fn middle_control(mut self, element: impl IntoElement) -> Self {
-        self.middle_control = Some(element.into_any_element());
-        self
-    }
-
     pub(crate) fn render(self, cx: &mut Context<V>) -> AnyElement {
-        let theme = cx.theme().clone();
         let connected = self.connected;
         let selected = self.selected;
         let devices = self.devices;
@@ -255,7 +213,7 @@ impl<V: 'static> BoardConnectionControls<V> {
         let on_select = self.on_select;
         let on_refresh = self.on_refresh;
         let device_button = dropdown_button(self.device_selector_id, device_label, cx)
-            .when(self.small, |btn| btn.small())
+            .small()
             .flex_shrink_0()
             .disabled_flat(connected)
             .dropdown_menu(move |mut menu, window, _cx| {
@@ -289,106 +247,92 @@ impl<V: 'static> BoardConnectionControls<V> {
                     )))
             });
 
-        let device_element: AnyElement = if self.labeled {
-            div()
-                .flex_none()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .child(
-                    div()
-                        .text_sm()
-                        .whitespace_nowrap()
-                        .text_color(theme.muted_foreground)
-                        .child("Device"),
-                )
-                .child(device_button)
-                .into_any_element()
-        } else {
-            device_button.into_any_element()
-        };
-
-        let baud_element: Option<AnyElement> = self.baud_input.map(|(input_entity, width)| {
-            let input = text_input(&input_entity)
-                .when(self.small, |inp| inp.small())
-                .disabled(connected);
-            if self.labeled {
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap_0p5()
-                    .child(
-                        div()
-                            .text_sm()
-                            .whitespace_nowrap()
-                            .text_color(theme.muted_foreground)
-                            .child("Baud Rate"),
-                    )
-                    .child(div().w(width).flex_shrink_0().child(input))
-                    .into_any_element()
-            } else {
-                div()
-                    .w(width)
-                    .flex_shrink_0()
-                    .child(input)
-                    .into_any_element()
-            }
-        });
-
         let on_connect = self.on_connect;
         let on_disconnect = self.on_disconnect;
-        let connect_disabled = self.disable_connect_when_none && !connected && selected.is_none();
+        let connect_disabled = !connected && selected.is_none();
         let connect_tooltip = if connected { "Disconnect" } else { "Connect" };
-        let use_primary = if self.primary_when_connected {
-            connected
-        } else {
-            !connected
-        };
 
-        let connect_button = Button::new(self.connect_button_id)
-            .when(self.small, |btn| btn.small())
-            .flex_shrink_0()
-            .toggled(connected)
-            .icon(Icon::default().path(if connected {
+        let connect_button = toggle_icon_button(
+            self.connect_button_id,
+            Icon::default().path(if connected {
                 "alchitry/icons/link-off.svg"
             } else {
                 "alchitry/icons/link.svg"
+            }),
+            connect_tooltip,
+            connected,
+            cx,
+        )
+        .disabled_flat(connect_disabled)
+        .when(connected, |btn| {
+            btn.on_click(cx.listener(move |panel, _, window, cx| {
+                on_disconnect(panel, window, cx);
             }))
-            .when(!self.icon_only_connect, |btn| btn.label(connect_tooltip))
-            .tooltip(connect_tooltip)
-            .accessibility_label(connect_tooltip)
-            .when(use_primary, |btn| {
-                btn.primary()
-                    .when(self.primary_when_connected, |b| b.pressed_in(cx))
-                    .when(!self.primary_when_connected, |b| b.raised(cx))
-            })
-            .when(!use_primary, |btn| btn.secondary().raised(cx))
-            .disabled_flat(connect_disabled)
-            .when(connected, |btn| {
-                btn.on_click(cx.listener(move |panel, _, window, cx| {
-                    on_disconnect(panel, window, cx);
-                }))
-            })
-            .when(!connected, |btn| {
-                btn.on_click(cx.listener(move |panel, _, window, cx| {
-                    on_connect(panel, window, cx);
-                }))
-            });
+        })
+        .when(!connected, |btn| {
+            btn.on_click(cx.listener(move |panel, _, window, cx| {
+                on_connect(panel, window, cx);
+            }))
+        });
+
+        let on_toggle_reconnect = self.on_toggle_reconnect;
+        let reconnect_button = toggle_icon_button(
+            self.reconnect_button_id,
+            Icon::default().path("alchitry/icons/reconnect.svg"),
+            "Reconnect on load",
+            self.auto_reconnect_on_load,
+            cx,
+        )
+        .on_click(cx.listener(move |panel, _, window, cx| {
+            on_toggle_reconnect(panel, window, cx);
+        }));
 
         div()
             .flex_none()
             .flex()
             .flex_row()
-            .when(self.labeled, |el| el.items_end().gap_3())
-            .when(!self.labeled && self.small, |el| {
-                el.items_center().gap_1p5()
-            })
-            .when(!self.labeled && !self.small, |el| el.items_center().gap_2())
-            .child(device_element)
-            .children(self.middle_control)
-            .children(baud_element)
+            .items_center()
+            .gap_1p5()
+            .child(device_button)
             .child(connect_button)
+            .child(reconnect_button)
+            .into_any_element()
+    }
+}
+
+/// Composes [`BoardConnectionControls`] with a baud rate input for UART-backed
+/// panels (Serial Terminal, Register Interface, and UART-mode Hardware Debugger).
+pub(crate) struct SerialBoardConnectionControls<V: 'static> {
+    connection: BoardConnectionControls<V>,
+    baud_input: Entity<InputState>,
+}
+
+impl<V: 'static> SerialBoardConnectionControls<V> {
+    pub(crate) fn new(
+        connection: BoardConnectionControls<V>,
+        baud_input: Entity<InputState>,
+    ) -> Self {
+        Self {
+            connection,
+            baud_input,
+        }
+    }
+
+    pub(crate) fn render(self, cx: &mut Context<V>) -> AnyElement {
+        let connected = self.connection.connected;
+        let baud_input = div()
+            .w(BAUD_INPUT_WIDTH)
+            .flex_shrink_0()
+            .child(text_input(&self.baud_input).small().disabled(connected));
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_1p5()
+            .child(self.connection.render(cx))
+            .child(baud_input)
             .into_any_element()
     }
 }
