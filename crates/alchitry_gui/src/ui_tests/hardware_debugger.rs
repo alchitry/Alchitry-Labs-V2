@@ -200,7 +200,12 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                     && collapse_bounds.right() <= signals_pane_bounds.right(),
                 "Collapse All button must fit inside Project Signals pane without clipping"
             );
-            for id in ["dbg-clock-picker", "dbg-ram-depth-picker", "dbg-build-project"] {
+            for id in [
+                "dbg-include-in-build",
+                "dbg-clock-picker",
+                "dbg-ram-depth-picker",
+                "dbg-build-project",
+            ] {
                 let bounds = window.find(id).bounds();
                 let h = f32::from(bounds.size.height);
                 assert!(
@@ -210,6 +215,12 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                     "{id} should be full-sized and fit inside the toolbar (got {h}px)"
                 );
             }
+            let setup_include_bounds = window.find("dbg-include-in-build").bounds();
+            let setup_tab_bounds = window.find("dbg-tab-slider").bounds();
+            assert!(
+                setup_include_bounds.right() <= setup_tab_bounds.left(),
+                "Include in Build toggle should sit to the left of the Probe Setup/Capture slider"
+            );
             window.click("dbg-tab-capture", cx);
             window.render_frame(cx);
             let capture_toolbar_bounds = window.find("hardware-debugger-toolbar").bounds();
@@ -217,6 +228,26 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(
                 (setup_toolbar_height - capture_toolbar_height).abs() < 0.5,
                 "toolbar height must stay identical across Probe Setup ({setup_toolbar_height}px) and Capture ({capture_toolbar_height}px)"
+            );
+            let capture_include_bounds = window.find("dbg-include-in-build").bounds();
+            let capture_tab_bounds = window.find("dbg-tab-slider").bounds();
+            assert!(
+                (f32::from(setup_tab_bounds.origin.x) - f32::from(capture_tab_bounds.origin.x))
+                    .abs()
+                    < 0.5
+                    && (f32::from(setup_tab_bounds.origin.y)
+                        - f32::from(capture_tab_bounds.origin.y))
+                    .abs()
+                        < 0.5,
+                "Probe Setup/Capture slider must not shift when toggled (setup={setup_tab_bounds:?}, capture={capture_tab_bounds:?})"
+            );
+            assert!(
+                (f32::from(setup_include_bounds.origin.x)
+                    - f32::from(capture_include_bounds.origin.x))
+                .abs()
+                    < 0.5
+                    && capture_include_bounds.right() <= capture_tab_bounds.left(),
+                "Include in Build toggle must remain in place to the left of the slider on Capture"
             );
             let picker_bounds = window.find("dbg-device-picker").bounds();
             assert!(
@@ -314,7 +345,12 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                     .is_some()
             );
             assert!(window.try_find("dbg-stop-capture").is_none());
-            assert!(window.try_find("dbg-include-in-build").is_none());
+            assert!(
+                window
+                    .within("hardware-debugger-toolbar")
+                    .try_find("dbg-include-in-build")
+                    .is_some()
+            );
         })
         .unwrap();
 

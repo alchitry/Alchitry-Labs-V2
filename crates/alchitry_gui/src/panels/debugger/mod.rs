@@ -59,9 +59,9 @@ use crate::{
         BoardConnectionControls, BoardConnectionState, BoundsObserver, LabsButtonExt,
         LabsCheckbox as Checkbox, LabsDropdownMenu, MultiSlider, MultiSliderOption,
         SmoothScrollExt, SmoothScrollHandle, danger_button, dropdown_button,
-        fading_tab_close_button, ghost_button, icon_button, labs_switch, multi_slider,
-        popup_shadow, primary_button, sash_handle_appearance, secondary_button, tab_close_button,
-        text_input, toggle_button, waveform_graph::DragPanInteraction,
+        fading_tab_close_button, ghost_button, icon_button, multi_slider, popup_shadow,
+        primary_button, sash_handle_appearance, secondary_button, tab_close_button, text_input,
+        toggle_button, waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -1143,11 +1143,35 @@ impl HardwareDebuggerPanel {
         cx.notify();
     }
 
-    /// Medium-sized Probe Setup / Capture segmented toggle embedded on the left of
-    /// each page's unified main toolbar.
-    fn render_tab_slider(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// Shared leading controls on the left of the unified main toolbar:
+    /// the `Include in Build` toggle button followed by the `Probe Setup / Capture`
+    /// segmented slider and a vertical divider. Keeping these outside the
+    /// tab-specific scroll container ensures identical position and continuous
+    /// slider animation across both tabs.
+    fn render_toolbar_leading_controls(
+        &self,
+        has_project: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let border = theme.border;
+        let include_btn = toggle_button(
+            "dbg-include-in-build",
+            "Include in Build",
+            self.config.enabled,
+            cx,
+        )
+        .flex_shrink_0()
+        .disabled_flat(!has_project)
+        .tooltip("Include hardware debugger in project builds")
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.config.enabled = !this.config.enabled;
+            this.save_debug_config(cx);
+        }));
+
         let panel_for_tabs = cx.weak_entity();
-        MultiSlider::new(
+        let tab_slider = MultiSlider::new(
             "dbg-tab-slider",
             vec![
                 MultiSliderOption::new(DebuggerViewTab::ProbeSetup, "Probe Setup", "dbg-tab-setup"),
@@ -1164,7 +1188,22 @@ impl HardwareDebuggerPanel {
                 });
             },
         )
-        .render(window, cx)
+        .render(window, cx);
+
+        div()
+            .id("dbg-toolbar-leading")
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .pl_2p5()
+            .pr_2()
+            .child(include_btn)
+            .child(tab_slider)
+            .child(div().w(px(1.)).h(px(20.)).flex_none().bg(border))
+            .into_any_element()
     }
 
     fn render_clock_picker_popover(
@@ -1414,26 +1453,7 @@ impl HardwareDebuggerPanel {
             );
         }
 
-        // 1. Include in Build switch
-        let panel_for_enable = cx.weak_entity();
-        let include_switch = labs_switch(
-            "dbg-include-in-build",
-            self.config.enabled,
-            project_info.is_none(),
-            "Include hardware debugger in project builds",
-            window,
-            cx,
-            Some(Rc::new(move |next_enabled, _window, cx| {
-                let _ = panel_for_enable.update(cx, |this, cx| {
-                    if this.config.enabled != next_enabled {
-                        this.config.enabled = next_enabled;
-                        this.save_debug_config(cx);
-                    }
-                });
-            })),
-        );
-
-        // 2. Rich searchable Clock picker button (popover anchored below)
+        // 1. Rich searchable Clock picker button (popover anchored below)
         let current_clock = self.current_clock_signal();
         let clock_label = if current_clock.is_empty() {
             "Select clock…".to_owned()
@@ -1541,7 +1561,8 @@ impl HardwareDebuggerPanel {
             || selected_signals.is_empty()
             || exceeds_cap;
 
-        let tab_slider = self.render_tab_slider(window, cx);
+        let leading_controls =
+            self.render_toolbar_leading_controls(project_info.is_some(), window, cx);
         let setup_toolbar_content = div()
             .flex_none()
             .min_w_full()
@@ -1551,7 +1572,7 @@ impl HardwareDebuggerPanel {
             .items_center()
             .justify_between()
             .gap_1p5()
-            .px_2()
+            .pr_2p5()
             .child(
                 div()
                     .flex_none()
@@ -1559,24 +1580,6 @@ impl HardwareDebuggerPanel {
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(tab_slider)
-                    .child(div().w(px(1.)).h(px(20.)).flex_none().bg(theme.border))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(include_switch)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .whitespace_nowrap()
-                                    .text_color(theme.foreground)
-                                    .child("Include in Build"),
-                            ),
-                    )
                     .child(clock_picker)
                     .child(ram_depth_picker)
                     .child(profile_slider),
@@ -1604,21 +1607,32 @@ impl HardwareDebuggerPanel {
             .border_color(theme.border)
             .bg(theme.title_bar)
             .font_family(theme.font_family.clone())
+            .child(leading_controls)
             .child(
                 div()
-                    .id("dbg-setup-toolbar-scroll")
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
                     .flex_row()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .child(setup_toolbar_content)
-                    .smooth_scroll(&self.setup_toolbar_scroll)
-                    .map_vertical_wheel_to_horizontal(),
-            )
-            .horizontal_scrollbar(self.setup_toolbar_scroll.scroll_handle());
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("dbg-setup-toolbar-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .child(setup_toolbar_content)
+                            .smooth_scroll(&self.setup_toolbar_scroll)
+                            .map_vertical_wheel_to_horizontal(),
+                    )
+                    .horizontal_scrollbar(self.setup_toolbar_scroll.scroll_handle()),
+            );
 
         let disabled_banner = (!self.config.enabled && project_info.is_some()).then(|| {
             div()
@@ -2309,7 +2323,8 @@ impl HardwareDebuggerPanel {
             }
         };
 
-        let tab_slider = self.render_tab_slider(window, cx);
+        let has_project = self.shared.session.borrow().is_some();
+        let leading_controls = self.render_toolbar_leading_controls(has_project, window, cx);
         let capture_toolbar_content = div()
             .flex_none()
             .min_w_full()
@@ -2319,7 +2334,7 @@ impl HardwareDebuggerPanel {
             .items_center()
             .justify_between()
             .gap_2()
-            .px_2p5()
+            .pr_2p5()
             .child(
                 div()
                     .flex_none()
@@ -2327,8 +2342,6 @@ impl HardwareDebuggerPanel {
                     .flex_row()
                     .items_center()
                     .gap_2()
-                    .child(tab_slider)
-                    .child(div().w(px(1.)).h(px(20.)).flex_none().bg(theme.border))
                     .child(connection_controls)
                     .child(div().w(px(1.)).h(px(18.)).flex_none().bg(theme.border))
                     .children(capture_mode_slider)
@@ -2370,21 +2383,32 @@ impl HardwareDebuggerPanel {
             .border_color(theme.border)
             .bg(theme.title_bar)
             .font_family(theme.font_family.clone())
+            .child(leading_controls)
             .child(
                 div()
-                    .id("dbg-capture-toolbar-scroll")
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
                     .flex()
                     .flex_row()
-                    .overflow_x_scroll()
-                    .restrict_scroll_to_axis()
-                    .child(capture_toolbar_content)
-                    .smooth_scroll(&self.capture_toolbar_scroll)
-                    .map_vertical_wheel_to_horizontal(),
-            )
-            .horizontal_scrollbar(self.capture_toolbar_scroll.scroll_handle());
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("dbg-capture-toolbar-scroll")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .flex_row()
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .child(capture_toolbar_content)
+                            .smooth_scroll(&self.capture_toolbar_scroll)
+                            .map_vertical_wheel_to_horizontal(),
+                    )
+                    .horizontal_scrollbar(self.capture_toolbar_scroll.scroll_handle()),
+            );
 
         let mismatch_banner = self.state.schema_mismatch.then(|| {
             div()
