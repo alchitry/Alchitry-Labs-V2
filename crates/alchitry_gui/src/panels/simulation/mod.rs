@@ -1,5 +1,5 @@
 pub(crate) mod analysis;
-mod canvas;
+pub(crate) mod canvas;
 pub(crate) mod state;
 
 #[cfg(not(test))]

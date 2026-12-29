@@ -169,6 +169,9 @@ impl WorkspaceShell {
             .hierarchy_revision
             .set(self.shared.hierarchy_revision.get().wrapping_add(1));
         self.shared.generation.set(generation);
+        let dbg_enabled = alchitry_project::DebugConfig::load_sidecar(&session.info.path)
+            .is_some_and(|cfg| cfg.enabled);
+        self.shared.hardware_debugger_enabled.set(dbg_enabled);
         let async_build_lookup = match preloaded_build {
             Some(last_build) => {
                 *self.shared.last_build.borrow_mut() = last_build;
@@ -323,5 +326,10 @@ impl WorkspaceShell {
             })
             .detach();
         }
+    }
+
+    pub(crate) fn set_hardware_debugger_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.shared.hardware_debugger_enabled.set(enabled);
+        cx.notify();
     }
 }

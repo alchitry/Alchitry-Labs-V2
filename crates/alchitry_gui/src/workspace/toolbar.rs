@@ -16,7 +16,8 @@ use crate::theme::LabsTheme;
 use crate::ui::{
     LabsDropdownMenu,
     svg_image::{SvgSource, svg_image},
-    titlebar_close_button, toolbar_action_button, toolbar_icon_button,
+    titlebar_close_button, toolbar_action_button, toolbar_action_button_accent,
+    toolbar_icon_button,
 };
 
 static LOGO_SVG: LazyLock<SvgSource> = LazyLock::new(|| {
@@ -529,19 +530,27 @@ impl WorkspaceShell {
                                     },
                                 )),
                             )
-                            .child(
-                                toolbar_action_button(
-                                    cx,
-                                    "hardware-debugger",
-                                    Icon::default().path("alchitry/icons/debug.svg"),
-                                    "Hardware Debugger",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.open_hardware_debugger(window, cx);
-                                    },
-                                )),
-                            ),
+                            .child({
+                                let debugger_enabled = self.shared.hardware_debugger_enabled.get();
+                                let btn = if debugger_enabled {
+                                    toolbar_action_button_accent(
+                                        cx,
+                                        "hardware-debugger",
+                                        Icon::default().path("alchitry/icons/debug.svg"),
+                                        "Hardware Debugger (Included in builds)",
+                                    )
+                                } else {
+                                    toolbar_action_button(
+                                        cx,
+                                        "hardware-debugger",
+                                        Icon::default().path("alchitry/icons/debug.svg"),
+                                        "Hardware Debugger",
+                                    )
+                                };
+                                btn.on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_hardware_debugger(window, cx);
+                                }))
+                            }),
                     )
                     .child(
                         div()

@@ -1,4 +1,4 @@
-//! Background USB/JTAG/UART worker for live Hardware Debugger sessions.
+//! Background USB/JTAG/SPI worker for live Hardware Debugger sessions.
 
 use std::{
     sync::{
@@ -28,8 +28,15 @@ const TRIGGER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DebuggerTransportMode {
-    Jtag { tck_hz: u32, chain: u8 },
-    Uart { baud: u32 },
+    Jtag {
+        tck_hz: u32,
+        chain: u8,
+    },
+    Spi,
+    #[allow(dead_code)]
+    Uart {
+        baud: u32,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -87,7 +94,7 @@ fn open_transport(
         DebuggerTransportMode::Jtag { tck_hz, chain } => {
             if board.family() != FpgaFamily::Artix7 {
                 return Err(format!(
-                    "{} does not support JTAG USERx tunneling — switch transport to UART.",
+                    "{} does not support JTAG USERx tunneling.",
                     board.name()
                 ));
             }
@@ -100,6 +107,10 @@ fn open_transport(
                 .with_instruction(chain_to_instruction(chain));
             Ok(Box::new(transport))
         }
+        DebuggerTransportMode::Spi => Err(format!(
+            "SPI hardware debugger transport for {} is not yet implemented on the host.",
+            board.name()
+        )),
         DebuggerTransportMode::Uart { baud } => {
             let serial = connections.open_serial_in_session(session, board, index)?;
             let transport =

@@ -120,4 +120,5 @@ pub(crate) struct SharedWorkspace {
     pub(crate) build_log_line_wrap: Rc<Cell<bool>>,
     pub(crate) editor_scrollbar: Rc<Cell<ScrollbarStyle>>,
     pub(crate) build_log_scrollbar: Rc<Cell<ScrollbarStyle>>,
+    pub(crate) hardware_debugger_enabled: Rc<Cell<bool>>,
 }

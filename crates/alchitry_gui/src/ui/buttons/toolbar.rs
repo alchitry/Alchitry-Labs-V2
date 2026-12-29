@@ -47,6 +47,20 @@ pub(crate) fn toolbar_action_button(
     toolbar_icon_button_with_colors(cx, id, icon, 0.7, tooltip, hover, active, foreground)
 }
 
+/// A full-height square toolbar action button highlighted in the Alchitry gold
+/// accent (e.g. when the Hardware Debugger is enabled for project builds).
+pub(crate) fn toolbar_action_button_accent(
+    cx: &App,
+    id: impl Into<ElementId>,
+    icon: impl Into<Icon>,
+    tooltip: impl Into<SharedString>,
+) -> LabsButton {
+    let theme = cx.theme();
+    let accent = theme.primary;
+    let (hover, active) = toolbar_button_colors(theme.title_bar, accent);
+    toolbar_icon_button_with_colors(cx, id, icon, 0.7, tooltip, hover, active, accent)
+}
+
 /// The standard titlebar close button with a red hover/active state matching
 /// both the main window and dialog windows.
 pub(crate) fn titlebar_close_button(cx: &App, id: impl Into<ElementId>) -> LabsButton {

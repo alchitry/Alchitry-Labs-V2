@@ -135,7 +135,7 @@ impl DebugTransportChoice {
         match self {
             Self::Auto => match board.family() {
                 FpgaFamily::Artix7 => Self::Jtag,
-                FpgaFamily::Ice40 => Self::Uart,
+                FpgaFamily::Ice40 => Self::Spi,
             },
             other => other,
         }

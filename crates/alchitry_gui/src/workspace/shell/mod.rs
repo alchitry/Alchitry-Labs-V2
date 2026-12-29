@@ -238,6 +238,7 @@ impl WorkspaceShell {
             build_log_scrollbar: Rc::new(Cell::new(
                 settings_store.scrollbar_style(LineWrapTarget::BuildLog),
             )),
+            hardware_debugger_enabled: Rc::new(Cell::new(false)),
         };
         let shell_weak = cx.entity().downgrade();
         let shell_for_keystrokes = shell_weak.clone();

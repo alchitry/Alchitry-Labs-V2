@@ -424,7 +424,7 @@ mod tests {
         assert!(tr_au.files[0].text.contains("dbg_core_balanced"));
         assert!(tr_au.files[0].text.contains("dbg_transport_jtag"));
 
-        // iCE40 (Cu) -> Auto resolves to Simple + Uart (no Vivado XDC)
+        // iCE40 (Cu) -> Auto resolves to Simple + Spi (no Vivado XDC)
         let cu_dir = dir.join("cu");
         let mut tr_cu = make_translation();
         let staged_cu =
@@ -432,10 +432,10 @@ mod tests {
                 .unwrap()
                 .expect("expected staged debug artifacts for Cu");
         assert_eq!(staged_cu.manifest.profile, ResolvedDebugProfile::Simple);
-        assert_eq!(staged_cu.manifest.transport, DebugTransportChoice::Uart);
+        assert_eq!(staged_cu.manifest.transport, DebugTransportChoice::Spi);
         assert!(staged_cu.xdc_path.is_none());
         assert!(tr_cu.files[0].text.contains("dbg_core_simple"));
-        assert!(tr_cu.files[0].text.contains("dbg_transport_uart"));
+        assert!(tr_cu.files[0].text.contains("dbg_transport_spi"));
 
         let _ = fs::remove_dir_all(&dir);
     }

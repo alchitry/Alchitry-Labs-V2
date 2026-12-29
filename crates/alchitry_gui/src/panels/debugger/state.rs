@@ -233,6 +233,27 @@ impl HardwareDebuggerState {
         }
     }
 
+    /// Sets the per-signal waveform display radix directly.
+    pub fn set_signal_radix(&mut self, index: usize, radix: ValueRadix) {
+        if let Some(row) = self.rows.get_mut(index) {
+            row.radix = radix;
+        }
+    }
+
+    /// Clears all active trigger rules back to `DontCare`.
+    pub fn clear_all_triggers(&mut self) {
+        for row in &mut self.rows {
+            row.trigger_rule = TriggerRule::DontCare;
+        }
+    }
+
+    /// Returns true if any signal row has an active trigger rule.
+    pub fn has_any_trigger(&self) -> bool {
+        self.rows
+            .iter()
+            .any(|row| row.trigger_rule != TriggerRule::DontCare)
+    }
+
     /// Cycles the per-signal waveform display radix.
     pub fn cycle_signal_radix(&mut self, index: usize) {
         if let Some(row) = self.rows.get_mut(index) {
@@ -369,6 +390,28 @@ impl HardwareDebuggerState {
         let pre_pct = u32::from(self.pre_trigger_percent.min(100));
         let post_pct = 100 - pre_pct;
         ((u32::from(max_post) * post_pct) / 100) as u16
+    }
+
+    /// Looks up a captured waveform signal by its full Lucid path.
+    pub fn wave_signal(&self, lucid_path: &str) -> Option<&alchitry_waveform::WaveSignal> {
+        let wave = self.last_waveform.as_ref()?;
+        wave.groups
+            .iter()
+            .flat_map(|group| group.signals.iter())
+            .find(|sig| sig.full_path == lucid_path)
+    }
+
+    /// Formats the captured signal value at `time_ps` using the given display radix.
+    pub fn formatted_value_at(
+        &self,
+        lucid_path: &str,
+        time_ps: u64,
+        radix: ValueRadix,
+    ) -> Option<String> {
+        let sig = self.wave_signal(lucid_path)?;
+        let val = sig.value_at(time_ps)?;
+        let signed = radix == ValueRadix::SignedDec;
+        Some(val.format(radix, signed))
     }
 
     /// Converts a decoded hardware capture into a [`LoadedWaveform`] and caches it.

@@ -527,7 +527,7 @@ impl WaveformCanvas {
     }
 }
 
-fn snap_to_nearest_edge(
+pub(crate) fn snap_to_nearest_edge(
     signal: &WaveSignal,
     viewport: &WaveformViewport,
     click_x: f32,
@@ -551,7 +551,7 @@ fn snap_to_nearest_edge(
     best.map(|(_, t)| t)
 }
 
-fn signal_color(signal: &WaveSignal, theme: &gpui_kit::component::Theme) -> Hsla {
+pub(crate) fn signal_color(signal: &WaveSignal, theme: &gpui_kit::component::Theme) -> Hsla {
     match signal.role {
         SignalRole::Clock => theme.muted_foreground.alpha(0.75),
         SignalRole::Input => theme.info,
@@ -561,7 +561,7 @@ fn signal_color(signal: &WaveSignal, theme: &gpui_kit::component::Theme) -> Hsla
     }
 }
 
-fn paint_ruler(
+pub(crate) fn paint_ruler(
     bounds: Bounds<Pixels>,
     viewport: &WaveformViewport,
     mono_font: &Font,
@@ -626,7 +626,7 @@ fn paint_clock_gridlines(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_signal_row(
+pub(crate) fn paint_signal_row(
     row_bounds: Bounds<Pixels>,
     signal: &WaveSignal,
     radix: ValueRadix,
@@ -714,8 +714,9 @@ fn paint_single_bit_trace(
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
     let width_px = f32::from(row_bounds.size.width);
+    let row_h = f32::from(row_bounds.size.height);
     let y_hi = origin_y + 5.0;
-    let y_lo = origin_y + ROW_HEIGHT_PX - 5.0;
+    let y_lo = origin_y + row_h - 5.0;
     let y_mid = (y_hi + y_lo) * 0.5;
 
     let mut stroke = PathBuilder::stroke(px(if is_clock { 1.1 } else { 1.5 }));
@@ -854,8 +855,9 @@ fn paint_bus_trace(
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
     let width_px = f32::from(row_bounds.size.width);
+    let row_h = f32::from(row_bounds.size.height);
     let y_top = origin_y + 4.0;
-    let y_bot = origin_y + ROW_HEIGHT_PX - 4.0;
+    let y_bot = origin_y + row_h - 4.0;
     let y_mid = (y_top + y_bot) * 0.5;
 
     let mut i = 0usize;
@@ -979,8 +981,9 @@ fn paint_bus_trace(
                 let text_w = f32::from(shaped.width());
                 if text_w <= inner_w + 2.0 {
                     let center_x = left_x + slope + 3.0 + (inner_w - text_w) * 0.5;
+                    let text_y = origin_y + (row_h - 14.0) * 0.5;
                     let _ = shaped.paint(
-                        point(px(center_x), px(origin_y + 5.5)),
+                        point(px(center_x), px(text_y)),
                         px(14.0),
                         TextAlign::Left,
                         None,
@@ -1007,8 +1010,9 @@ fn paint_analog_trace(
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
     let width_px = f32::from(row_bounds.size.width);
+    let row_h = f32::from(row_bounds.size.height);
     let y_top = origin_y + 4.0;
-    let y_bot = origin_y + ROW_HEIGHT_PX - 4.0;
+    let y_bot = origin_y + row_h - 4.0;
     let (min_v, max_v) = signal.numeric_range().unwrap_or((0.0, 1.0));
     let segments = slice.iter().enumerate().map(|(i, transition)| {
         let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
