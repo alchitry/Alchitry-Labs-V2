@@ -1538,6 +1538,15 @@ impl BoardSimulationPanel {
                 .child(format!("Cycle {total_cycles}"))
         });
 
+        let divider = || {
+            div()
+                .w(px(1.))
+                .h(px(18.))
+                .mx_0p5()
+                .flex_none()
+                .bg(theme.border)
+        };
+
         PanelToolbar::new("board-sim-controller-bar")
             .justify_between()
             .gap_2()
@@ -1558,20 +1567,12 @@ impl BoardSimulationPanel {
                             .child(step_10_btn)
                             .child(step_100_btn),
                     )
-                    .child(
-                        small_btn("board-sim-rebuild", "Rebuild".to_owned())
-                            .disabled_flat(is_compiling)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let board = this.current_board_and_io().0;
-                                this.start_compile_and_run(board, window, cx);
-                            })),
-                    )
+                    .child(divider())
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_1()
-                            .ml_1()
                             .child(
                                 div()
                                     .text_sm()
@@ -1616,40 +1617,62 @@ impl BoardSimulationPanel {
                                     })),
                             ),
                     )
+                    .child(divider())
                     .child(
-                        dropdown_button("board-sim-backend", sim_label, cx)
-                            .small()
-                            .dropdown_menu(move |menu, window, _cx| {
-                                menu.item(
-                                    PopupMenuItem::new("Icarus Verilog")
-                                        .checked(simulator == Simulator::Icarus)
-                                        .on_click(window.listener_for(
-                                            &view,
-                                            |this, _, window, cx| {
-                                                if this.simulator != Simulator::Icarus {
-                                                    this.simulator = Simulator::Icarus;
-                                                    let board = this.current_board_and_io().0;
-                                                    this.start_compile_and_run(board, window, cx);
-                                                }
-                                            },
-                                        )),
-                                )
-                                .item(
-                                    PopupMenuItem::new("Verilator")
-                                        .checked(simulator == Simulator::Verilator)
-                                        .on_click(window.listener_for(
-                                            &view,
-                                            |this, _, window, cx| {
-                                                if this.simulator != Simulator::Verilator {
-                                                    this.simulator = Simulator::Verilator;
-                                                    let board = this.current_board_and_io().0;
-                                                    this.start_compile_and_run(board, window, cx);
-                                                }
-                                            },
-                                        )),
-                                )
-                            }),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                small_btn("board-sim-rebuild", "Rebuild".to_owned())
+                                    .disabled_flat(is_compiling)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let board = this.current_board_and_io().0;
+                                        this.start_compile_and_run(board, window, cx);
+                                    })),
+                            )
+                            .child(
+                                dropdown_button("board-sim-backend", sim_label, cx)
+                                    .small()
+                                    .dropdown_menu(move |menu, window, _cx| {
+                                        menu.item(
+                                            PopupMenuItem::new("Icarus Verilog")
+                                                .checked(simulator == Simulator::Icarus)
+                                                .on_click(window.listener_for(
+                                                    &view,
+                                                    |this, _, window, cx| {
+                                                        if this.simulator != Simulator::Icarus {
+                                                            this.simulator = Simulator::Icarus;
+                                                            let board =
+                                                                this.current_board_and_io().0;
+                                                            this.start_compile_and_run(
+                                                                board, window, cx,
+                                                            );
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                        .item(
+                                            PopupMenuItem::new("Verilator")
+                                                .checked(simulator == Simulator::Verilator)
+                                                .on_click(window.listener_for(
+                                                    &view,
+                                                    |this, _, window, cx| {
+                                                        if this.simulator != Simulator::Verilator {
+                                                            this.simulator = Simulator::Verilator;
+                                                            let board =
+                                                                this.current_board_and_io().0;
+                                                            this.start_compile_and_run(
+                                                                board, window, cx,
+                                                            );
+                                                        }
+                                                    },
+                                                )),
+                                        )
+                                    }),
+                            ),
                     )
+                    .child(divider())
                     .child(
                         div()
                             .flex()
@@ -1676,6 +1699,7 @@ impl BoardSimulationPanel {
                             )
                             .child(capture_presets_btn),
                     )
+                    .child(divider())
                     .child(uart_btn),
             )
             .child(
