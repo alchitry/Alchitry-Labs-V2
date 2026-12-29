@@ -52,10 +52,12 @@ use crate::{
 
 use analysis::{ProjectWaveformIndex, SignalSourceLocation};
 use canvas::{CanvasInteractionState, ROW_HEIGHT_PX, RULER_HEIGHT_PX, WaveformCanvas};
+#[cfg(test)]
+pub(crate) use state::find_signal_by_id;
 pub(crate) use state::{
-    ConsoleFilter, ConsoleSeverity, SignalScopeFilter, SimulationModel, SimulationRunState,
-    VisibleRow, WaveformLoadState, extract_python_test_functions, find_signal_by_id,
-    flatten_visible_rows,
+    ConsoleFilter, ConsoleSeverity, ExpandedBitsCache, SignalScopeFilter, SimulationModel,
+    SimulationRunState, VisibleRow, WaveformLoadState, extract_python_test_functions,
+    find_signal_with_kind, flatten_visible_rows, flatten_visible_rows_cached,
 };
 
 pub(crate) const SIMULATION_PANEL_CONTEXT: &str = "SimulationPanel";
@@ -102,6 +104,7 @@ pub(crate) struct SimulationPanel {
     pin_drag: Option<PinnedDragState>,
     pin_bounds: ReorderBoundsRegistry<usize>,
     canvas_interaction: Rc<RefCell<CanvasInteractionState>>,
+    bit_children_cache: RefCell<ExpandedBitsCache>,
     signal_scroll_y: f32,
     pub(crate) console_editor: Entity<EditorState>,
     console_smooth_scroll: SmoothEditorScroll,
@@ -311,6 +314,7 @@ impl SimulationPanel {
             pin_drag: None,
             pin_bounds: ReorderBoundsRegistry::default(),
             canvas_interaction: Rc::new(RefCell::new(CanvasInteractionState::default())),
+            bit_children_cache: RefCell::new(ExpandedBitsCache::default()),
             signal_scroll_y: 0.0,
             console_editor,
             console_smooth_scroll,
@@ -607,21 +611,29 @@ impl SimulationPanel {
     fn resolve_target_signal(
         wave: &LoadedWaveform,
         viewport: &state::WaveformViewport,
-    ) -> Option<WaveSignal> {
+    ) -> Option<(WaveSignal, bool)> {
         if let Some(id) = viewport.selected_signal_id.as_deref()
-            && let Some(sig) = find_signal_by_id(wave, id)
+            && let Some(found) = find_signal_with_kind(wave, id)
         {
-            return Some(sig.clone());
+            return Some(found);
         }
         let rows = flatten_visible_rows(wave, viewport);
         rows.iter()
             .find_map(|row| match row {
-                VisibleRow::Signal { signal, .. } if !signal.is_clock => Some(signal.clone()),
+                VisibleRow::Signal {
+                    signal,
+                    is_bit_slice,
+                    ..
+                } if !signal.is_clock => Some((signal.clone(), *is_bit_slice)),
                 _ => None,
             })
             .or_else(|| {
                 rows.iter().find_map(|row| match row {
-                    VisibleRow::Signal { signal, .. } => Some(signal.clone()),
+                    VisibleRow::Signal {
+                        signal,
+                        is_bit_slice,
+                        ..
+                    } => Some((signal.clone(), *is_bit_slice)),
                     _ => None,
                 })
             })
@@ -635,8 +647,10 @@ impl SimulationPanel {
             return None;
         }
         let wave = sim.selected_waveform()?;
-        let signal = Self::resolve_target_signal(wave, &sim.viewport)?;
-        let enum_table = sim.viewport.enum_table_for(&signal);
+        let (signal, is_bit_slice) = Self::resolve_target_signal(wave, &sim.viewport)?;
+        let enum_table = (!is_bit_slice)
+            .then(|| sim.viewport.enum_table_for(&signal))
+            .flatten();
         let query = parse_value_query(query_text, enum_table.as_deref())?;
         let matches = signal.matching_transitions(&query);
         let current_1_based = sim
@@ -658,13 +672,15 @@ impl SimulationPanel {
         let Some(wave) = sim.selected_waveform().cloned() else {
             return false;
         };
-        let Some(signal) = Self::resolve_target_signal(&wave, &sim.viewport) else {
+        let Some((signal, is_bit_slice)) = Self::resolve_target_signal(&wave, &sim.viewport) else {
             return false;
         };
         if sim.viewport.selected_signal_id.is_none() {
             sim.viewport.selected_signal_id = Some(signal.id.clone());
         }
-        let enum_table = sim.viewport.enum_table_for(&signal);
+        let enum_table = (!is_bit_slice)
+            .then(|| sim.viewport.enum_table_for(&signal))
+            .flatten();
         let Some(query) = parse_value_query(&query_text, enum_table.as_deref()) else {
             return false;
         };
@@ -731,7 +747,7 @@ impl SimulationPanel {
         let Some(wave) = sim.selected_waveform().cloned() else {
             return;
         };
-        let Some(signal) = Self::resolve_target_signal(&wave, &sim.viewport) else {
+        let Some((signal, _)) = Self::resolve_target_signal(&wave, &sim.viewport) else {
             return;
         };
         let now = sim.viewport.cursor_ps.unwrap_or(0);
@@ -1453,7 +1469,11 @@ impl SimulationPanel {
             }
         };
 
-        let rows = Arc::new(flatten_visible_rows(&wave, &viewport));
+        let rows = Arc::new(flatten_visible_rows_cached(
+            &wave,
+            &viewport,
+            &mut self.bit_children_cache.borrow_mut(),
+        ));
         let total_content_h = rows.len() as f32 * ROW_HEIGHT_PX;
         let inspect_ps = viewport.inspect_time_ps();
         let scroll_y = self.signal_scroll_y;
@@ -1555,6 +1575,7 @@ impl SimulationPanel {
                     radix,
                     pinned_index,
                     is_pinned,
+                    is_bit_slice,
                     enum_table,
                 } => {
                     let sig_id = signal.id.clone();
@@ -1564,7 +1585,11 @@ impl SimulationPanel {
                     let sig_for_dblclick = signal.clone();
                     let sig_for_menu = signal.clone();
                     let is_pinned = *is_pinned;
+                    let is_bit_slice = *is_bit_slice;
                     let pinned_index = *pinned_index;
+                    let row_has_children = *has_children;
+                    let row_expanded = *expanded;
+                    let row_is_bit_expandable = *has_children && signal.children.is_empty();
                     let indent = (*depth as f32) * 12.0 + 6.0;
                     let is_selected =
                         viewport.selected_signal_id.as_deref() == Some(signal.id.as_str());
@@ -1751,6 +1776,35 @@ impl SimulationPanel {
                                         this.toggle_pin_signal(&sig_id_pin, cx);
                                     }),
                                 ));
+                                if row_has_children {
+                                    let sig_id_toggle = sig_id_for_menu.clone();
+                                    let expand_label = match (row_expanded, row_is_bit_expandable) {
+                                        (true, true) => "Collapse Bits",
+                                        (false, true) => "Expand Bits",
+                                        (true, false) => "Collapse Children",
+                                        (false, false) => "Expand Children",
+                                    };
+                                    menu = menu.item(PopupMenuItem::new(expand_label).on_click(
+                                        window.listener_for(
+                                            &view_for_menu,
+                                            move |this, _, _, cx| {
+                                                let mut sim = this.shared.simulation.borrow_mut();
+                                                if !sim
+                                                    .viewport
+                                                    .expanded_signals
+                                                    .remove(&sig_id_toggle)
+                                                {
+                                                    sim.viewport
+                                                        .expanded_signals
+                                                        .insert(sig_id_toggle.clone());
+                                                }
+                                                drop(sim);
+                                                this.persist_layout();
+                                                cx.notify();
+                                            },
+                                        ),
+                                    ));
+                                }
                                 if let Some(pin_idx) = pinned_index {
                                     if pin_idx > 0 {
                                         menu = menu.item(
@@ -1791,29 +1845,11 @@ impl SimulationPanel {
                                             ),
                                         ));
                                 }
-                                let sig_id_auto = sig_id_for_menu.clone();
-                                menu = menu.separator().item(
-                                    PopupMenuItem::new("Radix: Auto")
-                                        .checked(current_override.is_none())
-                                        .on_click(window.listener_for(
-                                            &view_for_menu,
-                                            move |this, _, _, cx| {
-                                                this.shared
-                                                    .simulation
-                                                    .borrow_mut()
-                                                    .viewport
-                                                    .radix_overrides
-                                                    .remove(&sig_id_auto);
-                                                this.persist_layout();
-                                                cx.notify();
-                                            },
-                                        )),
-                                );
-                                for &r in ValueRadix::ALL {
-                                    let sig_id_r = sig_id_for_menu.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(format!("Radix: {}", r.label()))
-                                            .checked(current_override == Some(r))
+                                if !is_bit_slice {
+                                    let sig_id_auto = sig_id_for_menu.clone();
+                                    menu = menu.separator().item(
+                                        PopupMenuItem::new("Radix: Auto")
+                                            .checked(current_override.is_none())
                                             .on_click(window.listener_for(
                                                 &view_for_menu,
                                                 move |this, _, _, cx| {
@@ -1822,12 +1858,32 @@ impl SimulationPanel {
                                                         .borrow_mut()
                                                         .viewport
                                                         .radix_overrides
-                                                        .insert(sig_id_r.clone(), r);
+                                                        .remove(&sig_id_auto);
                                                     this.persist_layout();
                                                     cx.notify();
                                                 },
                                             )),
                                     );
+                                    for &r in ValueRadix::ALL {
+                                        let sig_id_r = sig_id_for_menu.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(format!("Radix: {}", r.label()))
+                                                .checked(current_override == Some(r))
+                                                .on_click(window.listener_for(
+                                                    &view_for_menu,
+                                                    move |this, _, _, cx| {
+                                                        this.shared
+                                                            .simulation
+                                                            .borrow_mut()
+                                                            .viewport
+                                                            .radix_overrides
+                                                            .insert(sig_id_r.clone(), r);
+                                                        this.persist_layout();
+                                                        cx.notify();
+                                                    },
+                                                )),
+                                        );
+                                    }
                                 }
                                 menu
                             })
@@ -1841,6 +1897,7 @@ impl SimulationPanel {
                                 };
                                 div()
                                     .id(("sim-signal-expand", row_idx))
+                                    .test_support()
                                     .flex_none()
                                     .w(px(14.0))
                                     .h(px(16.0))

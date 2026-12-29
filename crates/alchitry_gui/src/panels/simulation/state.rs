@@ -2,7 +2,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
 };
 
 use alchitry_sim::{NameMap, Simulator, TestReport, TestStatus};
@@ -647,12 +647,94 @@ pub(crate) enum VisibleRow {
         radix: ValueRadix,
         pinned_index: Option<usize>,
         is_pinned: bool,
+        is_bit_slice: bool,
         enum_table: Option<Arc<EnumStateTable>>,
     },
 }
 
-/// Finds a signal by ID anywhere in the waveform tree (including expanded children).
-pub(crate) fn find_signal_by_id<'a>(
+/// Caches lazily-expanded 1-bit children for multi-bit signals so interactive
+/// hover/pan/zoom repaints do not re-slice transitions on every frame.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ExpandedBitsCache {
+    wave: Option<Weak<LoadedWaveform>>,
+    entries: HashMap<String, Vec<WaveSignal>>,
+}
+
+impl ExpandedBitsCache {
+    pub(crate) fn bits_for(
+        &mut self,
+        wave: &Arc<LoadedWaveform>,
+        signal: &WaveSignal,
+    ) -> &[WaveSignal] {
+        let same_wave = self
+            .wave
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|prev| Arc::ptr_eq(&prev, wave));
+        if !same_wave {
+            self.entries.clear();
+            self.wave = Some(Arc::downgrade(wave));
+        }
+        self.entries
+            .entry(signal.id.clone())
+            .or_insert_with(|| signal.expand_bits())
+    }
+}
+
+fn parse_bit_child_id(signal_id: &str) -> Option<(&str, u32)> {
+    let (parent, tail) = signal_id.rsplit_once("/[")?;
+    let idx_str = tail.strip_suffix(']')?;
+    if idx_str.is_empty() || !idx_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((parent, idx_str.parse::<u32>().ok()?))
+}
+
+fn bit_is_static(parent: &WaveSignal, bit_index: u32) -> bool {
+    let bit_pos = bit_index as usize;
+    let mut first_val: Option<alchitry_waveform::BitState> = None;
+    for transition in &parent.transitions {
+        let alchitry_waveform::SignalValueKind::Bits(bits) = &transition.value else {
+            continue;
+        };
+        let bytes = bits.as_bytes();
+        let ch = if bit_pos < bytes.len() {
+            bytes[bytes.len() - 1 - bit_pos] as char
+        } else {
+            '0'
+        };
+        let val = alchitry_waveform::BitState::from_char(ch);
+        if let Some(prev) = first_val {
+            if prev != val {
+                return false;
+            }
+        } else {
+            first_val = Some(val);
+        }
+    }
+    true
+}
+
+fn bit_child_matches_filter(signal: &WaveSignal, filter: &str, hide_static: bool) -> bool {
+    // Only match individual bit indices when the query explicitly contains a bracket
+    // (e.g. `led[3]` or `[0]`), so digit-only searches like `"0"` or `"1"` do not
+    // match and auto-expand unrelated multi-bit buses.
+    if (!filter.contains('[') && !filter.contains(']')) || !signal.can_expand_bits() {
+        return false;
+    }
+    if hide_static && signal.is_static && !signal.is_clock {
+        return false;
+    }
+    let name_lower = signal.name.to_ascii_lowercase();
+    let path_lower = signal.full_path.to_ascii_lowercase();
+    (0..signal.bits).any(|bit| {
+        (format!("{name_lower}[{bit}]").contains(filter)
+            || format!("{path_lower}[{bit}]").contains(filter))
+            && (!hide_static || !bit_is_static(signal, bit))
+    })
+}
+
+fn search_structural_signal<'a>(
     wave: &'a LoadedWaveform,
     signal_id: &str,
 ) -> Option<&'a WaveSignal> {
@@ -683,9 +765,66 @@ pub(crate) fn find_signal_by_id<'a>(
     search_groups(&wave.groups, signal_id)
 }
 
+/// Finds a signal by ID anywhere in the waveform tree, returning `(signal, is_bit_slice)`
+/// where `is_bit_slice` is `true` for lazily-expanded 1-bit slices such as `ports/led/[3]`.
+pub(crate) fn find_signal_with_kind(
+    wave: &LoadedWaveform,
+    signal_id: &str,
+) -> Option<(WaveSignal, bool)> {
+    find_signal_with_kind_cached(wave, signal_id, None)
+}
+
+fn find_signal_with_kind_cached(
+    wave: &LoadedWaveform,
+    signal_id: &str,
+    bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
+) -> Option<(WaveSignal, bool)> {
+    if let Some(found) = search_structural_signal(wave, signal_id) {
+        return Some((found.clone(), false));
+    }
+    if let Some((parent_id, bit_idx)) = parse_bit_child_id(signal_id)
+        && let Some(parent) = search_structural_signal(wave, parent_id)
+        && parent.can_expand_bits()
+    {
+        if let Some((wave_arc, cache)) = bit_cache {
+            return cache
+                .bits_for(wave_arc, parent)
+                .get(bit_idx as usize)
+                .cloned()
+                .map(|sig| (sig, true));
+        }
+        return parent.slice_bit(bit_idx).map(|sig| (sig, true));
+    }
+    None
+}
+
+/// Finds a signal by ID anywhere in the waveform tree (including expanded array/struct/DFF
+/// children and lazily-expanded individual bit slices such as `ports/led/[3]`).
+#[cfg(test)]
+pub(crate) fn find_signal_by_id(wave: &LoadedWaveform, signal_id: &str) -> Option<WaveSignal> {
+    find_signal_with_kind(wave, signal_id).map(|(sig, _)| sig)
+}
+
 /// Flattens a `LoadedWaveform` into visible rows according to pinning, expansion, scope, static toggle, and filter text.
 pub(crate) fn flatten_visible_rows(
     wave: &LoadedWaveform,
+    viewport: &WaveformViewport,
+) -> Vec<VisibleRow> {
+    flatten_visible_rows_inner(wave, None, viewport)
+}
+
+/// Same as [`flatten_visible_rows`], reusing `bit_cache` across frames for expanded multi-bit signals.
+pub(crate) fn flatten_visible_rows_cached(
+    wave: &Arc<LoadedWaveform>,
+    viewport: &WaveformViewport,
+    bit_cache: &mut ExpandedBitsCache,
+) -> Vec<VisibleRow> {
+    flatten_visible_rows_inner(wave, Some((wave, bit_cache)), viewport)
+}
+
+fn flatten_visible_rows_inner(
+    wave: &LoadedWaveform,
+    mut bit_cache: Option<(&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     viewport: &WaveformViewport,
 ) -> Vec<VisibleRow> {
     let filter = viewport.signal_filter.trim().to_ascii_lowercase();
@@ -694,18 +833,18 @@ pub(crate) fn flatten_visible_rows(
 
     // Top "Pinned" section (ignores scope_filter and hide_static so curated debug signals stay visible).
     if !viewport.pinned_signals.is_empty() {
-        let resolved_pinned: Vec<(usize, &WaveSignal)> = viewport
-            .pinned_signals
-            .iter()
-            .enumerate()
-            .filter_map(|(pin_idx, sig_id)| {
-                let sig = find_signal_by_id(wave, sig_id)?;
-                if filtering && !subtree_signal_matches(sig, &filter, false) {
-                    return None;
-                }
-                Some((pin_idx, sig))
-            })
-            .collect();
+        let mut resolved_pinned: Vec<(usize, WaveSignal, bool)> = Vec::new();
+        for (pin_idx, sig_id) in viewport.pinned_signals.iter().enumerate() {
+            let Some((sig, is_bit_slice)) =
+                find_signal_with_kind_cached(wave, sig_id, bit_cache.as_mut())
+            else {
+                continue;
+            };
+            if filtering && !subtree_signal_matches(&sig, &filter, false) {
+                continue;
+            }
+            resolved_pinned.push((pin_idx, sig, is_bit_slice));
+        }
 
         if !resolved_pinned.is_empty() {
             let expanded = filtering || viewport.expanded_groups.contains(PINNED_GROUP_ID);
@@ -717,9 +856,16 @@ pub(crate) fn flatten_visible_rows(
                 signal_count: resolved_pinned.len(),
             });
             if expanded {
-                for (pin_idx, signal) in resolved_pinned {
+                for (pin_idx, signal, is_bit_slice) in &resolved_pinned {
                     collect_pinned_signal_rows(
-                        signal, pin_idx, &filter, filtering, viewport, &mut rows,
+                        signal,
+                        *pin_idx,
+                        *is_bit_slice,
+                        &filter,
+                        filtering,
+                        viewport,
+                        bit_cache.as_mut(),
+                        &mut rows,
                     );
                 }
             }
@@ -730,40 +876,115 @@ pub(crate) fn flatten_visible_rows(
         if !filtering && !group_visible_for_scope(group, viewport.scope_filter) {
             continue;
         }
-        collect_group_rows(group, 0, &filter, filtering, viewport, &mut rows);
+        collect_group_rows(
+            group,
+            0,
+            &filter,
+            filtering,
+            viewport,
+            bit_cache.as_mut(),
+            &mut rows,
+        );
     }
     rows
 }
 
+fn collect_bit_child_rows(
+    parent: &WaveSignal,
+    child_depth: usize,
+    filter: &str,
+    hide_static: bool,
+    viewport: &WaveformViewport,
+    bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
+    out: &mut Vec<VisibleRow>,
+) {
+    let owned_bits;
+    let bit_signals: &[WaveSignal] = if let Some((wave_arc, cache)) = bit_cache {
+        cache.bits_for(wave_arc, parent)
+    } else {
+        owned_bits = parent.expand_bits();
+        &owned_bits
+    };
+    for bit_sig in bit_signals {
+        if !signal_matches(bit_sig, filter, hide_static) {
+            continue;
+        }
+        out.push(VisibleRow::Signal {
+            signal: bit_sig.clone(),
+            depth: child_depth,
+            has_children: false,
+            expanded: false,
+            radix: ValueRadix::Binary,
+            pinned_index: None,
+            is_pinned: viewport.is_pinned(&bit_sig.id),
+            is_bit_slice: true,
+            enum_table: None,
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn collect_pinned_signal_rows(
     signal: &WaveSignal,
     pin_idx: usize,
+    is_bit_slice: bool,
     filter: &str,
     filtering: bool,
     viewport: &WaveformViewport,
+    mut bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
-    let has_children = !signal.children.is_empty();
-    let child_matches = signal
+    let self_matches = signal_matches(signal, filter, false);
+    let has_structural_children = !signal.children.is_empty();
+    let can_expand_bits = !is_bit_slice && signal.can_expand_bits();
+    let has_children = has_structural_children || can_expand_bits;
+    let structural_child_matches = signal
         .children
         .iter()
         .any(|child| subtree_signal_matches(child, filter, false));
+    let bit_filter_matches = filtering
+        && !self_matches
+        && can_expand_bits
+        && bit_child_matches_filter(signal, filter, false);
     let expanded = has_children
-        && ((filtering && child_matches) || viewport.expanded_signals.contains(&signal.id));
-    let enum_table = viewport.enum_table_for(signal);
+        && ((filtering && (structural_child_matches || bit_filter_matches))
+            || viewport.expanded_signals.contains(&signal.id));
+    let enum_table = if is_bit_slice {
+        None
+    } else {
+        viewport.enum_table_for(signal)
+    };
+    let radix = if is_bit_slice {
+        ValueRadix::Binary
+    } else {
+        viewport.effective_radix(signal)
+    };
     out.push(VisibleRow::Signal {
         signal: signal.clone(),
         depth: 1,
         has_children,
         expanded,
-        radix: viewport.effective_radix(signal),
+        radix,
         pinned_index: Some(pin_idx),
         is_pinned: true,
+        is_bit_slice,
         enum_table,
     });
     if expanded {
-        for child in &signal.children {
-            collect_signal_rows(child, 2, filter, filtering, viewport, out);
+        if has_structural_children {
+            for child in &signal.children {
+                collect_signal_rows(
+                    child,
+                    2,
+                    filter,
+                    filtering,
+                    viewport,
+                    bit_cache.as_deref_mut(),
+                    out,
+                );
+            }
+        } else if can_expand_bits {
+            collect_bit_child_rows(signal, 2, filter, false, viewport, bit_cache, out);
         }
     }
 }
@@ -789,6 +1010,7 @@ fn collect_group_rows(
     filter: &str,
     filtering: bool,
     viewport: &WaveformViewport,
+    mut bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
     let matching_count = count_matching_signals(group, filter, viewport.hide_static);
@@ -807,10 +1029,26 @@ fn collect_group_rows(
         return;
     }
     for signal in &group.signals {
-        collect_signal_rows(signal, depth + 1, filter, filtering, viewport, out);
+        collect_signal_rows(
+            signal,
+            depth + 1,
+            filter,
+            filtering,
+            viewport,
+            bit_cache.as_deref_mut(),
+            out,
+        );
     }
     for subgroup in &group.subgroups {
-        collect_group_rows(subgroup, depth + 1, filter, filtering, viewport, out);
+        collect_group_rows(
+            subgroup,
+            depth + 1,
+            filter,
+            filtering,
+            viewport,
+            bit_cache.as_deref_mut(),
+            out,
+        );
     }
 }
 
@@ -820,19 +1058,27 @@ fn collect_signal_rows(
     filter: &str,
     filtering: bool,
     viewport: &WaveformViewport,
+    mut bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
     let self_matches = signal_matches(signal, filter, viewport.hide_static);
-    let child_matches = signal
+    let has_structural_children = !signal.children.is_empty();
+    let can_expand_bits = signal.can_expand_bits();
+    let structural_child_matches = signal
         .children
         .iter()
         .any(|child| subtree_signal_matches(child, filter, viewport.hide_static));
-    if !self_matches && !child_matches {
+    let bit_filter_matches = filtering
+        && !self_matches
+        && can_expand_bits
+        && bit_child_matches_filter(signal, filter, viewport.hide_static);
+    if !self_matches && !structural_child_matches && !bit_filter_matches {
         return;
     }
-    let has_children = !signal.children.is_empty();
+    let has_children = has_structural_children || can_expand_bits;
     let expanded = has_children
-        && ((filtering && child_matches) || viewport.expanded_signals.contains(&signal.id));
+        && ((filtering && (structural_child_matches || bit_filter_matches))
+            || viewport.expanded_signals.contains(&signal.id));
     let enum_table = viewport.enum_table_for(signal);
     out.push(VisibleRow::Signal {
         signal: signal.clone(),
@@ -842,11 +1088,32 @@ fn collect_signal_rows(
         radix: viewport.effective_radix(signal),
         pinned_index: None,
         is_pinned: viewport.is_pinned(&signal.id),
+        is_bit_slice: false,
         enum_table,
     });
     if expanded {
-        for child in &signal.children {
-            collect_signal_rows(child, depth + 1, filter, filtering, viewport, out);
+        if has_structural_children {
+            for child in &signal.children {
+                collect_signal_rows(
+                    child,
+                    depth + 1,
+                    filter,
+                    filtering,
+                    viewport,
+                    bit_cache.as_deref_mut(),
+                    out,
+                );
+            }
+        } else if can_expand_bits {
+            collect_bit_child_rows(
+                signal,
+                depth + 1,
+                filter,
+                viewport.hide_static,
+                viewport,
+                bit_cache,
+                out,
+            );
         }
     }
 }
@@ -868,6 +1135,7 @@ fn subtree_signal_matches(signal: &WaveSignal, filter: &str, hide_static: bool) 
             .children
             .iter()
             .any(|child| subtree_signal_matches(child, filter, hide_static))
+        || (!filter.is_empty() && bit_child_matches_filter(signal, filter, hide_static))
 }
 
 fn count_matching_signals(group: &WaveGroup, filter: &str, hide_static: bool) -> usize {
@@ -1662,5 +1930,264 @@ def helper():
         assert_eq!(vp2.cursor_ps, Some(20_000));
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn expands_multibit_signals_into_bits_with_pinning_filtering_and_cache() {
+        let mut led = make_signal("ports/led", "led", "top.led", false, false, Vec::new());
+        led.bits = 4;
+        led.transitions = vec![
+            alchitry_waveform::Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bits("0101".to_owned()),
+            },
+            alchitry_waveform::Transition {
+                time_ps: 10_000,
+                value: SignalValueKind::Bits("1010".to_owned()),
+            },
+        ];
+        let wave = Arc::new(LoadedWaveform {
+            duration_ps: 20_000,
+            clock_period_ps: Some(10_000),
+            clock_rising_edges_ps: Vec::new(),
+            groups: vec![WaveGroup {
+                id: "ports".to_owned(),
+                label: "Ports".to_owned(),
+                default_expanded: true,
+                signals: vec![led],
+                subgroups: Vec::new(),
+            }],
+            trigger_marker: None,
+            overflow_gaps: Vec::new(),
+        });
+
+        let mut vp = WaveformViewport::default();
+        vp.sync_for_waveform(&wave, None);
+        let mut cache = ExpandedBitsCache::default();
+
+        // Collapsed by default, but `has_children` is true so the UI renders an expand chevron.
+        let rows = flatten_visible_rows_cached(&wave, &vp, &mut cache);
+        assert_eq!(rows.len(), 2); // group header + led
+        match &rows[1] {
+            VisibleRow::Signal {
+                signal,
+                has_children,
+                expanded,
+                ..
+            } => {
+                assert_eq!(signal.id, "ports/led");
+                assert!(*has_children);
+                assert!(!*expanded);
+            }
+            _ => panic!("expected led signal row"),
+        }
+
+        // Expanding reveals bits [0]..[3] with 1-bit Binary rows and no enum table.
+        vp.expanded_signals.insert("ports/led".to_owned());
+        let rows = flatten_visible_rows_cached(&wave, &vp, &mut cache);
+        let ids: Vec<&str> = rows
+            .iter()
+            .filter_map(|r| match r {
+                VisibleRow::Signal { signal, .. } => Some(signal.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                "ports/led",
+                "ports/led/[0]",
+                "ports/led/[1]",
+                "ports/led/[2]",
+                "ports/led/[3]",
+            ]
+        );
+        for row in &rows[2..] {
+            match row {
+                VisibleRow::Signal {
+                    signal,
+                    has_children,
+                    radix,
+                    enum_table,
+                    ..
+                } => {
+                    assert_eq!(signal.bits, 1);
+                    assert!(!*has_children);
+                    assert_eq!(*radix, ValueRadix::Binary);
+                    assert!(enum_table.is_none());
+                }
+                _ => panic!("expected bit signal row"),
+            }
+        }
+
+        // Individual bits can be resolved by ID and pinned even when the parent is collapsed.
+        vp.expanded_signals.remove("ports/led");
+        let bit2 = find_signal_by_id(&wave, "ports/led/[2]").expect("resolve bit 2");
+        assert_eq!(bit2.name, "led[2]");
+        assert_eq!(
+            bit2.value_at(0),
+            Some(&SignalValueKind::Bit(alchitry_waveform::BitState::One))
+        );
+        assert_eq!(
+            bit2.value_at(10_000),
+            Some(&SignalValueKind::Bit(alchitry_waveform::BitState::Zero))
+        );
+        vp.pin_signal("ports/led/[2]");
+        let pinned_rows = flatten_visible_rows_cached(&wave, &vp, &mut cache);
+        assert!(pinned_rows.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal {
+                signal,
+                pinned_index: Some(0),
+                ..
+            } if signal.id == "ports/led/[2]"
+        )));
+
+        // Filtering by parent name ("led") does NOT auto-expand all bits, while filtering
+        // directly for a specific bit ("led[3]") auto-expands `led` and shows `led[3]`.
+        vp.pinned_signals.clear();
+        vp.signal_filter = "led".to_owned();
+        let filtered_parent = flatten_visible_rows_cached(&wave, &vp, &mut cache);
+        assert_eq!(
+            filtered_parent
+                .iter()
+                .filter(|r| matches!(r, VisibleRow::Signal { .. }))
+                .count(),
+            1
+        );
+
+        vp.signal_filter = "led[3]".to_owned();
+        let filtered_bit = flatten_visible_rows_cached(&wave, &vp, &mut cache);
+        let bit_ids: Vec<&str> = filtered_bit
+            .iter()
+            .filter_map(|r| match r {
+                VisibleRow::Signal { signal, .. } => Some(signal.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(bit_ids, vec!["ports/led", "ports/led/[3]"]);
+
+        // Digit-only filter `"0"` must NOT match or auto-expand `"led"` (which has no digit in its name).
+        vp.signal_filter = "0".to_owned();
+        let digit_filtered = flatten_visible_rows_cached(&wave, &vp, &mut cache);
+        assert!(digit_filtered.is_empty());
+
+        // When `hide_static` is on and only bit 0 toggles while bit 3 is static,
+        // filtering for `"led[3]"` must not expand `led` with zero visible children.
+        let mut partial_led = make_signal("ports/led", "led", "top.led", false, false, Vec::new());
+        partial_led.bits = 4;
+        partial_led.transitions = vec![
+            alchitry_waveform::Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bits("0000".to_owned()),
+            },
+            alchitry_waveform::Transition {
+                time_ps: 10_000,
+                value: SignalValueKind::Bits("0001".to_owned()),
+            },
+        ];
+        let partial_wave = Arc::new(LoadedWaveform {
+            duration_ps: 20_000,
+            clock_period_ps: Some(10_000),
+            clock_rising_edges_ps: Vec::new(),
+            groups: vec![WaveGroup {
+                id: "ports".to_owned(),
+                label: "Ports".to_owned(),
+                default_expanded: true,
+                signals: vec![partial_led],
+                subgroups: Vec::new(),
+            }],
+            trigger_marker: None,
+            overflow_gaps: Vec::new(),
+        });
+        vp.hide_static = true;
+        vp.signal_filter = "led[3]".to_owned();
+        assert!(flatten_visible_rows_cached(&partial_wave, &vp, &mut cache).is_empty());
+        vp.signal_filter = "led[0]".to_owned();
+        let active_bit_rows = flatten_visible_rows_cached(&partial_wave, &vp, &mut cache);
+        assert_eq!(active_bit_rows.len(), 3); // group header + led + led[0]
+
+        // Pinning a 1-bit slice of a 2-bit signal bound to a 2-state `{0, 1}` enum must NOT
+        // inherit the parent's EnumStateTable or ValueRadix::Enum.
+        let sv_src = "module fsm_two (\n    input logic clk,\n    output logic [1:0] mode\n);\n    typedef enum logic [1:0] { IDLE = 2'b00, RUN = 2'b01 } mode_t;\n    mode_t mode;\nendmodule\n";
+        let wf_index =
+            ProjectWaveformIndex::from_sources(&[super::super::analysis::SourceDocRef {
+                id: alchitry_diagnostics::FileId(1),
+                path: Path::new("source/fsm_two.sv"),
+                language: alchitry_project::Language::SystemVerilog,
+                text: sv_src,
+            }]);
+        let mut mode_sig = make_signal(
+            "ports/mode",
+            "mode",
+            "fsm_two.mode",
+            false,
+            false,
+            Vec::new(),
+        );
+        mode_sig.bits = 2;
+        mode_sig.transitions = vec![
+            alchitry_waveform::Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bits("00".to_owned()),
+            },
+            alchitry_waveform::Transition {
+                time_ps: 10_000,
+                value: SignalValueKind::Bits("01".to_owned()),
+            },
+        ];
+        let enum_wave = Arc::new(LoadedWaveform {
+            duration_ps: 20_000,
+            clock_period_ps: Some(10_000),
+            clock_rising_edges_ps: Vec::new(),
+            groups: vec![WaveGroup {
+                id: "ports".to_owned(),
+                label: "Ports".to_owned(),
+                default_expanded: true,
+                signals: vec![mode_sig],
+                subgroups: Vec::new(),
+            }],
+            trigger_marker: None,
+            overflow_gaps: Vec::new(),
+        });
+        let mut vp_enum = WaveformViewport {
+            target_module: Some("fsm_two".to_owned()),
+            waveform_index: Arc::new(wf_index),
+            ..Default::default()
+        };
+        vp_enum.sync_for_waveform(&enum_wave, None);
+        assert!(
+            vp_enum
+                .enum_table_for(&enum_wave.groups[0].signals[0])
+                .is_some()
+        );
+        vp_enum.pin_signal("ports/mode/[0]");
+        let enum_rows = flatten_visible_rows_cached(&enum_wave, &vp_enum, &mut cache);
+        let pinned_bit_row = enum_rows
+            .iter()
+            .find(|r| {
+                matches!(
+                    r,
+                    VisibleRow::Signal {
+                        signal,
+                        pinned_index: Some(0),
+                        ..
+                    } if signal.id == "ports/mode/[0]"
+                )
+            })
+            .expect("pinned 1-bit slice row");
+        match pinned_bit_row {
+            VisibleRow::Signal {
+                radix,
+                enum_table,
+                is_bit_slice,
+                ..
+            } => {
+                assert!(*is_bit_slice);
+                assert_eq!(*radix, ValueRadix::Binary);
+                assert!(enum_table.is_none());
+            }
+            _ => unreachable!(),
+        }
     }
 }

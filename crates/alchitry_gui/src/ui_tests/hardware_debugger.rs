@@ -335,6 +335,46 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
         window.render_frame(cx);
         assert_eq!(panel.read(cx).state.rows[1].radix, ValueRadix::UnsignedDec);
 
+        // Expanding a multi-bit signal in Capture shows its individual 1-bit rows (`bus[0]`..`bus[7]`).
+        assert!(window.try_find(("dbg-row-expand", 0usize)).is_none()); // 1-bit `flag`
+        assert!(window.try_find(("dbg-row-expand", 1usize)).is_some()); // 8-bit `bus`
+        let bit0_id = 1u64 << 16;
+        let bit7_id = (1u64 << 16) | 7;
+        assert!(window.try_find(("dbg-bit-row", bit0_id)).is_none());
+        window.click(("dbg-row-expand", 1usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("dbg-bit-row", bit0_id)).is_some());
+        assert!(window.try_find(("dbg-bit-row", bit7_id)).is_some());
+
+        // Clicking an individual bit row selects that bit for edge navigation.
+        window.click(("dbg-bit-row", bit0_id), cx);
+        window.render_frame(cx);
+        assert_eq!(
+            panel.read(cx).selected_capture_row,
+            Some(crate::panels::debugger::CaptureRowKey::Bit {
+                path: "bus".to_owned(),
+                bit: 0,
+            })
+        );
+        // Edge navigation on `bus[0]` (0x55 bit 0 = 1 at cyc 0 -> 0xAA bit 0 = 0 at cyc 1)
+        // jumps directly between bit 0's edges.
+        panel.update(cx, |panel, cx| {
+            panel.waveform_viewport.borrow_mut().cursor_ps = Some(0);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("dbg-wave-next-edge", cx);
+        window.render_frame(cx);
+        assert_eq!(panel.read(cx).waveform_viewport.borrow().cursor_ps, Some(1));
+        window.click("dbg-wave-prev-edge", cx);
+        window.render_frame(cx);
+        assert_eq!(panel.read(cx).waveform_viewport.borrow().cursor_ps, Some(0));
+
+        // Collapsing hides the bit rows again.
+        window.click(("dbg-row-expand", 1usize), cx);
+        window.render_frame(cx);
+        assert!(window.try_find(("dbg-bit-row", bit0_id)).is_none());
+
         // Switching to a fresh project with no manifest must clear prior capture/manifest state
         // and return to Probe Setup instead of leaking the old project's probes and waveform.
         let (_other_dir, other_project_path) = project();

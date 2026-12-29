@@ -29,7 +29,7 @@ use alchitry_project::{
     DebugConfig, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice, DesignHierarchy,
     HierarchyNode, Language, ResolvedDebugProfile,
 };
-use alchitry_waveform::{ValueRadix, format_time_ps};
+use alchitry_waveform::{MAX_EXPANDABLE_BIT_CHILDREN, ValueRadix, format_time_ps};
 use gpui_kit::{
     base::{StyledExt as _, TestSupportExt as _},
     component::{
@@ -53,7 +53,7 @@ use worker::{
 };
 
 use crate::{
-    panels::simulation::state::WaveformViewport,
+    panels::simulation::state::{ExpandedBitsCache, WaveformViewport},
     services::board_connections::{BoardConnections, BoardSnapshot},
     ui::{
         BoardConnectionControls, BoardConnectionState, LabsButtonExt, LabsCheckbox as Checkbox,
@@ -121,6 +121,12 @@ struct PausedForLoad {
     device_index: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CaptureRowKey {
+    Signal(String),
+    Bit { path: String, bit: u32 },
+}
+
 pub(crate) struct HardwareDebuggerPanel {
     pub(crate) shared: SharedWorkspace,
     shell: WeakEntity<WorkspaceShell>,
@@ -162,7 +168,9 @@ pub(crate) struct HardwareDebuggerPanel {
     decim_input: Entity<InputState>,
     capture_split_state: Entity<ResizableState>,
     capture_scroll_y: f32,
-    selected_capture_row: Option<usize>,
+    pub(crate) selected_capture_row: Option<CaptureRowKey>,
+    pub(crate) expanded_capture_signals: HashSet<String>,
+    bit_children_cache: RefCell<ExpandedBitsCache>,
     pub(crate) waveform_viewport: Rc<RefCell<WaveformViewport>>,
     canvas_interaction: Rc<RefCell<DragPanInteraction>>,
 
@@ -366,6 +374,8 @@ impl HardwareDebuggerPanel {
             capture_split_state,
             capture_scroll_y: 0.0,
             selected_capture_row: None,
+            expanded_capture_signals: HashSet::new(),
+            bit_children_cache: RefCell::new(ExpandedBitsCache::default()),
             waveform_viewport: Rc::new(RefCell::new(WaveformViewport::default())),
             canvas_interaction: Rc::new(RefCell::new(DragPanInteraction::default())),
             _subscriptions: subscriptions,
@@ -427,6 +437,8 @@ impl HardwareDebuggerPanel {
         self.last_capture_dropped = 0;
         self.capture_scroll_y = 0.0;
         self.selected_capture_row = None;
+        self.expanded_capture_signals.clear();
+        *self.bit_children_cache.borrow_mut() = ExpandedBitsCache::default();
         self.signal_filter.clear();
         self.signal_filter_input.update(cx, |input, cx| {
             input.set_value("", window, cx);
@@ -954,18 +966,27 @@ impl HardwareDebuggerPanel {
     }
 
     fn jump_edge(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(row_idx) = self.selected_capture_row.or_else(|| {
+        let Some(wave) = self.state.last_waveform.clone() else {
+            return;
+        };
+        let key = self.selected_capture_row.clone().or_else(|| {
             self.state
                 .rows
                 .iter()
-                .position(|r| !self.state.supports_signal_masking() || r.enabled)
-        }) else {
+                .find(|r| !self.state.supports_signal_masking() || r.enabled)
+                .map(|r| CaptureRowKey::Signal(r.lucid_path.clone()))
+        });
+        let Some(key) = key else {
             return;
         };
-        let Some(row) = self.state.rows.get(row_idx) else {
-            return;
+        let sig = match key {
+            CaptureRowKey::Signal(path) => self.state.wave_signal(&path).cloned(),
+            CaptureRowKey::Bit { path, bit } => self.state.wave_signal(&path).and_then(|parent| {
+                let mut cache = self.bit_children_cache.borrow_mut();
+                cache.bits_for(&wave, parent).get(bit as usize).cloned()
+            }),
         };
-        let Some(sig) = self.state.wave_signal(&row.lucid_path) else {
+        let Some(sig) = sig else {
             return;
         };
         let mut vp = self.waveform_viewport.borrow_mut();
@@ -2465,23 +2486,42 @@ impl HardwareDebuggerPanel {
 
         // Unified Signal Table (left) + Embedded Waveform Canvas (right), locked 1:1 vertically!
         let inspect_ps = self.waveform_viewport.borrow().inspect_time_ps();
-        let total_content_h = self.state.rows.len() as f32 * DEBUGGER_ROW_HEIGHT_PX;
+        let visual_row_count: usize = self
+            .state
+            .rows
+            .iter()
+            .map(|row| {
+                let can_expand = row.width > 1 && row.width <= MAX_EXPANDABLE_BIT_CHILDREN;
+                if can_expand && self.expanded_capture_signals.contains(&row.lucid_path) {
+                    1 + row.width as usize
+                } else {
+                    1
+                }
+            })
+            .sum();
+        let total_content_h = visual_row_count as f32 * DEBUGGER_ROW_HEIGHT_PX;
         let max_scroll = (total_content_h - 120.0).max(0.0);
         self.capture_scroll_y = self.capture_scroll_y.clamp(0.0, max_scroll);
         let scroll_y = self.capture_scroll_y;
         let has_any_trigger = self.state.has_any_trigger();
 
-        let mut canvas_rows = Vec::with_capacity(self.state.rows.len());
-        let mut signal_row_elements = Vec::with_capacity(self.state.rows.len());
+        let mut canvas_rows = Vec::with_capacity(visual_row_count);
+        let mut signal_row_elements = Vec::with_capacity(visual_row_count);
+        let mut visual_row_keys = Vec::with_capacity(visual_row_count);
         let hover_bg = theme.muted.alpha(0.28);
+        let wave_arc = self.state.last_waveform.clone();
 
         for (idx, row) in self.state.rows.iter().enumerate() {
             let row_enabled = !masking_enabled || row.enabled;
-            let is_selected = self.selected_capture_row == Some(idx);
+            let parent_key = CaptureRowKey::Signal(row.lucid_path.clone());
+            let is_selected = self.selected_capture_row.as_ref() == Some(&parent_key);
             let trig_active = row.trigger_rule != TriggerRule::DontCare;
             let trig_label = trigger_rule_badge(row.trigger_rule);
             let radix_label = radix_badge(row.radix);
-            let mut wave_sig = self.state.wave_signal(&row.lucid_path).cloned();
+            let can_expand = row.width > 1 && row.width <= MAX_EXPANDABLE_BIT_CHILDREN;
+            let is_expanded = can_expand && self.expanded_capture_signals.contains(&row.lucid_path);
+            let raw_wave_sig = self.state.wave_signal(&row.lucid_path).cloned();
+            let mut wave_sig = raw_wave_sig.clone();
             if let Some(sig) = wave_sig.as_mut() {
                 sig.signed = row.radix == ValueRadix::SignedDec;
             }
@@ -2493,6 +2533,8 @@ impl HardwareDebuggerPanel {
                 "—".to_owned()
             };
 
+            let visual_idx = visual_row_keys.len();
+            visual_row_keys.push(parent_key.clone());
             canvas_rows.push(DebuggerCanvasRow {
                 signal: wave_sig,
                 radix: row.radix,
@@ -2534,10 +2576,55 @@ impl HardwareDebuggerPanel {
 
             let row_bg = if is_selected {
                 theme.primary.alpha(0.10)
-            } else if idx % 2 == 1 {
+            } else if visual_idx % 2 == 1 {
                 theme.muted.alpha(0.14)
             } else {
                 theme.background
+            };
+            let expand_path = row.lucid_path.clone();
+            let click_key = parent_key;
+            let expand_control: AnyElement = if can_expand {
+                let chevron = if is_expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                };
+                div()
+                    .id(("dbg-row-expand", idx))
+                    .test_support()
+                    .flex_none()
+                    .w(px(14.))
+                    .h(px(16.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| {
+                        crate::ui::labs_tooltip(
+                            if is_expanded {
+                                "Collapse bits"
+                            } else {
+                                "Expand individual bits"
+                            },
+                            window,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        if !this.expanded_capture_signals.remove(&expand_path) {
+                            this.expanded_capture_signals.insert(expand_path.clone());
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(chevron)
+                            .size(px(11.))
+                            .text_color(theme.muted_foreground),
+                    )
+                    .into_any_element()
+            } else {
+                div().flex_none().w(px(14.)).into_any_element()
             };
 
             signal_row_elements.push(
@@ -2556,7 +2643,7 @@ impl HardwareDebuggerPanel {
                     .when(!row_enabled, |el| el.opacity(0.48))
                     .hover(move |el| el.bg(hover_bg))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_capture_row = Some(idx);
+                        this.selected_capture_row = Some(click_key.clone());
                         cx.notify();
                     }))
                     .when(masking_enabled, |el| {
@@ -2590,6 +2677,7 @@ impl HardwareDebuggerPanel {
                             .items_center()
                             .gap_1()
                             .overflow_hidden()
+                            .child(expand_control)
                             .child(
                                 div()
                                     .font_family(theme.mono_font_family.clone())
@@ -2659,6 +2747,130 @@ impl HardwareDebuggerPanel {
                             ),
                     ),
             );
+
+            if is_expanded {
+                let mut cache_borrow = self.bit_children_cache.borrow_mut();
+                let cached_bits: &[alchitry_waveform::WaveSignal] = if has_wave
+                    && row_enabled
+                    && let (Some(wave), Some(parent_sig)) = (&wave_arc, &raw_wave_sig)
+                {
+                    cache_borrow.bits_for(wave, parent_sig)
+                } else {
+                    &[]
+                };
+                for bit in 0..row.width {
+                    let bit_key = CaptureRowKey::Bit {
+                        path: row.lucid_path.clone(),
+                        bit,
+                    };
+                    let bit_selected = self.selected_capture_row.as_ref() == Some(&bit_key);
+                    let bit_wave = cached_bits.get(bit as usize).cloned();
+                    let bit_value_text = if has_wave && row_enabled {
+                        bit_wave
+                            .as_ref()
+                            .and_then(|sig| sig.value_at(inspect_ps))
+                            .map(|val| val.format(ValueRadix::Binary, false))
+                            .unwrap_or_else(|| "—".to_owned())
+                    } else {
+                        "—".to_owned()
+                    };
+
+                    let bit_visual_idx = visual_row_keys.len();
+                    visual_row_keys.push(bit_key.clone());
+                    canvas_rows.push(DebuggerCanvasRow {
+                        signal: bit_wave,
+                        radix: ValueRadix::Binary,
+                        enabled: row_enabled,
+                        selected: bit_selected,
+                        has_trigger: false,
+                    });
+
+                    let bit_row_bg = if bit_selected {
+                        theme.primary.alpha(0.10)
+                    } else if bit_visual_idx % 2 == 1 {
+                        theme.muted.alpha(0.14)
+                    } else {
+                        theme.background
+                    };
+                    let bit_click_key = bit_key;
+                    let bit_elem_id = ((idx as u64) << 16) | u64::from(bit);
+                    signal_row_elements.push(
+                        div()
+                            .id(("dbg-bit-row", bit_elem_id))
+                            .test_support()
+                            .h(px(DEBUGGER_ROW_HEIGHT_PX))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .px_2()
+                            .border_b_1()
+                            .border_color(theme.border.alpha(0.35))
+                            .bg(bit_row_bg)
+                            .when(!row_enabled, |el| el.opacity(0.48))
+                            .hover(move |el| el.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.selected_capture_row = Some(bit_click_key.clone());
+                                cx.notify();
+                            }))
+                            .when(masking_enabled, |el| {
+                                el.child(div().w(px(22.)).flex_shrink_0())
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .pl(px(20.))
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(if row_enabled {
+                                                theme.foreground.alpha(0.88)
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .truncate()
+                                            .child(format!("{}[{bit}]", row.lucid_path)),
+                                    ),
+                            )
+                            .child(div().w(px(58.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .w(px(64.))
+                                    .flex()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("1b"),
+                            )
+                            .child(
+                                div()
+                                    .w(px(76.))
+                                    .flex()
+                                    .justify_end()
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(if has_wave && row_enabled {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted_foreground
+                                            })
+                                            .truncate()
+                                            .child(bit_value_text),
+                                    ),
+                            ),
+                    );
+                }
+            }
         }
 
         let signal_list_pane = div()
@@ -2734,11 +2946,14 @@ impl HardwareDebuggerPanel {
             let _ = panel_for_change.update(cx, |_, cx| cx.notify());
         });
         let panel_for_select = cx.entity().downgrade();
-        let on_select_row = Rc::new(move |idx: usize, cx: &mut App| {
-            let _ = panel_for_select.update(cx, |this, cx| {
-                this.selected_capture_row = Some(idx);
-                cx.notify();
-            });
+        let keys_for_select = Arc::new(visual_row_keys);
+        let on_select_row = Rc::new(move |visual_idx: usize, cx: &mut App| {
+            if let Some(key) = keys_for_select.get(visual_idx).cloned() {
+                let _ = panel_for_select.update(cx, |this, cx| {
+                    this.selected_capture_row = Some(key);
+                    cx.notify();
+                });
+            }
         });
         let panel_for_scroll = cx.entity().downgrade();
         let on_scroll_y = Rc::new(move |delta_y: f32, cx: &mut App| {

@@ -471,6 +471,9 @@ pub struct Transition {
     pub value: SignalValueKind,
 }
 
+/// Maximum bit width of a multi-bit vector that can be expanded into individual 1-bit traces.
+pub const MAX_EXPANDABLE_BIT_CHILDREN: u32 = 256;
+
 /// One signal row (possibly with expandable array/struct/DFF children).
 #[derive(Clone, Debug)]
 pub struct WaveSignal {
@@ -561,6 +564,114 @@ impl WaveSignal {
         } else {
             None
         }
+    }
+
+    /// Returns `true` if this signal is a plain multi-bit vector (no structural
+    /// array/struct/DFF children) that can be lazily expanded into individual 1-bit traces.
+    pub fn can_expand_bits(&self) -> bool {
+        self.bits > 1
+            && self.bits <= MAX_EXPANDABLE_BIT_CHILDREN
+            && self.children.is_empty()
+            && self.transitions.first().is_none_or(|t| {
+                !matches!(t.value, SignalValueKind::Real(_) | SignalValueKind::Text(_))
+            })
+    }
+
+    /// Extracts a single bit (`bit_index` in `0..self.bits`, LSB = 0) as a 1-bit `WaveSignal`.
+    pub fn slice_bit(&self, bit_index: u32) -> Option<WaveSignal> {
+        if !self.can_expand_bits() || bit_index >= self.bits {
+            return None;
+        }
+        let bit_pos = bit_index as usize;
+        let mut transitions = Vec::new();
+        for transition in &self.transitions {
+            let SignalValueKind::Bits(bits) = &transition.value else {
+                continue;
+            };
+            let bytes = bits.as_bytes();
+            let ch = if bit_pos < bytes.len() {
+                bytes[bytes.len() - 1 - bit_pos] as char
+            } else {
+                '0'
+            };
+            let val = SignalValueKind::Bit(BitState::from_char(ch));
+            if transitions
+                .last()
+                .is_some_and(|prev: &Transition| prev.value == val)
+            {
+                continue;
+            }
+            transitions.push(Transition {
+                time_ps: transition.time_ps,
+                value: val,
+            });
+        }
+        let is_static = transitions.len() <= 1;
+        Some(WaveSignal {
+            id: format!("{}/[{bit_index}]", self.id),
+            name: format!("{}[{bit_index}]", self.name),
+            full_path: format!("{}[{bit_index}]", self.full_path),
+            bits: 1,
+            signed: false,
+            role: self.role,
+            is_clock: false,
+            is_static,
+            default_radix: ValueRadix::Binary,
+            transitions,
+            children: Vec::new(),
+        })
+    }
+
+    /// Lazily expands a multi-bit vector into individual 1-bit signals (`[0]`..`[bits - 1]`)
+    /// in a single pass over transitions.
+    pub fn expand_bits(&self) -> Vec<WaveSignal> {
+        if !self.can_expand_bits() {
+            return Vec::new();
+        }
+        let width = self.bits as usize;
+        let mut per_bit: Vec<Vec<Transition>> = vec![Vec::new(); width];
+        for transition in &self.transitions {
+            let SignalValueKind::Bits(bits) = &transition.value else {
+                continue;
+            };
+            let bytes = bits.as_bytes();
+            let len = bytes.len();
+            for (bit_pos, out) in per_bit.iter_mut().enumerate() {
+                let ch = if bit_pos < len {
+                    bytes[len - 1 - bit_pos] as char
+                } else {
+                    '0'
+                };
+                let val = SignalValueKind::Bit(BitState::from_char(ch));
+                if out.last().is_some_and(|prev| prev.value == val) {
+                    continue;
+                }
+                out.push(Transition {
+                    time_ps: transition.time_ps,
+                    value: val,
+                });
+            }
+        }
+        per_bit
+            .into_iter()
+            .enumerate()
+            .map(|(bit_index, transitions)| {
+                let is_static = transitions.len() <= 1;
+                WaveSignal {
+                    id: format!("{}/[{bit_index}]", self.id),
+                    name: format!("{}[{bit_index}]", self.name),
+                    full_path: format!("{}[{bit_index}]", self.full_path),
+                    bits: 1,
+                    signed: false,
+                    role: self.role,
+                    is_clock: false,
+                    is_static,
+                    default_radix: ValueRadix::Binary,
+                    transitions,
+                    children: Vec::new(),
+                }
+            })
+            .collect()
     }
 }
 
@@ -3486,5 +3597,134 @@ b0101 !
             tr.windows(2).all(|w| w[0].time_ps < w[1].time_ps),
             "transitions must have strictly increasing time_ps: {tr:?}"
         );
+    }
+
+    #[test]
+    fn expands_multibit_signal_into_individual_bit_traces_with_dedup_and_4state() {
+        let bus = WaveSignal {
+            id: "ports/bus".to_owned(),
+            name: "bus".to_owned(),
+            full_path: "top.bus".to_owned(),
+            bits: 4,
+            signed: false,
+            role: SignalRole::Output,
+            is_clock: false,
+            is_static: false,
+            default_radix: ValueRadix::Hex,
+            transitions: vec![
+                Transition {
+                    time_ps: 0,
+                    value: SignalValueKind::Bits("01x1".to_owned()),
+                },
+                Transition {
+                    time_ps: 10,
+                    value: SignalValueKind::Bits("z101".to_owned()),
+                },
+                Transition {
+                    time_ps: 20,
+                    value: SignalValueKind::Bits("10".to_owned()), // narrow -> "0010"
+                },
+            ],
+            children: Vec::new(),
+        };
+
+        assert!(bus.can_expand_bits());
+        let bits = bus.expand_bits();
+        assert_eq!(bits.len(), 4);
+
+        // Bit 0 (LSB): 1 @ 0 (dedup at 10), 0 @ 20
+        assert_eq!(bits[0].id, "ports/bus/[0]");
+        assert_eq!(bits[0].name, "bus[0]");
+        assert_eq!(bits[0].full_path, "top.bus[0]");
+        assert_eq!(bits[0].bits, 1);
+        assert!(!bits[0].is_static);
+        assert_eq!(
+            bits[0].transitions,
+            vec![
+                Transition {
+                    time_ps: 0,
+                    value: SignalValueKind::Bit(BitState::One)
+                },
+                Transition {
+                    time_ps: 20,
+                    value: SignalValueKind::Bit(BitState::Zero)
+                },
+            ]
+        );
+
+        // Bit 1: X @ 0, 0 @ 10, 1 @ 20
+        assert_eq!(
+            bits[1].transitions,
+            vec![
+                Transition {
+                    time_ps: 0,
+                    value: SignalValueKind::Bit(BitState::X)
+                },
+                Transition {
+                    time_ps: 10,
+                    value: SignalValueKind::Bit(BitState::Zero)
+                },
+                Transition {
+                    time_ps: 20,
+                    value: SignalValueKind::Bit(BitState::One)
+                },
+            ]
+        );
+
+        // Bit 2: 1 @ 0 (dedup at 10), 0 @ 20
+        assert_eq!(bits[2].transitions.len(), 2);
+        assert_eq!(
+            bits[2].transitions[0].value,
+            SignalValueKind::Bit(BitState::One)
+        );
+        assert_eq!(
+            bits[2].transitions[1].value,
+            SignalValueKind::Bit(BitState::Zero)
+        );
+
+        // Bit 3 (MSB): 0 @ 0, Z @ 10, 0 @ 20
+        assert_eq!(
+            bits[3].transitions,
+            vec![
+                Transition {
+                    time_ps: 0,
+                    value: SignalValueKind::Bit(BitState::Zero)
+                },
+                Transition {
+                    time_ps: 10,
+                    value: SignalValueKind::Bit(BitState::Z)
+                },
+                Transition {
+                    time_ps: 20,
+                    value: SignalValueKind::Bit(BitState::Zero)
+                },
+            ]
+        );
+
+        // slice_bit matches expand_bits exactly and rejects out-of-range indices.
+        for (idx, expanded) in bits.iter().enumerate() {
+            let sliced = bus.slice_bit(idx as u32).unwrap();
+            assert_eq!(sliced.id, expanded.id);
+            assert_eq!(sliced.name, expanded.name);
+            assert_eq!(sliced.transitions, expanded.transitions);
+        }
+        assert!(bus.slice_bit(4).is_none());
+
+        // 1-bit signals, signals with structural children, Real/Text, and >256-bit buses are not bit-expandable.
+        assert!(!bits[0].can_expand_bits());
+        let mut with_children = bus.clone();
+        with_children.children.push(bits[0].clone());
+        assert!(!with_children.can_expand_bits());
+
+        let mut real_sig = bus.clone();
+        real_sig.transitions = vec![Transition {
+            time_ps: 0,
+            value: SignalValueKind::Real(1.25),
+        }];
+        assert!(!real_sig.can_expand_bits());
+
+        let mut huge_sig = bus.clone();
+        huge_sig.bits = MAX_EXPANDABLE_BIT_CHILDREN + 1;
+        assert!(!huge_sig.can_expand_bits());
     }
 }
