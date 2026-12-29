@@ -317,23 +317,25 @@ impl Channel {
         }
     }
 
-    const fn aur_package(self) -> Option<&'static str> {
+    const fn aur_package(self) -> &'static str {
         match self {
-            Self::Stable => Some("alchitry-labs-bin"),
-            Self::Beta => Some("alchitry-labs-beta-bin"),
-            Self::Nightly => None,
+            Self::Stable => "alchitry-labs-bin",
+            Self::Beta => "alchitry-labs-beta-bin",
+            Self::Nightly => "alchitry-labs-nightly-bin",
         }
     }
 
-    fn linux_tarball_url(self, version: &str) -> Option<String> {
+    fn linux_tarball_url(self, version: &str) -> String {
         match self {
-            Self::Stable => Some(format!(
+            Self::Stable => format!(
                 "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/{version}/alchitry-labs-{version}-linux-amd64.tar.gz"
-            )),
-            Self::Beta => Some(format!(
+            ),
+            Self::Beta => format!(
                 "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/{version}/alchitry-labs-beta-{version}-linux-amd64.tar.gz"
-            )),
-            Self::Nightly => None,
+            ),
+            Self::Nightly => format!(
+                "https://github.com/alchitry/Alchitry-Labs-V2-Nightly/releases/download/{version}/alchitry-labs-nightly-{version}-linux-amd64.tar.gz"
+            ),
         }
     }
 }
@@ -498,9 +500,7 @@ fn update_aur(args: Vec<String>) -> Result<(), Box<dyn Error>> {
     while index < args.len() {
         match args[index].as_str() {
             "--beta" => channel = Channel::Beta,
-            "--nightly" => {
-                return Err("nightly channel does not publish to AUR".into());
-            }
+            "--nightly" => channel = Channel::Nightly,
             "--stable" => channel = Channel::Stable,
             "--version" => {
                 index += 1;
@@ -525,12 +525,8 @@ fn run_update_aur(
     version: &str,
     explicit_aur_dir: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
-    let aur_package = channel
-        .aur_package()
-        .ok_or("nightly channel does not publish to AUR")?;
-    let download_url = channel
-        .linux_tarball_url(version)
-        .ok_or("nightly channel does not publish to AUR")?;
+    let aur_package = channel.aur_package();
+    let download_url = channel.linux_tarball_url(version);
     let aur_dir = match explicit_aur_dir {
         Some(dir) => dir.to_path_buf(),
         None => dirs::home_dir()
@@ -659,7 +655,7 @@ fn publish(args: Vec<String>) -> Result<(), Box<dyn Error>> {
             "--beta" => channel = Channel::Beta,
             "--nightly" => {
                 return Err(
-                    "nightly channel only publishes to GitHub Pages; use `cargo xtask conveyor copied-site --nightly`"
+                    "nightly channel never publishes to Microsoft Store; use `cargo xtask conveyor copied-site --nightly` and `cargo xtask update-aur --nightly --version <ver>`"
                         .into(),
                 );
             }
@@ -961,22 +957,21 @@ mod tests {
         assert_eq!(Channel::Stable.config_file(), "stable.conf");
         assert_eq!(Channel::Beta.config_file(), "beta.conf");
         assert_eq!(Channel::Nightly.config_file(), "nightly.conf");
-        assert_eq!(Channel::Stable.aur_package(), Some("alchitry-labs-bin"));
-        assert_eq!(Channel::Beta.aur_package(), Some("alchitry-labs-beta-bin"));
-        assert_eq!(Channel::Nightly.aur_package(), None);
+        assert_eq!(Channel::Stable.aur_package(), "alchitry-labs-bin");
+        assert_eq!(Channel::Beta.aur_package(), "alchitry-labs-beta-bin");
+        assert_eq!(Channel::Nightly.aur_package(), "alchitry-labs-nightly-bin");
         assert_eq!(
-            Channel::Stable.linux_tarball_url("2.1.0").as_deref(),
-            Some(
-                "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/2.1.0/alchitry-labs-2.1.0-linux-amd64.tar.gz"
-            )
+            Channel::Stable.linux_tarball_url("2.1.0"),
+            "https://github.com/alchitry/Alchitry-Labs-V2/releases/download/2.1.0/alchitry-labs-2.1.0-linux-amd64.tar.gz"
         );
         assert_eq!(
-            Channel::Beta.linux_tarball_url("2.1.0").as_deref(),
-            Some(
-                "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/2.1.0/alchitry-labs-beta-2.1.0-linux-amd64.tar.gz"
-            )
+            Channel::Beta.linux_tarball_url("2.1.0"),
+            "https://github.com/alchitry/Alchitry-Labs-V2-Beta/releases/download/2.1.0/alchitry-labs-beta-2.1.0-linux-amd64.tar.gz"
         );
-        assert_eq!(Channel::Nightly.linux_tarball_url("2.1.0"), None);
+        assert_eq!(
+            Channel::Nightly.linux_tarball_url("2.1.0.4"),
+            "https://github.com/alchitry/Alchitry-Labs-V2-Nightly/releases/download/2.1.0.4/alchitry-labs-nightly-2.1.0.4-linux-amd64.tar.gz"
+        );
     }
 
     #[test]
