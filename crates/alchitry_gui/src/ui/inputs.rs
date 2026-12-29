@@ -16,7 +16,7 @@ use gpui_kit::{
     px, rgb,
 };
 
-use crate::ui::recessed_container_shadow;
+use crate::ui::{recessed_container_shadow, scaled_shadow_alpha};
 
 /// Background surface for a recessed text input well across Dark and Light themes.
 pub(crate) fn input_well_background(
@@ -67,14 +67,22 @@ pub(crate) fn input_well_shadows(
     }
 
     let mut shadows = if focused && !invalid {
-        let (primary_alpha, tight_alpha) = if is_dark { (0.45, 0.28) } else { (0.16, 0.10) };
+        let (primary_alpha, tight_alpha) = if is_dark { (0.68, 0.42) } else { (0.24, 0.15) };
         vec![
-            BoxShadow::new(px(0.), px(2.), black().alpha(primary_alpha))
-                .blur_radius(px(5.))
-                .inset(),
-            BoxShadow::new(px(0.), px(1.), black().alpha(tight_alpha))
-                .blur_radius(px(2.))
-                .inset(),
+            BoxShadow::new(
+                px(0.),
+                px(2.),
+                black().alpha(scaled_shadow_alpha(primary_alpha)),
+            )
+            .blur_radius(px(5.))
+            .inset(),
+            BoxShadow::new(
+                px(0.),
+                px(1.),
+                black().alpha(scaled_shadow_alpha(tight_alpha)),
+            )
+            .blur_radius(px(2.))
+            .inset(),
         ]
     } else {
         recessed_container_shadow(is_dark)

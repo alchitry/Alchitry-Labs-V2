@@ -29,12 +29,14 @@ pub(crate) use animated_visibility::{VisibilityTransition, animated_visibility};
 #[cfg(not(test))]
 pub(crate) use board_connection::spawn_board_scan;
 pub(crate) use board_connection::{BoardConnectionControls, BoardConnectionState};
+#[allow(unused_imports)]
+pub(crate) use buttons::WIDGET_SHADOW_INTENSITY;
 pub(crate) use buttons::{
     LabsButtonExt, danger_button, dropdown_button, fading_tab_close_button, ghost_button,
     icon_button, overlay_shadow, popup_shadow, pressed_button_shadow, primary_button,
-    raised_button_shadow, recessed_container_shadow, secondary_button, secondary_icon_button,
-    subtle_danger_button, tab_close_button, titlebar_close_button, toggle_button,
-    toggle_icon_button, toolbar_action_button, toolbar_icon_button,
+    raised_button_shadow, recessed_container_shadow, scaled_shadow_alpha, secondary_button,
+    secondary_icon_button, subtle_danger_button, tab_close_button, titlebar_close_button,
+    toggle_button, toggle_icon_button, toolbar_action_button, toolbar_icon_button,
 };
 pub(crate) use card::{card, selectable_card};
 pub(crate) use checkbox::LabsCheckbox;

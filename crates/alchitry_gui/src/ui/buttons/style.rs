@@ -8,40 +8,75 @@ use gpui_kit::{
     px, rgb,
 };
 
+/// Global multiplier applied to all tactile widget drop and inset shadow
+/// opacities (`1.0` matches the original calibrated shadow intensity).
+pub(crate) const WIDGET_SHADOW_INTENSITY: f32 = 2.0 / 3.0;
+
+#[inline]
+pub(crate) fn scaled_shadow_alpha(base_alpha: f32) -> f32 {
+    (base_alpha * WIDGET_SHADOW_INTENSITY).clamp(0.0, 1.0)
+}
+
 /// Two-layer outer drop shadow for raised, borderless buttons.
 pub(crate) fn raised_button_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    let (primary_alpha, tight_alpha) = if is_dark { (0.35, 0.23) } else { (0.12, 0.07) };
+    let (primary_alpha, tight_alpha) = if is_dark { (0.52, 0.34) } else { (0.18, 0.11) };
     vec![
-        BoxShadow::new(px(0.), px(2.), black().alpha(primary_alpha)).blur_radius(px(4.)),
-        BoxShadow::new(px(0.), px(1.), black().alpha(tight_alpha)).blur_radius(px(1.5)),
+        BoxShadow::new(
+            px(0.),
+            px(2.),
+            black().alpha(scaled_shadow_alpha(primary_alpha)),
+        )
+        .blur_radius(px(4.)),
+        BoxShadow::new(
+            px(0.),
+            px(1.),
+            black().alpha(scaled_shadow_alpha(tight_alpha)),
+        )
+        .blur_radius(px(1.5)),
     ]
 }
 
 /// Two-layer inner inset shadow for pressed push buttons and enabled toggles,
 /// making the button appear physically latched / pressed in.
 pub(crate) fn pressed_button_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    let (primary_alpha, tight_alpha) = if is_dark { (0.41, 0.24) } else { (0.16, 0.09) };
+    let (primary_alpha, tight_alpha) = if is_dark { (0.62, 0.36) } else { (0.24, 0.14) };
     vec![
-        BoxShadow::new(px(0.), px(2.), black().alpha(primary_alpha))
-            .blur_radius(px(5.))
-            .inset(),
-        BoxShadow::new(px(0.), px(1.), black().alpha(tight_alpha))
-            .blur_radius(px(2.))
-            .inset(),
+        BoxShadow::new(
+            px(0.),
+            px(2.),
+            black().alpha(scaled_shadow_alpha(primary_alpha)),
+        )
+        .blur_radius(px(5.))
+        .inset(),
+        BoxShadow::new(
+            px(0.),
+            px(1.),
+            black().alpha(scaled_shadow_alpha(tight_alpha)),
+        )
+        .blur_radius(px(2.))
+        .inset(),
     ]
 }
 
 /// Recessed inner shadow for slider/track containers (such as `MultiSlider`) so
 /// the flat sliding indicator appears to glide inside the slot.
 pub(crate) fn recessed_container_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    let (primary_alpha, tight_alpha) = if is_dark { (0.37, 0.23) } else { (0.13, 0.08) };
+    let (primary_alpha, tight_alpha) = if is_dark { (0.56, 0.34) } else { (0.20, 0.12) };
     vec![
-        BoxShadow::new(px(0.), px(2.), black().alpha(primary_alpha))
-            .blur_radius(px(4.))
-            .inset(),
-        BoxShadow::new(px(0.), px(1.), black().alpha(tight_alpha))
-            .blur_radius(px(1.5))
-            .inset(),
+        BoxShadow::new(
+            px(0.),
+            px(2.),
+            black().alpha(scaled_shadow_alpha(primary_alpha)),
+        )
+        .blur_radius(px(4.))
+        .inset(),
+        BoxShadow::new(
+            px(0.),
+            px(1.),
+            black().alpha(scaled_shadow_alpha(tight_alpha)),
+        )
+        .blur_radius(px(1.5))
+        .inset(),
     ]
 }
 
@@ -50,18 +85,31 @@ pub(crate) fn recessed_container_shadow(is_dark: bool) -> Vec<BoxShadow> {
 /// and drag overlays), calibrated for crisp visibility in both Dark and Light themes.
 pub(crate) fn popup_shadow(is_dark: bool) -> Vec<BoxShadow> {
     let (ambient_alpha, mid_alpha, contact_alpha) = if is_dark {
-        (0.37, 0.30, 0.23)
+        (0.55, 0.45, 0.35)
     } else {
-        (0.12, 0.09, 0.07)
+        (0.18, 0.14, 0.10)
     };
     vec![
-        BoxShadow::new(px(0.), px(8.), black().alpha(ambient_alpha))
-            .blur_radius(px(14.))
-            .spread_radius(px(-2.)),
-        BoxShadow::new(px(0.), px(4.), black().alpha(mid_alpha))
-            .blur_radius(px(6.))
-            .spread_radius(px(-1.)),
-        BoxShadow::new(px(0.), px(1.5), black().alpha(contact_alpha)).blur_radius(px(2.5)),
+        BoxShadow::new(
+            px(0.),
+            px(8.),
+            black().alpha(scaled_shadow_alpha(ambient_alpha)),
+        )
+        .blur_radius(px(14.))
+        .spread_radius(px(-2.)),
+        BoxShadow::new(
+            px(0.),
+            px(4.),
+            black().alpha(scaled_shadow_alpha(mid_alpha)),
+        )
+        .blur_radius(px(6.))
+        .spread_radius(px(-1.)),
+        BoxShadow::new(
+            px(0.),
+            px(1.5),
+            black().alpha(scaled_shadow_alpha(contact_alpha)),
+        )
+        .blur_radius(px(2.5)),
     ]
 }
 
@@ -69,18 +117,31 @@ pub(crate) fn popup_shadow(is_dark: bool) -> Vec<BoxShadow> {
 /// (Command Palette and References overlay).
 pub(crate) fn overlay_shadow(is_dark: bool) -> Vec<BoxShadow> {
     let (ambient_alpha, mid_alpha, contact_alpha) = if is_dark {
-        (0.43, 0.32, 0.24)
+        (0.65, 0.48, 0.36)
     } else {
-        (0.15, 0.11, 0.07)
+        (0.22, 0.16, 0.10)
     };
     vec![
-        BoxShadow::new(px(0.), px(14.), black().alpha(ambient_alpha))
-            .blur_radius(px(24.))
-            .spread_radius(px(-4.)),
-        BoxShadow::new(px(0.), px(6.), black().alpha(mid_alpha))
-            .blur_radius(px(10.))
-            .spread_radius(px(-2.)),
-        BoxShadow::new(px(0.), px(2.), black().alpha(contact_alpha)).blur_radius(px(3.)),
+        BoxShadow::new(
+            px(0.),
+            px(14.),
+            black().alpha(scaled_shadow_alpha(ambient_alpha)),
+        )
+        .blur_radius(px(24.))
+        .spread_radius(px(-4.)),
+        BoxShadow::new(
+            px(0.),
+            px(6.),
+            black().alpha(scaled_shadow_alpha(mid_alpha)),
+        )
+        .blur_radius(px(10.))
+        .spread_radius(px(-2.)),
+        BoxShadow::new(
+            px(0.),
+            px(2.),
+            black().alpha(scaled_shadow_alpha(contact_alpha)),
+        )
+        .blur_radius(px(3.)),
     ]
 }
 
