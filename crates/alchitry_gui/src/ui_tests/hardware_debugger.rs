@@ -139,8 +139,26 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             let rechecked_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert_eq!(rechecked_cfg.domains[0].signals.len(), 1);
 
-            // Verify Full profile >128b warning and >256b error notices in Selected Probes header.
+            // Invalid clock frequency (e.g. "100d") shows an error immediately and blocks saving bad freq.
+            assert!(window.try_find("dbg-freq-error").is_none());
             let panel = shell.read(cx).hardware_debuggers[0].clone();
+            panel.update(cx, |panel, cx| {
+                panel.freq_mhz_input.update(cx, |input, cx| {
+                    input.set_value("100d", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("dbg-freq-error").is_some());
+
+            panel.update(cx, |panel, cx| {
+                panel.freq_mhz_input.update(cx, |input, cx| {
+                    input.set_value("100", window, cx);
+                });
+            });
+            window.render_frame(cx);
+            assert!(window.try_find("dbg-freq-error").is_none());
+
+            // Verify Full profile >128b warning and >256b error notices in Selected Probes header.
             panel.update(cx, |panel, cx| {
                 panel.config.profile = DebugProfileChoice::Full;
                 panel.config.domains[0].signals = vec![DebugProbeSignal {
