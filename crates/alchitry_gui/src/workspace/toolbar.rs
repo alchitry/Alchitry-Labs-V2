@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 use super::{
     actions::{
@@ -26,7 +26,7 @@ static LOGO_SVG: LazyLock<SvgSource> = LazyLock::new(|| {
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_library::mig_project;
 use gpui_kit::{
-    base::Disableable as _,
+    base::{Disableable as _, TestSupportExt as _},
     component::{ActiveTheme, Icon, TitleBar, menu::PopupMenuItem},
     prelude::FluentBuilder as _,
     px, *,
@@ -549,7 +549,7 @@ impl WorkspaceShell {
                                     toolbar_action_button_accent(
                                         cx,
                                         "hardware-debugger",
-                                        Icon::default().path("alchitry/icons/debug.svg"),
+                                        walking_debug_icon(cx.theme().primary),
                                         "Hardware Debugger (Included in builds)",
                                     )
                                 } else {
@@ -661,6 +661,142 @@ fn format_app_window_title(
         Some(label) => format!("{app_name} - {version} {label}"),
         None => format!("{app_name} - {version}"),
     }
+}
+
+struct BugLeg {
+    pivot_x: f32,
+    pivot_y: f32,
+    tip_x: f32,
+    tip_y: f32,
+    /// `+1.0` for tripod A (FL, MR, RL), `-1.0` for tripod B (FR, ML, RR).
+    tripod: f32,
+    /// `+1.0` for left-side legs (CW = forward toward NE), `-1.0` for right-side legs (CCW = forward toward NE).
+    side: f32,
+}
+
+const DEBUG_ICON_VIEWBOX: f32 = 25.0;
+const DEBUG_LEG_STROKE_WIDTH: f32 = 2.0;
+const DEBUG_WALK_CYCLE: Duration = Duration::from_millis(1600);
+const DEBUG_LEG_SWING_RAD: f32 = 18.0 * std::f32::consts::PI / 180.0;
+
+const DEBUG_LEGS: [BugLeg; 6] = [
+    BugLeg {
+        pivot_x: 11.417,
+        pivot_y: 6.50,
+        tip_x: 11.417,
+        tip_y: 2.926,
+        tripod: 1.0,
+        side: 1.0,
+    },
+    BugLeg {
+        pivot_x: 9.10,
+        pivot_y: 9.10,
+        tip_x: 6.468,
+        tip_y: 6.461,
+        tripod: -1.0,
+        side: 1.0,
+    },
+    BugLeg {
+        pivot_x: 6.80,
+        pivot_y: 11.411,
+        tip_x: 2.932,
+        tip_y: 11.411,
+        tripod: 1.0,
+        side: 1.0,
+    },
+    BugLeg {
+        pivot_x: 18.50,
+        pivot_y: 13.582,
+        tip_x: 22.074,
+        tip_y: 13.582,
+        tripod: -1.0,
+        side: -1.0,
+    },
+    BugLeg {
+        pivot_x: 15.90,
+        pivot_y: 15.90,
+        tip_x: 18.538,
+        tip_y: 18.532,
+        tripod: 1.0,
+        side: -1.0,
+    },
+    BugLeg {
+        pivot_x: 13.588,
+        pivot_y: 18.20,
+        tip_x: 13.588,
+        tip_y: 22.068,
+        tripod: -1.0,
+        side: -1.0,
+    },
+];
+
+/// Renders the Hardware Debugger bug icon with slowly walking legs in an
+/// alternating tripod gait (only mounted when the debugger is enabled).
+fn walking_debug_icon(color: Hsla) -> impl IntoElement {
+    div()
+        .id("hardware-debugger-walking-icon")
+        .test_support()
+        .size_full()
+        .relative()
+        .child(
+            Icon::default()
+                .path("alchitry/icons/debug_body.svg")
+                .size_full()
+                .text_color(color),
+        )
+        .child(div().absolute().inset_0().with_animation(
+            "hardware-debugger-walking-legs",
+            Animation::new(DEBUG_WALK_CYCLE).repeat(),
+            move |el, phase| el.child(render_walking_debug_legs(phase, color)),
+        ))
+}
+
+fn render_walking_debug_legs(phase: f32, color: Hsla) -> impl IntoElement {
+    let gait = (phase * std::f32::consts::TAU).sin();
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let side = width.min(height);
+            if side <= 0.0 {
+                return;
+            }
+            let scale = side / DEBUG_ICON_VIEWBOX;
+            let origin_x = f32::from(bounds.origin.x) + (width - side) * 0.5;
+            let origin_y = f32::from(bounds.origin.y) + (height - side) * 0.5;
+            let stroke_width = (DEBUG_LEG_STROKE_WIDTH * scale).max(1.0);
+
+            for leg in &DEBUG_LEGS {
+                let angle = leg.side * leg.tripod * DEBUG_LEG_SWING_RAD * gait;
+                let (sin_a, cos_a) = angle.sin_cos();
+                let dx = leg.tip_x - leg.pivot_x;
+                let dy = leg.tip_y - leg.pivot_y;
+                let tip_x = leg.pivot_x + dx * cos_a - dy * sin_a;
+                let tip_y = leg.pivot_y + dx * sin_a + dy * cos_a;
+
+                let mut builder = PathBuilder::stroke(px(stroke_width)).with_style(
+                    PathStyle::Stroke(StrokeOptions {
+                        line_width: stroke_width,
+                        line_cap: LineCap::Round,
+                        ..Default::default()
+                    }),
+                );
+                builder.move_to(point(
+                    px(origin_x + leg.pivot_x * scale),
+                    px(origin_y + leg.pivot_y * scale),
+                ));
+                builder.line_to(point(
+                    px(origin_x + tip_x * scale),
+                    px(origin_y + tip_y * scale),
+                ));
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size_full()
 }
 
 #[cfg(test)]

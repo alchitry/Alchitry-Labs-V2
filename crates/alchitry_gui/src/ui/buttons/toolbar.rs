@@ -1,10 +1,10 @@
 use gpui_kit::{
-    App, ElementId, Hsla, ParentElement, SharedString, Styled,
+    App, ElementId, Hsla, IntoElement, ParentElement, SharedString, Styled,
     component::{
         ActiveTheme, Colorize, Icon,
         button::{ButtonCustomVariant, ButtonRounded, ButtonVariants},
     },
-    relative, rgb,
+    div, relative, rgb,
 };
 
 use super::labs_button::LabsButton;
@@ -55,13 +55,26 @@ pub(crate) fn toolbar_action_button(
 pub(crate) fn toolbar_action_button_accent(
     cx: &App,
     id: impl Into<ElementId>,
-    icon: impl Into<Icon>,
+    content: impl IntoElement,
     tooltip: impl Into<SharedString>,
 ) -> LabsButton {
     let theme = cx.theme();
     let accent = theme.primary;
     let (hover, active) = toolbar_button_colors(theme.title_bar, theme.foreground);
-    toolbar_icon_button_with_colors(cx, id, icon, 0.7, tooltip, hover, active, accent)
+    toolbar_button_with_content(
+        cx,
+        id,
+        div()
+            .size(relative(0.7))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(content),
+        tooltip,
+        hover,
+        active,
+        accent,
+    )
 }
 
 /// The standard titlebar close button with a red hover/active state matching
@@ -96,6 +109,27 @@ pub(crate) fn toolbar_icon_button_with_colors(
     active: Hsla,
     foreground: Hsla,
 ) -> LabsButton {
+    toolbar_button_with_content(
+        cx,
+        id,
+        icon.into().size(relative(icon_scale)),
+        tooltip,
+        hover,
+        active,
+        foreground,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn toolbar_button_with_content(
+    cx: &App,
+    id: impl Into<ElementId>,
+    content: impl IntoElement,
+    tooltip: impl Into<SharedString>,
+    hover: Hsla,
+    active: Hsla,
+    foreground: Hsla,
+) -> LabsButton {
     let tooltip = tooltip.into();
     LabsButton::new(id)
         .custom(
@@ -111,7 +145,7 @@ pub(crate) fn toolbar_icon_button_with_colors(
         .w_auto()
         .aspect_square()
         .p_0()
-        .child(icon.into().size(relative(icon_scale)))
+        .child(content)
         .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
 }
