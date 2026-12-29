@@ -33,7 +33,7 @@ use alchitry_waveform::{MAX_EXPANDABLE_BIT_CHILDREN, ValueRadix, format_time_ps}
 use gpui_kit::{
     base::{StyledExt as _, TestSupportExt as _},
     component::{
-        ActiveTheme, Icon, IconName, Sizable,
+        ActiveTheme, Icon, IconName, Selectable as _, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{InputEvent, InputState},
         menu::PopupMenuItem,
@@ -60,9 +60,8 @@ use crate::{
         LabsCheckbox as Checkbox, LabsDropdownMenu, MultiSlider, MultiSliderOption,
         SmoothScrollExt, SmoothScrollHandle, danger_button, dropdown_button,
         fading_tab_close_button, ghost_button, icon_button, labs_switch, multi_slider,
-        multi_slider_compact, popup_shadow, primary_button, sash_handle_appearance,
-        secondary_button, tab_close_button, text_input, toggle_button,
-        waveform_graph::DragPanInteraction,
+        popup_shadow, primary_button, sash_handle_appearance, secondary_button, tab_close_button,
+        text_input, toggle_button, waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -1311,11 +1310,11 @@ impl HardwareDebuggerPanel {
                 }
             }))
             .child(
-                div().p_2().border_b_1().border_color(theme.border).child(
-                    text_input(&self.clock_search_input)
-                        .id("dbg-clock-search")
-                        .xsmall(),
-                ),
+                div()
+                    .p_2()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(text_input(&self.clock_search_input).id("dbg-clock-search")),
             )
             .child(
                 div()
@@ -1439,71 +1438,34 @@ impl HardwareDebuggerPanel {
         let clock_label = if current_clock.is_empty() {
             "Select clock…".to_owned()
         } else {
-            current_clock
+            format!("Clk: {current_clock}")
         };
         let clock_disabled = project_info.is_none();
         let clock_bounds = self.clock_picker_bounds.clone();
-        let clock_open = self.clock_picker_open;
-        let primary_color = theme.primary;
         let clock_picker = div()
             .relative()
+            .flex_shrink_0()
             .child(BoundsObserver::new(move |bounds| {
                 clock_bounds.set(bounds);
             }))
             .child(
-                div()
-                    .id("dbg-clock-picker")
-                    .test_support()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .py_0p5()
-                    .h(px(24.))
-                    .rounded_sm()
-                    .border_1()
-                    .border_color(if clock_open {
-                        primary_color
-                    } else {
-                        theme.border
-                    })
-                    .bg(theme.background)
-                    .when(clock_disabled, |el| el.opacity(0.45))
-                    .when(!clock_disabled, |el| {
-                        el.cursor_pointer()
-                            .hover(move |b| b.border_color(primary_color))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.clock_picker_open = !this.clock_picker_open;
-                                if this.clock_picker_open {
-                                    this.clock_search_query.clear();
-                                    this.clock_search_input.update(cx, |input, cx| {
-                                        input.set_value("", window, cx);
-                                    });
-                                    let handle = this.clock_search_input.read(cx).focus_handle(cx);
-                                    window.focus(&handle, cx);
-                                }
-                                cx.notify();
-                            }))
-                    })
-                    .tooltip(|window, cx| {
-                        crate::ui::labs_tooltip(
-                            "Select capture clock from 1-bit signals in the design",
-                            window,
-                            cx,
-                        )
-                    })
-                    .child(
-                        div()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(clock_label),
-                    )
-                    .child(
-                        Icon::new(IconName::ChevronDown)
-                            .size(px(12.))
-                            .text_color(theme.muted_foreground),
-                    ),
+                dropdown_button("dbg-clock-picker", clock_label, cx)
+                    .flex_shrink_0()
+                    .selected(self.clock_picker_open)
+                    .disabled_flat(clock_disabled)
+                    .tooltip("Select capture clock from 1-bit signals in the design")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.clock_picker_open = !this.clock_picker_open;
+                        if this.clock_picker_open {
+                            this.clock_search_query.clear();
+                            this.clock_search_input.update(cx, |input, cx| {
+                                input.set_value("", window, cx);
+                            });
+                            let handle = this.clock_search_input.read(cx).focus_handle(cx);
+                            window.focus(&handle, cx);
+                        }
+                        cx.notify();
+                    })),
             );
 
         // 3. RAM Depth single-select dropdown (NOT a multi-slider)
@@ -1511,10 +1473,10 @@ impl HardwareDebuggerPanel {
         let panel_for_depth = cx.entity();
         let ram_depth_picker = dropdown_button(
             "dbg-ram-depth-picker",
-            format!("{current_ram_depth} words"),
+            format!("RAM: {current_ram_depth}"),
             cx,
         )
-        .xsmall()
+        .flex_shrink_0()
         .tooltip("Capture buffer depth in BRAM words")
         .dropdown_menu(move |mut menu, _, _| {
             for &depth in RAM_DEPTH_OPTIONS {
@@ -1535,12 +1497,7 @@ impl HardwareDebuggerPanel {
             menu
         });
 
-        // 4. Profile MultiSlider with tradeoff tooltips (Auto shows board resolution)
-        let auto_label = if project_board.is_some() {
-            format!("Auto ({auto_profile_for_board:?})")
-        } else {
-            "Auto".to_owned()
-        };
+        // 4. Profile MultiSlider with tradeoff tooltips (Auto tooltip shows board resolution)
         let auto_tooltip = match project_board {
             Some(b) => format!(
                 "Automatically picks the best profile for {} (resolves to {:?}). Cu → Simple, Au → Balanced, Au+/Pt → Full.",
@@ -1553,7 +1510,7 @@ impl HardwareDebuggerPanel {
         let profile_slider = multi_slider(
             "dbg-prof-slider",
             vec![
-                MultiSliderOption::new(DebugProfileChoice::Auto, auto_label, "dbg-prof-auto")
+                MultiSliderOption::new(DebugProfileChoice::Auto, "Auto", "dbg-prof-auto")
                     .tooltip(auto_tooltip),
                 MultiSliderOption::new(DebugProfileChoice::Simple, "Simple", "dbg-prof-simple")
                     .tooltip("Lowest LUT usage. Fixed BRAM depth, up to 255 probe bits, basic triggers. No runtime signal masking or RLE. Best for tight iCE40 / Cu designs."),
@@ -1593,15 +1550,15 @@ impl HardwareDebuggerPanel {
             .flex_row()
             .items_center()
             .justify_between()
-            .gap_3()
-            .px_2p5()
+            .gap_1p5()
+            .px_2()
             .child(
                 div()
                     .flex_none()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap_3()
+                    .gap_1p5()
                     .child(tab_slider)
                     .child(div().w(px(1.)).h(px(20.)).flex_none().bg(theme.border))
                     .child(
@@ -1609,7 +1566,7 @@ impl HardwareDebuggerPanel {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1()
                             .child(include_switch)
                             .child(
                                 div()
@@ -1620,56 +1577,12 @@ impl HardwareDebuggerPanel {
                                     .child("Include in Build"),
                             ),
                     )
-                    .child(div().w(px(1.)).h(px(16.)).flex_none().bg(theme.border))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .whitespace_nowrap()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Clock"),
-                            )
-                            .child(clock_picker),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .whitespace_nowrap()
-                                    .text_color(theme.muted_foreground)
-                                    .child("RAM Depth"),
-                            )
-                            .child(ram_depth_picker),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .whitespace_nowrap()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Profile"),
-                            )
-                            .child(profile_slider),
-                    ),
+                    .child(clock_picker)
+                    .child(ram_depth_picker)
+                    .child(profile_slider),
             )
             .child(
                 primary_button("dbg-build-project", "Build", cx)
-                    .small()
                     .flex_shrink_0()
                     .disabled_flat(build_disabled)
                     .icon(Icon::default().path("alchitry/icons/build.svg"))
@@ -1954,71 +1867,76 @@ impl HardwareDebuggerPanel {
             }
         }
 
-        let left_pane = div()
-            .id("dbg-setup-signals-pane")
-            .test_support()
-            .size_full()
-            .flex()
-            .flex_col()
-            .min_h_0()
-            .overflow_hidden()
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .px_3()
-                    .py_1p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .bg(theme.secondary.alpha(0.2))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(format!("Project Signals ({total_project_signals})")),
-                            )
-                            .when(has_expanded, |el| {
-                                el.child(
-                                    ghost_button("dbg-tree-collapse-all", "Collapse All")
-                                        .xsmall()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.expanded_tree_nodes.clear();
-                                            cx.notify();
-                                        })),
+        let left_pane =
+            div()
+                .id("dbg-setup-signals-pane")
+                .test_support()
+                .size_full()
+                .flex()
+                .flex_col()
+                .min_h_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .flex_none()
+                        .min_h(window.rem_size() * 2.75)
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .bg(theme.secondary.alpha(0.2))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div().text_xs().font_semibold().whitespace_nowrap().child(
+                                        format!("Project Signals ({total_project_signals})"),
+                                    ),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(200.))
-                            .child(text_input(&self.signal_filter_input).xsmall()),
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("dbg-signal-tree-scroll")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .child(tree_rows)
-                            .smooth_scroll(&self.signal_tree_scroll),
-                    )
-                    .vertical_scrollbar(self.signal_tree_scroll.scroll_handle()),
-            );
+                                .when(has_expanded, |el| {
+                                    el.child(
+                                        ghost_button("dbg-tree-collapse-all", "Collapse All")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.expanded_tree_nodes.clear();
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(120.))
+                                .max_w(px(200.))
+                                .child(text_input(&self.signal_filter_input)),
+                        ),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .id("dbg-signal-tree-scroll")
+                                .size_full()
+                                .overflow_y_scroll()
+                                .child(tree_rows)
+                                .smooth_scroll(&self.signal_tree_scroll),
+                        )
+                        .vertical_scrollbar(self.signal_tree_scroll.scroll_handle()),
+                );
 
         // Right Pane: Selected Probes (no radix here — moved to Capture!)
         let mut selected_rows = div().flex().flex_col().gap_1().p_2().w_full();
@@ -2082,7 +2000,7 @@ impl HardwareDebuggerPanel {
                                 Icon::default().path("alchitry/icons/close.svg"),
                                 "Remove Probe",
                             )
-                            .xsmall()
+                            .small()
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     this.remove_probe_signal(idx, cx);
@@ -2136,6 +2054,7 @@ impl HardwareDebuggerPanel {
             .child(
                 div()
                     .flex_none()
+                    .min_h(window.rem_size() * 2.75)
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -2174,13 +2093,11 @@ impl HardwareDebuggerPanel {
                             .min_w_0()
                             .children(limit_notice)
                             .when(!selected_signals.is_empty(), |el| {
-                                el.child(
-                                    ghost_button("dbg-clear-probes", "Clear").xsmall().on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.clear_all_probes(cx);
-                                        }),
-                                    ),
-                                )
+                                el.child(ghost_button("dbg-clear-probes", "Clear").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.clear_all_probes(cx);
+                                    }),
+                                ))
                             }),
                     ),
             )
@@ -2296,14 +2213,12 @@ impl HardwareDebuggerPanel {
                     });
                 },
             )
-            .compact()
             .disabled(is_running)
             .render(window, cx)
         });
 
         let arm_or_stop_btn: AnyElement = if is_streaming_active {
             danger_button("dbg-arm-capture", "Stop", cx)
-                .small()
                 .flex_shrink_0()
                 .disabled_flat(!has_core)
                 .icon(Icon::default().path("alchitry/icons/pause.svg"))
@@ -2311,7 +2226,6 @@ impl HardwareDebuggerPanel {
                 .into_any_element()
         } else if is_trigger_armed {
             danger_button("dbg-arm-capture", "Cancel", cx)
-                .small()
                 .flex_shrink_0()
                 .disabled_flat(!has_core)
                 .icon(Icon::default().path("alchitry/icons/close.svg"))
@@ -2327,7 +2241,6 @@ impl HardwareDebuggerPanel {
                 },
                 cx,
             )
-            .small()
             .flex_shrink_0()
             .disabled_flat(!has_core)
             .icon(Icon::default().path("alchitry/icons/play.svg"))
@@ -2336,7 +2249,6 @@ impl HardwareDebuggerPanel {
         };
 
         let force_btn = secondary_button("dbg-force-trigger", "Force Trigger", cx)
-            .small()
             .flex_shrink_0()
             .disabled_flat(!has_core || self.state.streaming_mode || is_streaming_active)
             .on_click(cx.listener(|this, _, _, cx| this.force_trigger(cx)));
@@ -2494,7 +2406,7 @@ impl HardwareDebuggerPanel {
                 )
                 .child(
                     secondary_button("dbg-mismatch-rebuild", "Rebuild", cx)
-                        .xsmall()
+                        .flex_shrink_0()
                         .on_click(cx.listener(|_, _, window, cx| {
                             window.dispatch_action(Box::new(BuildProject), cx);
                         })),
@@ -2531,7 +2443,7 @@ impl HardwareDebuggerPanel {
         let panel_for_pre = cx.entity();
         let pre_trigger_dropdown =
             dropdown_button("dbg-pre-trigger-picker", format!("{current_pre_pct}%"), cx)
-                .xsmall()
+                .flex_shrink_0()
                 .tooltip("Percentage of capture buffer recorded before the trigger")
                 .dropdown_menu(move |mut menu, _, _| {
                     for &pct in PRE_TRIGGER_PRESETS {
@@ -2601,212 +2513,196 @@ impl HardwareDebuggerPanel {
             }
         });
 
-        let row2 = div()
-            .flex_none()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .border_b_1()
-            .border_color(theme.border)
-            .bg(theme.background)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .when(!self.state.streaming_mode, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Pre-trigger"),
-                                )
-                                .child(pre_trigger_dropdown),
-                        )
-                    })
-                    .when(supports_rle, |el| {
-                        let rle_on = self.state.rle_enabled;
-                        el.child(
-                            toggle_button("dbg-toggle-rle", "RLE", rle_on, cx)
-                                .xsmall()
-                                .tooltip(
-                                    "Run-length encode repeated cycles to extend capture depth",
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.rle_enabled = !this.state.rle_enabled;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .when(is_full && supports_rle && self.state.rle_enabled, |el| {
-                        let delta_on = self.state.delta_enabled;
-                        el.child(
-                            toggle_button("dbg-toggle-delta", "Delta", delta_on, cx)
-                                .xsmall()
-                                .tooltip("Toggle sparse-byte delta compression (Full profile)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.delta_enabled = !this.state.delta_enabled;
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(
-                        toggle_button("dbg-more-options", "More", self.show_more_options, cx)
-                            .xsmall()
-                            .tooltip("Configure holdoff cycles and decimation divider")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_more_options = !this.show_more_options;
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.show_more_options, |el| {
-                        let holdoff_invalid = self
-                            .holdoff_input
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .parse::<u16>()
-                            .is_err();
-                        let decim_invalid = !self
-                            .decim_input
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .parse::<u32>()
-                            .is_ok_and(|v| v >= 1);
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Holdoff"),
-                                )
-                                .child(
-                                    div().w(px(56.)).child(
-                                        text_input(&self.holdoff_input)
-                                            .invalid(holdoff_invalid)
-                                            .xsmall(),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .pl_1()
-                                        .child("Decim ÷"),
-                                )
-                                .child(
-                                    div().w(px(52.)).child(
-                                        text_input(&self.decim_input)
-                                            .invalid(decim_invalid)
-                                            .xsmall(),
-                                    ),
-                                ),
-                        )
-                    })
-                    .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
-                    .child(
-                        div()
-                            .id("dbg-depth-readout")
-                            .test_support()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(theme.foreground)
-                            .child(depth_text),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .children(cursor_readout.map(|txt| {
-                        div()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .pr_1p5()
-                            .child(txt)
-                    }))
-                    .child(
-                        ghost_button("dbg-wave-zoom-out", "−")
-                            .xsmall()
-                            .disabled_flat(!has_wave)
-                            .tooltip("Zoom Out")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.waveform_viewport.borrow_mut().zoom_around(0.5, 1.35);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ghost_button("dbg-wave-zoom-in", "+")
-                            .xsmall()
-                            .disabled_flat(!has_wave)
-                            .tooltip("Zoom In")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.waveform_viewport.borrow_mut().zoom_around(0.5, 0.72);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ghost_button("dbg-wave-fit", "Fit")
-                            .xsmall()
-                            .disabled_flat(!has_wave)
-                            .tooltip("Fit Waveform")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.waveform_viewport.borrow_mut().fit_to_duration();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ghost_button("dbg-wave-trigger", "T")
-                            .xsmall()
-                            .disabled_flat(
-                                !has_wave
-                                    || self
-                                        .state
-                                        .last_waveform
-                                        .as_ref()
-                                        .is_none_or(|w| w.trigger_marker.is_none()),
+        let row2 =
+            div()
+                .flex_none()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .px_3()
+                .py_1p5()
+                .border_b_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_2()
+                        .when(!self.state.streaming_mode, |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Pre-trigger"),
+                                    )
+                                    .child(pre_trigger_dropdown),
                             )
-                            .tooltip("Jump to Trigger")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.jump_to_trigger(cx);
-                            })),
-                    )
-                    .child(
-                        ghost_button("dbg-wave-prev-edge", "‹")
-                            .xsmall()
-                            .disabled_flat(!has_wave)
-                            .tooltip("Previous edge on selected signal")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.jump_edge(false, cx);
-                            })),
-                    )
-                    .child(
-                        ghost_button("dbg-wave-next-edge", "›")
-                            .xsmall()
-                            .disabled_flat(!has_wave)
-                            .tooltip("Next edge on selected signal")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.jump_edge(true, cx);
-                            })),
-                    ),
-            );
+                        })
+                        .when(supports_rle, |el| {
+                            let rle_on = self.state.rle_enabled;
+                            el.child(
+                                toggle_button("dbg-toggle-rle", "RLE", rle_on, cx)
+                                    .tooltip(
+                                        "Run-length encode repeated cycles to extend capture depth",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.rle_enabled = !this.state.rle_enabled;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .when(is_full && supports_rle && self.state.rle_enabled, |el| {
+                            let delta_on = self.state.delta_enabled;
+                            el.child(
+                                toggle_button("dbg-toggle-delta", "Delta", delta_on, cx)
+                                    .tooltip("Toggle sparse-byte delta compression (Full profile)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.state.delta_enabled = !this.state.delta_enabled;
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                        .child(
+                            toggle_button("dbg-more-options", "More", self.show_more_options, cx)
+                                .tooltip("Configure holdoff cycles and decimation divider")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_more_options = !this.show_more_options;
+                                    cx.notify();
+                                })),
+                        )
+                        .when(self.show_more_options, |el| {
+                            let holdoff_invalid = self
+                                .holdoff_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .parse::<u16>()
+                                .is_err();
+                            let decim_invalid = !self
+                                .decim_input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .parse::<u32>()
+                                .is_ok_and(|v| v >= 1);
+                            el.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Holdoff"),
+                                    )
+                                    .child(div().w(px(76.)).child(
+                                        text_input(&self.holdoff_input).invalid(holdoff_invalid),
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .pl_1()
+                                            .child("Decim ÷"),
+                                    )
+                                    .child(div().w(px(72.)).child(
+                                        text_input(&self.decim_input).invalid(decim_invalid),
+                                    )),
+                            )
+                        })
+                        .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
+                        .child(
+                            div()
+                                .id("dbg-depth-readout")
+                                .test_support()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(theme.foreground)
+                                .child(depth_text),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .children(cursor_readout.map(|txt| {
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .pr_1p5()
+                                .child(txt)
+                        }))
+                        .child(
+                            ghost_button("dbg-wave-zoom-out", "−")
+                                .disabled_flat(!has_wave)
+                                .tooltip("Zoom Out")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.waveform_viewport.borrow_mut().zoom_around(0.5, 1.35);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            ghost_button("dbg-wave-zoom-in", "+")
+                                .disabled_flat(!has_wave)
+                                .tooltip("Zoom In")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.waveform_viewport.borrow_mut().zoom_around(0.5, 0.72);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            ghost_button("dbg-wave-fit", "Fit")
+                                .disabled_flat(!has_wave)
+                                .tooltip("Fit Waveform")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.waveform_viewport.borrow_mut().fit_to_duration();
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            ghost_button("dbg-wave-trigger", "T")
+                                .disabled_flat(
+                                    !has_wave
+                                        || self
+                                            .state
+                                            .last_waveform
+                                            .as_ref()
+                                            .is_none_or(|w| w.trigger_marker.is_none()),
+                                )
+                                .tooltip("Jump to Trigger")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_to_trigger(cx);
+                                })),
+                        )
+                        .child(
+                            ghost_button("dbg-wave-prev-edge", "‹")
+                                .disabled_flat(!has_wave)
+                                .tooltip("Previous edge on selected signal")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_edge(false, cx);
+                                })),
+                        )
+                        .child(
+                            ghost_button("dbg-wave-next-edge", "›")
+                                .disabled_flat(!has_wave)
+                                .tooltip("Next edge on selected signal")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.jump_edge(true, cx);
+                                })),
+                        ),
+                );
 
         // If no probes are loaded at all (neither manifest nor connected core), show clean empty state
         if self.state.rows.is_empty() {
@@ -2854,7 +2750,6 @@ impl HardwareDebuggerPanel {
                                 .child(
                                     div().pt_1().child(
                                         primary_button("dbg-go-to-setup", "Open Probe Setup", cx)
-                                            .small()
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.active_tab = DebuggerViewTab::ProbeSetup;
                                                 cx.notify();

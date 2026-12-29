@@ -76,7 +76,15 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             window.render_frame(cx);
             let ram_item = window.find_by_label("2048 words");
             window.click(ram_item.path().last().unwrap().clone(), cx);
+            layout
+        })
+        .unwrap();
+    // Flush `DismissEvent` effects so the RAM depth PopupMenu closes before clicking next controls.
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
+            assert!(window.try_find("popup-menu").is_none());
 
             // Rich searchable Clock picker popover lists detected clocks and 1-bit design signals.
             window.click("dbg-clock-picker", cx);
@@ -169,13 +177,39 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             // Switch to Capture tab: unified toolbar swaps to board connection & trigger controls
             // with NO separate Stop button (Arm/Start Stream toggles to Cancel/Stop) and keeps
             // the exact same height as Probe Setup across both default and elevated UI scales.
-            let setup_toolbar_height = f32::from(
-                window
-                    .find("hardware-debugger-toolbar")
-                    .bounds()
-                    .size
-                    .height,
+            let setup_toolbar_bounds = window.find("hardware-debugger-toolbar").bounds();
+            let setup_toolbar_height = f32::from(setup_toolbar_bounds.size.height);
+            // Primary Probe Setup controls use full-sized (Medium) height rather than compact/small,
+            // and fit cleanly at 1.0x (1400px window) without horizontal overflow.
+            let setup_scroll_max_x_default = f32::from(
+                shell.read(cx).hardware_debuggers[0]
+                    .read(cx)
+                    .setup_toolbar_scroll
+                    .scroll_handle()
+                    .max_offset()
+                    .x,
             );
+            assert!(
+                setup_scroll_max_x_default <= 0.5,
+                "Probe Setup toolbar should fit at default 1400px width without horizontal overflow (got {setup_scroll_max_x_default})"
+            );
+            let signals_pane_bounds = window.find("dbg-setup-signals-pane").bounds();
+            let collapse_bounds = window.find("dbg-tree-collapse-all").bounds();
+            assert!(
+                collapse_bounds.left() >= signals_pane_bounds.left()
+                    && collapse_bounds.right() <= signals_pane_bounds.right(),
+                "Collapse All button must fit inside Project Signals pane without clipping"
+            );
+            for id in ["dbg-clock-picker", "dbg-ram-depth-picker", "dbg-build-project"] {
+                let bounds = window.find(id).bounds();
+                let h = f32::from(bounds.size.height);
+                assert!(
+                    h >= 28.0
+                        && bounds.top() >= setup_toolbar_bounds.top()
+                        && bounds.bottom() <= setup_toolbar_bounds.bottom(),
+                    "{id} should be full-sized and fit inside the toolbar (got {h}px)"
+                );
+            }
             window.click("dbg-tab-capture", cx);
             window.render_frame(cx);
             let capture_toolbar_bounds = window.find("hardware-debugger-toolbar").bounds();
@@ -190,13 +224,34 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                     && picker_bounds.bottom() <= capture_toolbar_bounds.bottom(),
                 "BoardConnectionControls must fit vertically inside the toolbar without clipping"
             );
+            for id in ["dbg-arm-capture", "dbg-force-trigger"] {
+                let bounds = window.find(id).bounds();
+                let h = f32::from(bounds.size.height);
+                assert!(
+                    h >= 28.0
+                        && bounds.top() >= capture_toolbar_bounds.top()
+                        && bounds.bottom() <= capture_toolbar_bounds.bottom(),
+                    "{id} should be full-sized and fit inside the toolbar (got {h}px)"
+                );
+            }
+            let pre_trig_h = f32::from(window.find("dbg-pre-trigger-picker").bounds().size.height);
+            assert!(
+                pre_trig_h >= 28.0,
+                "dbg-pre-trigger-picker should be full-sized (got {pre_trig_h}px)"
+            );
 
-            // Verify elevated UI scale (1.25x -> 22.5px rem) scales both toolbars identically
-            // without clipping medium buttons, and that narrow widths remain scrollable.
-            let orig_rem = window.rem_size();
-            window.set_rem_size(gpui_kit::px(22.5));
+            // Verify elevated UI scale (1.25x -> 22.5px rem) genuinely scales both toolbars
+            // identically without clipping medium buttons, wraps Project Signals cleanly,
+            // and activates horizontal scrolling when the toolbar overflows.
+            let mut scaled_theme = crate::theme::LabsTheme::dark();
+            scaled_theme.ui_scale = 1.25;
+            scaled_theme.apply(cx);
             window.render_frame(cx);
             let scaled_capture_bounds = window.find("hardware-debugger-toolbar").bounds();
+            assert!(
+                f32::from(scaled_capture_bounds.size.height) > capture_toolbar_height + 4.0,
+                "1.25x UI scale must visibly increase toolbar height"
+            );
             let scaled_picker_bounds = window.find("dbg-device-picker").bounds();
             assert!(
                 scaled_picker_bounds.top() >= scaled_capture_bounds.top()
@@ -216,7 +271,13 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                 (scaled_setup_height - f32::from(scaled_capture_bounds.size.height)).abs() < 0.5,
                 "toolbar height must match across tabs at 1.25x scale"
             );
-            // At 1.25x in the test window width, verify horizontal scrolling activates (content > viewport).
+            let scaled_signals_pane = window.find("dbg-setup-signals-pane").bounds();
+            let scaled_collapse = window.find("dbg-tree-collapse-all").bounds();
+            assert!(
+                scaled_collapse.left() >= scaled_signals_pane.left()
+                    && scaled_collapse.right() <= scaled_signals_pane.right(),
+                "Collapse All must wrap cleanly inside Project Signals pane at 1.25x scale"
+            );
             let setup_scroll_max_x = f32::from(
                 panel
                     .read(cx)
@@ -227,10 +288,11 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             );
             assert!(
                 setup_scroll_max_x > 0.0,
-                "overflowing toolbar must have non-zero horizontal scroll range (got {setup_scroll_max_x})"
+                "overflowing toolbar at 1.25x must have non-zero horizontal scroll range (got {setup_scroll_max_x})"
             );
-            // Restore original rem size and switch back to Capture tab.
-            window.set_rem_size(orig_rem);
+            // Restore default 1.0x UI scale and switch back to Capture tab.
+            crate::theme::LabsTheme::dark().apply(cx);
+            window.render_frame(cx);
             window.click("dbg-tab-capture", cx);
             window.render_frame(cx);
             assert!(
@@ -253,7 +315,6 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             );
             assert!(window.try_find("dbg-stop-capture").is_none());
             assert!(window.try_find("dbg-include-in-build").is_none());
-            layout
         })
         .unwrap();
 
