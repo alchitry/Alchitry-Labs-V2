@@ -1129,6 +1129,8 @@ fn worker_loop_with_spawner<H, F>(
     let mut rate_window_start = Instant::now();
     let mut rate_window_cycles = 0u64;
     let mut smoothed_rate_hz = 0.0f64;
+    let mut governor_origin = rate_window_start;
+    let mut governor_cycles = 0u64;
     let mut capture_seq = 0u64;
     let mut active_capture: Option<ActiveCapture> = None;
 
@@ -1178,6 +1180,8 @@ fn worker_loop_with_spawner<H, F>(
                             running = true;
                             rate_window_start = now;
                             rate_window_cycles = 0;
+                            governor_origin = now;
+                            governor_cycles = 0;
                             if let Some(active) = active_capture.as_mut() {
                                 active.resume_timer(now);
                             }
@@ -1235,17 +1239,23 @@ fn worker_loop_with_spawner<H, F>(
                         }
                     }
                     SimCommand::SetRate(hz) => {
+                        let now = Instant::now();
                         target_rate_hz = hz.max(1);
-                        rate_window_start = Instant::now();
+                        rate_window_start = now;
                         rate_window_cycles = 0;
+                        governor_origin = now;
+                        governor_cycles = 0;
                     }
                     SimCommand::SetUngoverned(next) => {
                         if ungoverned != next {
+                            let now = Instant::now();
                             ungoverned = next;
                             ungoverned_batch_cycles = 10_000;
-                            rate_window_start = Instant::now();
+                            rate_window_start = now;
                             rate_window_cycles = 0;
                             smoothed_rate_hz = 0.0;
+                            governor_origin = now;
+                            governor_cycles = 0;
                         }
                     }
                     SimCommand::Restart => {
@@ -1260,9 +1270,12 @@ fn worker_loop_with_spawner<H, F>(
                                 let _ = apply_all_inputs(&mut restarted, &built, &binding, &inputs);
                                 live = Some(restarted);
                                 running = true;
-                                rate_window_start = Instant::now();
+                                let now = Instant::now();
+                                rate_window_start = now;
                                 rate_window_cycles = 0;
                                 smoothed_rate_hz = 0.0;
+                                governor_origin = now;
+                                governor_cycles = 0;
                                 if let Ok(mut guard) = snapshot.lock() {
                                     guard.running = true;
                                     guard.total_cycles = 0;
@@ -1617,11 +1630,25 @@ fn worker_loop_with_spawner<H, F>(
             continue;
         }
 
-        // Pace low and high target rates accurately while waking immediately on commands.
-        let desired = Duration::from_secs_f64(batch_cycles as f64 / target_rate_hz as f64);
-        let mut deadline = batch_start + desired;
+        // Pace against a cumulative phase-locked schedule so per-batch timer slack
+        // and loop overhead do not systematically undershoot the target rate.
+        governor_cycles = governor_cycles.saturating_add(batch_cycles);
+        let desired_total = Duration::from_secs_f64(governor_cycles as f64 / target_rate_hz as f64);
+        let scheduled_deadline = governor_origin + desired_total;
+        let now = Instant::now();
+        if now > scheduled_deadline + frame_period * 4 {
+            // Re-anchor if the simulator genuinely cannot keep up, preventing burst catch-up.
+            governor_origin = now;
+            governor_cycles = 0;
+            continue;
+        }
+        if desired_total >= Duration::from_secs(60) {
+            // Periodically advance the anchor to the exact scheduled time to preserve precision.
+            governor_origin = scheduled_deadline;
+            governor_cycles = 0;
+        }
+        let mut deadline = scheduled_deadline;
         if let Some(active) = active_capture.as_ref() {
-            let now = Instant::now();
             if let Some(rem) = active.remaining_duration(now) {
                 let capture_deadline = now + rem;
                 if capture_deadline < deadline {
