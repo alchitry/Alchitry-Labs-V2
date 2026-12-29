@@ -236,8 +236,8 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             }
             let pre_trig_h = f32::from(window.find("dbg-pre-trigger-picker").bounds().size.height);
             assert!(
-                pre_trig_h <= 24.0,
-                "dbg-pre-trigger-picker should use compact xsmall height (got {pre_trig_h}px)"
+                (24.0..=30.0).contains(&pre_trig_h),
+                "dbg-pre-trigger-picker should use small height (got {pre_trig_h}px)"
             );
 
             // Verify elevated UI scale (1.25x -> 22.5px rem) genuinely scales both toolbars

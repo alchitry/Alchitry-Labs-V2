@@ -2443,7 +2443,7 @@ impl HardwareDebuggerPanel {
         let panel_for_pre = cx.entity();
         let pre_trigger_dropdown =
             dropdown_button("dbg-pre-trigger-picker", format!("{current_pre_pct}%"), cx)
-                .xsmall()
+                .small()
                 .flex_shrink_0()
                 .tooltip("Percentage of capture buffer recorded before the trigger")
                 .dropdown_menu(move |mut menu, _, _| {
@@ -2551,7 +2551,7 @@ impl HardwareDebuggerPanel {
                         let rle_on = self.state.rle_enabled;
                         el.child(
                             toggle_button("dbg-toggle-rle", "RLE", rle_on, cx)
-                                .xsmall()
+                                .small()
                                 .tooltip(
                                     "Run-length encode repeated cycles to extend capture depth",
                                 )
@@ -2565,7 +2565,7 @@ impl HardwareDebuggerPanel {
                         let delta_on = self.state.delta_enabled;
                         el.child(
                             toggle_button("dbg-toggle-delta", "Delta", delta_on, cx)
-                                .xsmall()
+                                .small()
                                 .tooltip("Toggle sparse-byte delta compression (Full profile)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.delta_enabled = !this.state.delta_enabled;
@@ -2575,7 +2575,7 @@ impl HardwareDebuggerPanel {
                     })
                     .child(
                         toggle_button("dbg-more-options", "More", self.show_more_options, cx)
-                            .xsmall()
+                            .small()
                             .tooltip("Configure holdoff cycles and decimation divider")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_more_options = !this.show_more_options;
@@ -2609,10 +2609,10 @@ impl HardwareDebuggerPanel {
                                         .child("Holdoff"),
                                 )
                                 .child(
-                                    div().w(px(56.)).child(
+                                    div().w(px(64.)).child(
                                         text_input(&self.holdoff_input)
                                             .invalid(holdoff_invalid)
-                                            .xsmall(),
+                                            .small(),
                                     ),
                                 )
                                 .child(
@@ -2622,16 +2622,12 @@ impl HardwareDebuggerPanel {
                                         .pl_1()
                                         .child("Decim ÷"),
                                 )
-                                .child(
-                                    div().w(px(52.)).child(
-                                        text_input(&self.decim_input)
-                                            .invalid(decim_invalid)
-                                            .xsmall(),
-                                    ),
-                                ),
+                                .child(div().w(px(60.)).child(
+                                    text_input(&self.decim_input).invalid(decim_invalid).small(),
+                                )),
                         )
                     })
-                    .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+                    .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
                     .child(
                         div()
                             .id("dbg-depth-readout")
@@ -2657,7 +2653,7 @@ impl HardwareDebuggerPanel {
                     }))
                     .child(
                         ghost_button("dbg-wave-zoom-out", "−")
-                            .xsmall()
+                            .small()
                             .disabled_flat(!has_wave)
                             .tooltip("Zoom Out")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2667,7 +2663,7 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         ghost_button("dbg-wave-zoom-in", "+")
-                            .xsmall()
+                            .small()
                             .disabled_flat(!has_wave)
                             .tooltip("Zoom In")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2677,7 +2673,7 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         ghost_button("dbg-wave-fit", "Fit")
-                            .xsmall()
+                            .small()
                             .disabled_flat(!has_wave)
                             .tooltip("Fit Waveform")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2687,7 +2683,7 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         ghost_button("dbg-wave-trigger", "T")
-                            .xsmall()
+                            .small()
                             .disabled_flat(
                                 !has_wave
                                     || self
@@ -2703,7 +2699,7 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         ghost_button("dbg-wave-prev-edge", "‹")
-                            .xsmall()
+                            .small()
                             .disabled_flat(!has_wave)
                             .tooltip("Previous edge on selected signal")
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -2712,7 +2708,7 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         ghost_button("dbg-wave-next-edge", "›")
-                            .xsmall()
+                            .small()
                             .disabled_flat(!has_wave)
                             .tooltip("Next edge on selected signal")
                             .on_click(cx.listener(|this, _, _, cx| {
