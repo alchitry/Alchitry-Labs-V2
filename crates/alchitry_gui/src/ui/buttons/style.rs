@@ -1,7 +1,7 @@
 use gpui_kit::{
     App, BoxShadow, ElementId, Hsla, SharedString, Styled, black,
     component::{
-        ActiveTheme, Icon, Sizable,
+        ActiveTheme, Icon,
         button::{Button, ButtonCustomVariant, ButtonVariants},
     },
     prelude::FluentBuilder as _,
@@ -273,7 +273,7 @@ pub(crate) fn dropdown_button(
     secondary_button(id, label, cx).dropdown_caret(true)
 }
 
-/// Quiet icon-only push button (ghost, small by default, no `aria-pressed`
+/// Quiet icon-only push button (ghost, medium by default, no `aria-pressed`
 /// toggle semantics) for close, clear, navigation, and utility icon actions.
 pub(crate) fn icon_button(
     id: impl Into<ElementId>,
@@ -283,14 +283,14 @@ pub(crate) fn icon_button(
     let tooltip = tooltip.into();
     Button::new(id)
         .ghost()
-        .small()
         .icon(icon.into())
         .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
 }
 
-/// Raised borderless icon-only push button (secondary surface, outer drop
-/// shadow, pressed inner shadow on click) for toolbar transport & nav controls.
+/// Raised borderless icon-only push button (secondary surface, medium by
+/// default, outer drop shadow, pressed inner shadow on click) for toolbar
+/// transport & nav controls.
 pub(crate) fn secondary_icon_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
@@ -300,7 +300,6 @@ pub(crate) fn secondary_icon_button(
     let tooltip = tooltip.into();
     Button::new(id)
         .secondary()
-        .small()
         .icon(icon.into())
         .accessibility_label(tooltip.clone())
         .tooltip(tooltip)

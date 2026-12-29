@@ -1123,6 +1123,7 @@ impl SimulationPanel {
                                             "Previous matching value",
                                             cx,
                                         )
+                                        .small()
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.jump_value_match(false, cx);
@@ -1136,6 +1137,7 @@ impl SimulationPanel {
                                             "Next matching value",
                                             cx,
                                         )
+                                        .small()
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.jump_value_match(true, cx);
@@ -1185,6 +1187,7 @@ impl SimulationPanel {
                                             "Previous edge",
                                             cx,
                                         )
+                                        .small()
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.jump_edge(false, cx);
@@ -1198,6 +1201,7 @@ impl SimulationPanel {
                                             "Next edge",
                                             cx,
                                         )
+                                        .small()
                                         .on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.jump_edge(true, cx);

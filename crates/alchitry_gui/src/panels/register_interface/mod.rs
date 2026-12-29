@@ -21,7 +21,7 @@ use alchitry_boards::Board;
 use gpui_kit::{
     base::{Disableable as _, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Icon, Sizable as _, Size,
+        ActiveTheme, Icon, Sizable as _,
         button::{Button, ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{InputEvent, InputState},
@@ -2365,7 +2365,6 @@ impl RegisterInterfacePanel {
             Icon::default().path("alchitry/icons/close.svg"),
             "Remove Register",
         )
-        .with_size(Size::Medium)
         .disabled_flat(is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
@@ -2603,7 +2602,8 @@ impl Render for RegisterInterfacePanel {
                     .child(div().w(px(1.)).h(px(16.)).bg(theme.border)),
             );
 
-        let mut add_btn = secondary_button("register-add-address", "Add Address", cx)
+        let mut add_btn = secondary_button("register-add-address", "Add", cx)
+            .icon(Icon::default().path("alchitry/icons/add.svg"))
             .flex_shrink_0()
             .disabled_flat(!can_add)
             .on_click(cx.listener(|panel, _, window, cx| {
@@ -2611,6 +2611,8 @@ impl Render for RegisterInterfacePanel {
             }));
         if duplicate_address {
             add_btn = add_btn.tooltip(format!("Address \"{addr_value}\" is already in use."));
+        } else {
+            add_btn = add_btn.tooltip("Add Address");
         }
 
         let map_menu_entity = panel_entity.clone();
@@ -2668,6 +2670,7 @@ impl Render for RegisterInterfacePanel {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(div().w(px(1.)).h(px(20.)).bg(cx.theme().border).flex_none())
                     .child(
                         toggle_icon_button(
                             "register-toggle-collecting",
@@ -2680,7 +2683,6 @@ impl Render for RegisterInterfacePanel {
                             collecting,
                             cx,
                         )
-                        .with_size(Size::Medium)
                         .disabled_flat(!connected)
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.toggle_collecting(cx);
@@ -2693,7 +2695,6 @@ impl Render for RegisterInterfacePanel {
                             "Reset",
                             cx,
                         )
-                        .with_size(Size::Medium)
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.reset_all_data(cx);
                         })),
@@ -2701,25 +2702,29 @@ impl Render for RegisterInterfacePanel {
             },
         );
 
+        let toolbar_sep = || div().w(px(1.)).h(px(20.)).bg(theme.border).flex_none();
+
         let toolbar_content = div()
             .flex_none()
             .min_w_full()
             .flex()
             .flex_row()
-            .items_end()
-            .gap_3()
+            .items_center()
+            .gap_2()
             .px_3()
-            .py_2()
+            .py_1p5()
             .child(connection_controls)
-            .child(labeled_field(
-                "Address",
-                px(164.),
-                !self.address_state.valid,
-                address_input_view,
-                cx,
-            ))
-            .child(add_btn)
-            .child(map_menu_btn)
+            .child(toolbar_sep())
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(div().w(px(164.)).flex_shrink_0().child(address_input_view))
+                    .child(add_btn),
+            )
+            .child(toolbar_sep())
             .child(
                 div()
                     .flex_none()
@@ -2730,7 +2735,8 @@ impl Render for RegisterInterfacePanel {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
+                            .child(map_menu_btn)
                             .child(
                                 toggle_icon_button(
                                     "register-toggle-labels",
@@ -2739,7 +2745,6 @@ impl Render for RegisterInterfacePanel {
                                     show_labels,
                                     cx,
                                 )
-                                .with_size(Size::Medium)
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
                                         panel.toggle_labels(cx);
@@ -2754,7 +2759,6 @@ impl Render for RegisterInterfacePanel {
                                     show_config,
                                     cx,
                                 )
-                                .with_size(Size::Medium)
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
                                         panel.toggle_config(cx);
@@ -2769,7 +2773,6 @@ impl Render for RegisterInterfacePanel {
                                         "Export All Graphs CSV",
                                         cx,
                                     )
-                                    .with_size(Size::Medium)
                                     .on_click(cx.listener(
                                         |panel, _, window, cx| {
                                             panel.prompt_export_all_graphs_csv(window, cx);

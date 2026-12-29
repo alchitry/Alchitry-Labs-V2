@@ -1347,7 +1347,7 @@ impl BoardSimulationPanel {
         let small_btn = |id: &'static str, label: String| secondary_button(id, label, cx).small();
 
         let icon_btn = |id: &'static str, icon_path: &'static str, tooltip: &'static str| {
-            secondary_icon_button(id, Icon::default().path(icon_path), tooltip, cx)
+            secondary_icon_button(id, Icon::default().path(icon_path), tooltip, cx).small()
         };
 
         let play_pause_btn = if is_running {
@@ -1439,6 +1439,7 @@ impl BoardSimulationPanel {
             "Quick-select capture duration (seconds)",
             cx,
         )
+        .small()
         .disabled_flat(!is_live_phase || is_crashed || capturing_wave)
         .dropdown_menu(move |mut menu, window, _cx| {
             for &preset in CAPTURE_SECOND_PRESETS {

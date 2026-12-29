@@ -1,7 +1,7 @@
 use gpui_kit::{
     App, ElementId, SharedString, Styled,
     component::{
-        Icon, Sizable,
+        Icon,
         button::{Button, ButtonRounded, ButtonVariants},
     },
     prelude::FluentBuilder as _,
@@ -15,9 +15,8 @@ use super::style::LabsButtonExt;
 ///   pressed in, preserving working hover feedback (unlike `ButtonCustomVariant`
 ///   with `.selected(true)`).
 ///
-/// Defaults to `.small()` (`size_6`) to align cleanly with panel toolbars and
-/// `Input::small()`. Callers can chain `.with_size(...)` if another size tier is
-/// needed.
+/// Defaults to `Size::Medium` (`size_8`). Callers can chain `.small()` /
+/// `.with_size(...)` if another size tier is needed.
 pub(crate) fn toggle_icon_button(
     id: impl Into<ElementId>,
     icon: impl Into<Icon>,
