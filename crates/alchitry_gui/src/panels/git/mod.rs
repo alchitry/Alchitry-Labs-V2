@@ -37,8 +37,8 @@ use crate::{
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
-const FILE_ROW_HEIGHT: Pixels = px(28.);
-const COMMIT_ROW_HEIGHT: Pixels = px(38.);
+const FILE_ROW_HEIGHT_REMS: f32 = 1.75;
+const COMMIT_ROW_HEIGHT_REMS: f32 = 3.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GitPanelTab {
@@ -123,6 +123,7 @@ pub(crate) struct GitPanel {
     last_git_revision: u64,
     last_head_oid: Option<String>,
     last_is_dark: bool,
+    last_rem_size: Pixels,
     #[cfg(test)]
     last_rendered_file_rows: Cell<usize>,
     _commit_subscription: Subscription,
@@ -296,6 +297,7 @@ impl GitPanel {
             last_git_revision: 0,
             last_head_oid: None,
             last_is_dark: is_dark,
+            last_rem_size: window.rem_size(),
             #[cfg(test)]
             last_rendered_file_rows: Cell::new(0),
             _commit_subscription: commit_subscription,
@@ -398,18 +400,40 @@ impl GitPanel {
         }
     }
 
+    fn file_row_height(&self) -> Pixels {
+        self.last_rem_size * FILE_ROW_HEIGHT_REMS
+    }
+
+    fn commit_row_height(&self) -> Pixels {
+        self.last_rem_size * COMMIT_ROW_HEIGHT_REMS
+    }
+
+    fn sync_list_item_sizes(&mut self, file_count: usize, commit_count: usize, rem_size: Pixels) {
+        let rem_changed = (f32::from(self.last_rem_size) - f32::from(rem_size)).abs() > 0.01;
+        if rem_changed {
+            self.last_rem_size = rem_size;
+        }
+        if rem_changed || self.file_list_item_sizes.len() != file_count {
+            let row_h = self.file_row_height();
+            self.file_list_item_sizes = Rc::new(vec![size(px(300.), row_h); file_count]);
+        }
+        if rem_changed || self.commit_list_item_sizes.len() != commit_count {
+            let row_h = self.commit_row_height();
+            self.commit_list_item_sizes = Rc::new(vec![size(px(300.), row_h); commit_count]);
+        }
+    }
+
     fn update_cached_file_metadata(&mut self, revision: u64, snapshot: &GitRepoSnapshot) {
         self.cached_staged_count = snapshot.staged_count();
         self.cached_has_unstaged = snapshot.files.iter().any(GitFileEntry::is_unstaged);
         if self.file_list_item_sizes.len() != snapshot.files.len() {
-            self.file_list_item_sizes =
-                Rc::new(vec![size(px(300.), FILE_ROW_HEIGHT); snapshot.files.len()]);
+            let row_h = self.file_row_height();
+            self.file_list_item_sizes = Rc::new(vec![size(px(300.), row_h); snapshot.files.len()]);
         }
         if self.commit_list_item_sizes.len() != snapshot.commits.len() {
-            self.commit_list_item_sizes = Rc::new(vec![
-                size(px(300.), COMMIT_ROW_HEIGHT);
-                snapshot.commits.len()
-            ]);
+            let row_h = self.commit_row_height();
+            self.commit_list_item_sizes =
+                Rc::new(vec![size(px(300.), row_h); snapshot.commits.len()]);
         }
         self.refresh_openable_paths_if_needed(revision, snapshot.repo_root.as_deref());
     }
@@ -698,9 +722,10 @@ impl GitPanel {
                     .test_support()
                     .aria_label(format!("{} {}", commit.short_oid, commit.subject))
                     .w_full()
-                    .h(COMMIT_ROW_HEIGHT)
+                    .h(self.commit_row_height())
                     .px_2()
-                    .py_0p5()
+                    .py_1()
+                    .gap_0p5()
                     .rounded_sm()
                     .overflow_hidden()
                     .cursor_pointer()
@@ -801,7 +826,7 @@ impl GitPanel {
                 let row = div()
                     .id(("git-file-row-container", index))
                     .w_full()
-                    .h(FILE_ROW_HEIGHT)
+                    .h(self.file_row_height())
                     .flex()
                     .items_center()
                     .gap_1p5()
@@ -963,6 +988,11 @@ impl Render for GitPanel {
         }
 
         let snapshot = Arc::clone(&self.shared.git.borrow().snapshot);
+        self.sync_list_item_sizes(
+            snapshot.files.len(),
+            snapshot.commits.len(),
+            window.rem_size(),
+        );
         self.refresh_openable_paths_if_needed(current_revision, snapshot.repo_root.as_deref());
         if !snapshot.git_available {
             let shell = self.shell.clone();
