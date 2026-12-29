@@ -38,7 +38,7 @@ use gpui_kit::{
         input::{InputEvent, InputState},
         menu::PopupMenuItem,
         resizable::{ResizableState, h_resizable, resizable_panel},
-        scroll::ScrollableElement,
+        scroll::{ScrollableElement, ScrollbarAxis},
     },
     prelude::FluentBuilder as _,
     *,
@@ -59,9 +59,9 @@ use crate::{
         BoardConnectionControls, BoardConnectionState, BoundsObserver, LabsButtonExt,
         LabsCheckbox as Checkbox, LabsDropdownMenu, MultiSlider, MultiSliderOption,
         SmoothScrollExt, SmoothScrollHandle, danger_button, dropdown_button,
-        fading_tab_close_button, ghost_button, icon_button, multi_slider, popup_shadow,
-        primary_button, sash_handle_appearance, secondary_button, tab_close_button, text_input,
-        toggle_button, waveform_graph::DragPanInteraction,
+        fading_tab_close_button, ghost_button, icon_button, labs_tooltip, multi_slider,
+        popup_shadow, primary_button, sash_handle_appearance, secondary_button, tab_close_button,
+        text_input, toggle_button, waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -86,6 +86,29 @@ const RADIX_CHOICES: &[(ValueRadix, &str)] = &[
     (ValueRadix::Binary, "Bin"),
     (ValueRadix::Ascii, "ASCII"),
 ];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SignalTreeWidthTier {
+    /// Wide pane: full module row (`instance : module`, `N probed`, `S sig · C inst`).
+    #[default]
+    Full,
+    /// Medium-narrow pane: collapses secondary count summary (`S sig · C inst`).
+    Compact,
+    /// Narrow pane: collapses `: module_name` and count summary so rows stay crisp.
+    Narrow,
+}
+
+impl SignalTreeWidthTier {
+    fn from_rems(width_rems: f32) -> Self {
+        if width_rems < 16.5 {
+            Self::Narrow
+        } else if width_rems < 21.0 {
+            Self::Compact
+        } else {
+            Self::Full
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DebuggerViewTab {
@@ -161,6 +184,7 @@ pub(crate) struct HardwareDebuggerPanel {
     cached_signal_tree: Option<SignalTreeNode>,
     expanded_tree_nodes: HashSet<String>,
     setup_split_state: Entity<ResizableState>,
+    signal_tree_width_tier: Rc<Cell<SignalTreeWidthTier>>,
     signal_tree_scroll: SmoothScrollHandle,
     selected_probes_scroll: SmoothScrollHandle,
     pub(crate) setup_toolbar_scroll: SmoothScrollHandle,
@@ -392,6 +416,7 @@ impl HardwareDebuggerPanel {
             cached_signal_tree: None,
             expanded_tree_nodes: HashSet::from([String::new()]),
             setup_split_state,
+            signal_tree_width_tier: Rc::new(Cell::new(SignalTreeWidthTier::Full)),
             signal_tree_scroll: SmoothScrollHandle::default(),
             selected_probes_scroll: SmoothScrollHandle::default(),
             setup_toolbar_scroll: SmoothScrollHandle::default(),
@@ -1662,7 +1687,18 @@ impl HardwareDebuggerPanel {
 
         // Left Pane: Project Signals Tree
         let has_expanded = !self.expanded_tree_nodes.is_empty() && filter_lower.is_empty();
-        let mut tree_rows = div().flex().flex_col().gap_0p5().p_2().w_full();
+        let width_tier = self.signal_tree_width_tier.get();
+        let mut tree_rows = if visible_tree_rows.is_empty() {
+            div().flex().flex_col().gap_0p5().p_2().w_full()
+        } else {
+            div()
+                .flex_none()
+                .min_w_full()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .p_2()
+        };
         let selected_clock = self.current_clock_signal();
 
         if visible_tree_rows.is_empty() {
@@ -1696,63 +1732,82 @@ impl HardwareDebuggerPanel {
                         let idx = node_idx;
                         node_idx += 1;
                         let toggle_id = node_id.clone();
-                        let show_type = instance_label != module_name;
+                        let has_distinct_type = instance_label != module_name;
+                        let show_type =
+                            has_distinct_type && !matches!(width_tier, SignalTreeWidthTier::Narrow);
+                        let show_summary = matches!(width_tier, SignalTreeWidthTier::Full);
                         let summary = match (signal_count, child_count) {
                             (s, 0) => format!("{s} sig"),
                             (0, c) => format!("{c} inst"),
                             (s, c) => format!("{s} sig · {c} inst"),
                         };
-                        tree_rows = tree_rows.child(
-                            div()
-                                .id(("dbg-tree-node", idx))
-                                .test_support()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .pl(px(depth as f32 * 16.0 + 4.0))
-                                .pr_2()
-                                .py_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(move |el| el.bg(hover_bg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_tree_node_expanded(&toggle_id, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_1p5()
-                                        .min_w_0()
-                                        .child(
-                                            Icon::new(if expanded {
-                                                IconName::ChevronDown
-                                            } else {
-                                                IconName::ChevronRight
-                                            })
-                                            .xsmall()
-                                            .text_color(theme.muted_foreground),
-                                        )
-                                        .child(
+                        let collapsed_tooltip =
+                            if !show_summary || (has_distinct_type && !show_type) {
+                                let header = if has_distinct_type {
+                                    format!("{instance_label} : {module_name}")
+                                } else {
+                                    instance_label.clone()
+                                };
+                                Some(format!("{header} · {summary}"))
+                            } else {
+                                None
+                            };
+                        let show_right = probed_count > 0 || show_summary;
+                        let mut module_row = div()
+                            .id(("dbg-tree-node", idx))
+                            .test_support()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pl(px(depth as f32 * 16.0 + 4.0))
+                            .pr_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(move |el| el.bg(hover_bg))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_tree_node_expanded(&toggle_id, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Icon::new(if expanded {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .flex_shrink_0()
+                                        .text_color(theme.muted_foreground),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .font_semibold()
+                                            .whitespace_nowrap()
+                                            .text_color(theme.foreground)
+                                            .child(instance_label),
+                                    )
+                                    .when(show_type, |el| {
+                                        el.child(
                                             div()
                                                 .font_family(theme.mono_font_family.clone())
                                                 .text_xs()
-                                                .font_semibold()
-                                                .text_color(theme.foreground)
-                                                .child(instance_label),
+                                                .whitespace_nowrap()
+                                                .text_color(theme.muted_foreground)
+                                                .child(format!(": {module_name}")),
                                         )
-                                        .when(show_type, |el| {
-                                            el.child(
-                                                div()
-                                                    .font_family(theme.mono_font_family.clone())
-                                                    .text_xs()
-                                                    .text_color(theme.muted_foreground)
-                                                    .child(format!(": {module_name}")),
-                                            )
-                                        }),
-                                )
-                                .child(
+                                    }),
+                            )
+                            .when(show_right, |el| {
+                                el.child(
                                     div()
                                         .flex()
                                         .items_center()
@@ -1766,18 +1821,27 @@ impl HardwareDebuggerPanel {
                                                     .bg(theme.primary.alpha(0.16))
                                                     .text_xs()
                                                     .font_semibold()
+                                                    .whitespace_nowrap()
                                                     .text_color(theme.primary)
                                                     .child(format!("{probed_count} probed")),
                                             )
                                         })
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(summary),
-                                        ),
-                                ),
-                        );
+                                        .when(show_summary, |el| {
+                                            el.child(
+                                                div()
+                                                    .text_xs()
+                                                    .whitespace_nowrap()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(summary),
+                                            )
+                                        }),
+                                )
+                            });
+                        if let Some(tip) = collapsed_tooltip {
+                            module_row = module_row
+                                .tooltip(move |window, cx| labs_tooltip(tip.clone(), window, cx));
+                        }
+                        tree_rows = tree_rows.child(module_row);
                     }
                     VisibleSignalTreeRow::Signal {
                         local_name,
@@ -1796,6 +1860,7 @@ impl HardwareDebuggerPanel {
                             div()
                                 .id(("dbg-signal-row", idx))
                                 .test_support()
+                                .w_full()
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1814,7 +1879,7 @@ impl HardwareDebuggerPanel {
                                         .flex()
                                         .items_center()
                                         .gap_2()
-                                        .min_w_0()
+                                        .flex_shrink_0()
                                         .child(
                                             Checkbox::new(("dbg-signal-check", idx))
                                                 .checked(checked)
@@ -1836,10 +1901,12 @@ impl HardwareDebuggerPanel {
                                             div()
                                                 .flex()
                                                 .items_center()
+                                                .flex_shrink_0()
                                                 .font_family(theme.mono_font_family.clone())
                                                 .text_xs()
                                                 .child(
                                                     div()
+                                                        .whitespace_nowrap()
                                                         .text_color(if checked {
                                                             theme.primary
                                                         } else {
@@ -1849,6 +1916,7 @@ impl HardwareDebuggerPanel {
                                                 )
                                                 .children(width_hint.map(|w| {
                                                     div()
+                                                        .whitespace_nowrap()
                                                         .text_color(theme.muted_foreground)
                                                         .child(w)
                                                 })),
@@ -1856,10 +1924,12 @@ impl HardwareDebuggerPanel {
                                         .when(is_clock, |el| {
                                             el.child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .px_1()
                                                     .rounded_sm()
                                                     .bg(theme.primary.alpha(0.14))
                                                     .text_xs()
+                                                    .whitespace_nowrap()
                                                     .text_color(theme.primary)
                                                     .child("clock"),
                                             )
@@ -1871,6 +1941,7 @@ impl HardwareDebuggerPanel {
                                         .rounded_sm()
                                         .bg(theme.muted.alpha(0.55))
                                         .text_xs()
+                                        .whitespace_nowrap()
                                         .text_color(theme.muted_foreground)
                                         .flex_shrink_0()
                                         .child(kind_label),
@@ -1880,6 +1951,28 @@ impl HardwareDebuggerPanel {
                 }
             }
         }
+
+        let panel_for_tree_resize = cx.entity().downgrade();
+        let tree_width_tier_cell = self.signal_tree_width_tier.clone();
+        let tree_width_observer = canvas(
+            move |bounds, window, cx| {
+                let width_px = f32::from(bounds.size.width);
+                let rem_px = f32::from(window.rem_size()).max(12.0);
+                if width_px > 1.0 {
+                    let next_tier = SignalTreeWidthTier::from_rems(width_px / rem_px);
+                    if tree_width_tier_cell.get() != next_tier {
+                        tree_width_tier_cell.set(next_tier);
+                        let panel = panel_for_tree_resize.clone();
+                        window.defer(cx, move |_, cx| {
+                            let _ = panel.update(cx, |_, cx| cx.notify());
+                        });
+                    }
+                }
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0();
 
         let left_pane =
             div()
@@ -1941,15 +2034,19 @@ impl HardwareDebuggerPanel {
                         .min_h_0()
                         .w_full()
                         .overflow_hidden()
+                        .child(tree_width_observer)
                         .child(
                             div()
                                 .id("dbg-signal-tree-scroll")
                                 .size_full()
-                                .overflow_y_scroll()
+                                .flex()
+                                .flex_row()
+                                .items_start()
+                                .overflow_scroll()
                                 .child(tree_rows)
                                 .smooth_scroll(&self.signal_tree_scroll),
                         )
-                        .vertical_scrollbar(self.signal_tree_scroll.scroll_handle()),
+                        .scrollbar(self.signal_tree_scroll.scroll_handle(), ScrollbarAxis::Both),
                 );
 
         // Right Pane: Selected Probes (no radix here — moved to Capture!)
