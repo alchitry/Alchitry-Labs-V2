@@ -525,11 +525,20 @@ fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppCont
     };
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        let initial = parse_slider_pos(window.find("register-address-radix-slider").label());
+        // Address radix selector is embedded inside the Address input well.
+        assert!(window.try_find("register-address-radix").is_some());
+        assert!(window.try_find("register-address-radix-slider").is_none());
+
+        panel.update(cx, |panel, cx| {
+            panel.add_register(0, window, cx);
+        });
+        window.render_frame(cx);
+
+        let initial = parse_slider_pos(window.find("register-row-0-radix-slider").label());
         assert!((initial - 0.0).abs() < 0.001, "initial={initial}");
 
         // Hovering 'b' highlights the skewed slot where the slider will land.
-        let b_center = window.find("register-address-radix-b").bounds().center();
+        let b_center = window.find("register-row-0-radix-b").bounds().center();
         let _ = window.dispatch_event(
             gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseMoveEvent {
                 position: b_center,
@@ -541,15 +550,15 @@ fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppCont
         window.render_frame(cx);
         assert!(
             window
-                .find("register-address-radix-slider")
+                .find("register-row-0-radix-slider")
                 .label()
                 .is_some_and(|label| label.ends_with(":hover=2")),
             "expected hovering 'b' to highlight skewed slot 2, got {:?}",
-            window.find("register-address-radix-slider").label()
+            window.find("register-row-0-radix-slider").label()
         );
 
         // Click 'b' (index 2) to slide across from 'd' (0) -> 'b' (2).
-        window.click("register-address-radix-b", cx);
+        window.click("register-row-0-radix-b", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -559,7 +568,7 @@ fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppCont
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.simulate_next_frame(cx);
         window.render_frame(cx);
-        let mid = parse_slider_pos(window.find("register-address-radix-slider").label());
+        let mid = parse_slider_pos(window.find("register-row-0-radix-slider").label());
         assert!(
             mid > 0.05 && mid < 1.95,
             "expected slider highlight to be mid-transition between 0 and 2, got {mid}"
@@ -572,17 +581,13 @@ fn radix_multi_slider_animates_selection_highlight_on_click(cx: &mut TestAppCont
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.simulate_next_frame(cx);
         window.render_frame(cx);
-        let settled = parse_slider_pos(window.find("register-address-radix-slider").label());
+        let settled = parse_slider_pos(window.find("register-row-0-radix-slider").label());
         assert!(
             (settled - 2.0).abs() < 0.01,
             "expected slider highlight to settle at index 2, got {settled}"
         );
 
-        // Verify clicking 'h' on a row's radix slider updates that row's radix.
-        panel.update(cx, |panel, cx| {
-            panel.add_register(0, window, cx);
-        });
-        window.render_frame(cx);
+        // Verify clicking 'h' on the row's radix slider updates that row's radix.
         window.click("register-row-0-radix-h", cx);
         window.render_frame(cx);
         assert_eq!(panel.read(cx).rows[0].value_state.radix, Radix::Hex);

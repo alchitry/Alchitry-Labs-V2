@@ -33,10 +33,11 @@ use gpui_kit::{
 };
 use rfd::AsyncFileDialog;
 
-#[cfg(not(test))]
-use crate::ui::spawn_board_scan;
 use crate::{
-    services::settings::{load_project_workspace, update_project_workspace},
+    services::{
+        board_connections::{BoardConnections, BoardSnapshot},
+        settings::{load_project_workspace, update_project_workspace},
+    },
     ui::{
         ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
         DragSessionListener, LabsButtonExt, LabsDropdownMenu, MultiSliderOption,
@@ -149,6 +150,7 @@ pub(crate) struct RegisterInterfacePanel {
     address_input: Entity<InputState>,
     address_state: NumberFieldState,
     needs_address_sync: bool,
+    board_connections: Entity<BoardConnections>,
     board_connection: BoardConnectionState,
     connection: Option<RegisterConnection>,
     next_connection_id: u64,
@@ -302,6 +304,12 @@ impl RegisterInterfacePanel {
             },
         );
 
+        let board_connections = BoardConnections::global(cx);
+        let board_connections_sub = cx.observe(&board_connections, |panel, connections, cx| {
+            let snapshot = connections.read(cx).snapshot().clone();
+            panel.sync_connected_boards(&snapshot, cx);
+        });
+        let initial_snapshot = board_connections.read(cx).snapshot().clone();
         let initial_project_root = project_root_from_shared(&shared);
         let mut panel = Self {
             focus_handle: cx.focus_handle(),
@@ -312,6 +320,7 @@ impl RegisterInterfacePanel {
             address_input,
             address_state,
             needs_address_sync: false,
+            board_connections,
             board_connection: BoardConnectionState::default(),
             connection: None,
             next_connection_id: 0,
@@ -329,11 +338,11 @@ impl RegisterInterfacePanel {
             drag_bounds: ReorderBoundsRegistry::default(),
             tab_group: None,
             title_hovered: Rc::new(Cell::new(false)),
-            _subscriptions: vec![addr_sub],
+            _subscriptions: vec![addr_sub, board_connections_sub],
             #[cfg(test)]
             test_connect_hook: None,
         };
-        panel.refresh_devices(cx);
+        panel.sync_connected_boards(&initial_snapshot, cx);
         if let Some(root) = initial_project_root {
             match load_project_workspace(&root) {
                 Ok(Some(workspace)) => {
@@ -390,47 +399,21 @@ impl RegisterInterfacePanel {
         self.toolbar_scroll.scroll_handle()
     }
 
-    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        {
-            if self.test_connect_hook.is_some() {
-                return;
+    fn sync_connected_boards(&mut self, snapshot: &BoardSnapshot, cx: &mut Context<Self>) {
+        let count = self.board_connection.apply_snapshot(snapshot);
+        if self.connection.is_none() && self.paused_for_load.is_none() {
+            if let Some(error) = &snapshot.last_error {
+                self.status = format!("Device scan failed: {error}");
+            } else if snapshot.scanned || cfg!(test) {
+                self.status = if count == 0 {
+                    "No Alchitry boards found".to_owned()
+                } else {
+                    format!("{count} serial device(s) found")
+                };
             }
-            self.board_connection.clear();
-            if self.connection.is_none() && self.paused_for_load.is_none() {
-                self.status = "No Alchitry boards found".to_owned();
-            }
-            cx.notify();
-            self.notify_tab_group(cx);
         }
-        #[cfg(not(test))]
-        {
-            let generation = self.board_connection.next_refresh_generation();
-            spawn_board_scan(None, cx, move |panel, result, cx| {
-                if !panel.board_connection.is_current_generation(generation) {
-                    return;
-                }
-                match result {
-                    Ok(devices) => {
-                        let count = panel.board_connection.apply_devices(devices);
-                        if panel.connection.is_none() && panel.paused_for_load.is_none() {
-                            panel.status = if count == 0 {
-                                "No Alchitry boards found".to_owned()
-                            } else {
-                                format!("{count} serial device(s) found")
-                            };
-                        }
-                    }
-                    Err(error) => {
-                        if panel.connection.is_none() && panel.paused_for_load.is_none() {
-                            panel.status = format!("Device scan failed: {error}");
-                        }
-                    }
-                }
-                cx.notify();
-                panel.notify_tab_group(cx);
-            });
-        }
+        cx.notify();
+        self.notify_tab_group(cx);
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -511,9 +494,11 @@ impl RegisterInterfacePanel {
             return;
         }
 
+        let connections = self.board_connections.read(cx).handle();
         let thread_stop = stop.clone();
         thread::spawn(move || {
             register_worker(
+                connections,
                 board,
                 index,
                 baud,
@@ -670,42 +655,48 @@ impl RegisterInterfacePanel {
             self.notify_tab_group(cx);
             cx.notify();
 
-            spawn_board_scan(
-                Some(Duration::from_millis(150)),
-                cx,
-                move |panel, result, cx| {
+            let connections = self.board_connections.read(cx).handle();
+            cx.spawn(async move |panel, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let snapshot = cx
+                    .background_executor()
+                    .spawn(
+                        async move { connections.refresh_and_snapshot(Duration::from_millis(600)) },
+                    )
+                    .await;
+                let _ = panel.update(cx, |panel, cx| {
                     if panel.connection.is_some()
                         || !panel.auto_reconnect_on_load
                         || panel.paused_for_load.is_some()
                     {
                         return;
                     }
-                    match result {
-                        Ok(devices) => {
-                            let target = (board, index);
-                            let target_present = devices.contains(&target);
-                            panel.board_connection.apply_devices(devices);
-                            if target_present {
-                                panel.board_connection.select(Some(target));
-                                panel.establish_connection(board, index, baud, "Reconnected", cx);
-                            } else {
-                                panel.status = format!(
-                                    "Reconnect failed: {} · {} is no longer available",
-                                    board.name(),
-                                    index + 1
-                                );
-                                panel.notify_tab_group(cx);
-                                cx.notify();
-                            }
-                        }
-                        Err(error) => {
-                            panel.status = format!("Reconnect failed: {error}");
-                            panel.notify_tab_group(cx);
-                            cx.notify();
-                        }
+                    if let Some(error) = &snapshot.last_error {
+                        panel.status = format!("Reconnect failed: {error}");
+                        panel.notify_tab_group(cx);
+                        cx.notify();
+                        return;
                     }
-                },
-            );
+                    let target = (board, index);
+                    let target_present = snapshot.has_board_at(board, index);
+                    panel.board_connection.apply_snapshot(&snapshot);
+                    if target_present {
+                        panel.board_connection.select(Some(target));
+                        panel.establish_connection(board, index, baud, "Reconnected", cx);
+                    } else {
+                        panel.status = format!(
+                            "Reconnect failed: {} · {} is no longer available",
+                            board.name(),
+                            index + 1
+                        );
+                        panel.notify_tab_group(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -2545,7 +2536,6 @@ impl Render for RegisterInterfacePanel {
                     panel.board_connection.select(Some(device));
                     cx.notify();
                 },
-                |panel, _, cx| panel.refresh_devices(cx),
                 |panel, _, cx| panel.connect(cx),
                 |panel, _, cx| panel.disconnect(cx),
                 |panel, _, cx| panel.toggle_auto_reconnect(cx),
@@ -2565,19 +2555,53 @@ impl Render for RegisterInterfacePanel {
         let show_config = self.show_config;
         let address_radix = self.address_state.radix;
 
-        let address_input_view = {
-            let mut input = text_input(&self.address_input).invalid(!self.address_state.valid);
-            if address_radix != Radix::Decimal {
-                input = input.prefix(
-                    div()
-                        .text_sm()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_color(theme.muted_foreground)
-                        .child(address_radix.prefix()),
-                );
-            }
-            input
+        let address_radix_btn = {
+            let panel_for_menu = panel_entity.clone();
+            Button::new("register-address-radix")
+                .secondary()
+                .xsmall()
+                .compact()
+                .dropdown_caret(true)
+                .px_1p5()
+                .font_family(theme.mono_font_family.clone())
+                .label(address_radix.prefix())
+                .tooltip(format!(
+                    "Address radix: {} · Click to switch",
+                    address_radix.name()
+                ))
+                .dropdown_menu(move |mut menu, window, _cx| {
+                    for radix in Radix::ALL {
+                        let panel_view = panel_for_menu.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{}  {}", radix.prefix(), radix.name()))
+                                .checked(address_radix == radix)
+                                .on_click(window.listener_for(
+                                    &panel_view,
+                                    move |panel, _, _, cx| {
+                                        panel.set_address_radix(radix, cx);
+                                    },
+                                )),
+                        );
+                    }
+                    menu
+                })
         };
+
+        let address_input_view = text_input(&self.address_input)
+            .invalid(!self.address_state.valid)
+            .prefix(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .ml(px(-4.))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .child(address_radix_btn)
+                    .child(div().w(px(1.)).h(px(16.)).bg(theme.border)),
+            );
 
         let mut add_btn = secondary_button("register-add-address", "Add Address", cx)
             .flex_shrink_0()
@@ -2677,18 +2701,6 @@ impl Render for RegisterInterfacePanel {
             },
         );
 
-        let address_radix_view = cx.entity().downgrade();
-        let address_radix_slider = radix_selector(
-            "register-address".to_owned(),
-            address_radix,
-            window,
-            cx,
-            move |radix, _, cx| {
-                let _ =
-                    address_radix_view.update(cx, |panel, cx| panel.set_address_radix(radix, cx));
-            },
-        );
-
         let toolbar_content = div()
             .flex_none()
             .min_w_full()
@@ -2699,10 +2711,9 @@ impl Render for RegisterInterfacePanel {
             .px_3()
             .py_2()
             .child(connection_controls)
-            .child(address_radix_slider)
             .child(labeled_field(
                 "Address",
-                px(136.),
+                px(164.),
                 !self.address_state.valid,
                 address_input_view,
                 cx,
