@@ -30,10 +30,9 @@ use gpui_kit::{
     *,
 };
 
-#[cfg(not(test))]
-use crate::ui::spawn_board_scan;
 use crate::{
     panels::editor::minimal_text_edit,
+    services::board_connections::{BoardConnections, BoardSnapshot},
     ui::{
         BoardConnectionControls, BoardConnectionState, EditorSearchBar, MultiSliderOption,
         SerialBoardConnectionControls, fading_tab_close_button, multi_slider_compact,
@@ -91,6 +90,8 @@ pub(crate) struct SerialTerminalPanel {
     search_bar: Entity<EditorSearchBar>,
     baud_input: Entity<InputState>,
     shell: WeakEntity<WorkspaceShell>,
+    board_connections: Entity<BoardConnections>,
+    _board_connections_subscription: Subscription,
     board_connection: BoardConnectionState,
     connection: Option<SerialConnection>,
     next_connection_id: u64,
@@ -216,11 +217,19 @@ impl SerialTerminalPanel {
         baud_input.update(cx, |input, cx| {
             input.set_value(DEFAULT_BAUD_RATE.to_string(), window, cx);
         });
+        let board_connections = BoardConnections::global(cx);
+        let board_connections_sub = cx.observe(&board_connections, |panel, connections, cx| {
+            let snapshot = connections.read(cx).snapshot().clone();
+            panel.sync_connected_boards(&snapshot, cx);
+        });
+        let initial_snapshot = board_connections.read(cx).snapshot().clone();
         let mut panel = Self {
             editor,
             search_bar,
             baud_input,
             shell,
+            board_connections,
+            _board_connections_subscription: board_connections_sub,
             board_connection: BoardConnectionState::default(),
             connection: None,
             next_connection_id: 0,
@@ -240,7 +249,7 @@ impl SerialTerminalPanel {
             #[cfg(test)]
             test_connect_hook: None,
         };
-        panel.refresh_devices(cx);
+        panel.sync_connected_boards(&initial_snapshot, cx);
         panel
     }
 
@@ -306,47 +315,21 @@ impl SerialTerminalPanel {
         self.connect(cx);
     }
 
-    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        {
-            if self.test_connect_hook.is_some() {
-                return;
+    fn sync_connected_boards(&mut self, snapshot: &BoardSnapshot, cx: &mut Context<Self>) {
+        let count = self.board_connection.apply_snapshot(snapshot);
+        if self.connection.is_none() && self.paused_for_load.is_none() {
+            if let Some(error) = &snapshot.last_error {
+                self.status = format!("Device scan failed: {error}");
+            } else if snapshot.scanned || cfg!(test) {
+                self.status = if count == 0 {
+                    "No Alchitry boards found".to_owned()
+                } else {
+                    format!("{count} serial device(s) found")
+                };
             }
-            self.board_connection.clear();
-            if self.connection.is_none() && self.paused_for_load.is_none() {
-                self.status = "No Alchitry boards found".to_owned();
-            }
-            cx.notify();
-            self.notify_tab_group(cx);
         }
-        #[cfg(not(test))]
-        {
-            let generation = self.board_connection.next_refresh_generation();
-            spawn_board_scan(None, cx, move |panel, result, cx| {
-                if !panel.board_connection.is_current_generation(generation) {
-                    return;
-                }
-                match result {
-                    Ok(devices) => {
-                        let count = panel.board_connection.apply_devices(devices);
-                        if panel.connection.is_none() && panel.paused_for_load.is_none() {
-                            panel.status = if count == 0 {
-                                "No Alchitry boards found".to_owned()
-                            } else {
-                                format!("{count} serial device(s) found")
-                            };
-                        }
-                    }
-                    Err(error) => {
-                        if panel.connection.is_none() && panel.paused_for_load.is_none() {
-                            panel.status = format!("Device scan failed: {error}");
-                        }
-                    }
-                }
-                cx.notify();
-                panel.notify_tab_group(cx);
-            });
-        }
+        cx.notify();
+        self.notify_tab_group(cx);
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -415,10 +398,13 @@ impl SerialTerminalPanel {
             return;
         }
 
+        let connections = self.board_connections.read(cx).handle();
         let thread_stop = stop.clone();
         let (writer, writes) = async_channel::unbounded();
         let (events, receiver) = async_channel::unbounded();
-        thread::spawn(move || serial_worker(board, index, baud, thread_stop, writes, events));
+        thread::spawn(move || {
+            serial_worker(connections, board, index, baud, thread_stop, writes, events)
+        });
         self.connection = Some(SerialConnection {
             id: connection_id,
             board,
@@ -476,42 +462,48 @@ impl SerialTerminalPanel {
             self.notify_tab_group(cx);
             cx.notify();
 
-            spawn_board_scan(
-                Some(Duration::from_millis(150)),
-                cx,
-                move |panel, result, cx| {
+            let connections = self.board_connections.read(cx).handle();
+            cx.spawn(async move |panel, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let snapshot = cx
+                    .background_executor()
+                    .spawn(
+                        async move { connections.refresh_and_snapshot(Duration::from_millis(600)) },
+                    )
+                    .await;
+                let _ = panel.update(cx, |panel, cx| {
                     if panel.connection.is_some()
                         || !panel.auto_reconnect_on_load
                         || panel.paused_for_load.is_some()
                     {
                         return;
                     }
-                    match result {
-                        Ok(devices) => {
-                            let target = (board, index);
-                            let target_present = devices.contains(&target);
-                            panel.board_connection.apply_devices(devices);
-                            if target_present {
-                                panel.board_connection.select(Some(target));
-                                panel.establish_connection(board, index, baud, "Reconnected", cx);
-                            } else {
-                                panel.status = format!(
-                                    "Reconnect failed: {} · {} is no longer available",
-                                    board.name(),
-                                    index + 1
-                                );
-                                panel.notify_tab_group(cx);
-                                cx.notify();
-                            }
-                        }
-                        Err(error) => {
-                            panel.status = format!("Reconnect failed: {error}");
-                            panel.notify_tab_group(cx);
-                            cx.notify();
-                        }
+                    if let Some(error) = &snapshot.last_error {
+                        panel.status = format!("Reconnect failed: {error}");
+                        panel.notify_tab_group(cx);
+                        cx.notify();
+                        return;
                     }
-                },
-            );
+                    let target = (board, index);
+                    let target_present = snapshot.has_board_at(board, index);
+                    panel.board_connection.apply_snapshot(&snapshot);
+                    if target_present {
+                        panel.board_connection.select(Some(target));
+                        panel.establish_connection(board, index, baud, "Reconnected", cx);
+                    } else {
+                        panel.status = format!(
+                            "Reconnect failed: {} · {} is no longer available",
+                            board.name(),
+                            index + 1
+                        );
+                        panel.notify_tab_group(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -826,7 +818,6 @@ impl Render for SerialTerminalPanel {
                     panel.board_connection.select(Some(device));
                     cx.notify();
                 },
-                |panel, _, cx| panel.refresh_devices(cx),
                 |panel, _, cx| panel.connect(cx),
                 |panel, _, cx| panel.disconnect(cx),
                 |panel, _, cx| panel.toggle_auto_reconnect(cx),

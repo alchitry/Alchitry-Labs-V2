@@ -26,8 +26,6 @@ pub(crate) mod tree_view;
 pub(crate) mod waveform_graph;
 
 pub(crate) use animated_visibility::{VisibilityTransition, animated_visibility};
-#[cfg(not(test))]
-pub(crate) use board_connection::spawn_board_scan;
 pub(crate) use board_connection::{
     BoardConnectionControls, BoardConnectionState, SerialBoardConnectionControls,
 };

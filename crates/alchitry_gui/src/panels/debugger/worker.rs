@@ -11,7 +11,7 @@ use std::{
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_interface::{
-    UsbUtil, XilinxInstruction, XilinxJtag,
+    XilinxInstruction, XilinxJtag,
     debugger::{
         CAP_BIT_EXACT, CAP_BITSTREAM_RLE, CAP_COMPACTOR, CAP_POW2_PACK, CAP_WORD_RLE, CaptureState,
         CoreInfo, CoreStatus, DebugClient, DebugProfile, DebugTransport, DecodedCapture,
@@ -19,6 +19,8 @@ use alchitry_interface::{
         decode_full_paged_bitstream, decode_full_raw_bitstream, decode_simple_raw,
     },
 };
+
+use crate::services::board_connections::{BoardConnectionsHandle, ExclusiveUsbSession};
 
 const MAX_STREAM_BUFFER_WORDS: usize = 65_536;
 const STREAM_UI_UPDATE_INTERVAL: Duration = Duration::from_millis(200);
@@ -75,6 +77,8 @@ fn chain_to_instruction(chain: u8) -> XilinxInstruction {
 }
 
 fn open_transport(
+    connections: &BoardConnectionsHandle,
+    session: &ExclusiveUsbSession,
     board: Board,
     index: usize,
     mode: DebuggerTransportMode,
@@ -87,11 +91,7 @@ fn open_transport(
                     board.name()
                 ));
             }
-            let ftdi = UsbUtil::open_ftdi_device(Some(board), index)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| {
-                    format!("Could not open {} JTAG device {}", board.name(), index + 1)
-                })?;
+            let ftdi = connections.open_ftdi_in_session(session, board, index)?;
             let jtag = XilinxJtag::init(ftdi, board).map_err(|e| e.to_string())?;
             let transport = JtagDebugTransport::new(jtag)
                 .map_err(|e| e.to_string())?
@@ -101,15 +101,7 @@ fn open_transport(
             Ok(Box::new(transport))
         }
         DebuggerTransportMode::Uart { baud } => {
-            let serial = UsbUtil::open_serial(board, index)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| {
-                    format!(
-                        "Could not open {} serial device {}",
-                        board.name(),
-                        index + 1
-                    )
-                })?;
+            let serial = connections.open_serial_in_session(session, board, index)?;
             let transport =
                 UartDebugTransport::new(serial, baud.max(9600)).map_err(|e| e.to_string())?;
             Ok(Box::new(transport))
@@ -118,6 +110,7 @@ fn open_transport(
 }
 
 pub(crate) fn debugger_worker(
+    connections: BoardConnectionsHandle,
     board: Board,
     index: usize,
     mode: DebuggerTransportMode,
@@ -126,10 +119,8 @@ pub(crate) fn debugger_worker(
     events: async_channel::Sender<DebuggerEvent>,
 ) {
     let result = (|| -> Result<(), String> {
-        let _lock = UsbUtil::lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let transport = open_transport(board, index, mode)?;
+        let session = connections.acquire_exclusive_session();
+        let transport = open_transport(&connections, &session, board, index, mode)?;
         let mut client = DebugClient::new(transport);
         run_client_loop(&mut client, &stop, &commands, &events)
     })();

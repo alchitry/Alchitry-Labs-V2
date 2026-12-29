@@ -10,11 +10,10 @@ use std::{
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_build::board_bitstream_path;
 use alchitry_interface::{
-    LoadStage, LogListener, ProgressBarHandle, UsbBackend, UsbUtil, erase, erase_with_backend,
-    load_file, load_file_with_backend, prepare_bitstream, set_log_listener,
+    LoadStage, LogListener, ProgressBarHandle, prepare_bitstream, set_log_listener,
 };
 
-use crate::services::project::load_saved_workspace;
+use crate::services::{board_connections::BoardConnectionsHandle, project::load_saved_workspace};
 
 use super::{JobEvent, LoadEvent, LoadFailureKind, LoadTarget, finish_job};
 
@@ -28,6 +27,7 @@ struct LoadFailure {
 pub(super) fn run_load(
     project: &Path,
     target: LoadTarget,
+    connections: &BoardConnectionsHandle,
     cancelled: &AtomicBool,
     events: &async_channel::Sender<JobEvent>,
 ) {
@@ -69,7 +69,7 @@ pub(super) fn run_load(
             0,
             bitstream_path.as_deref(),
             target,
-            None,
+            connections,
             true,
             cancelled,
             events,
@@ -84,7 +84,7 @@ pub(super) fn run_load_bin(
     board_index: usize,
     bitstream_path: Option<&Path>,
     target: LoadTarget,
-    backend: Option<UsbBackend>,
+    connections: &BoardConnectionsHandle,
     cancelled: &AtomicBool,
     events: &async_channel::Sender<JobEvent>,
 ) {
@@ -93,7 +93,7 @@ pub(super) fn run_load_bin(
         board_index,
         bitstream_path,
         target,
-        backend,
+        connections,
         false,
         cancelled,
         events,
@@ -107,7 +107,7 @@ fn execute_board_load(
     board_index: usize,
     bitstream_path: Option<&Path>,
     target: LoadTarget,
-    backend: Option<UsbBackend>,
+    connections: &BoardConnectionsHandle,
     from_project: bool,
     cancelled: &AtomicBool,
     events: &async_channel::Sender<JobEvent>,
@@ -202,20 +202,15 @@ fn execute_board_load(
     }
 
     let _ = events.send_blocking(JobEvent::Load(LoadEvent::Stage(LoadStage::DetectingBoard)));
-    let attached_boards = match backend {
-        Some(backend) => UsbUtil::try_detect_attached_boards_with_backend(backend),
-        None => UsbUtil::try_detect_attached_boards(),
-    }
-    .map_err(|error| LoadFailure {
-        kind: LoadFailureKind::Hardware,
-        title: "USB detection failed".to_owned(),
-        summary: format!("Could not detect attached boards: {error}"),
-        detail: Some(error.to_string()),
-    })?;
-    if !attached_boards
-        .get(&Some(board))
-        .is_some_and(|count| *count > board_index)
-    {
+    let snapshot = connections
+        .query_boards_for_load()
+        .map_err(|error| LoadFailure {
+            kind: LoadFailureKind::Hardware,
+            title: "USB detection failed".to_owned(),
+            summary: format!("Could not detect attached boards: {error}"),
+            detail: Some(error),
+        })?;
+    if !snapshot.has_board_at(board, board_index) {
         return Err(LoadFailure {
             kind: LoadFailureKind::NoBoard,
             title: "Board not detected".to_owned(),
@@ -246,10 +241,7 @@ fn execute_board_load(
                 summary: "Missing bitstream path.".to_owned(),
                 detail: None,
             })?;
-            match backend {
-                Some(backend) => load_file_with_backend(board, board_index, path, false, backend),
-                None => load_file(board, board_index, path, false),
-            }
+            connections.load_file(board, board_index, path, false)
         }
         LoadTarget::Flash => {
             let path = bitstream_path.ok_or_else(|| LoadFailure {
@@ -258,15 +250,9 @@ fn execute_board_load(
                 summary: "Missing bitstream path.".to_owned(),
                 detail: None,
             })?;
-            match backend {
-                Some(backend) => load_file_with_backend(board, board_index, path, true, backend),
-                None => load_file(board, board_index, path, true),
-            }
+            connections.load_file(board, board_index, path, true)
         }
-        LoadTarget::Erase => match backend {
-            Some(backend) => erase_with_backend(board, board_index, backend),
-            None => erase(board, board_index),
-        },
+        LoadTarget::Erase => connections.erase(board, board_index),
     }
     .map_err(|error| {
         let message = error.to_string();

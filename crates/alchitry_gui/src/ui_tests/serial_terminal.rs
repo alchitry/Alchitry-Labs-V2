@@ -5,11 +5,15 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use gpui_kit::{AppContext, EntityInputHandler, Focusable, TestAppContext, test::TestWindowExt};
+use gpui_kit::{
+    AppContext, EntityInputHandler, Focusable, TestAppContext,
+    test::{TestQueryExt, TestWindowExt},
+};
 
 use crate::{
     panels::serial_terminal::{ClearSerialTerminal, DisplayMode, Timestamp},
     services::{
+        board_connections::BoardConnections,
         jobs::{JobEvent, JobHandle},
         settings::{SavedPane, SavedTab},
     },
@@ -400,8 +404,24 @@ fn serial_terminal_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut Tes
                 })));
                 open_project_for_ui_test(shell, project_path, window, cx);
             });
+            let project_board = shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.info.board)
+                .expect("test project should have a target board");
+            BoardConnections::set_boards_for_test(&[project_board], cx);
             window.render_frame(cx);
             window.click("serial-terminal", cx);
+            window.render_frame(cx);
+
+            // Board dropdown auto-populates from BoardConnections and has no Refresh item.
+            window.click("serial-device-selector", cx);
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Refresh").is_none());
+            window.click("serial-device-selector", cx);
             window.render_frame(cx);
 
             let panel = shell.read(cx).serial_terminals[0].clone();

@@ -11,8 +11,10 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_interface::{
-    SerialDevice, UsbUtil, group_contiguous_ranges, read_register, read_registers, write_register,
+    SerialDevice, group_contiguous_ranges, read_register, read_registers, write_register,
 };
+
+use crate::services::board_connections::BoardConnectionsHandle;
 
 #[derive(Debug)]
 pub(super) enum RegisterCommand {
@@ -50,6 +52,7 @@ pub(super) enum RegisterEvent {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn register_worker(
+    connections: BoardConnectionsHandle,
     board: Board,
     index: usize,
     baud: u32,
@@ -60,18 +63,8 @@ pub(super) fn register_worker(
     events: async_channel::Sender<RegisterEvent>,
 ) {
     let result = (|| -> Result<(), String> {
-        let _lock = UsbUtil::lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let device = UsbUtil::open_serial(board, index)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| {
-                format!(
-                    "Could not open {} serial device {}",
-                    board.name(),
-                    index + 1
-                )
-            })?;
+        let session = connections.acquire_exclusive_session();
+        let device = connections.open_serial_in_session(&session, board, index)?;
         run_worker_loop(
             device,
             baud,

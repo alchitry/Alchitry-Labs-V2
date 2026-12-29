@@ -1,13 +1,13 @@
-//! Reusable board detection state and connection toolbar controls shared across
+//! Reusable board selection state and connection toolbar controls shared across
 //! the Serial Terminal, Register Interface, and Hardware Debugger panels.
+//!
+//! Available boards are automatically populated from the central
+//! [`crate::services::board_connections::BoardConnections`] manager (which scans
+//! every 250 ms), so no manual Refresh button is shown in the UI.
 
-use std::{collections::HashMap, rc::Rc};
-#[cfg(not(test))]
-use std::{thread, time::Duration};
+use std::rc::Rc;
 
 use alchitry_boards::Board;
-#[cfg(not(test))]
-use alchitry_interface::UsbUtil;
 use gpui_kit::{
     base::Disableable as _,
     component::{Icon, Sizable as _, input::InputState, menu::PopupMenuItem},
@@ -15,14 +15,17 @@ use gpui_kit::{
     *,
 };
 
-use crate::ui::{LabsButtonExt, LabsDropdownMenu, dropdown_button, text_input, toggle_icon_button};
+use crate::{
+    services::board_connections::{BoardSnapshot, ConnectedBoard},
+    ui::{LabsButtonExt, LabsDropdownMenu, dropdown_button, text_input, toggle_icon_button},
+};
 
-/// Shared state for tracking detected Alchitry boards and the active selection.
+/// Panel-local selection state synchronized with the central
+/// [`crate::services::board_connections::BoardConnections`] manager.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct BoardConnectionState {
     devices: Vec<(Board, usize)>,
     selected_device: Option<(Board, usize)>,
-    refresh_generation: u64,
 }
 
 impl BoardConnectionState {
@@ -73,73 +76,14 @@ impl BoardConnectionState {
         count
     }
 
-    #[cfg(test)]
-    pub(crate) fn apply_scan_result(&mut self, found: HashMap<Option<Board>, usize>) -> usize {
-        self.apply_devices(collect_detected_devices(found))
-    }
-
-    #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn next_refresh_generation(&mut self) -> u64 {
-        self.refresh_generation = self.refresh_generation.wrapping_add(1);
-        self.refresh_generation
-    }
-
-    #[cfg_attr(test, allow(dead_code))]
-    pub(crate) fn is_current_generation(&self, generation: u64) -> bool {
-        self.refresh_generation == generation
+    pub(crate) fn apply_snapshot(&mut self, snapshot: &BoardSnapshot) -> usize {
+        self.apply_devices(snapshot.device_tuples())
     }
 }
 
 /// Formats a detected board and zero-based device index for menus and labels.
 pub(crate) fn format_board_device(board: Board, index: usize) -> String {
-    format!("{} · {}", board.name(), index + 1)
-}
-
-/// Flattens and deterministically sorts the map returned by `UsbUtil::try_detect_attached_boards`.
-pub(crate) fn collect_detected_devices(
-    found: HashMap<Option<Board>, usize>,
-) -> Vec<(Board, usize)> {
-    let mut devices = found
-        .into_iter()
-        .filter_map(|(board, count)| board.map(|board| (board, count)))
-        .flat_map(|(board, count)| (0..count).map(move |index| (board, index)))
-        .collect::<Vec<_>>();
-    devices.sort_by_key(|(board, index)| (board.name(), *index));
-    devices
-}
-
-/// Runs a non-blocking USB board scan off the UI thread (with optional settle
-/// delay after FPGA programming) and delivers the detected board list back to
-/// the caller entity.
-#[cfg(not(test))]
-pub(crate) fn spawn_board_scan<V: 'static>(
-    delay: Option<Duration>,
-    cx: &mut Context<V>,
-    on_result: impl FnOnce(&mut V, Result<Vec<(Board, usize)>, String>, &mut Context<V>) + 'static,
-) {
-    let entity = cx.entity().downgrade();
-    let (sender, receiver) = async_channel::bounded(1);
-    thread::spawn(move || {
-        if let Some(delay) = delay {
-            thread::sleep(delay);
-        }
-        let _lock = UsbUtil::lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let result = UsbUtil::try_detect_attached_boards()
-            .map(collect_detected_devices)
-            .map_err(|error| error.to_string());
-        let _ = sender.send_blocking(result);
-    });
-    cx.spawn(async move |_, cx| {
-        let Ok(result) = receiver.recv().await else {
-            return;
-        };
-        let _ = entity.update(cx, |view, cx| {
-            on_result(view, result, cx);
-        });
-    })
-    .detach();
+    ConnectedBoard::new(board, index).panel_label()
 }
 
 type SelectHandler<V> = Rc<dyn Fn(&mut V, (Board, usize), &mut Window, &mut Context<V>)>;
@@ -161,7 +105,6 @@ pub(crate) struct BoardConnectionControls<V: 'static> {
     connected: bool,
     auto_reconnect_on_load: bool,
     on_select: SelectHandler<V>,
-    on_refresh: ActionHandler<V>,
     on_connect: ActionHandler<V>,
     on_disconnect: ActionHandler<V>,
     on_toggle_reconnect: ActionHandler<V>,
@@ -178,7 +121,6 @@ impl<V: 'static> BoardConnectionControls<V> {
         connected: bool,
         auto_reconnect_on_load: bool,
         on_select: impl Fn(&mut V, (Board, usize), &mut Window, &mut Context<V>) + 'static,
-        on_refresh: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
         on_connect: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
         on_disconnect: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
         on_toggle_reconnect: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
@@ -193,7 +135,6 @@ impl<V: 'static> BoardConnectionControls<V> {
             connected,
             auto_reconnect_on_load,
             on_select: Rc::new(on_select),
-            on_refresh: Rc::new(on_refresh),
             on_connect: Rc::new(on_connect),
             on_disconnect: Rc::new(on_disconnect),
             on_toggle_reconnect: Rc::new(on_toggle_reconnect),
@@ -211,7 +152,6 @@ impl<V: 'static> BoardConnectionControls<V> {
 
         let entity_for_menu = self.entity.clone();
         let on_select = self.on_select;
-        let on_refresh = self.on_refresh;
         let device_button = dropdown_button(self.device_selector_id, device_label, cx)
             .small()
             .flex_shrink_0()
@@ -236,15 +176,7 @@ impl<V: 'static> BoardConnectionControls<V> {
                         );
                     }
                 }
-                let view = entity_for_menu.clone();
-                let on_refresh = on_refresh.clone();
-                menu.separator()
-                    .item(PopupMenuItem::new("Refresh").on_click(window.listener_for(
-                        &view,
-                        move |panel, _, window, cx| {
-                            on_refresh(panel, window, cx);
-                        },
-                    )))
+                menu
             });
 
         let on_connect = self.on_connect;
@@ -342,6 +274,9 @@ mod tests {
     use std::collections::HashMap;
 
     use alchitry_boards::Board;
+    use alchitry_interface::UsbBackend;
+
+    use crate::services::board_connections::BoardSnapshot;
 
     use super::BoardConnectionState;
 
@@ -354,7 +289,8 @@ mod tests {
         found.insert(Some(Board::Cu), 1);
         found.insert(Some(Board::Au), 2);
         found.insert(None, 3);
-        let count = state.apply_scan_result(found);
+        let snap1 = BoardSnapshot::from_detection_map(found, UsbBackend::LibUsb, 1);
+        let count = state.apply_snapshot(&snap1);
         assert_eq!(count, 3);
         assert_eq!(
             state.devices(),
@@ -368,20 +304,16 @@ mod tests {
         let mut found2 = HashMap::new();
         found2.insert(Some(Board::Au), 1);
         found2.insert(Some(Board::Cu), 1);
-        state.apply_scan_result(found2);
+        let snap2 = BoardSnapshot::from_detection_map(found2, UsbBackend::LibUsb, 2);
+        state.apply_snapshot(&snap2);
         assert_eq!(state.selected(), Some((Board::Cu, 0)));
 
         // When selected board disconnects, selection falls back to first attached board.
         let mut found3 = HashMap::new();
         found3.insert(Some(Board::Au), 1);
-        state.apply_scan_result(found3);
+        let snap3 = BoardSnapshot::from_detection_map(found3, UsbBackend::LibUsb, 3);
+        state.apply_snapshot(&snap3);
         assert_eq!(state.selected(), Some((Board::Au, 0)));
-
-        // Refresh generation tracks stale async scans.
-        let g1 = state.next_refresh_generation();
-        let g2 = state.next_refresh_generation();
-        assert!(!state.is_current_generation(g1));
-        assert!(state.is_current_generation(g2));
 
         state.clear();
         assert!(state.devices().is_empty());

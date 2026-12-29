@@ -14,8 +14,10 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_build::{BuildConfig, TimingSummary, UtilizationSummary};
-use alchitry_interface::{LoadStage, UsbBackend};
+use alchitry_interface::LoadStage;
 use alchitry_library::ComponentLibrary;
+
+use crate::services::board_connections::BoardConnectionsHandle;
 
 use build::run_build;
 pub(crate) use build::{BUILD_FAILED, build_completed_status};
@@ -127,13 +129,16 @@ enum JobKind {
         config: BuildConfig,
         component_library: ComponentLibrary,
     },
-    Load(LoadTarget),
+    Load {
+        target: LoadTarget,
+        connections: BoardConnectionsHandle,
+    },
     LoadBin {
         board: Board,
         board_index: usize,
         bin_path: Option<PathBuf>,
         target: LoadTarget,
-        backend: Option<UsbBackend>,
+        connections: BoardConnectionsHandle,
     },
     Simulation {
         config: SimulationJobConfig,
@@ -228,8 +233,14 @@ impl JobHandle {
         )
     }
 
-    pub fn load(project: PathBuf, target: LoadTarget) -> Self {
-        Self::start(project, JobKind::Load(target))
+    pub fn load(project: PathBuf, target: LoadTarget, connections: BoardConnectionsHandle) -> Self {
+        Self::start(
+            project,
+            JobKind::Load {
+                target,
+                connections,
+            },
+        )
     }
 
     pub fn load_bin(
@@ -237,7 +248,7 @@ impl JobHandle {
         board_index: usize,
         bin_path: Option<PathBuf>,
         target: LoadTarget,
-        backend: Option<UsbBackend>,
+        connections: BoardConnectionsHandle,
     ) -> Self {
         Self::start(
             PathBuf::new(),
@@ -246,7 +257,7 @@ impl JobHandle {
                 board_index,
                 bin_path,
                 target,
-                backend,
+                connections,
             },
         )
     }
@@ -334,7 +345,7 @@ impl JobHandle {
             }
             JobKind::InitializeTemplateIpCores { .. } => IpRegenerationTarget::All,
             JobKind::Build { .. }
-            | JobKind::Load(_)
+            | JobKind::Load { .. }
             | JobKind::LoadBin { .. }
             | JobKind::Simulation { .. }
             | JobKind::VivadoIpCatalog { .. } => IpRegenerationTarget::None,
@@ -364,21 +375,28 @@ impl JobHandle {
                         &worker_control.cancelled,
                         &sender,
                     ),
-                    JobKind::Load(target) => {
-                        run_load(&project, target, &worker_control.cancelled, &sender)
-                    }
+                    JobKind::Load {
+                        target,
+                        connections,
+                    } => run_load(
+                        &project,
+                        target,
+                        &connections,
+                        &worker_control.cancelled,
+                        &sender,
+                    ),
                     JobKind::LoadBin {
                         board,
                         board_index,
                         bin_path,
                         target,
-                        backend,
+                        connections,
                     } => run_load_bin(
                         board,
                         board_index,
                         bin_path.as_deref(),
                         target,
-                        backend,
+                        &connections,
                         &worker_control.cancelled,
                         &sender,
                     ),
@@ -485,8 +503,15 @@ mod tests {
     use alchitry_library::{create_project, list_templates};
 
     use alchitry_boards::Board;
+    use alchitry_interface::UsbBackend;
+
+    use crate::services::board_connections::BoardConnectionsHandle;
 
     use super::{JobEvent, JobHandle, LoadTarget, SimulationJobConfig};
+
+    fn test_connections() -> BoardConnectionsHandle {
+        BoardConnectionsHandle::new_passive(UsbBackend::LibUsb)
+    }
 
     struct TestDirectory(PathBuf);
 
@@ -564,7 +589,11 @@ mod tests {
     #[test]
     fn load_job_reports_missing_project_as_failed() {
         let temp = TestDirectory::new();
-        let job = JobHandle::load(temp.0.join("missing.alp"), LoadTarget::Flash);
+        let job = JobHandle::load(
+            temp.0.join("missing.alp"),
+            LoadTarget::Flash,
+            test_connections(),
+        );
         assert!(matches!(terminal_event(job), JobEvent::Failed(_)));
     }
 
@@ -572,7 +601,7 @@ mod tests {
     fn load_job_without_bitstream_suggests_building_first() {
         let temp = TestDirectory::new();
         let project = create_cu_project(&temp.0);
-        let job = JobHandle::load(project, LoadTarget::Flash);
+        let job = JobHandle::load(project, LoadTarget::Flash, test_connections());
         let JobEvent::Failed(error) = terminal_event(job) else {
             panic!("expected a failed load job");
         };
@@ -593,7 +622,7 @@ mod tests {
         fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
         fs::write(&bin_path, b"dummy bitstream").unwrap();
 
-        let job = JobHandle::load(project, LoadTarget::Ram);
+        let job = JobHandle::load(project, LoadTarget::Ram, test_connections());
         let JobEvent::Failed(error) = terminal_event(job) else {
             panic!("expected a failed load job");
         };
@@ -613,7 +642,7 @@ mod tests {
         fs::create_dir_all(bit_path.parent().unwrap()).unwrap();
         fs::write(&bit_path, b"corrupt bit file").unwrap();
 
-        let job = JobHandle::load(project, LoadTarget::Ram);
+        let job = JobHandle::load(project, LoadTarget::Ram, test_connections());
         let JobEvent::Failed(error) = terminal_event(job) else {
             panic!("expected a failed load job");
         };
@@ -631,14 +660,20 @@ mod tests {
             0,
             Some(corrupt_bit.clone()),
             LoadTarget::Flash,
-            None,
+            test_connections(),
         );
         let JobEvent::Failed(error) = terminal_event(job) else {
             panic!("expected corrupt .bit load to fail");
         };
         assert!(error.contains("Invalid bitstream"), "error was: {error}");
 
-        let cu_job = JobHandle::load_bin(Board::Cu, 0, Some(corrupt_bit), LoadTarget::Flash, None);
+        let cu_job = JobHandle::load_bin(
+            Board::Cu,
+            0,
+            Some(corrupt_bit),
+            LoadTarget::Flash,
+            test_connections(),
+        );
         let JobEvent::Failed(cu_error) = terminal_event(cu_job) else {
             panic!("expected .bit load on Cu to fail");
         };
@@ -654,7 +689,7 @@ mod tests {
         contents["project"].as_object_mut().unwrap().remove("board");
         fs::write(&project, serde_json::to_vec_pretty(&contents).unwrap()).unwrap();
 
-        let job = JobHandle::load(project, LoadTarget::Erase);
+        let job = JobHandle::load(project, LoadTarget::Erase, test_connections());
         let JobEvent::Failed(error) = terminal_event(job) else {
             panic!("expected a failed load job");
         };

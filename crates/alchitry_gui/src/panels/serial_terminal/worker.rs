@@ -8,7 +8,8 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use alchitry_interface::UsbUtil;
+
+use crate::services::board_connections::BoardConnectionsHandle;
 
 #[derive(Debug)]
 pub(crate) enum SerialEvent {
@@ -18,6 +19,7 @@ pub(crate) enum SerialEvent {
 }
 
 pub(super) fn serial_worker(
+    connections: BoardConnectionsHandle,
     board: Board,
     index: usize,
     baud: u32,
@@ -26,18 +28,8 @@ pub(super) fn serial_worker(
     events: async_channel::Sender<SerialEvent>,
 ) {
     let result = (|| -> Result<(), String> {
-        let _lock = UsbUtil::lock()
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let mut device = UsbUtil::open_serial(board, index)
-            .map_err(|error| error.to_string())?
-            .ok_or_else(|| {
-                format!(
-                    "Could not open {} serial device {}",
-                    board.name(),
-                    index + 1
-                )
-            })?;
+        let session = connections.acquire_exclusive_session();
+        let mut device = connections.open_serial_in_session(&session, board, index)?;
         device
             .set_baudrate(baud)
             .map_err(|error| error.to_string())?;

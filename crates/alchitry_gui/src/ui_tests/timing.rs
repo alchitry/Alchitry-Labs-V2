@@ -12,6 +12,7 @@ use gpui_kit::{AppContext as _, TestAppContext, test::TestWindowExt as _};
 
 use crate::{
     services::{
+        board_connections::BoardConnections,
         jobs::{JobEvent, JobHandle, LoadTarget},
         settings::{FailedTimingLoadBehavior, SettingsStore},
     },
@@ -214,6 +215,7 @@ fn failed_timing_load_dialog_prompts_remembers_and_respects_settings(cx: &mut Te
     failed_timing.finalize();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
+        BoardConnections::set_boards_for_test(&[Board::Au], cx);
         shell.update(cx, |shell, cx| {
             shell.settings_store = SettingsStore::load_from(settings_file.clone());
             shell.test_load_hook = Some(Rc::new(RefCell::new(move |target| {
@@ -520,6 +522,7 @@ fn unconstrained_combinational_build_does_not_trigger_failed_timing_load_dialog(
     unconstrained.finalize();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
+        BoardConnections::set_boards_for_test(&[Board::Au], cx);
         shell.update(cx, |shell, cx| {
             shell.test_load_hook = Some(Rc::new(RefCell::new(move |_| {
                 *load_count_hook.borrow_mut() += 1;

@@ -11,6 +11,7 @@ use gpui_kit::{AppContext, Entity, TestAppContext, WindowHandle, base::Root, tes
 
 use crate::{
     services::{
+        board_connections::BoardConnections,
         jobs::{JobEvent, JobHandle, LoadEvent, LoadFailureKind, LoadTarget},
         settings::SettingsStore,
         toolchain::Stores,
@@ -206,6 +207,86 @@ fn load_failure_opens_popover_without_clearing_build_log(cx: &mut TestAppContext
                 "[Vivado] write_bitstream completed".to_owned(),
                 "Timing constraints met".to_owned(),
             ]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn load_popover_retry_and_flash_actions_disable_until_matching_board_connects(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, window_handle, _shell, fail_tx) = launch_flash_load_with_build_log(cx);
+    fail_tx
+        .send_blocking(JobEvent::Load(LoadEvent::Failed {
+            kind: LoadFailureKind::NoBoard,
+            title: "Board not detected".to_owned(),
+            summary: "No Alchitry Au V2 35T found.".to_owned(),
+            detail: None,
+        }))
+        .unwrap();
+    fail_tx
+        .send_blocking(JobEvent::Failed("No Alchitry Au V2 35T found.".to_owned()))
+        .unwrap();
+    cx.run_until_parked();
+
+    // Without a matching board connected, Retry is disabled.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let retry = window.find("load-popover-retry");
+        assert_eq!(retry.disabled(), Some(true));
+    })
+    .unwrap();
+
+    // Once a matching Au V2 35T connects via the central manager, Retry enables automatically.
+    cx.update(|cx| {
+        BoardConnections::set_boards_for_test(&[Board::AuV2T35], cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find("load-popover-retry").disabled(), Some(true));
+    })
+    .unwrap();
+
+    // UnsupportedRam shows Load to Flash, disabled until a matching board is connected.
+    cx.update(|cx| {
+        BoardConnections::set_boards_for_test(&[], cx);
+    });
+    let (_dir2, window_handle2, _shell2, fail_tx2) = launch_flash_load_with_build_log(cx);
+    fail_tx2
+        .send_blocking(JobEvent::Load(LoadEvent::Failed {
+            kind: LoadFailureKind::UnsupportedRam,
+            title: "RAM load unsupported".to_owned(),
+            summary: "Use flash instead.".to_owned(),
+            detail: None,
+        }))
+        .unwrap();
+    fail_tx2
+        .send_blocking(JobEvent::Failed("Use flash instead.".to_owned()))
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle2.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("load-popover-load-flash").disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+
+    cx.update(|cx| {
+        BoardConnections::set_boards_for_test(&[Board::AuV2T35], cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(window_handle2.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(
+            window.find("load-popover-load-flash").disabled(),
+            Some(true)
         );
     })
     .unwrap();

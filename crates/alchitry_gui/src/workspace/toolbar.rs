@@ -11,7 +11,7 @@ use super::{
     },
     shell::WorkspaceShell,
 };
-use crate::services::jobs::LoadTarget;
+use crate::services::{board_connections::BoardSnapshot, jobs::LoadTarget};
 use crate::theme::LabsTheme;
 use crate::ui::{
     LabsDropdownMenu,
@@ -25,6 +25,7 @@ static LOGO_SVG: LazyLock<SvgSource> = LazyLock::new(|| {
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_library::mig_project;
 use gpui_kit::{
+    base::Disableable as _,
     component::{ActiveTheme, Icon, TitleBar, menu::PopupMenuItem},
     prelude::FluentBuilder as _,
     px, *,
@@ -38,6 +39,59 @@ impl BoardHardwareExt for Board {
     fn supports_ram_loading(self) -> bool {
         self.family() != FpgaFamily::Ice40
     }
+}
+
+/// Computes `(disabled, tooltip)` for a workspace board-programming action
+/// (`Load to Flash`, `Load to RAM (Temporary)`, or `Erase Flash`).
+pub(crate) fn load_action_state(
+    target: LoadTarget,
+    project_open: bool,
+    current_board: Option<Board>,
+    job_running: bool,
+    snapshot: &BoardSnapshot,
+) -> (bool, String) {
+    let action_name = match target {
+        LoadTarget::Flash => "Load to Flash",
+        LoadTarget::Ram => "Load to RAM (Temporary)",
+        LoadTarget::Erase => "Erase Flash",
+    };
+
+    if job_running {
+        return (
+            true,
+            format!("{action_name} — Wait for the current job to finish"),
+        );
+    }
+    if !project_open {
+        return (true, format!("{action_name} — Open a project first"));
+    }
+    let Some(board) = current_board else {
+        return (true, format!("{action_name} — Select a target board first"));
+    };
+    if target == LoadTarget::Ram && !board.supports_ram_loading() {
+        return (
+            true,
+            format!("{action_name} — Not supported on {}", board.name()),
+        );
+    }
+    if !snapshot.has_board(board) {
+        if let Some(error) = &snapshot.last_error {
+            return (true, format!("{action_name} — USB scan failed: {error}"));
+        }
+        let connected = snapshot.connected_board_names();
+        let reason = if connected.is_empty() {
+            format!("No {} connected", board.name())
+        } else {
+            format!(
+                "No {} connected (connected: {})",
+                board.name(),
+                connected.join(", ")
+            )
+        };
+        return (true, format!("{action_name} — {reason}"));
+    }
+
+    (false, action_name.to_owned())
 }
 
 fn toolbar_divider(color: Hsla) -> Div {
@@ -63,6 +117,28 @@ impl WorkspaceShell {
         });
         drop(session);
         let job_running = self.active_job.is_some();
+        let board_snapshot = self.board_connections.read(cx).snapshot().clone();
+        let (load_flash_disabled, load_flash_tooltip) = load_action_state(
+            LoadTarget::Flash,
+            project_open,
+            current_board,
+            job_running,
+            &board_snapshot,
+        );
+        let (load_ram_disabled, load_ram_tooltip) = load_action_state(
+            LoadTarget::Ram,
+            project_open,
+            current_board,
+            job_running,
+            &board_snapshot,
+        );
+        let (erase_disabled, erase_tooltip) = load_action_state(
+            LoadTarget::Erase,
+            project_open,
+            current_board,
+            job_running,
+            &board_snapshot,
+        );
         let is_light_theme = !cx.theme().is_dark();
         let divider_color = cx.theme().title_bar_border;
         let dark_title_bar: Hsla = rgb(LabsTheme::dark().title_bar).into();
@@ -384,8 +460,9 @@ impl WorkspaceShell {
                                     cx,
                                     "load-flash",
                                     Icon::default().path("alchitry/icons/load.svg"),
-                                    "Load to Flash",
+                                    load_flash_tooltip,
                                 )
+                                .disabled(load_flash_disabled)
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.start_load(LoadTarget::Flash, window, cx)
@@ -400,8 +477,9 @@ impl WorkspaceShell {
                                             cx,
                                             "load-ram",
                                             Icon::default().path("alchitry/icons/load_temp.svg"),
-                                            "Load to RAM (Temporary)",
+                                            load_ram_tooltip,
                                         )
+                                        .disabled(load_ram_disabled)
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
                                                 this.start_load(LoadTarget::Ram, window, cx)
@@ -415,8 +493,9 @@ impl WorkspaceShell {
                                     cx,
                                     "erase",
                                     Icon::default().path("alchitry/icons/erase.svg"),
-                                    "Erase Flash",
+                                    erase_tooltip,
                                 )
+                                .disabled(erase_disabled)
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.start_load(LoadTarget::Erase, window, cx)
@@ -580,7 +659,97 @@ fn format_main_window_title(
 
 #[cfg(test)]
 mod tests {
-    use super::format_main_window_title;
+    use alchitry_boards::Board;
+    use alchitry_interface::UsbBackend;
+
+    use crate::services::{
+        board_connections::{BoardSnapshot, ConnectedBoard},
+        jobs::LoadTarget,
+    };
+
+    use super::{format_main_window_title, load_action_state};
+
+    #[test]
+    fn load_action_state_disables_with_clear_reason_until_matching_board_connected() {
+        let empty = BoardSnapshot::empty(UsbBackend::LibUsb);
+        assert_eq!(
+            load_action_state(LoadTarget::Flash, false, None, false, &empty),
+            (true, "Load to Flash — Open a project first".to_owned())
+        );
+        assert_eq!(
+            load_action_state(LoadTarget::Ram, true, None, false, &empty),
+            (
+                true,
+                "Load to RAM (Temporary) — Select a target board first".to_owned()
+            )
+        );
+        assert_eq!(
+            load_action_state(LoadTarget::Flash, true, Some(Board::Au), true, &empty),
+            (
+                true,
+                "Load to Flash — Wait for the current job to finish".to_owned()
+            )
+        );
+        assert_eq!(
+            load_action_state(LoadTarget::Ram, true, Some(Board::Cu), false, &empty),
+            (
+                true,
+                "Load to RAM (Temporary) — Not supported on Alchitry Cu".to_owned()
+            )
+        );
+        assert_eq!(
+            load_action_state(LoadTarget::Flash, true, Some(Board::Au), false, &empty),
+            (true, "Load to Flash — No Alchitry Au connected".to_owned())
+        );
+
+        let wrong_board = BoardSnapshot::from_connected_boards(
+            vec![ConnectedBoard::new(Board::CuV2, 0)],
+            UsbBackend::LibUsb,
+            1,
+        );
+        assert_eq!(
+            load_action_state(LoadTarget::Ram, true, Some(Board::Au), false, &wrong_board),
+            (
+                true,
+                "Load to RAM (Temporary) — No Alchitry Au connected (connected: Alchitry Cu V2)"
+                    .to_owned()
+            )
+        );
+
+        let matching = BoardSnapshot::from_connected_boards(
+            vec![
+                ConnectedBoard::new(Board::CuV2, 0),
+                ConnectedBoard::new(Board::Au, 0),
+            ],
+            UsbBackend::LibUsb,
+            2,
+        );
+        assert_eq!(
+            load_action_state(LoadTarget::Flash, true, Some(Board::Au), false, &matching),
+            (false, "Load to Flash".to_owned())
+        );
+        assert_eq!(
+            load_action_state(LoadTarget::Ram, true, Some(Board::Au), false, &matching),
+            (false, "Load to RAM (Temporary)".to_owned())
+        );
+        assert_eq!(
+            load_action_state(LoadTarget::Erase, true, Some(Board::Au), false, &matching),
+            (false, "Erase Flash".to_owned())
+        );
+
+        let scan_err = BoardSnapshot {
+            last_error: Some("libusb permission denied".to_owned()),
+            scanned: true,
+            ..BoardSnapshot::empty(UsbBackend::LibUsb)
+        };
+        assert_eq!(
+            load_action_state(LoadTarget::Flash, true, Some(Board::Au), false, &scan_err),
+            (
+                true,
+                "Load to Flash — USB scan failed: libusb permission denied".to_owned()
+            )
+        );
+    }
 
     #[test]
     fn main_window_title_appends_beta_nightly_or_dev_suffix() {

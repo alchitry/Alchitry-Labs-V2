@@ -702,14 +702,15 @@ impl WorkspaceShell {
                 .with("source", "labs"),
         );
         alchitry_analytics::add_breadcrumb("board", format!("{event_name} ({board_name})"));
+        let connections = self.board_connections.read(cx).handle();
         #[cfg(test)]
         let job = if let Some(hook) = self.test_load_hook.clone() {
             hook.borrow_mut()(target)
         } else {
-            JobHandle::load(project, target)
+            JobHandle::load(project, target, connections)
         };
         #[cfg(not(test))]
-        let job = JobHandle::load(project, target);
+        let job = JobHandle::load(project, target, connections);
         self.launch_load_job(job, window, cx);
     }
 

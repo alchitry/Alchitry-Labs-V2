@@ -19,6 +19,7 @@ use gpui_kit::{
 
 use crate::{
     services::{
+        board_connections::BoardConnections,
         jobs::{JobEvent, JobHandle, LoadTarget},
         settings::{SettingsStore, StaleBuildBehavior},
     },
@@ -121,6 +122,128 @@ fn application_menu_omits_board_selection(cx: &mut TestAppContext) {
 fn ram_toolbar_button_is_hidden_only_on_boards_without_ram_loading(cx: &mut TestAppContext) {
     assert!(ram_button_visible_for_board(cx, Board::Au));
     assert!(!ram_button_visible_for_board(cx, Board::Cu));
+}
+
+#[gpui_kit::test]
+fn load_toolbar_buttons_disable_with_explanatory_tooltips_until_matching_board_connects(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, project_path) = project();
+    set_project_board(&project_path, Board::Au).unwrap();
+    let load_calls: RecordedLoadCalls = Rc::new(RefCell::new(Vec::new()));
+    let load_calls_hook = load_calls.clone();
+    let (window_handle, shell) = workspace(cx);
+
+    // 1. Before any project is open, load/erase buttons are disabled with an explanatory tooltip.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for id in ["load-flash", "load-ram", "erase"] {
+            let btn = window.find(id);
+            assert_eq!(
+                btn.disabled(),
+                Some(true),
+                "{id} should be disabled with no project"
+            );
+            assert!(
+                btn.label()
+                    .is_some_and(|label| label.contains("Open a project first")),
+                "unexpected tooltip/label for {id}: {:?}",
+                btn.label()
+            );
+        }
+    })
+    .unwrap();
+
+    // 2. Open an Alchitry Au project with no connected boards: buttons stay disabled and ignore clicks.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.test_load_hook = Some(Rc::new(RefCell::new(move |target| {
+                let (tx, job) = JobHandle::for_test();
+                load_calls_hook.borrow_mut().push((target, tx));
+                job
+            })));
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+        for id in ["load-flash", "load-ram", "erase"] {
+            let btn = window.find(id);
+            assert_eq!(
+                btn.disabled(),
+                Some(true),
+                "{id} should be disabled with no boards"
+            );
+            assert!(
+                btn.label()
+                    .is_some_and(|label| label.contains("No Alchitry Au connected")),
+                "unexpected tooltip/label for {id}: {:?}",
+                btn.label()
+            );
+        }
+        window.click("load-flash", cx);
+        window.click("load-ram", cx);
+        window.click("erase", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        load_calls.borrow().is_empty(),
+        "disabled load/erase buttons must not launch load jobs"
+    );
+
+    // 3. Connecting a non-matching board keeps buttons disabled and names the connected board.
+    cx.update(|cx| {
+        BoardConnections::set_boards_for_test(&[Board::CuV2], cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for id in ["load-flash", "load-ram", "erase"] {
+            let btn = window.find(id);
+            assert_eq!(
+                btn.disabled(),
+                Some(true),
+                "{id} should stay disabled when only a different board is connected"
+            );
+            let label = btn.label().unwrap_or_default();
+            assert!(
+                label.contains("No Alchitry Au connected") && label.contains("Alchitry Cu V2"),
+                "tooltip for {id} should explain mismatch: {label}"
+            );
+        }
+    })
+    .unwrap();
+
+    // 4. Connecting a matching Alchitry Au enables all three buttons with normal tooltips.
+    cx.update(|cx| {
+        BoardConnections::set_boards_for_test(&[Board::CuV2, Board::Au], cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find("load-flash").disabled(), Some(true));
+        assert_eq!(window.find("load-flash").label(), Some("Load to Flash"));
+        assert_ne!(window.find("load-ram").disabled(), Some(true));
+        assert_eq!(
+            window.find("load-ram").label(),
+            Some("Load to RAM (Temporary)")
+        );
+        assert_ne!(window.find("erase").disabled(), Some(true));
+        assert_eq!(window.find("erase").label(), Some("Erase Flash"));
+    })
+    .unwrap();
+
+    // 5. Disconnecting Alchitry Au grays them out again automatically.
+    cx.update(|cx| {
+        BoardConnections::set_boards_for_test(&[], cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("load-flash").disabled(), Some(true));
+        assert_eq!(window.find("load-ram").disabled(), Some(true));
+        assert_eq!(window.find("erase").disabled(), Some(true));
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -402,6 +525,7 @@ fn setup_stale_bitstream_harness(cx: &mut TestAppContext) -> StaleBitstreamHarne
     let build_senders_hook = build_senders.clone();
     let load_calls_hook = load_calls.clone();
     cx.update_window(window_handle.into(), |_, window, cx| {
+        BoardConnections::set_boards_for_test(&[Board::Au], cx);
         shell.update(cx, |shell, cx| {
             shell.settings_store = SettingsStore::load_from(settings_file.clone());
             shell.test_build_hook = Some(Rc::new(RefCell::new(move || {
@@ -636,6 +760,7 @@ fn fresh_missing_and_erase_loads_do_not_trigger_stale_prompt(cx: &mut TestAppCon
     let load_calls_hook = load_calls.clone();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
+        BoardConnections::set_boards_for_test(&[Board::Au], cx);
         shell.update(cx, |shell, cx| {
             shell.test_load_hook = Some(Rc::new(RefCell::new(move |target| {
                 let (tx, job) = JobHandle::for_test();

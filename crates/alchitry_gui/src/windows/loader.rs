@@ -11,8 +11,8 @@ use std::{
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_interface::{
-    BoardHardwareExt, UsbBackend, UsbUtil, XilinxBitHeader, bit_part_matches_board, has_d2xx,
-    has_libusb, is_bit_path, is_xilinx_bit, parse_xilinx_bit, preferred_backend,
+    BoardHardwareExt, UsbBackend, XilinxBitHeader, bit_part_matches_board, has_d2xx, has_libusb,
+    is_bit_path, is_xilinx_bit, parse_xilinx_bit,
 };
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
@@ -29,6 +29,7 @@ use rfd::AsyncFileDialog;
 
 use crate::{
     services::{
+        board_connections::{BoardConnections, BoardSnapshot, ConnectedBoard},
         jobs::{JobControl, JobEvent, JobHandle, LoadTarget},
         settings::{
             AppWindowMode, SavedWindowBounds, SavedWindowMode, SettingsStore, ToolSettings,
@@ -64,21 +65,7 @@ pub(crate) const LOADER_DEFAULT_HEIGHT: f32 = 630.0;
 pub(crate) const LOADER_MIN_WIDTH: f32 = 480.0;
 pub(crate) const LOADER_MIN_HEIGHT: f32 = 360.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct IndexedBoard {
-    pub(crate) board: Board,
-    pub(crate) index: usize,
-}
-
-impl IndexedBoard {
-    pub(crate) fn display_label(self, counts: &HashMap<Board, usize>) -> String {
-        if counts.get(&self.board).copied().unwrap_or(0) > 1 {
-            format!("{} [{}]", self.board.name(), self.index)
-        } else {
-            self.board.name().to_owned()
-        }
-    }
-}
+pub(crate) type IndexedBoard = ConnectedBoard;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum BitstreamFormat {
@@ -276,45 +263,20 @@ fn recent_chip_label(path: &Path, all_paths: &[PathBuf]) -> String {
     }
 }
 
-fn boards_from_map(
-    detected: std::collections::HashMap<Option<Board>, usize>,
-) -> (Vec<IndexedBoard>, HashMap<Board, usize>) {
-    let mut counts = HashMap::new();
-    for (board, count) in detected {
-        if let Some(board) = board
-            && count > 0
-        {
-            counts.insert(board, count);
-        }
-    }
-    let mut list = Vec::new();
-    for board in alchitry_boards::BOARD_DISPLAY_ORDER {
-        if let Some(&count) = counts.get(&board) {
-            for index in 0..count {
-                list.push(IndexedBoard { board, index });
-            }
-        }
-    }
-    (list, counts)
-}
-
 #[cfg(test)]
 pub(crate) type TestLoaderJobHook =
     Rc<RefCell<dyn FnMut(Board, usize, Option<PathBuf>, LoadTarget, UsbBackend) -> JobHandle>>;
-
-#[cfg(test)]
-pub(crate) type TestBoardScanHook =
-    Rc<RefCell<dyn FnMut(UsbBackend) -> Result<Vec<IndexedBoard>, String>>>;
 
 pub(crate) struct LoaderWindow {
     pub(crate) settings_store: SettingsStore,
     pub(crate) bin_input: Entity<InputState>,
     _bin_input_subscription: Subscription,
     cached_bitstream_probe: Option<CachedBitstreamProbe>,
+    pub(crate) board_connections: Entity<BoardConnections>,
+    _board_connections_subscription: Subscription,
     pub(crate) boards: Vec<IndexedBoard>,
     pub(crate) board_counts: HashMap<Board, usize>,
     pub(crate) selected_board: Option<IndexedBoard>,
-    pub(crate) usb_backend: UsbBackend,
     pub(crate) active_job: Option<JobControl>,
     pub(crate) load_status: Option<LoadUiState>,
     pub(crate) show_log: bool,
@@ -327,13 +289,10 @@ pub(crate) struct LoaderWindow {
     dialog_window_pending: bool,
     switching_window_mode: bool,
     _keystroke_interceptor: Subscription,
-    _poll_task: Option<Task<()>>,
     load_animation_task: Option<Task<()>>,
     loader_opened_tracked: bool,
     #[cfg(test)]
     pub(crate) test_load_hook: Option<TestLoaderJobHook>,
-    #[cfg(test)]
-    pub(crate) test_board_scan_hook: Option<TestBoardScanHook>,
 }
 
 impl LoaderWindow {
@@ -423,55 +382,24 @@ impl LoaderWindow {
             }
         });
 
-        let usb_backend = preferred_backend();
-
-        #[cfg(not(test))]
-        let poll_task = Some(cx.spawn_in(window, async move |this, cx| {
-            // Perform an immediate scan, then poll every second while idle.
-            loop {
-                let backend_opt = this
-                    .update(cx, |loader, _| {
-                        loader.active_job.is_none().then_some(loader.usb_backend)
-                    })
-                    .ok()
-                    .flatten();
-                if let Some(backend) = backend_opt {
-                    let scan_result =
-                        cx.background_executor()
-                            .spawn(async move {
-                                UsbUtil::try_detect_attached_boards_with_backend(backend)
-                            })
-                            .await;
-                    let alive = this
-                        .update(cx, |loader, cx| {
-                            if loader.active_job.is_none()
-                                && loader.usb_backend == backend
-                                && let Ok(map) = scan_result
-                            {
-                                let (boards, counts) = boards_from_map(map);
-                                loader.apply_detected_boards(boards, counts, cx);
-                            }
-                        })
-                        .is_ok();
-                    if !alive {
-                        break;
-                    }
-                }
-                cx.background_executor().timer(Duration::from_secs(1)).await;
-            }
-        }));
-        #[cfg(test)]
-        let poll_task = None;
+        let board_connections = BoardConnections::global(cx);
+        let board_connections_subscription =
+            cx.observe(&board_connections, |loader, connections, cx| {
+                let snapshot = connections.read(cx).snapshot().clone();
+                loader.sync_connected_boards(&snapshot, cx);
+            });
+        let initial_snapshot = board_connections.read(cx).snapshot().clone();
 
         let mut loader = Self {
             settings_store,
             bin_input,
             _bin_input_subscription: bin_input_subscription,
             cached_bitstream_probe: None,
+            board_connections,
+            _board_connections_subscription: board_connections_subscription,
             boards: Vec::new(),
             board_counts: HashMap::new(),
             selected_board: None,
-            usb_backend,
             active_job: None,
             load_status: None,
             show_log: false,
@@ -484,14 +412,12 @@ impl LoaderWindow {
             dialog_window_pending: false,
             switching_window_mode: false,
             _keystroke_interceptor: keystroke_interceptor,
-            _poll_task: poll_task,
             load_animation_task: None,
             loader_opened_tracked: false,
             #[cfg(test)]
             test_load_hook: None,
-            #[cfg(test)]
-            test_board_scan_hook: None,
         };
+        loader.sync_connected_boards(&initial_snapshot, cx);
         loader.track_loader_opened(window);
         loader
     }
@@ -535,6 +461,20 @@ impl LoaderWindow {
         true
     }
 
+    fn sync_connected_boards(&mut self, snapshot: &BoardSnapshot, cx: &mut Context<Self>) {
+        if self.active_job.is_none() {
+            if let Some(error) = &snapshot.last_error {
+                self.status_message = format!("USB scan failed: {error}");
+            } else if self.status_message.starts_with("USB scan failed:") {
+                self.status_message = "Ready".to_owned();
+            }
+        }
+        self.apply_detected_boards(snapshot.boards.clone(), snapshot.counts.clone(), cx);
+        // Always notify on snapshot updates so scan error transitions and tooltips
+        // re-render even when the board list stays empty.
+        cx.notify();
+    }
+
     pub(crate) fn apply_detected_boards(
         &mut self,
         boards: Vec<IndexedBoard>,
@@ -561,76 +501,13 @@ impl LoaderWindow {
         boards: Vec<IndexedBoard>,
         cx: &mut Context<Self>,
     ) {
-        let mut counts = HashMap::new();
-        for entry in &boards {
-            *counts.entry(entry.board).or_insert(0) += 1;
-        }
-        self.apply_detected_boards(boards, counts, cx);
+        BoardConnections::set_devices_for_test(boards, cx);
+        let snapshot = self.board_connections.read(cx).snapshot().clone();
+        self.sync_connected_boards(&snapshot, cx);
     }
 
-    pub(crate) fn scan_boards(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_job.is_some() {
-            return;
-        }
-        let backend = self.usb_backend;
-        #[cfg(test)]
-        if let Some(hook) = self.test_board_scan_hook.clone() {
-            match hook.borrow_mut()(backend) {
-                Ok(boards) => {
-                    let count = boards.len();
-                    self.set_detected_boards_list(boards, cx);
-                    self.status_message = if count == 0 {
-                        "USB scan complete — no boards found.".to_owned()
-                    } else if count == 1 {
-                        "USB scan complete — 1 board found.".to_owned()
-                    } else {
-                        format!("USB scan complete — {count} boards found.")
-                    };
-                }
-                Err(error) => {
-                    self.status_message = format!("USB scan failed: {error}");
-                }
-            }
-            cx.notify();
-            return;
-        }
-
-        self.status_message = "Scanning USB…".to_owned();
-        cx.notify();
-        cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { UsbUtil::try_detect_attached_boards_with_backend(backend) })
-                .await;
-            let _ = this.update(cx, |loader, cx| {
-                if loader.usb_backend != backend {
-                    return;
-                }
-                match result {
-                    Ok(map) => {
-                        let (boards, counts) = boards_from_map(map);
-                        let count = boards.len();
-                        loader.apply_detected_boards(boards, counts, cx);
-                        loader.status_message = if count == 0 {
-                            "USB scan complete — no boards found.".to_owned()
-                        } else if count == 1 {
-                            "USB scan complete — 1 board found.".to_owned()
-                        } else {
-                            format!("USB scan complete — {count} boards found.")
-                        };
-                    }
-                    Err(error) => {
-                        loader.status_message = format!("USB scan failed: {error}");
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn set_usb_backend(&mut self, next: UsbBackend, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_job.is_some() || self.usb_backend == next {
+    fn set_usb_backend(&mut self, next: UsbBackend, cx: &mut Context<Self>) {
+        if self.active_job.is_some() || self.board_connections.read(cx).backend() == next {
             return;
         }
         let supported = match next {
@@ -640,9 +517,9 @@ impl LoaderWindow {
         if !supported {
             return;
         }
-        self.usb_backend = next;
+        self.board_connections
+            .update(cx, |connections, cx| connections.set_backend(next, cx));
         self.status_message = format!("Switched USB backend to {}.", backend_label(next));
-        self.scan_boards(window, cx);
         cx.notify();
     }
 
@@ -768,9 +645,10 @@ impl LoaderWindow {
             format!("{event_name} ({}) [loader]", selected.board.name()),
         );
 
-        let backend = self.usb_backend;
+        let connections = self.board_connections.read(cx).handle();
         #[cfg(test)]
         let job = if let Some(hook) = self.test_load_hook.clone() {
+            let backend = connections.backend();
             hook.borrow_mut()(selected.board, selected.index, bin_path, target, backend)
         } else {
             JobHandle::load_bin(
@@ -778,7 +656,7 @@ impl LoaderWindow {
                 selected.index,
                 bin_path,
                 target,
-                Some(backend),
+                connections,
             )
         };
         #[cfg(not(test))]
@@ -787,7 +665,7 @@ impl LoaderWindow {
             selected.index,
             bin_path,
             target,
-            Some(backend),
+            connections,
         );
 
         let id = job.control.id;
@@ -1191,18 +1069,13 @@ impl LoaderWindow {
         let view = cx.entity();
 
         let selector = if boards.is_empty() {
-            secondary_button(
-                "loader-board-selector",
-                "No boards detected — Click to scan",
-                cx,
-            )
-            .flex_1()
-            .tooltip("Scan USB for connected Alchitry boards")
-            .disabled_flat(busy)
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.scan_boards(window, cx);
-            }))
-            .into_any_element()
+            dropdown_button("loader-board-selector", "No boards detected", cx)
+                .flex_1()
+                .disabled_flat(true)
+                .tooltip(
+                    "Connect an Alchitry board via USB — available boards refresh automatically",
+                )
+                .into_any_element()
         } else {
             let selector_label = selected
                 .map(|entry| entry.display_label(&counts))
@@ -1213,7 +1086,7 @@ impl LoaderWindow {
                 .dropdown_menu(move |menu, window, _cx| {
                     let view_for_items = view.clone();
                     let counts_for_items = counts.clone();
-                    let menu = boards.iter().copied().fold(menu, |menu, entry| {
+                    boards.iter().copied().fold(menu, |menu, entry| {
                         let label = entry.display_label(&counts_for_items);
                         menu.item(
                             PopupMenuItem::new(label)
@@ -1226,17 +1099,7 @@ impl LoaderWindow {
                                     },
                                 )),
                         )
-                    });
-                    let view_for_refresh = view.clone();
-                    menu.separator()
-                        .item(
-                            PopupMenuItem::new("Rescan USB").on_click(window.listener_for(
-                                &view_for_refresh,
-                                |loader, _, window, cx| {
-                                    loader.scan_boards(window, cx);
-                                },
-                            )),
-                        )
+                    })
                 })
                 .into_any_element()
         };
@@ -1463,9 +1326,14 @@ impl LoaderWindow {
             .child(recent_row)
     }
 
-    fn render_action_row(&self, bin_valid: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_action_row(
+        &self,
+        validation: &BitstreamValidation,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let busy = self.active_job.is_some();
         let has_board = self.selected_board.is_some();
+        let bin_valid = validation.is_valid();
         let supports_ram = self
             .selected_board
             .is_some_and(|entry| entry.board.family() != FpgaFamily::Ice40);
@@ -1477,6 +1345,48 @@ impl LoaderWindow {
             .as_ref()
             .is_some_and(LoadUiState::can_cancel);
 
+        let scan_error = self
+            .board_connections
+            .read(cx)
+            .snapshot()
+            .last_error
+            .clone();
+        let erase_tooltip = if busy {
+            "Wait for the current operation to finish".to_owned()
+        } else if !has_board {
+            if let Some(error) = &scan_error {
+                format!("USB scan failed: {error}")
+            } else {
+                "Connect an Alchitry board to erase flash".to_owned()
+            }
+        } else {
+            "Erase onboard flash memory".to_owned()
+        };
+        let ram_tooltip = if !has_board {
+            if let Some(error) = &scan_error {
+                format!("USB scan failed: {error}")
+            } else {
+                "Connect an Alchitry board to program RAM".to_owned()
+            }
+        } else if is_ice40 {
+            "Program RAM is not supported on iCE40 boards (Cu / Cu V2)".to_owned()
+        } else if let Some(reason) = validation.error_message() {
+            reason
+        } else {
+            "Load temporary bitstream into FPGA RAM".to_owned()
+        };
+        let flash_tooltip = if !has_board {
+            if let Some(error) = &scan_error {
+                format!("USB scan failed: {error}")
+            } else {
+                "Connect an Alchitry board to program flash".to_owned()
+            }
+        } else if let Some(reason) = validation.error_message() {
+            reason
+        } else {
+            "Write persistent bitstream to onboard flash".to_owned()
+        };
+
         div()
             .flex_none()
             .flex()
@@ -1487,6 +1397,7 @@ impl LoaderWindow {
                 subtle_danger_button("loader-erase-flash", "Erase Flash", cx)
                     .icon(Icon::default().path("alchitry/icons/erase.svg"))
                     .disabled_flat(!has_board || busy)
+                    .tooltip(erase_tooltip)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.start_load(LoadTarget::Erase, window, cx);
                     })),
@@ -1519,11 +1430,7 @@ impl LoaderWindow {
                         secondary_button("loader-program-ram", "Program RAM", cx)
                             .icon(Icon::default().path("alchitry/icons/load_temp.svg"))
                             .disabled_flat(!has_board || !bin_valid || !supports_ram)
-                            .tooltip(if is_ice40 {
-                                "Program RAM is not supported on iCE40 boards (Cu / Cu V2)"
-                            } else {
-                                "Load temporary bitstream into FPGA RAM"
-                            })
+                            .tooltip(ram_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_load(LoadTarget::Ram, window, cx);
                             })),
@@ -1532,7 +1439,7 @@ impl LoaderWindow {
                         primary_button("loader-program-flash", "Program Flash", cx)
                             .icon(Icon::default().path("alchitry/icons/load.svg"))
                             .disabled_flat(!has_board || !bin_valid)
-                            .tooltip("Write persistent bitstream to onboard flash")
+                            .tooltip(flash_tooltip)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_load(LoadTarget::Flash, window, cx);
                             })),
@@ -2012,9 +1919,9 @@ impl LoaderWindow {
                         "Active USB backend"
                     }),
             ],
-            self.usb_backend,
-            move |backend, window, cx| {
-                let _ = view.update(cx, |this, cx| this.set_usb_backend(backend, window, cx));
+            self.board_connections.read(cx).backend(),
+            move |backend, _window, cx| {
+                let _ = view.update(cx, |this, cx| this.set_usb_backend(backend, cx));
             },
         )
         .compact()
@@ -2071,7 +1978,6 @@ impl Render for LoaderWindow {
         let (_, file_state) = probe_bitstream_path(&raw_bin, &mut self.cached_bitstream_probe);
         let validation =
             validate_bitstream_for_board(&file_state, self.selected_board.map(|b| b.board));
-        let bin_valid = validation.is_valid();
 
         let (top, right, bottom, left) = match window.window_decorations() {
             Decorations::Client { tiling } => (
@@ -2118,7 +2024,7 @@ impl Render for LoaderWindow {
                         .p_4()
                         .child(self.render_board_card(cx))
                         .child(self.render_bin_card(&validation, cx))
-                        .child(self.render_action_row(bin_valid, cx))
+                        .child(self.render_action_row(&validation, cx))
                         .child(progress_panel),
                 )
                 .flex_1()

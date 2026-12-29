@@ -10,13 +10,16 @@ use std::{
 use alchitry_boards::Board;
 use alchitry_interface::{Result as InterfaceResult, SerialDevice};
 use gpui_kit::{
-    AppContext, Entity, TestAppContext, WindowHandle, base::Root, component::ActiveTheme,
-    test::TestWindowExt,
+    AppContext, Entity, TestAppContext, WindowHandle,
+    base::Root,
+    component::ActiveTheme,
+    test::{TestQueryExt, TestWindowExt},
 };
 
 use crate::{
     panels::{RegisterInterfacePanel, register_interface::Radix},
     services::{
+        board_connections::BoardConnections,
         jobs::{JobEvent, JobHandle},
         settings::{SavedPane, SavedTab, load_project_workspace, project_workspace_path},
     },
@@ -951,8 +954,24 @@ fn register_interface_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut 
                 })));
                 open_project_for_ui_test(shell, project_path, window, cx);
             });
+            let project_board = shell
+                .read(cx)
+                .shared
+                .session
+                .borrow()
+                .as_ref()
+                .and_then(|s| s.info.board)
+                .expect("test project should have a target board");
+            BoardConnections::set_boards_for_test(&[project_board], cx);
             window.render_frame(cx);
             window.click("register-interface", cx);
+            window.render_frame(cx);
+
+            // Board dropdown auto-populates from BoardConnections and has no Refresh item.
+            window.click("register-device-selector", cx);
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Refresh").is_none());
+            window.click("register-device-selector", cx);
             window.render_frame(cx);
 
             let panel = shell.read(cx).register_interfaces[0].clone();

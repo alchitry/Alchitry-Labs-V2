@@ -11,6 +11,7 @@ use gpui_kit::{
 
 use crate::{
     services::{
+        board_connections::BoardConnections,
         jobs::{JobEvent, JobHandle, LoadEvent, LoadTarget},
         settings::{AppWindowMode, SettingsStore, ThemeMode, ToolSettings},
     },
@@ -236,21 +237,12 @@ fn loader_has_no_serial_terminal_button_and_switches_back_to_labs(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn loader_board_section_is_single_line_and_clicks_to_scan_when_empty(cx: &mut TestAppContext) {
+fn loader_board_section_is_single_line_and_auto_refreshes_without_refresh_ui(
+    cx: &mut TestAppContext,
+) {
     let (window_handle, loader) = loader_window(cx, ToolSettings::default(), None);
-    let scan_calls = Rc::new(RefCell::new(0usize));
-    let scan_calls_hook = scan_calls.clone();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        loader.update(cx, |loader, _| {
-            loader.test_board_scan_hook = Some(Rc::new(RefCell::new(move |_backend| {
-                *scan_calls_hook.borrow_mut() += 1;
-                Ok(vec![IndexedBoard {
-                    board: Board::AuV2T35,
-                    index: 0,
-                }])
-            })));
-        });
         window.render_frame(cx);
 
         // Scan button, connected pill, and FPGA tag are removed.
@@ -260,7 +252,8 @@ fn loader_board_section_is_single_line_and_clicks_to_scan_when_empty(cx: &mut Te
 
         // Board card takes a single compact horizontal row (selector + card padding/border).
         let card_bounds = window.find("loader-board-card").bounds();
-        let selector_bounds = window.find("loader-board-selector").bounds();
+        let selector = window.find("loader-board-selector");
+        let selector_bounds = selector.bounds();
         assert!(
             card_bounds.size.height <= selector_bounds.size.height + px(30.),
             "board card should take up one line, card={:?}, selector={:?}",
@@ -268,20 +261,41 @@ fn loader_board_section_is_single_line_and_clicks_to_scan_when_empty(cx: &mut Te
             selector_bounds.size
         );
 
-        // Clicking the empty board selector triggers a USB scan.
-        window.click("loader-board-selector", cx);
-        window.render_frame(cx);
+        // When no boards are attached, the selector is disabled (no click-to-scan) and
+        // load/erase action buttons are disabled.
+        assert_eq!(selector.disabled(), Some(true));
+        assert_eq!(window.find("loader-erase-flash").disabled(), Some(true));
+        assert_eq!(window.find("loader-program-ram").disabled(), Some(true));
+        assert_eq!(window.find("loader-program-flash").disabled(), Some(true));
     })
     .unwrap();
 
-    assert_eq!(*scan_calls.borrow(), 1);
-    assert_eq!(
-        cx.update(|cx| loader.read(cx).selected_board),
-        Some(IndexedBoard {
-            board: Board::AuV2T35,
-            index: 0,
-        })
-    );
+    // Central board manager detecting a board updates Loader automatically.
+    cx.update(|cx| {
+        BoardConnections::set_boards_for_test(&[Board::AuV2T35], cx);
+    });
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            loader.read(cx).selected_board,
+            Some(IndexedBoard {
+                board: Board::AuV2T35,
+                index: 0,
+            })
+        );
+        assert_ne!(window.find("loader-board-selector").disabled(), Some(true));
+        assert_ne!(window.find("loader-erase-flash").disabled(), Some(true));
+
+        // Opening the board dropdown must not contain any Rescan/Refresh item.
+        window.click("loader-board-selector", cx);
+        window.render_frame(cx);
+        assert!(window.find_all_by_label("Alchitry Au V2 35T").len() >= 2);
+        assert!(window.try_find_by_label("Rescan USB").is_none());
+        assert!(window.try_find_by_label("Refresh").is_none());
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -390,6 +404,10 @@ fn loader_validates_and_loads_bit_files_with_board_checks(cx: &mut TestAppContex
                 ],
                 cx,
             );
+            loader.selected_board = Some(IndexedBoard {
+                board: Board::AuV2T35,
+                index: 0,
+            });
             loader.test_load_hook = Some(Rc::new(RefCell::new(
                 move |_board, _index, path, target, _backend| {
                     *path_hook.borrow_mut() = path;

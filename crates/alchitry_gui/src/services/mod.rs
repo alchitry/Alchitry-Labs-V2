@@ -1,4 +1,5 @@
 pub(crate) mod analysis;
+pub(crate) mod board_connections;
 pub(crate) mod document;
 pub(crate) mod file_watcher;
 pub(crate) mod git;

@@ -8,14 +8,15 @@ use gpui_kit::{
 use crate::{
     services::jobs::{LoadFailureKind, LoadTarget},
     ui::{
-        ghost_button, icon_button, input_well_background, popup_shadow, primary_button,
-        recessed_container_shadow,
+        LabsButtonExt, ghost_button, icon_button, input_well_background, popup_shadow,
+        primary_button, recessed_container_shadow,
     },
     workspace::{
         WorkspaceShell,
         load_status::{
             LoadOutcome, LoadStageKind, LoadUiState, StageStatus, format_bytes, format_duration,
         },
+        toolbar::load_action_state,
     },
 };
 
@@ -593,6 +594,29 @@ impl WorkspaceShell {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let mut actions = div().flex().items_center().justify_end().gap_2().pt_1();
+        let (project_open, current_board) = {
+            let session = self.shared.session.borrow();
+            (
+                session.is_some(),
+                session.as_ref().and_then(|s| s.info.board),
+            )
+        };
+        let job_running = self.active_job.is_some();
+        let board_snapshot = self.board_connections.read(cx).snapshot();
+        let (flash_disabled, flash_tooltip) = load_action_state(
+            LoadTarget::Flash,
+            project_open,
+            current_board,
+            job_running,
+            board_snapshot,
+        );
+        let (retry_disabled, retry_tooltip) = load_action_state(
+            target,
+            project_open,
+            current_board,
+            job_running,
+            board_snapshot,
+        );
 
         match &load.outcome {
             LoadOutcome::Running => {
@@ -646,6 +670,8 @@ impl WorkspaceShell {
                         actions = actions.child(
                             primary_button("load-popover-load-flash", "Load to Flash", cx)
                                 .small()
+                                .disabled_flat(flash_disabled)
+                                .when(flash_disabled, |btn| btn.tooltip(flash_tooltip.clone()))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_load(LoadTarget::Flash, window, cx);
                                 })),
@@ -671,6 +697,8 @@ impl WorkspaceShell {
                         actions = actions.child(
                             primary_button("load-popover-retry", "Retry", cx)
                                 .small()
+                                .disabled_flat(retry_disabled)
+                                .when(retry_disabled, |btn| btn.tooltip(retry_tooltip.clone()))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.start_load(target, window, cx);
                                 })),
@@ -691,6 +719,8 @@ impl WorkspaceShell {
                     .child(
                         primary_button("load-popover-retry", "Retry", cx)
                             .small()
+                            .disabled_flat(retry_disabled)
+                            .when(retry_disabled, |btn| btn.tooltip(retry_tooltip.clone()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_load(target, window, cx);
                             })),

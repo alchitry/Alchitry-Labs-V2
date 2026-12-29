@@ -29,6 +29,7 @@ use crate::{
         simulation::SimulationModel,
     },
     services::{
+        board_connections::BoardConnections,
         document::DocumentStore,
         file_watcher::DiskFingerprint,
         git::GitWorkspaceState,
@@ -124,6 +125,8 @@ pub(crate) struct WorkspaceShell {
     pub(crate) references_focus: FocusHandle,
     pub(crate) references_scroll: SmoothScrollHandle,
     pub(crate) settings_store: SettingsStore,
+    pub(crate) board_connections: Entity<BoardConnections>,
+    _board_connections_subscription: Subscription,
     pub(crate) workspace_layout: WorkspaceLayout,
     pub(crate) dialog_window: Option<AnyWindowHandle>,
     pub(crate) dialog_window_pending: bool,
@@ -391,6 +394,9 @@ impl WorkspaceShell {
             shell.observe_window_activation(window, cx);
         });
 
+        let board_connections = BoardConnections::global(cx);
+        let board_connections_subscription = cx.observe(&board_connections, |_, _, cx| cx.notify());
+
         let frame_rate = FrameRateMonitor::new(window, cx);
         let displayed_fps = frame_rate.current();
         let references_focus = cx.focus_handle();
@@ -442,6 +448,8 @@ impl WorkspaceShell {
             references_focus,
             references_scroll: SmoothScrollHandle::default(),
             settings_store,
+            board_connections,
+            _board_connections_subscription: board_connections_subscription,
             workspace_layout: initial_workspace_layout,
             dialog_window: None,
             dialog_window_pending: false,
@@ -882,6 +890,7 @@ pub(crate) fn run(saved_settings: SettingsStore, launch: LaunchConfig) {
         .with_assets(crate::theme::LabsAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            BoardConnections::init(cx);
             crate::theme::LabsTheme::from_settings(saved_settings.settings()).apply(cx);
             apply_keybindings(
                 saved_settings.settings().keymap,

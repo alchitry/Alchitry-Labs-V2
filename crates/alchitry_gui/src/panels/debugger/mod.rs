@@ -47,9 +47,8 @@ use worker::{
     ArmCaptureRequest, DebuggerCommand, DebuggerEvent, DebuggerTransportMode, debugger_worker,
 };
 
-#[cfg(not(test))]
-use crate::ui::spawn_board_scan;
 use crate::{
+    services::board_connections::{BoardConnections, BoardSnapshot},
     ui::{
         BoardConnectionControls, BoardConnectionState, LabsButtonExt, LabsCheckbox as Checkbox,
         MultiSlider, MultiSliderOption, SerialBoardConnectionControls, SmoothScrollExt,
@@ -135,6 +134,7 @@ pub(crate) struct HardwareDebuggerPanel {
     // Live hardware connection state
     #[cfg_attr(test, allow(dead_code))]
     window_handle: AnyWindowHandle,
+    board_connections: Entity<BoardConnections>,
     board_connection: BoardConnectionState,
     selected_transport: ActiveTransportChoice,
     baud_input: Entity<InputState>,
@@ -303,6 +303,13 @@ impl HardwareDebuggerPanel {
             },
         ));
 
+        let board_connections = BoardConnections::global(cx);
+        subscriptions.push(cx.observe(&board_connections, |panel, connections, cx| {
+            let snapshot = connections.read(cx).snapshot().clone();
+            panel.sync_connected_boards(&snapshot, cx);
+        }));
+        let initial_snapshot = board_connections.read(cx).snapshot().clone();
+
         let mut panel = Self {
             shared,
             shell,
@@ -323,6 +330,7 @@ impl HardwareDebuggerPanel {
             cached_signal_tree: None,
             expanded_tree_nodes: HashSet::from([String::new()]),
             window_handle: window.window_handle(),
+            board_connections,
             board_connection: BoardConnectionState::default(),
             selected_transport: ActiveTransportChoice::Jtag,
             baud_input,
@@ -336,7 +344,7 @@ impl HardwareDebuggerPanel {
             _subscriptions: subscriptions,
         };
         panel.reload_for_current_project(window, cx);
-        panel.refresh_devices(cx);
+        panel.sync_connected_boards(&initial_snapshot, cx);
         panel
     }
 
@@ -599,31 +607,22 @@ impl HardwareDebuggerPanel {
         self.cached_signal_tree = build_signal_tree(root, "", 0, &documents, &hierarchy);
     }
 
-    fn refresh_devices(&mut self, cx: &mut Context<Self>) {
-        #[cfg(test)]
-        {
-            self.board_connection.clear();
-            cx.notify();
+    fn sync_connected_boards(&mut self, snapshot: &BoardSnapshot, cx: &mut Context<Self>) {
+        self.board_connection.apply_snapshot(snapshot);
+        if self.connection.is_none() {
+            if let Some(error) = &snapshot.last_error {
+                self.state.status_message = format!("Device scan failed: {error}");
+            } else if self.state.status_message.starts_with("Device scan failed:") {
+                self.state.status_message = "Disconnected".to_owned();
+            }
         }
-        #[cfg(not(test))]
+        if let Some((board, _)) = self.board_connection.selected()
+            && self.connection.is_none()
+            && board.family() != FpgaFamily::Artix7
         {
-            let generation = self.board_connection.next_refresh_generation();
-            spawn_board_scan(None, cx, move |panel, result, cx| {
-                if !panel.board_connection.is_current_generation(generation) {
-                    return;
-                }
-                if let Ok(devices) = result {
-                    panel.board_connection.apply_devices(devices);
-                    if let Some((board, _)) = panel.board_connection.selected()
-                        && panel.connection.is_none()
-                        && board.family() != FpgaFamily::Artix7
-                    {
-                        panel.selected_transport = ActiveTransportChoice::Uart;
-                    }
-                }
-                cx.notify();
-            });
+            self.selected_transport = ActiveTransportChoice::Uart;
         }
+        cx.notify();
     }
 
     fn parsed_baud(&self, cx: &App) -> u32 {
@@ -642,8 +641,7 @@ impl HardwareDebuggerPanel {
             return;
         }
         let Some((board, device_index)) = self.board_connection.selected() else {
-            self.state.status_message =
-                "No board selected — connect a board and click Refresh.".to_owned();
+            self.state.status_message = "No board selected — connect an Alchitry board.".to_owned();
             cx.notify();
             return;
         };
@@ -678,11 +676,20 @@ impl HardwareDebuggerPanel {
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (evt_tx, evt_rx) = async_channel::unbounded();
 
+        let connections = self.board_connections.read(cx).handle();
         let worker_stop = stop.clone();
         thread::Builder::new()
             .name("alchitry-hw-debugger".to_owned())
             .spawn(move || {
-                debugger_worker(board, device_index, mode, worker_stop, cmd_rx, evt_tx);
+                debugger_worker(
+                    connections,
+                    board,
+                    device_index,
+                    mode,
+                    worker_stop,
+                    cmd_rx,
+                    evt_tx,
+                );
             })
             .expect("spawn hardware debugger worker");
 
@@ -769,54 +776,60 @@ impl HardwareDebuggerPanel {
             self.notify_tab_group(cx);
             cx.notify();
 
-            spawn_board_scan(
-                Some(Duration::from_millis(150)),
-                cx,
-                move |panel, result, cx| {
+            let connections = self.board_connections.read(cx).handle();
+            cx.spawn(async move |panel, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let snapshot = cx
+                    .background_executor()
+                    .spawn(
+                        async move { connections.refresh_and_snapshot(Duration::from_millis(600)) },
+                    )
+                    .await;
+                let _ = panel.update(cx, |panel, cx| {
                     if panel.connection.is_some()
                         || !panel.auto_reconnect_on_load
                         || panel.paused_for_load.is_some()
                     {
                         return;
                     }
-                    match result {
-                        Ok(devices) => {
-                            let target = (paused.board, paused.device_index);
-                            let target_present = devices.contains(&target);
-                            panel.board_connection.apply_devices(devices);
-                            if target_present {
-                                panel.board_connection.select(Some(target));
-                                let entity = cx.entity();
-                                let _ = window_handle.update(cx, |_, window, cx| {
-                                    entity.update(cx, |panel, cx| {
-                                        panel.connect_with(
-                                            paused.board,
-                                            paused.device_index,
-                                            paused.transport,
-                                            paused.baud,
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                });
-                            } else {
-                                panel.state.status_message = format!(
-                                    "Reconnect failed: {} · {} is no longer available",
-                                    paused.board.name(),
-                                    paused.device_index + 1
-                                );
-                                panel.notify_tab_group(cx);
-                                cx.notify();
-                            }
-                        }
-                        Err(error) => {
-                            panel.state.status_message = format!("Reconnect failed: {error}");
-                            panel.notify_tab_group(cx);
-                            cx.notify();
-                        }
+                    if let Some(error) = &snapshot.last_error {
+                        panel.state.status_message = format!("Reconnect failed: {error}");
+                        panel.notify_tab_group(cx);
+                        cx.notify();
+                        return;
                     }
-                },
-            );
+                    let target = (paused.board, paused.device_index);
+                    let target_present = snapshot.has_board_at(paused.board, paused.device_index);
+                    panel.board_connection.apply_snapshot(&snapshot);
+                    if target_present {
+                        panel.board_connection.select(Some(target));
+                        let entity = cx.entity();
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            entity.update(cx, |panel, cx| {
+                                panel.connect_with(
+                                    paused.board,
+                                    paused.device_index,
+                                    paused.transport,
+                                    paused.baud,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    } else {
+                        panel.state.status_message = format!(
+                            "Reconnect failed: {} · {} is no longer available",
+                            paused.board.name(),
+                            paused.device_index + 1
+                        );
+                        panel.notify_tab_group(cx);
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         }
 
         #[cfg(test)]
@@ -1001,7 +1014,6 @@ impl HardwareDebuggerPanel {
                 }
                 cx.notify();
             },
-            |panel, _, cx| panel.refresh_devices(cx),
             |panel, window, cx| panel.connect(window, cx),
             |panel, _, cx| panel.disconnect(None, cx),
             |panel, _, cx| panel.toggle_auto_reconnect(cx),
