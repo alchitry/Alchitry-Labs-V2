@@ -491,9 +491,43 @@ impl WorkspaceShell {
         focused
     }
 
+    pub(super) fn prune_navigation_history(&mut self, cx: &App) {
+        let shared = self.shared.clone();
+        let open_editor_panels: Vec<(EntityId, FileId)> = self
+            .editor_panels
+            .iter()
+            .map(|entry| (entry.panel.entity_id(), entry.panel.read(cx).file))
+            .collect();
+        let open_non_editor_panels = self.open_non_editor_panel_ids(cx);
+        self.navigation_history.prune_invalid(|entry| match entry {
+            NavigationEntry::Editor(loc) => {
+                shared.documents.borrow().get(loc.file).is_some()
+                    && match loc.panel_id {
+                        Some(panel_id) => open_editor_panels
+                            .iter()
+                            .any(|&(id, file)| id == panel_id && file == loc.file),
+                        None => open_editor_panels.iter().any(|&(_, file)| file == loc.file),
+                    }
+            }
+            NavigationEntry::Panel(panel_id) => open_non_editor_panels.contains(panel_id),
+        });
+    }
+
     fn is_navigation_entry_valid(&self, entry: &NavigationEntry, cx: &App) -> bool {
         match entry {
-            NavigationEntry::Editor(loc) => self.shared.documents.borrow().get(loc.file).is_some(),
+            NavigationEntry::Editor(loc) => {
+                self.shared.documents.borrow().get(loc.file).is_some()
+                    && match loc.panel_id {
+                        Some(panel_id) => self.editor_panels.iter().any(|entry| {
+                            entry.panel.entity_id() == panel_id
+                                && entry.panel.read(cx).file == loc.file
+                        }),
+                        None => self
+                            .editor_panels
+                            .iter()
+                            .any(|entry| entry.panel.read(cx).file == loc.file),
+                    }
+            }
             NavigationEntry::Panel(panel_id) => self.has_open_non_editor_panel(*panel_id, cx),
         }
     }
@@ -514,12 +548,6 @@ impl WorkspaceShell {
 
     pub(crate) fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_closed_editor_panels(cx);
-        let shared = self.shared.clone();
-        let open_non_editor_panels = self.open_non_editor_panel_ids(cx);
-        self.navigation_history.prune_invalid(|entry| match entry {
-            NavigationEntry::Editor(loc) => shared.documents.borrow().get(loc.file).is_some(),
-            NavigationEntry::Panel(panel_id) => open_non_editor_panels.contains(panel_id),
-        });
 
         if let Some(current) = self.navigation_history.current().cloned()
             && !self.is_navigation_entry_visible(&current, cx)
@@ -535,13 +563,7 @@ impl WorkspaceShell {
 
     pub(crate) fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prune_closed_editor_panels(cx);
-        let shared = self.shared.clone();
-        let open_non_editor_panels = self.open_non_editor_panel_ids(cx);
-        let target = self.navigation_history.step_forward(|entry| match entry {
-            NavigationEntry::Editor(loc) => shared.documents.borrow().get(loc.file).is_some(),
-            NavigationEntry::Panel(panel_id) => open_non_editor_panels.contains(panel_id),
-        });
-        if let Some(target) = target {
+        if let Some(target) = self.navigation_history.step_forward_pruned() {
             self.jump_to_navigation_entry(target, window, cx);
         }
     }
@@ -618,8 +640,7 @@ impl WorkspaceShell {
                     .iter()
                     .find(|entry| entry.panel.read(cx).file == target.file)
                     .map(|entry| entry.panel.clone())
-            })
-            .or_else(|| self.open_file_internal(target.file, false, window, cx));
+            });
 
         let Some(panel) = panel else {
             self.suppressing_navigation_history = was_suppressing;

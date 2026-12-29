@@ -110,6 +110,7 @@ impl WorkspaceShell {
         if self.timing_panels.is_empty() {
             *self.shared.timing_highlight.borrow_mut() = None;
         }
+        self.prune_navigation_history(cx);
     }
 
     pub(super) fn reconcile_dock_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {

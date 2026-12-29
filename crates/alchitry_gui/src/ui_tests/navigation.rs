@@ -270,10 +270,10 @@ fn mouse_back_and_forward_switch_tabs_and_restore_cursor_locations(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn mouse_back_reopens_closed_tab_at_saved_location(cx: &mut TestAppContext) {
+fn mouse_back_purges_closed_tab_from_navigation_history(cx: &mut TestAppContext) {
     let (_directory, window_handle, shell, file_a, file_b, _) = setup_multi_file_project(cx);
 
-    let (editor_a, clicked_a1, panel_b, clicked_b) = cx
+    let (editor_a, clicked_a1, panel_b) = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let editor_a = editor_for_file(&shell, file_a, cx);
@@ -294,11 +294,11 @@ fn mouse_back_reopens_closed_tab_at_saved_location(cx: &mut TestAppContext) {
                 .match_indices('\n')
                 .nth(2)
                 .map_or(0, |(idx, _)| (idx + 1).min(text_b.len().saturating_sub(1)));
-            let clicked_b = click_editor_offset(window, &editor_b, target_b, cx);
+            let _clicked_b = click_editor_offset(window, &editor_b, target_b, cx);
 
             // Switch back to file_a via tab click.
             window.click(format!("editor-tab-{}", file_a.0), cx);
-            (editor_a, clicked_a1, panel_b, clicked_b)
+            (editor_a, clicked_a1, panel_b)
         })
         .unwrap();
     cx.run_until_parked();
@@ -306,13 +306,17 @@ fn mouse_back_reopens_closed_tab_at_saved_location(cx: &mut TestAppContext) {
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let text_a = editor_a.read(cx).value().to_string();
-        let _clicked_a2 = click_editor_offset(
+        let clicked_a2 = click_editor_offset(
             window,
             &editor_a,
             text_a.find("marker_line_11").unwrap(),
             cx,
         );
 
+        assert!(
+            shell.read(cx).navigation_history.has_file(file_b),
+            "file_b should be recorded in navigation history before closing"
+        );
         shell.update(cx, |shell, cx| {
             shell.close_editor_panel(panel_b.entity_id(), window, cx);
         });
@@ -325,16 +329,27 @@ fn mouse_back_reopens_closed_tab_at_saved_location(cx: &mut TestAppContext) {
                 .all(|entry| entry.panel.read(cx).file != file_b),
             "file_b should be closed before pressing Back"
         );
+        assert!(
+            !shell.read(cx).navigation_history.has_file(file_b),
+            "closing file_b must purge it from the navigation history stack"
+        );
 
         let pointer = point(px(500.), px(300.));
         press_mouse_navigate(window, NavigationDirection::Back, pointer, cx);
-        assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_b));
-        let reopened_b = editor_for_file(&shell, file_b, cx);
-        assert_eq!(reopened_b.read(cx).cursor(), clicked_b);
-
-        press_mouse_navigate(window, NavigationDirection::Back, pointer, cx);
         assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_a));
         assert_eq!(editor_a.read(cx).cursor(), clicked_a1);
+        assert!(
+            shell
+                .read(cx)
+                .editor_panels
+                .iter()
+                .all(|entry| entry.panel.read(cx).file != file_b),
+            "Back must not reopen closed file_b"
+        );
+
+        press_mouse_navigate(window, NavigationDirection::Forward, pointer, cx);
+        assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file_a));
+        assert_eq!(editor_a.read(cx).cursor(), clicked_a2);
     })
     .unwrap();
 }

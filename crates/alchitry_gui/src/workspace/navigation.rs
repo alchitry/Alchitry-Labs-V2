@@ -290,11 +290,18 @@ impl NavigationHistory {
     }
 
     /// Step forward to the next distinct valid entry.
+    #[cfg(test)]
     pub(crate) fn step_forward(
         &mut self,
         is_valid: impl FnMut(&NavigationEntry) -> bool,
     ) -> Option<NavigationEntry> {
         self.prune_invalid(is_valid);
+        self.step_forward_pruned()
+    }
+
+    /// Step forward to the next distinct entry assuming `prune_invalid`
+    /// has already been run.
+    pub(crate) fn step_forward_pruned(&mut self) -> Option<NavigationEntry> {
         let idx = self.current?;
         if idx + 1 >= self.entries.len() {
             return None;
