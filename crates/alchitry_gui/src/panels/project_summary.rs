@@ -6,7 +6,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
     *,
@@ -14,7 +14,9 @@ use gpui_kit::{
 
 use crate::{
     panels::simulation::SimulationRunState,
-    ui::{MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, multi_slider_compact},
+    ui::{
+        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, multi_slider_compact, text_input,
+    },
     workspace::{BuildState, SharedWorkspace, WorkspaceShell},
 };
 
@@ -759,7 +761,7 @@ impl Render for ProjectSummaryPanel {
             )
             .child(
                 div().w(px(220.)).max_w_full().child(
-                    Input::new(&self.filter_input)
+                    text_input(&self.filter_input)
                         .id("summary-problem-filter")
                         .small()
                         .cleanable(true),

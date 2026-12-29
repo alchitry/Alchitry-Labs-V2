@@ -15,9 +15,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{
-            Editor, EditorState, Input, InputEvent, InputState, TabSize, default_context_menu,
-        },
+        input::{Editor, EditorState, InputEvent, InputState, TabSize, default_context_menu},
         scroll::ScrollableElement,
         tooltip::Tooltip,
     },
@@ -35,7 +33,7 @@ use crate::{
         EditorChrome, EditorSearchBar, LabsButtonExt, Minimap, MinimapState, MultiSliderOption,
         SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
         fading_tab_close_button, horizontal_only_scrollbar_renderer, multi_slider_compact,
-        secondary_button, tab_close_button, toggle_button,
+        secondary_button, tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::ToggleEditorLineWrap},
 };
@@ -1039,7 +1037,7 @@ impl SvPreviewPanel {
                             .flex_none()
                             .w(px(88.))
                             .font_family(mono_font_family.clone())
-                            .child(Input::new(&entry.input).xsmall()),
+                            .child(text_input(&entry.input).xsmall()),
                     )
                     .into_any_element()
             })

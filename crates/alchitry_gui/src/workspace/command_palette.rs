@@ -9,7 +9,7 @@ use gpui_kit::{
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         kbd::Kbd,
         scroll::ScrollableElement,
     },
@@ -19,7 +19,7 @@ use gpui_kit::{
 
 use crate::{
     services::search::{file_display_name, format_project_relative_path},
-    ui::{MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle},
+    ui::{MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, text_input},
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::WORKSPACE_CONTEXT,
@@ -1052,11 +1052,9 @@ impl Render for CommandPalette {
                             .border_color(border)
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.query_input)
+                                    text_input(&self.query_input)
                                         .id("command-palette-input")
-                                        .focus_bordered(false)
-                                        .w_full()
-                                        .shadow_none(),
+                                        .w_full(),
                                 ),
                             )
                             .child(mode_slider),

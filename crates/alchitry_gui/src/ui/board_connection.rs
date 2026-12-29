@@ -9,17 +9,18 @@ use alchitry_boards::Board;
 #[cfg(not(test))]
 use alchitry_interface::UsbUtil;
 use gpui_kit::{
+    base::Disableable as _,
     component::{
         ActiveTheme, Icon, Sizable as _,
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
+        input::InputState,
         menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder as _,
     *,
 };
 
-use crate::ui::{LabsButtonExt, dropdown_button};
+use crate::ui::{LabsButtonExt, dropdown_button, text_input};
 
 /// Shared state for tracking detected Alchitry boards and the active selection.
 #[derive(Clone, Debug, Default)]
@@ -308,7 +309,7 @@ impl<V: 'static> BoardConnectionControls<V> {
         };
 
         let baud_element: Option<AnyElement> = self.baud_input.map(|(input_entity, width)| {
-            let input = Input::new(&input_entity)
+            let input = text_input(&input_entity)
                 .when(self.small, |inp| inp.small())
                 .disabled(connected);
             if self.labeled {

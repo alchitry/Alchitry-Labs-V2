@@ -11,7 +11,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, IconName, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
         resizable::{ResizableState, h_resizable, resizable_panel},
         scroll::ScrollableElement,
@@ -30,7 +30,7 @@ use crate::{
         fading_tab_close_button, ghost_button, icon_button, multi_slider_compact, primary_button,
         sash_handle_appearance, secondary_button, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
-        tab_close_button, toggle_button,
+        tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -1820,7 +1820,7 @@ impl PinPlannerPanel {
                 div()
                     .w(px(210.0))
                     .flex_shrink_0()
-                    .child(Input::new(&self.search_input).xsmall().cleanable(true)),
+                    .child(text_input(&self.search_input).xsmall().cleanable(true)),
             )
             .child(filter_slider)
             .into_any_element()

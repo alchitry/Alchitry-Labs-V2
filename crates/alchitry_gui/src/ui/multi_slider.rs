@@ -25,6 +25,7 @@ const COMPACT_CORNER_RADIUS_PX: f32 = 6.0;
 const COMPACT_SKEW_PX: f32 = 6.0;
 const COMPACT_OPTION_PAD_X_PX: f32 = 10.0;
 const COMPACT_OPTION_MIN_W_PX: f32 = 28.0;
+const THUMB_INSET_PX: f32 = 2.0;
 const SLIDE_DURATION: Duration = Duration::from_millis(220);
 
 pub(crate) struct MultiSliderOption<T> {
@@ -202,6 +203,9 @@ struct SkewIndicator {
     right_offset: f32,
     skew: f32,
     corner_radius: f32,
+    inset_px: f32,
+    is_dark: bool,
+    disabled: bool,
     color: Hsla,
     hovered_index: Option<usize>,
     hover_color: Hsla,
@@ -261,6 +265,14 @@ impl Element for SkewIndicator {
         let origin_x = f32::from(bounds.origin.x);
         let origin_y = f32::from(bounds.origin.y);
 
+        let inset = self.inset_px.min(width * 0.25).min(height * 0.25).max(0.0);
+        let inner_w = (width - 2.0 * inset).max(0.0);
+        let inner_h = (height - 2.0 * inset).max(0.0);
+        let inner_r = (self.corner_radius - inset).max(2.0);
+        if inner_w <= 0.0 || inner_h <= 0.0 {
+            return;
+        }
+
         let local_slots: Vec<(f32, f32)> = {
             let borrowed = self.measured_slots.borrow();
             if borrowed.len() == self.count && self.count > 0 {
@@ -277,29 +289,37 @@ impl Element for SkewIndicator {
             }
         };
 
-        let paint_skew_span = |x0: f32,
-                               x1: f32,
-                               left_offset: f32,
-                               right_offset: f32,
-                               color: Hsla,
-                               window: &mut Window| {
+        let paint_inset_skew = |x0: f32,
+                                x1: f32,
+                                left_offset: f32,
+                                right_offset: f32,
+                                spread: f32,
+                                dy: f32,
+                                color: Hsla,
+                                window: &mut Window| {
+            let tx0 = (x0 - inset).clamp(0.0, inner_w);
+            let tx1 = (x1 - inset).clamp(0.0, inner_w);
+            let shell_h = inner_h + 2.0 * spread;
+            let shell_skew = self.skew * (shell_h / inner_h);
             let pts = compute_skew_indicator_points_for_span(
-                width,
-                height,
-                x0,
-                x1,
+                inner_w + 2.0 * spread,
+                shell_h,
+                tx0,
+                tx1 + 2.0 * spread,
                 left_offset,
                 right_offset,
-                self.skew,
-                self.corner_radius,
+                shell_skew,
+                inner_r + spread,
             );
             if pts.len() < 3 {
                 return;
             }
+            let base_x = origin_x + inset - spread;
+            let base_y = origin_y + inset + dy - spread;
             let mut builder = PathBuilder::fill();
-            builder.move_to(point(px(origin_x + pts[0].0), px(origin_y + pts[0].1)));
+            builder.move_to(point(px(base_x + pts[0].0), px(base_y + pts[0].1)));
             for &(x, y) in &pts[1..] {
-                builder.line_to(point(px(origin_x + x), px(origin_y + y)));
+                builder.line_to(point(px(base_x + x), px(base_y + y)));
             }
             builder.close();
             if let Ok(path) = builder.build() {
@@ -307,7 +327,7 @@ impl Element for SkewIndicator {
             }
         };
 
-        // Paint hovered slot highlight first so the sliding accent indicator glides over it cleanly.
+        // Paint hovered slot highlight first so the raised accent thumb glides over it cleanly.
         if let Some(hovered) = self.hovered_index
             && let Some(&(hx0, hx1)) = local_slots.get(hovered)
         {
@@ -317,11 +337,13 @@ impl Element for SkewIndicator {
             } else {
                 0.0
             };
-            paint_skew_span(
+            paint_inset_skew(
                 hx0,
                 hx1,
                 left_offset,
                 right_offset,
+                0.0,
+                0.0,
                 self.hover_color,
                 window,
             );
@@ -330,13 +352,52 @@ impl Element for SkewIndicator {
         if self.indicator_opacity > 0.01
             && let Some((x0, x1)) = interpolate_slot_span(&local_slots, self.animated_index)
         {
+            let opacity = self.indicator_opacity.clamp(0.0, 1.0);
+            if !self.disabled {
+                // Multi-shell outer drop shadow following the exact skewed thumb
+                // silhouette, matching `raised_button_shadow` elevation.
+                const DARK_SHADOW_LAYERS: [(f32, f32, f32); 5] = [
+                    (2.4, 2.0, 0.09),
+                    (1.7, 1.7, 0.14),
+                    (1.1, 1.3, 0.20),
+                    (0.5, 1.0, 0.25),
+                    (0.0, 0.7, 0.28),
+                ];
+                const LIGHT_SHADOW_LAYERS: [(f32, f32, f32); 5] = [
+                    (2.4, 2.0, 0.03),
+                    (1.7, 1.7, 0.05),
+                    (1.1, 1.3, 0.07),
+                    (0.5, 1.0, 0.09),
+                    (0.0, 0.7, 0.11),
+                ];
+                let layers = if self.is_dark {
+                    &DARK_SHADOW_LAYERS
+                } else {
+                    &LIGHT_SHADOW_LAYERS
+                };
+                for &(spread, dy, alpha) in layers {
+                    paint_inset_skew(
+                        x0,
+                        x1,
+                        self.left_offset,
+                        self.right_offset,
+                        spread,
+                        dy,
+                        black().alpha(alpha * opacity),
+                        window,
+                    );
+                }
+            }
+
             let mut active_color = self.color;
-            active_color.a *= self.indicator_opacity.clamp(0.0, 1.0);
-            paint_skew_span(
+            active_color.a *= opacity;
+            paint_inset_skew(
                 x0,
                 x1,
                 self.left_offset,
                 self.right_offset,
+                0.0,
+                0.0,
                 active_color,
                 window,
             );
@@ -620,6 +681,7 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
         .h(px(height_px))
         .rounded(px(corner_radius_px))
         .bg(track_bg)
+        .shadow(container_inset_shadow)
         .relative()
         .overflow_hidden()
         .child(div().absolute().inset_0().child(SkewIndicator {
@@ -632,20 +694,13 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
             right_offset,
             skew: skew_px,
             corner_radius: corner_radius_px,
+            inset_px: THUMB_INSET_PX,
+            is_dark,
+            disabled,
             color: highlight,
             hovered_index,
             hover_color: hover_highlight,
         }))
-        // Paint the container's recessed inner shadow above the flat sliding
-        // indicator (and beneath option labels) so the indicator visually
-        // slides inside the sunken slot.
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .rounded(px(corner_radius_px))
-                .shadow(container_inset_shadow),
-        )
         .child(
             div()
                 .relative()

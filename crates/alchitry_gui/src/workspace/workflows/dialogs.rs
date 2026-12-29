@@ -1,10 +1,10 @@
-use gpui_kit::{base::StyledExt, component::input::Input, *};
+use gpui_kit::{base::StyledExt, *};
 
 use crate::ui::{
     AlchitryDialogOptions, ChoiceDialog, ChoicePrompt, ConfirmationDialog, ConfirmationPrompt,
     DialogChoice, FailedTimingChoice, FailedTimingDialog, FailedTimingPrompt, SmoothScrollExt,
     StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt, form_error, primary_button,
-    secondary_button, section_description,
+    secondary_button, section_description, text_input,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -272,7 +272,7 @@ impl WorkspaceShell {
                 format!("Current file: {current_name}"),
                 cx,
             ))
-            .child(Input::new(&self.rename_input));
+            .child(text_input(&self.rename_input).invalid(self.rename_error.is_some()));
         if let Some(error) = &self.rename_error {
             form = form.child(form_error(error.clone(), cx));
         }

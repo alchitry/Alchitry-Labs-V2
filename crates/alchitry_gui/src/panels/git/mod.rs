@@ -16,7 +16,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         diff::{Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffMode, DiffState},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
         v_virtual_list,
     },
@@ -31,7 +31,7 @@ use crate::{
     ui::{
         LabsButtonExt, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, dropdown_button,
         ghost_button, multi_slider_compact, primary_button, secondary_button, subtle_danger_button,
-        toggle_button,
+        text_input, toggle_button,
     },
     windows::SettingsSection,
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -1082,7 +1082,7 @@ impl Render for GitPanel {
                 .child(
                     div()
                         .w(px(180.))
-                        .child(Input::new(&self.new_branch_input).small()),
+                        .child(text_input(&self.new_branch_input).small()),
                 )
                 .child(
                     primary_button("git-new-branch-confirm", "Create", cx)
@@ -1339,7 +1339,7 @@ impl Render for GitPanel {
                         div()
                             .id("git-commit-input-wrap")
                             .test_support()
-                            .child(Input::new(&self.commit_input).small()),
+                            .child(text_input(&self.commit_input).small()),
                     )
                     .child(
                         primary_button("git-commit-submit", commit_label, cx)

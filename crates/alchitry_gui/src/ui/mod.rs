@@ -13,6 +13,7 @@ pub(crate) mod drag_reorder;
 pub(crate) mod editor;
 pub(crate) mod expand_shrink;
 pub(crate) mod frame_rate;
+pub(crate) mod inputs;
 pub(crate) mod multi_slider;
 pub(crate) mod panel_toolbar;
 pub(crate) mod smooth_scroll;
@@ -50,6 +51,7 @@ pub(crate) use editor::{
     horizontal_only_scrollbar_renderer,
 };
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};
+pub(crate) use inputs::{number_input, text_input};
 pub(crate) use multi_slider::{MultiSlider, MultiSliderOption, multi_slider, multi_slider_compact};
 pub(crate) use panel_toolbar::PanelToolbar;
 pub(crate) use smooth_scroll::{

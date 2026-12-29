@@ -4,12 +4,7 @@ use alchitry_build::BuildTimingStrategy;
 use alchitry_project::default_board_bitstream_xdc;
 use gpui_kit::{
     base::{StyledExt, TestSupportExt, input::RopeExt as _},
-    component::{
-        ActiveTheme, Sizable,
-        checkbox::Checkbox,
-        input::{Editor, NumberInput},
-        slider::Slider,
-    },
+    component::{ActiveTheme, Sizable, checkbox::Checkbox, input::Editor, slider::Slider},
     prelude::FluentBuilder,
     *,
 };
@@ -26,7 +21,7 @@ use crate::{
     },
     ui::{
         EditorChrome, LabsButtonExt, MultiSlider, MultiSliderOption, SmoothScrollEditor,
-        form_error, multi_slider, secondary_button, section_description,
+        form_error, multi_slider, number_input, secondary_button, section_description,
     },
 };
 
@@ -628,7 +623,7 @@ impl SettingsWindow {
                                     .w(rems(9.5))
                                     .flex_none()
                                     .child(
-                                        NumberInput::new(&self.editor_font_size_input)
+                                        number_input(&self.editor_font_size_input)
                                             .suffix("px")
                                             .accessibility_label("Editor text size in pixels"),
                                     ),
@@ -806,7 +801,7 @@ impl SettingsWindow {
                                     .w(rems(9.5))
                                     .flex_none()
                                     .child(
-                                        NumberInput::new(&self.ui_scale_input)
+                                        number_input(&self.ui_scale_input)
                                             .suffix("%")
                                             .accessibility_label("UI scale percentage"),
                                     ),

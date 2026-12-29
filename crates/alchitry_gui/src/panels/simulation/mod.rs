@@ -25,8 +25,8 @@ use gpui_kit::{
         ActiveTheme, Icon, IconName, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{
-            Editor, EditorState, Input, InputEvent, InputState, TextDecoration,
-            TextDecorationCollection, default_context_menu,
+            Editor, EditorState, InputEvent, InputState, TextDecoration, TextDecorationCollection,
+            default_context_menu,
         },
         menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
@@ -46,7 +46,7 @@ use crate::{
         drag_reorder::{DRAG_ALPHA, pick_drop_slot},
         dropdown_button, fading_tab_close_button, icon_button, multi_slider_compact,
         primary_button, sash_handle_appearance, secondary_button, secondary_icon_button,
-        subtle_danger_button, tab_close_button, toggle_button,
+        subtle_danger_button, tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -1089,15 +1089,9 @@ impl SimulationPanel {
                                         div()
                                             .id("sim-value-search-input")
                                             .test_support()
-                                            .w(px(116.0))
-                                            .px_1p5()
-                                            .rounded_sm()
-                                            .bg(theme.background)
-                                            .border_1()
-                                            .border_color(theme.border)
+                                            .w(px(124.0))
                                             .child(
-                                                Input::new(&self.value_search_input)
-                                                    .appearance(false)
+                                                text_input(&self.value_search_input)
                                                     .small()
                                                     .cleanable(true)
                                                     .w_full(),
@@ -2055,8 +2049,7 @@ impl SimulationPanel {
                     .border_color(theme.border)
                     .bg(theme.muted.alpha(0.35))
                     .child(
-                        Input::new(&self.filter_input)
-                            .appearance(false)
+                        text_input(&self.filter_input)
                             .small()
                             .cleanable(true)
                             .w_full(),

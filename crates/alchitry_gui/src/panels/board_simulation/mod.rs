@@ -23,13 +23,12 @@ use alchitry_sim::{
 };
 use alchitry_toolchain::Toolchain;
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::{Disableable as _, StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{
-            Editor, EditorState, GutterStyle, Input, InputEvent, InputState, RopeExt,
-            default_context_menu,
+            Editor, EditorState, GutterStyle, InputEvent, InputState, RopeExt, default_context_menu,
         },
         menu::{DropdownMenu, PopupMenuItem},
         resizable::{ResizableState, h_resizable, resizable_panel},
@@ -47,7 +46,8 @@ use crate::{
     ui::{
         LabsButtonExt, PanelToolbar, danger_button, dropdown_button, fading_tab_close_button,
         icon_button, primary_button, sash_handle_appearance, secondary_button,
-        secondary_icon_button, svg_image::ScalableSvgLayer, tab_close_button, toggle_button,
+        secondary_icon_button, svg_image::ScalableSvgLayer, tab_close_button, text_input,
+        toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -1562,11 +1562,9 @@ impl BoardSimulationPanel {
                                     .id("board-sim-rate-input")
                                     .test_support()
                                     .w(px(96.0))
-                                    .rounded_sm()
-                                    .when(!rate_valid, |this| {
-                                        this.border_1().border_color(theme.danger)
-                                    })
-                                    .child(Input::new(&self.rate_input).small()),
+                                    .child(
+                                        text_input(&self.rate_input).small().invalid(!rate_valid),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1620,13 +1618,10 @@ impl BoardSimulationPanel {
                                     .id("board-sim-capture-seconds-input")
                                     .test_support()
                                     .w(px(64.0))
-                                    .rounded_sm()
-                                    .when(!capture_input_valid, |this| {
-                                        this.border_1().border_color(theme.danger)
-                                    })
                                     .child(
-                                        Input::new(&self.capture_seconds_input)
+                                        text_input(&self.capture_seconds_input)
                                             .small()
+                                            .invalid(!capture_input_valid)
                                             .disabled(capturing_wave),
                                     ),
                             )
@@ -1775,11 +1770,11 @@ impl BoardSimulationPanel {
                                         .id("board-sim-uart-cpb-input")
                                         .test_support()
                                         .w(px(64.0))
-                                        .rounded_sm()
-                                        .when(!cpb_valid, |this| {
-                                            this.border_1().border_color(theme.danger)
-                                        })
-                                        .child(Input::new(&self.uart_cpb_input).small()),
+                                        .child(
+                                            text_input(&self.uart_cpb_input)
+                                                .small()
+                                                .invalid(!cpb_valid),
+                                        ),
                                 )
                                 .child(
                                     div()

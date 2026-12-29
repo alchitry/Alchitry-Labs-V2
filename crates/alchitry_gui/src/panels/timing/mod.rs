@@ -21,7 +21,7 @@ use gpui_kit::{
     component::{
         ActiveTheme, Icon, IconName, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
         tooltip::Tooltip,
     },
@@ -34,7 +34,7 @@ use crate::{
         MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, SmoothUniformListExt,
         SmoothUniformListScrollHandle, fading_tab_close_button, multi_slider, multi_slider_compact,
         primary_button, secondary_button, smooth_vertical_scroll_region, tab_close_button,
-        toggle_button,
+        text_input, toggle_button,
     },
     workspace::{BuildState, SharedWorkspace, TimingEditorHighlight, WorkspaceShell},
 };
@@ -2365,7 +2365,7 @@ impl TimingPanel {
                             this.ignore_next_panel_focus = true;
                         }),
                     )
-                    .child(Input::new(&self.search_input).small().cleanable(true)),
+                    .child(text_input(&self.search_input).small().cleanable(true)),
             )
             .child(div().flex_none().child(check_filter_slider))
             .child(

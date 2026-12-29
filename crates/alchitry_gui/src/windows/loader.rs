@@ -18,7 +18,7 @@ use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Colorize, Icon, TitleBar,
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
         tooltip::Tooltip,
     },
@@ -41,7 +41,7 @@ use crate::{
         open_alchitry_dialog, path_input_state, primary_button, secondary_button,
         smooth_vertical_scroll_region, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
-        titlebar_close_button, toolbar_action_button, toolbar_icon_button,
+        text_input, titlebar_close_button, toolbar_action_button, toolbar_icon_button,
     },
     windows::SettingsWindow,
     workspace::{
@@ -1311,12 +1311,10 @@ impl LoaderWindow {
         let recent_files = self.settings_store.settings().loader_recent_files.clone();
         let current_trimmed = self.bin_input.read(cx).value().trim().to_owned();
 
-        let mut input = Input::new(&self.bin_input)
+        let input = text_input(&self.bin_input)
             .id("loader-bin-input")
+            .invalid(has_error)
             .disabled(busy);
-        if has_error {
-            input = input.focus_bordered(false).border_color(theme.danger);
-        }
 
         let recent_row = if recent_files.is_empty() {
             div()

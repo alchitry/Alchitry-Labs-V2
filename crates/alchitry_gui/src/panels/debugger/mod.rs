@@ -34,7 +34,7 @@ use gpui_kit::{
         ActiveTheme, Icon, IconName, Sizable,
         checkbox::Checkbox,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
@@ -53,7 +53,7 @@ use crate::{
         BoardConnectionControls, BoardConnectionState, LabsButtonExt, MultiSlider,
         MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button,
         ghost_button, icon_button, multi_slider_compact, primary_button, secondary_button,
-        tab_close_button, toggle_button,
+        tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -1656,12 +1656,12 @@ impl HardwareDebuggerPanel {
                             .child(
                                 div()
                                     .w(px(80.))
-                                    .child(Input::new(&self.clock_input).xsmall()),
+                                    .child(text_input(&self.clock_input).xsmall()),
                             )
                             .child(
                                 div()
                                     .w(px(64.))
-                                    .child(Input::new(&self.freq_mhz_input).xsmall()),
+                                    .child(text_input(&self.freq_mhz_input).xsmall()),
                             )
                             .child(
                                 div()
@@ -1709,7 +1709,7 @@ impl HardwareDebuggerPanel {
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&self.custom_signal_input).small()),
+                                .child(text_input(&self.custom_signal_input).small()),
                         )
                         .child(
                             secondary_button("dbg-add-custom-signal", "Add", cx)
@@ -1833,7 +1833,7 @@ impl HardwareDebuggerPanel {
                     .child(
                         div()
                             .w(px(240.))
-                            .child(Input::new(&self.signal_filter_input).xsmall()),
+                            .child(text_input(&self.signal_filter_input).xsmall()),
                     ),
             );
 

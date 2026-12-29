@@ -20,12 +20,12 @@ use std::{
 use alchitry_boards::Board;
 use gpui_base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack, motion::spring};
 use gpui_kit::{
-    base::{StyledExt, TestSupportExt},
+    base::{Disableable as _, StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Colorize, Icon, Sizable as _, Size,
         button::{Button, ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
         scroll::{ScrollableElement, ScrollbarAxis},
     },
@@ -43,7 +43,7 @@ use crate::{
         DragSessionListener, LabsButtonExt, MultiSliderOption, ReorderBoundsRegistry,
         SmoothScrollExt, SmoothScrollHandle, VisibilityTransition, animated_visibility,
         dropdown_button, fading_tab_close_button, icon_button, multi_slider, secondary_button,
-        secondary_icon_button, tab_close_button, toggle_button, toggle_icon_button,
+        secondary_icon_button, tab_close_button, text_input, toggle_button, toggle_icon_button,
         waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -1873,12 +1873,7 @@ fn labeled_field(
                 })
                 .child(label),
         )
-        .child(
-            div()
-                .rounded_md()
-                .when(invalid, |this| this.border_1().border_color(theme.danger))
-                .child(child),
-        )
+        .child(child)
 }
 
 impl RegisterInterfacePanel {
@@ -1921,7 +1916,9 @@ impl RegisterInterfacePanel {
             format!("register-row-{address}")
         };
 
-        let mut value_input_view = Input::new(&value_input).disabled(running || is_overlay);
+        let mut value_input_view = text_input(&value_input)
+            .invalid(!row_valid)
+            .disabled(running || is_overlay);
         if row_radix != Radix::Decimal {
             value_input_view = value_input_view.prefix(
                 div()
@@ -1941,7 +1938,7 @@ impl RegisterInterfacePanel {
                         "Label",
                         px(150.),
                         false,
-                        Input::new(&label_input).disabled(true),
+                        text_input(&label_input).disabled(true),
                         cx,
                     ))
                     .into_any_element()
@@ -1958,7 +1955,7 @@ impl RegisterInterfacePanel {
                         "Label",
                         px(150.),
                         false,
-                        Input::new(&label_input),
+                        text_input(&label_input),
                         cx,
                     ))
                 },
@@ -2008,7 +2005,9 @@ impl RegisterInterfacePanel {
                         "Fractional Bits",
                         px(108.),
                         !frac_valid,
-                        Input::new(&frac_bits_input).disabled(true),
+                        text_input(&frac_bits_input)
+                            .invalid(!frac_valid)
+                            .disabled(true),
                         cx,
                     ))
                     .into_any_element()
@@ -2070,7 +2069,7 @@ impl RegisterInterfacePanel {
                             "Fractional Bits",
                             px(108.),
                             !frac_valid,
-                            Input::new(&frac_bits_input),
+                            text_input(&frac_bits_input).invalid(!frac_valid),
                             cx,
                         ))
                 },
@@ -2623,7 +2622,7 @@ impl Render for RegisterInterfacePanel {
         let address_radix = self.address_state.radix;
 
         let address_input_view = {
-            let mut input = Input::new(&self.address_input);
+            let mut input = text_input(&self.address_input).invalid(!self.address_state.valid);
             if address_radix != Radix::Decimal {
                 input = input.prefix(
                     div()

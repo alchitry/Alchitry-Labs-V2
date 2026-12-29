@@ -13,7 +13,7 @@ use gpui_kit::{
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        input::{EditorState, Input, InputEvent, InputState},
+        input::{EditorState, InputEvent, InputState},
         label::Label,
         tooltip::Tooltip,
     },
@@ -23,7 +23,7 @@ use gpui_kit::{
 };
 use regex::{Regex, RegexBuilder};
 
-use crate::ui::{LabsButtonExt, icon_button, secondary_button, toggle_icon_button};
+use crate::ui::{LabsButtonExt, icon_button, secondary_button, text_input, toggle_icon_button};
 
 const SEARCH_BAR_CONTEXT: &str = "AlchitrySearchBar";
 
@@ -584,14 +584,10 @@ impl Render for EditorSearchBar {
 
         let label = self.match_label(cx);
         let regex_error = self.regex_error.clone();
-        let mut search_field = Input::new(&self.search_input)
+        let search_field = text_input(&self.search_input)
             .id("search-query-input")
-            .focus_bordered(false)
-            .w_full()
-            .shadow_none();
-        if has_error {
-            search_field = search_field.border_color(cx.theme().danger);
-        }
+            .invalid(has_error)
+            .w_full();
 
         div()
             .id("search-panel")
@@ -650,11 +646,9 @@ impl Render for EditorSearchBar {
                     .when(self.replace_mode && allow_replace, |this| {
                         this.child(
                             div().h_8().flex().items_center().w_full().child(
-                                Input::new(&self.replace_input)
+                                text_input(&self.replace_input)
                                     .id("search-replace-input")
-                                    .focus_bordered(false)
-                                    .w_full()
-                                    .shadow_none(),
+                                    .w_full(),
                             ),
                         )
                     }),

@@ -1,6 +1,6 @@
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
-    component::{ActiveTheme, Sizable, input::Input, kbd::Kbd},
+    component::{ActiveTheme, Sizable, kbd::Kbd},
     prelude::FluentBuilder,
     *,
 };
@@ -9,7 +9,7 @@ use crate::{
     services::settings::KeymapPreset,
     ui::{
         LabsButtonExt, MultiSliderOption, ghost_button, multi_slider, secondary_button,
-        section_description,
+        section_description, text_input,
     },
     workspace::shortcuts::{
         SHORTCUTS, ShortcutCategory, ShortcutSpec, effective_bindings, effective_keystrokes,
@@ -113,7 +113,10 @@ impl SettingsWindow {
                     .child(
                         div()
                             .flex_1()
-                            .child(Input::new(&self.shortcut_search_input).id("settings-shortcuts-search")),
+                            .child(
+                                text_input(&self.shortcut_search_input)
+                                    .id("settings-shortcuts-search"),
+                            ),
                     )
                     .child(
                         secondary_button(

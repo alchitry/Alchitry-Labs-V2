@@ -5,16 +5,13 @@ use gpui_kit::{
     Anchor, AnyElement, App, Bounds, Entity, InteractiveElement, IntoElement, KeyDownEvent,
     MouseDownEvent, ParentElement, Pixels, SharedString, Styled, Window, anchored,
     base::{StyledExt, TestSupportExt, input::Escape},
-    component::{
-        ActiveTheme, Sizable,
-        input::{Input, InputState},
-    },
+    component::{ActiveTheme, Sizable, input::InputState},
     deferred, div,
     prelude::FluentBuilder as _,
     px,
 };
 
-use crate::ui::{ghost_button, primary_button};
+use crate::ui::{ghost_button, primary_button, text_input};
 
 type RenameCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -58,14 +55,10 @@ impl RenameSymbolPopover {
         let on_dismiss_action = self.on_dismiss.clone();
         let on_dismiss_key = self.on_dismiss;
 
-        let mut field = Input::new(&self.input)
+        let field = text_input(&self.input)
             .id("rename-symbol-input")
-            .focus_bordered(false)
-            .w_full()
-            .shadow_none();
-        if self.error.is_some() {
-            field = field.border_color(theme.danger);
-        }
+            .invalid(self.error.is_some())
+            .w_full();
 
         let content = div()
             .id("rename-symbol-popover")

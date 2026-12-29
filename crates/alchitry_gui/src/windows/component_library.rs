@@ -17,7 +17,7 @@ use gpui_kit::{
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
+        input::{Editor, EditorState, InputEvent, InputState, TabSize},
         scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
@@ -33,7 +33,7 @@ use crate::{
         AlchitryDialogOptions, EditorChrome, LabsButtonExt, MultiSliderOption, SmoothEditorScroll,
         SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState,
         dialog_footer, form_error, icon_button, multi_slider_compact, primary_button,
-        secondary_button, smooth_vertical_scroll_region,
+        secondary_button, smooth_vertical_scroll_region, text_input,
     },
     workspace::WorkspaceShell,
 };
@@ -1065,7 +1065,7 @@ impl Render for ComponentLibraryWindow {
 
         let details = self.render_details(window, cx);
 
-        let mut search_field = Input::new(&self.search_input)
+        let mut search_field = text_input(&self.search_input)
             .id("component-library-search-input")
             .small()
             .w_full()
