@@ -1191,10 +1191,59 @@ fn pin_planner_right_pane_medium_actions_fit_without_clipping_at_1400px_and_scal
         window.render_frame(cx);
         window.render_frame(cx);
 
-        // Switch to Conflicts so conflict_sig (which has all 4 medium action buttons:
-        // Pick, Assign, ACF, and Unassign) is visible at row 0.
+        // Assigned filter in the test project contains only read-only library constraints
+        // (Jump-to-ACF icon only), so the Actions column should stay compact without blank bloat.
+        window.click("pin-filter-assigned", cx);
+        window.render_frame(cx);
+        let readonly_actions_bounds = window.find("pin-planner-table-header-actions").bounds();
+
+        // Vertical scrollbar host must start strictly below the table header so it never
+        // overlaps the right-aligned "Actions" column header.
+        let header_bounds = window.find("pin-planner-table-header").bounds();
+        let v_scrollbar_host = window.find("pin-planner-table-v-scrollbar-host").bounds();
+        assert!(
+            v_scrollbar_host.top() >= header_bounds.bottom() - gpui_kit::px(1.0),
+            "vertical scrollbar must start below table header: header={header_bounds:?}, v_scrollbar={v_scrollbar_host:?}"
+        );
+
+        // Verify Unassigned filter actions (Pick / Pick… + Assign dropdown) fit within table
+        // content without overflowing the right edge at 1.0x scale.
+        window.click("pin-filter-unassigned", cx);
+        window.render_frame(cx);
+        let unassigned_content_1x = window.find("pin-planner-table-content").bounds();
+        let assign_dropdown_1x = window.find("pin-dropdown-extra_sig").bounds();
+        assert!(
+            assign_dropdown_1x.right() <= unassigned_content_1x.right() + gpui_kit::px(1.0),
+            "Unassigned Assign dropdown must fit within table content at 1.0x: content={unassigned_content_1x:?}, assign={assign_dropdown_1x:?}"
+        );
+        window.click("pin-pick-map-extra_sig", cx);
+        window.render_frame(cx);
+        let assign_dropdown_picking_1x = window.find("pin-dropdown-extra_sig").bounds();
+        assert!(
+            assign_dropdown_picking_1x.right() <= unassigned_content_1x.right() + gpui_kit::px(1.0),
+            "Unassigned Assign dropdown must fit while Pick… is active at 1.0x: content={unassigned_content_1x:?}, assign={assign_dropdown_picking_1x:?}"
+        );
+        window.click("pin-pick-map-extra_sig", cx);
+        window.render_frame(cx);
+
+        // Switch to Conflicts so conflict_sig (writable assigned row: Pick, Jump-to-ACF, Unassign)
+        // is visible at row 0.
         window.click("pin-filter-conflicts", cx);
         window.render_frame(cx);
+
+        let writable_actions_bounds = window.find("pin-planner-table-header-actions").bounds();
+        assert!(
+            readonly_actions_bounds.size.width < writable_actions_bounds.size.width,
+            "read-only Actions column should shrink tightly compared to writable Actions: readonly={readonly_actions_bounds:?}, writable={writable_actions_bounds:?}"
+        );
+        assert!(
+            readonly_actions_bounds.size.width <= gpui_kit::px(90.0),
+            "read-only Actions column must not reserve large blank space: {readonly_actions_bounds:?}"
+        );
+        assert!(
+            writable_actions_bounds.size.width <= gpui_kit::px(170.0),
+            "writable Actions column should stay compact without redundant Assign dropdown: {writable_actions_bounds:?}"
+        );
 
         let right_bounds = window.find("pin-planner-right-pane").bounds();
         let conflicts_tab_bounds = window.find("pin-filter-conflicts").bounds();
@@ -1217,18 +1266,75 @@ fn pin_planner_right_pane_medium_actions_fit_without_clipping_at_1400px_and_scal
             "rightmost medium row action button must not clip while Pick is active: right={right_bounds:?}, unassign={unassign_picking:?}"
         );
 
-        // Verify 1.25x UI scale also keeps all 4 medium action buttons within the right pane.
+        // At 1.25x UI scale inside the preserved split width, the table gracefully overflows
+        // and scrolls horizontally (header and rows moving in lockstep) so Actions stay reachable.
         let mut scaled_theme = LabsTheme::dark();
         scaled_theme.ui_scale = 1.25;
         scaled_theme.apply(cx);
         window.render_frame(cx);
         window.render_frame(cx);
-        let right_scaled = window.find("pin-planner-right-pane").bounds();
-        let unassign_scaled = window.find("pin-unassign-conflict_sig").bounds();
+        let header_scaled = window.find("pin-planner-table-header").bounds();
+        let v_scrollbar_scaled = window.find("pin-planner-table-v-scrollbar-host").bounds();
         assert!(
-            unassign_scaled.right() <= right_scaled.right() + gpui_kit::px(1.0),
-            "rightmost medium row action button must not clip at 1.25x scale: right={right_scaled:?}, unassign={unassign_scaled:?}"
+            v_scrollbar_scaled.top() >= header_scaled.bottom() - gpui_kit::px(1.0),
+            "vertical scrollbar must remain below table header at 1.25x scale: header={header_scaled:?}, v_scrollbar={v_scrollbar_scaled:?}"
         );
+        let table_section_scaled = window.find("pin-planner-table-section").bounds();
+        let table_content_scaled = window.find("pin-planner-table-content").bounds();
+        let header_actions_before = window.find("pin-planner-table-header-actions").bounds();
+        let unassign_before = window.find("pin-unassign-conflict_sig").bounds();
+        assert!(
+            table_content_scaled.size.width > table_section_scaled.size.width,
+            "table content should overflow viewport width at 1.25x scale so columns stay readable: section={table_section_scaled:?}, content={table_content_scaled:?}"
+        );
+        assert!(
+            unassign_before.right() <= table_content_scaled.right() + gpui_kit::px(1.0),
+            "action buttons must fit within scrollable table content width: content={table_content_scaled:?}, unassign={unassign_before:?}"
+        );
+
+        let scroll_pos = table_section_scaled.center();
+        for _ in 0..8 {
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                    position: scroll_pos,
+                    delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(-6.0, 0.0)),
+                    modifiers: window.modifiers(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+
+        let header_actions_after = window.find("pin-planner-table-header-actions").bounds();
+        let unassign_after = window.find("pin-unassign-conflict_sig").bounds();
+        let header_shift = f32::from(header_actions_before.origin.x - header_actions_after.origin.x);
+        let row_shift = f32::from(unassign_before.origin.x - unassign_after.origin.x);
+        assert!(
+            row_shift > 10.0,
+            "horizontal scroll must move overflowing signal table rows left into view: before={unassign_before:?}, after={unassign_after:?}"
+        );
+        assert!(
+            (header_shift - row_shift).abs() <= 1.5,
+            "table header and rows must scroll horizontally in lockstep: header_shift={header_shift}, row_shift={row_shift}"
+        );
+        assert!(
+            unassign_after.right() <= table_section_scaled.right() + gpui_kit::px(2.0),
+            "scrolling horizontally to the end must bring rightmost action button into view: section={table_section_scaled:?}, unassign={unassign_after:?}"
+        );
+
+        // Also check Unassigned (Pick… + Assign dropdown) fits within table content at 1.25x.
+        window.click("pin-filter-unassigned", cx);
+        window.render_frame(cx);
+        window.click("pin-pick-map-extra_sig", cx);
+        window.render_frame(cx);
+        let unassigned_content_scaled = window.find("pin-planner-table-content").bounds();
+        let assign_dropdown_scaled = window.find("pin-dropdown-extra_sig").bounds();
+        assert!(
+            assign_dropdown_scaled.right() <= unassigned_content_scaled.right() + gpui_kit::px(1.0),
+            "Unassigned Assign dropdown must fit within scrollable table content at 1.25x while Pick… is active: content={unassigned_content_scaled:?}, assign={assign_dropdown_scaled:?}"
+        );
+
         LabsTheme::dark().apply(cx);
         window.render_frame(cx);
     })

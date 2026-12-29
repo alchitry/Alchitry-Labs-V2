@@ -32,8 +32,8 @@ use crate::{
     ui::{
         LabsButtonExt, LabsDropdownMenu, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle,
         SmoothUniformListExt, SmoothUniformListScrollHandle, card, dropdown_button,
-        fading_tab_close_button, ghost_button, icon_button, multi_slider, popup_shadow,
-        primary_button, sash_handle_appearance, secondary_button, subtle_danger_button,
+        fading_tab_close_button, icon_button, multi_slider, popup_shadow, primary_button,
+        sash_handle_appearance, secondary_button, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
         tab_close_button, text_input, toggle_button,
     },
@@ -84,11 +84,84 @@ struct SnapshotCacheKey {
     acf_revisions: Vec<(FileId, u64, bool)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TableColumnWidths {
+    signal_rems: f32,
+    pin_rems: f32,
+    status_min_rems: f32,
+    actions_rems: f32,
+}
+
+impl TableColumnWidths {
+    fn compute(snap: &PinPlannerSnapshot, indices: &[usize]) -> Self {
+        let has_free_pins = !snap.free_pin_names.is_empty();
+        let mut max_signal_chars: usize = 6;
+        let mut max_pin_chars: usize = 4;
+        let mut has_unassigned_pin = false;
+        let mut max_actions_rems: f32 = 3.8;
+
+        for &idx in indices {
+            let Some(row) = snap.port_rows.get(idx) else {
+                continue;
+            };
+            max_signal_chars = max_signal_chars.max(row.signal.chars().count());
+            match &row.assignment {
+                Some(assignment) => {
+                    max_pin_chars = max_pin_chars.max(assignment.pin_name.chars().count());
+                    if let Some(fpga) = &assignment.fpga_pin {
+                        max_pin_chars = max_pin_chars.max(fpga.chars().count());
+                    }
+                }
+                None => {
+                    has_unassigned_pin = true;
+                }
+            }
+
+            let row_actions_rems = if !row.read_only {
+                if row.assignment.is_some() {
+                    // Pick/Pick… + Jump-to-ACF icon + Unassign (×) icon
+                    8.8
+                } else if has_free_pins {
+                    // Pick/Pick… + Assign ▾
+                    9.8
+                } else {
+                    // Pick/Pick… only
+                    4.6
+                }
+            } else {
+                // Read-only (Jump-to-ACF icon only) or no actions
+                3.8
+            };
+            max_actions_rems = max_actions_rems.max(row_actions_rems);
+        }
+
+        // Direction badge (~2.2rem) + gap + monospace signal name, capped so a single
+        // outlier signal name still ellipsizes gracefully instead of stretching forever.
+        let signal_rems = (2.2 + max_signal_chars as f32 * 0.42).clamp(5.8, 14.0);
+        let pin_min = if has_unassigned_pin { 4.8 } else { 3.5 };
+        let pin_rems = (max_pin_chars as f32 * 0.48 + 0.5).clamp(pin_min, 7.2);
+        let status_min_rems = 5.5;
+
+        Self {
+            signal_rems,
+            pin_rems,
+            status_min_rems,
+            actions_rems: max_actions_rems,
+        }
+    }
+
+    fn total_min_rems(self) -> f32 {
+        // Horizontal padding (px_2 = 1.0rem) + 3 * gap_1p5 (1.125rem) + column widths.
+        self.signal_rems + self.pin_rems + self.status_min_rems + self.actions_rems + 2.125
+    }
+}
+
 struct CachedFilteredRows {
     snapshot_version: u64,
     filter: PinFilter,
     query: SharedString,
     indices: Rc<Vec<usize>>,
+    columns: TableColumnWidths,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1542,6 +1615,7 @@ pub(crate) struct PinPlannerPanel {
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
     table_scroll: SmoothUniformListScrollHandle,
+    table_h_scroll: SmoothScrollHandle,
     empty_snapshot: Rc<PinPlannerSnapshot>,
     cached_snapshot: RefCell<Option<(SnapshotCacheKey, Rc<PinPlannerSnapshot>)>>,
     cached_filtered_rows: RefCell<Option<CachedFilteredRows>>,
@@ -1687,6 +1761,7 @@ impl PinPlannerPanel {
             search_input,
             _search_subscription: search_subscription,
             table_scroll: SmoothUniformListScrollHandle::default(),
+            table_h_scroll: SmoothScrollHandle::default(),
             empty_snapshot: Rc::new(PinPlannerSnapshot::empty()),
             cached_snapshot: RefCell::new(None),
             cached_filtered_rows: RefCell::new(None),
@@ -1972,22 +2047,24 @@ impl PinPlannerPanel {
         &self,
         snap: &PinPlannerSnapshot,
         query: SharedString,
-    ) -> Rc<Vec<usize>> {
+    ) -> (Rc<Vec<usize>>, TableColumnWidths) {
         if let Some(cached) = self.cached_filtered_rows.borrow().as_ref()
             && cached.snapshot_version == snap.version
             && cached.filter == self.filter
             && cached.query == query
         {
-            return cached.indices.clone();
+            return (cached.indices.clone(), cached.columns);
         }
         let indices = Rc::new(snap.filtered_row_indices(self.filter, query.as_ref()));
+        let columns = TableColumnWidths::compute(snap, indices.as_slice());
         *self.cached_filtered_rows.borrow_mut() = Some(CachedFilteredRows {
             snapshot_version: snap.version,
             filter: self.filter,
             query,
             indices: indices.clone(),
+            columns,
         });
-        indices
+        (indices, columns)
     }
 
     pub(crate) fn set_filter(&mut self, filter: PinFilter, cx: &mut Context<Self>) {
@@ -2570,20 +2647,24 @@ impl PinPlannerPanel {
         let inspector = self.render_pin_inspector(snap, cx);
         let filter_bar = self.render_filter_bar(snap, window, cx);
         let query = self.search_input.read(cx).value();
-        let filtered_indices = self.filtered_row_indices(snap, query);
+        let (filtered_indices, columns) = self.filtered_row_indices(snap, query);
         let row_count = filtered_indices.len();
+        let table_min_width = rems(columns.total_min_rems());
+
+        const TABLE_HEADER_HEIGHT_REMS: f32 = 2.0;
 
         let table_header = {
             let theme = cx.theme();
             div()
                 .id("pin-planner-table-header")
                 .test_support()
+                .w_full()
+                .h(rems(TABLE_HEADER_HEIGHT_REMS))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap_1p5()
                 .px_2()
-                .py_1p5()
                 .border_b_1()
                 .border_color(theme.border)
                 .bg(theme.title_bar)
@@ -2592,14 +2673,14 @@ impl PinPlannerPanel {
                 .text_color(theme.muted_foreground)
                 .child(
                     div()
-                        .w(rems(5.8))
+                        .w(rems(columns.signal_rems))
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .child("Signal"),
                 )
                 .child(
                     div()
-                        .w(rems(3.5))
+                        .w(rems(columns.pin_rems))
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .child("Pin"),
@@ -2607,7 +2688,7 @@ impl PinPlannerPanel {
                 .child(
                     div()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(rems(columns.status_min_rems))
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
@@ -2615,7 +2696,9 @@ impl PinPlannerPanel {
                 )
                 .child(
                     div()
-                        .min_w(rems(13.4))
+                        .id("pin-planner-table-header-actions")
+                        .test_support()
+                        .min_w(rems(columns.actions_rems))
                         .flex_shrink_0()
                         .whitespace_nowrap()
                         .text_right()
@@ -2623,10 +2706,8 @@ impl PinPlannerPanel {
                 )
         };
 
-        let table_section = if row_count == 0 {
+        let table_body = if row_count == 0 {
             div()
-                .id("pin-planner-table-section")
-                .test_support()
                 .flex_1()
                 .min_h_0()
                 .w_full()
@@ -2657,7 +2738,7 @@ impl PinPlannerPanel {
                         let Some(row) = snap_for_list.port_rows.get(row_idx) else {
                             continue;
                         };
-                        items.push(this.render_port_row(row, &free_pins_for_list, cx));
+                        items.push(this.render_port_row(row, &free_pins_for_list, columns, cx));
                     }
                     items
                 }),
@@ -2666,17 +2747,59 @@ impl PinPlannerPanel {
             .smooth_scroll_uniform_list(&self.table_scroll);
 
             div()
-                .id("pin-planner-table-section")
-                .test_support()
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .relative()
                 .overflow_hidden()
                 .child(list)
-                .vertical_scrollbar(self.table_scroll.scroll_handle())
                 .into_any_element()
         };
+
+        let table_section = div()
+            .id("pin-planner-table-section")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .relative()
+            .overflow_hidden()
+            .child(
+                div()
+                    .id("pin-planner-table-x-scroll")
+                    .size_full()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(
+                        div()
+                            .id("pin-planner-table-content")
+                            .test_support()
+                            .flex_none()
+                            .min_w(table_min_width)
+                            .w_full()
+                            .h_full()
+                            .flex()
+                            .flex_col()
+                            .child(table_header)
+                            .child(table_body),
+                    )
+                    .smooth_scroll(&self.table_h_scroll),
+            )
+            .when(row_count > 0, |d| {
+                d.child(
+                    div()
+                        .id("pin-planner-table-v-scrollbar-host")
+                        .test_support()
+                        .absolute()
+                        .top(rems(TABLE_HEADER_HEIGHT_REMS))
+                        .right_0()
+                        .bottom_0()
+                        .w(px(16.0))
+                        .vertical_scrollbar(self.table_scroll.scroll_handle()),
+                )
+            })
+            .horizontal_scrollbar(self.table_h_scroll.scroll_handle());
 
         div()
             .id("pin-planner-right-pane")
@@ -2689,7 +2812,6 @@ impl PinPlannerPanel {
             .overflow_hidden()
             .child(inspector)
             .child(filter_bar)
-            .child(table_header)
             .child(table_section)
             .into_any_element()
     }
@@ -3010,8 +3132,9 @@ impl PinPlannerPanel {
             .border_color(border_color)
             .child(
                 div()
-                    .w(px(220.0))
-                    .flex_shrink_0()
+                    .flex_1()
+                    .min_w(px(140.0))
+                    .max_w(px(220.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(text_input(&self.search_input).cleanable(true)),
             )
@@ -3023,6 +3146,7 @@ impl PinPlannerPanel {
         &self,
         row: &PortRow,
         free_pins: &Rc<Vec<SharedString>>,
+        columns: TableColumnWidths,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
@@ -3061,7 +3185,7 @@ impl PinPlannerPanel {
                     PortRowStatus::Unassigned => theme.muted_foreground,
                 };
                 div()
-                    .w(rems(3.5))
+                    .w(rems(columns.pin_rems))
                     .flex_shrink_0()
                     .overflow_hidden()
                     .flex()
@@ -3086,7 +3210,7 @@ impl PinPlannerPanel {
                     }))
             }
             None => div()
-                .w(rems(3.5))
+                .w(rems(columns.pin_rems))
                 .flex_shrink_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
@@ -3109,7 +3233,7 @@ impl PinPlannerPanel {
                     .unwrap_or_default();
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(rems(columns.status_min_rems))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -3153,7 +3277,7 @@ impl PinPlannerPanel {
                     .unwrap_or_default();
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(rems(columns.status_min_rems))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
@@ -3186,7 +3310,7 @@ impl PinPlannerPanel {
                     .unwrap_or(&[]);
                 div()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(rems(columns.status_min_rems))
                     .overflow_hidden()
                     .flex()
                     .items_center()
@@ -3218,7 +3342,7 @@ impl PinPlannerPanel {
             }
             PortRowStatus::Unassigned => div()
                 .flex_1()
-                .min_w_0()
+                .min_w(rems(columns.status_min_rems))
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .text_ellipsis()
@@ -3228,7 +3352,7 @@ impl PinPlannerPanel {
         };
 
         let mut actions = div()
-            .min_w(rems(13.4))
+            .min_w(rems(columns.actions_rems))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -3254,7 +3378,7 @@ impl PinPlannerPanel {
             }));
             actions = actions.child(pick_btn);
 
-            if !free_pins.is_empty() {
+            if row.assignment.is_none() && !free_pins.is_empty() {
                 let signal_for_menu = row.signal.clone();
                 let menu_pins = free_pins.clone();
                 let view = cx.entity();
@@ -3285,12 +3409,15 @@ impl PinPlannerPanel {
         if let Some(assignment) = &row.assignment {
             let file = assignment.file;
             let range = assignment.range;
-            let jump_btn = ghost_button(row.jump_btn_id.clone(), "ACF")
-                .tooltip(format!("Jump to {}", assignment.source_loc))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.jump_to_acf(file, range, window, cx);
-                }));
+            let jump_btn = icon_button(
+                row.jump_btn_id.clone(),
+                IconName::File,
+                format!("Jump to {}", assignment.source_loc),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.jump_to_acf(file, range, window, cx);
+            }));
             actions = actions.child(jump_btn);
 
             if !row.read_only {
@@ -3337,7 +3464,7 @@ impl PinPlannerPanel {
             }))
             .child(
                 div()
-                    .w(rems(5.8))
+                    .w(rems(columns.signal_rems))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -3428,9 +3555,10 @@ impl Render for PinPlannerPanel {
 
         let rem_f = f32::from(window.rem_size()).max(12.0);
         let min_left_w = px(340.0);
-        // Scale minimum right-pane width with rem_size so Signal, Pin, readable Status / ACF,
-        // and all 4 medium row action buttons fit without clipping at 1.0x and 1.25x UI scales.
-        let min_right_w = px((27.1 * rem_f).ceil());
+        let min_right_w = px(240.0);
+        // Reserve a comfortable initial right-pane width while letting users drag narrower
+        // down to min_right_w and horizontally scroll the signal table whenever columns overflow.
+        let initial_min_right_w = px((27.1 * rem_f).ceil());
         let max_connector_cols = if snap.is_v2_layout { 3 } else { 2 };
         let max_left_w = max_connector_viewport_width(max_connector_cols, window.rem_size());
         let available_w = {
@@ -3438,10 +3566,10 @@ impl Render for PinPlannerPanel {
             if measured > px(1.0) {
                 measured
             } else {
-                (window.viewport_size().width - px(260.0)).max(min_left_w + min_right_w)
+                (window.viewport_size().width - px(260.0)).max(min_left_w + initial_min_right_w)
             }
         };
-        let initial_left_w = max_left_w.min((available_w - min_right_w).max(min_left_w));
+        let initial_left_w = max_left_w.min((available_w - initial_min_right_w).max(min_left_w));
 
         let pin_assign_overlay = self.pin_assign_menu.as_ref().map(|menu_state| {
             let position = menu_state.position;
