@@ -386,6 +386,9 @@ impl SettingsWindow {
                     .unwrap_or(false);
                 if handled {
                     cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    event_window.remove_window();
                 }
             });
         cx.on_release(|settings: &mut SettingsWindow, cx| {

@@ -48,7 +48,8 @@ pub(crate) use dialog::{
     open_alchitry_dialog, path_input_state, section_description,
 };
 pub(crate) use dock_skin::{
-    AlchitryDockRenderer, TabContextMenuHandler, TabHoverHandler, sash_handle_appearance,
+    AlchitryDockRenderer, TAB_BAR_HEIGHT, TabContextMenuHandler, TabHoverHandler,
+    sash_handle_appearance,
 };
 pub(crate) use drag_reorder::{
     ActiveReorderDrag, BoundsObserver, DragSessionListener, ReorderBoundsRegistry,

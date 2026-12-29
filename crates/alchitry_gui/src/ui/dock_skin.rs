@@ -22,6 +22,9 @@ use super::smooth_scroll::{SmoothScrollExt, SmoothScrollHandle};
 
 const TAB_SELECTOR: &str = "dock-tab";
 
+/// Height of the editor/dock tab bar (shared with aligned sidebar headers).
+pub(crate) const TAB_BAR_HEIGHT: Rems = Rems(2.25);
+
 /// Optional callback invoked when pointer hover enters or leaves a dock tab.
 pub(crate) type TabHoverHandler = Rc<dyn Fn(&Arc<dyn BasePanelView>, bool, &mut Window, &mut App)>;
 
@@ -413,7 +416,7 @@ impl TabGroupRenderer for AlchitryTabGroupRenderer {
             .relative()
             .items_center()
             .w_full()
-            .h(rems(2.25))
+            .h(TAB_BAR_HEIGHT)
             .bg(tab_bar)
             .text_color(tab_foreground)
             .child(

@@ -26,8 +26,8 @@ use gpui_kit::{
 use crate::{
     services::{document::ExternalFileState, jobs::SimulationJobConfig},
     ui::{
-        MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView,
-        TreeViewState,
+        MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, TAB_BAR_HEIGHT,
+        TreeItem, TreeView, TreeViewState,
     },
     workspace::{
         SharedWorkspace, WorkspaceShell,
@@ -624,13 +624,25 @@ impl ProjectPanel {
         .render(window, cx);
 
         div()
+            .id("project-mode-switcher")
+            .test_support()
+            .relative()
             .flex_none()
+            .flex()
+            .items_center()
             .w_full()
+            .h(TAB_BAR_HEIGHT)
             .px_2()
-            .py_1p5()
-            .border_b_1()
-            .border_color(border)
             .bg(bg)
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .bottom_0()
+                    .w_full()
+                    .border_b_1()
+                    .border_color(border),
+            )
             .child(slider)
             .into_any_element()
     }
