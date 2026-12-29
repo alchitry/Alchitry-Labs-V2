@@ -447,6 +447,27 @@ impl WorkspaceShell {
                                     },
                                 )),
                             )
+                            .child({
+                                let debugger_enabled = self.shared.hardware_debugger_enabled.get();
+                                let btn = if debugger_enabled {
+                                    toolbar_action_button_accent(
+                                        cx,
+                                        "hardware-debugger",
+                                        walking_debug_icon(cx.theme().primary),
+                                        "Hardware Debugger (Included in builds)",
+                                    )
+                                } else {
+                                    toolbar_action_button(
+                                        cx,
+                                        "hardware-debugger",
+                                        Icon::default().path("alchitry/icons/debug.svg"),
+                                        "Hardware Debugger",
+                                    )
+                                };
+                                btn.on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_hardware_debugger(window, cx);
+                                }))
+                            })
                             .child(toolbar_divider(divider_color))
                             .child(if job_running {
                                 toolbar_action_button(
@@ -542,28 +563,7 @@ impl WorkspaceShell {
                                         this.open_register_interface(window, cx);
                                     },
                                 )),
-                            )
-                            .child({
-                                let debugger_enabled = self.shared.hardware_debugger_enabled.get();
-                                let btn = if debugger_enabled {
-                                    toolbar_action_button_accent(
-                                        cx,
-                                        "hardware-debugger",
-                                        walking_debug_icon(cx.theme().primary),
-                                        "Hardware Debugger (Included in builds)",
-                                    )
-                                } else {
-                                    toolbar_action_button(
-                                        cx,
-                                        "hardware-debugger",
-                                        Icon::default().path("alchitry/icons/debug.svg"),
-                                        "Hardware Debugger",
-                                    )
-                                };
-                                btn.on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_hardware_debugger(window, cx);
-                                }))
-                            }),
+                            ),
                     )
                     .child(
                         div()
