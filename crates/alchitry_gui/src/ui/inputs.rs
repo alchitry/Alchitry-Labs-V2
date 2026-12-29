@@ -67,7 +67,7 @@ pub(crate) fn input_well_shadows(
     }
 
     let mut shadows = if focused && !invalid {
-        let (primary_alpha, tight_alpha) = if is_dark { (0.68, 0.42) } else { (0.24, 0.15) };
+        let (primary_alpha, tight_alpha) = if is_dark { (0.45, 0.28) } else { (0.16, 0.10) };
         vec![
             BoxShadow::new(px(0.), px(2.), black().alpha(primary_alpha))
                 .blur_radius(px(5.))

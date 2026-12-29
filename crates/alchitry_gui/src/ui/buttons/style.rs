@@ -10,7 +10,7 @@ use gpui_kit::{
 
 /// Two-layer outer drop shadow for raised, borderless buttons.
 pub(crate) fn raised_button_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    let (primary_alpha, tight_alpha) = if is_dark { (0.52, 0.34) } else { (0.18, 0.11) };
+    let (primary_alpha, tight_alpha) = if is_dark { (0.35, 0.23) } else { (0.12, 0.07) };
     vec![
         BoxShadow::new(px(0.), px(2.), black().alpha(primary_alpha)).blur_radius(px(4.)),
         BoxShadow::new(px(0.), px(1.), black().alpha(tight_alpha)).blur_radius(px(1.5)),
@@ -20,7 +20,7 @@ pub(crate) fn raised_button_shadow(is_dark: bool) -> Vec<BoxShadow> {
 /// Two-layer inner inset shadow for pressed push buttons and enabled toggles,
 /// making the button appear physically latched / pressed in.
 pub(crate) fn pressed_button_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    let (primary_alpha, tight_alpha) = if is_dark { (0.62, 0.36) } else { (0.24, 0.14) };
+    let (primary_alpha, tight_alpha) = if is_dark { (0.41, 0.24) } else { (0.16, 0.09) };
     vec![
         BoxShadow::new(px(0.), px(2.), black().alpha(primary_alpha))
             .blur_radius(px(5.))
@@ -34,7 +34,7 @@ pub(crate) fn pressed_button_shadow(is_dark: bool) -> Vec<BoxShadow> {
 /// Recessed inner shadow for slider/track containers (such as `MultiSlider`) so
 /// the flat sliding indicator appears to glide inside the slot.
 pub(crate) fn recessed_container_shadow(is_dark: bool) -> Vec<BoxShadow> {
-    let (primary_alpha, tight_alpha) = if is_dark { (0.56, 0.34) } else { (0.20, 0.12) };
+    let (primary_alpha, tight_alpha) = if is_dark { (0.37, 0.23) } else { (0.13, 0.08) };
     vec![
         BoxShadow::new(px(0.), px(2.), black().alpha(primary_alpha))
             .blur_radius(px(4.))
@@ -50,9 +50,9 @@ pub(crate) fn recessed_container_shadow(is_dark: bool) -> Vec<BoxShadow> {
 /// and drag overlays), calibrated for crisp visibility in both Dark and Light themes.
 pub(crate) fn popup_shadow(is_dark: bool) -> Vec<BoxShadow> {
     let (ambient_alpha, mid_alpha, contact_alpha) = if is_dark {
-        (0.55, 0.45, 0.35)
+        (0.37, 0.30, 0.23)
     } else {
-        (0.18, 0.14, 0.10)
+        (0.12, 0.09, 0.07)
     };
     vec![
         BoxShadow::new(px(0.), px(8.), black().alpha(ambient_alpha))
@@ -69,9 +69,9 @@ pub(crate) fn popup_shadow(is_dark: bool) -> Vec<BoxShadow> {
 /// (Command Palette and References overlay).
 pub(crate) fn overlay_shadow(is_dark: bool) -> Vec<BoxShadow> {
     let (ambient_alpha, mid_alpha, contact_alpha) = if is_dark {
-        (0.65, 0.48, 0.36)
+        (0.43, 0.32, 0.24)
     } else {
-        (0.22, 0.16, 0.10)
+        (0.15, 0.11, 0.07)
     };
     vec![
         BoxShadow::new(px(0.), px(14.), black().alpha(ambient_alpha))

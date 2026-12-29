@@ -357,18 +357,18 @@ impl Element for SkewIndicator {
                 // Multi-shell outer drop shadow following the exact skewed thumb
                 // silhouette, matching `raised_button_shadow` elevation.
                 const DARK_SHADOW_LAYERS: [(f32, f32, f32); 5] = [
-                    (2.4, 2.0, 0.09),
-                    (1.7, 1.7, 0.14),
-                    (1.1, 1.3, 0.20),
-                    (0.5, 1.0, 0.25),
-                    (0.0, 0.7, 0.28),
+                    (2.4, 2.0, 0.06),
+                    (1.7, 1.7, 0.09),
+                    (1.1, 1.3, 0.13),
+                    (0.5, 1.0, 0.17),
+                    (0.0, 0.7, 0.19),
                 ];
                 const LIGHT_SHADOW_LAYERS: [(f32, f32, f32); 5] = [
-                    (2.4, 2.0, 0.03),
-                    (1.7, 1.7, 0.05),
-                    (1.1, 1.3, 0.07),
-                    (0.5, 1.0, 0.09),
-                    (0.0, 0.7, 0.11),
+                    (2.4, 2.0, 0.02),
+                    (1.7, 1.7, 0.03),
+                    (1.1, 1.3, 0.05),
+                    (0.5, 1.0, 0.06),
+                    (0.0, 0.7, 0.07),
                 ];
                 let layers = if self.is_dark {
                     &DARK_SHADOW_LAYERS
