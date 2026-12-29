@@ -434,19 +434,30 @@ impl WorkspaceShell {
                                     },
                                 )),
                             )
-                            .child(
-                                toolbar_action_button(
-                                    cx,
-                                    "interactive-simulation",
-                                    Icon::default().path("alchitry/icons/board_sim.svg"),
-                                    "Interactive Simulator",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, window, cx| {
-                                        this.start_interactive_simulation(window, cx);
-                                    },
-                                )),
-                            )
+                            .child({
+                                let interactive_sim_running = self
+                                    .board_simulations
+                                    .iter()
+                                    .any(|panel| panel.read(cx).is_running());
+                                let btn = if interactive_sim_running {
+                                    toolbar_action_button_accent(
+                                        cx,
+                                        "interactive-simulation",
+                                        marching_board_sim_icon(cx.theme().primary),
+                                        "Interactive Simulator (Running)",
+                                    )
+                                } else {
+                                    toolbar_action_button(
+                                        cx,
+                                        "interactive-simulation",
+                                        Icon::default().path("alchitry/icons/board_sim.svg"),
+                                        "Interactive Simulator",
+                                    )
+                                };
+                                btn.on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_interactive_simulation(window, cx);
+                                }))
+                            })
                             .child({
                                 let debugger_enabled = self.shared.hardware_debugger_enabled.get();
                                 let btn = if debugger_enabled {
@@ -661,6 +672,131 @@ fn format_app_window_title(
         Some(label) => format!("{app_name} - {version} {label}"),
         None => format!("{app_name} - {version}"),
     }
+}
+
+const BOARD_SIM_VIEWBOX: f32 = 24.0;
+const BOARD_SIM_STROKE_WIDTH: f32 = 2.0;
+const BOARD_SIM_DASH_COUNT: usize = 8;
+const BOARD_SIM_DASH_LEN: f32 = 4.6;
+const BOARD_SIM_MARCH_STEP: Duration = Duration::from_millis(900);
+
+/// Maps arc length `s` clockwise along the 16×16 rounded-rect centerline
+/// (`x, y ∈ [4, 20]`, corner radius `1.0`) matching `board_sim.svg`'s `24×24` viewBox.
+fn board_sim_perimeter_point(s: f32) -> (f32, f32) {
+    const STRAIGHT: f32 = 14.0;
+    const RADIUS: f32 = 1.0;
+    const ARC: f32 = std::f32::consts::FRAC_PI_2 * RADIUS;
+    const SIDE: f32 = STRAIGHT + ARC;
+    const PERIMETER: f32 = 4.0 * SIDE;
+
+    let s = s.rem_euclid(PERIMETER);
+    let q = (s / SIDE).floor().min(3.0) as u32;
+    let u = s - q as f32 * SIDE;
+    match q {
+        0 => {
+            if u <= STRAIGHT {
+                (5.0 + u, 4.0)
+            } else {
+                let (sin_a, cos_a) = (-std::f32::consts::FRAC_PI_2 + (u - STRAIGHT)).sin_cos();
+                (19.0 + RADIUS * cos_a, 5.0 + RADIUS * sin_a)
+            }
+        }
+        1 => {
+            if u <= STRAIGHT {
+                (20.0, 5.0 + u)
+            } else {
+                let (sin_a, cos_a) = (u - STRAIGHT).sin_cos();
+                (19.0 + RADIUS * cos_a, 19.0 + RADIUS * sin_a)
+            }
+        }
+        2 => {
+            if u <= STRAIGHT {
+                (19.0 - u, 20.0)
+            } else {
+                let (sin_a, cos_a) = (std::f32::consts::FRAC_PI_2 + (u - STRAIGHT)).sin_cos();
+                (5.0 + RADIUS * cos_a, 19.0 + RADIUS * sin_a)
+            }
+        }
+        _ => {
+            if u <= STRAIGHT {
+                (4.0, 19.0 - u)
+            } else {
+                let (sin_a, cos_a) = (std::f32::consts::PI + (u - STRAIGHT)).sin_cos();
+                (5.0 + RADIUS * cos_a, 5.0 + RADIUS * sin_a)
+            }
+        }
+    }
+}
+
+/// Renders the Interactive Simulator icon with its perimeter dashes smoothly
+/// marching clockwise around the box while a simulation is actively running.
+fn marching_board_sim_icon(color: Hsla) -> impl IntoElement {
+    div()
+        .id("interactive-simulation-running-icon")
+        .test_support()
+        .size_full()
+        .with_animation(
+            "interactive-simulation-marching-dashes",
+            Animation::new(BOARD_SIM_MARCH_STEP).repeat(),
+            move |el, phase| el.child(render_marching_board_sim_canvas(phase, color)),
+        )
+}
+
+fn render_marching_board_sim_canvas(phase: f32, color: Hsla) -> impl IntoElement {
+    const PERIMETER: f32 = 4.0 * (14.0 + std::f32::consts::FRAC_PI_2);
+    const PERIOD: f32 = PERIMETER / BOARD_SIM_DASH_COUNT as f32;
+    const DASH_SAMPLES: usize = 10;
+
+    canvas(
+        |_, _, _| {},
+        move |bounds, _, window, _| {
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let side = width.min(height);
+            if side <= 0.0 {
+                return;
+            }
+            let scale = side / BOARD_SIM_VIEWBOX;
+            let origin_x = f32::from(bounds.origin.x) + (width - side) * 0.5;
+            let origin_y = f32::from(bounds.origin.y) + (height - side) * 0.5;
+            let to_pt =
+                |(x, y): (f32, f32)| point(px(origin_x + x * scale), px(origin_y + y * scale));
+
+            // Center play triangle matching `board_sim.svg`: M9.5 7.5 v9 l7.2 -4.5 Z
+            let mut play = PathBuilder::fill();
+            play.move_to(to_pt((9.5, 7.5)));
+            play.line_to(to_pt((9.5, 16.5)));
+            play.line_to(to_pt((16.7, 12.0)));
+            play.close();
+            if let Ok(path) = play.build() {
+                window.paint_path(path, color);
+            }
+
+            // 8 dashes marching clockwise around the rounded perimeter.
+            let stroke_width = (BOARD_SIM_STROKE_WIDTH * scale).max(1.0);
+            let offset = phase * PERIOD;
+            for i in 0..BOARD_SIM_DASH_COUNT {
+                let s0 = i as f32 * PERIOD + offset;
+                let mut builder = PathBuilder::stroke(px(stroke_width)).with_style(
+                    PathStyle::Stroke(StrokeOptions {
+                        line_width: stroke_width,
+                        line_cap: LineCap::Butt,
+                        line_join: LineJoin::Round,
+                        ..Default::default()
+                    }),
+                );
+                builder.move_to(to_pt(board_sim_perimeter_point(s0)));
+                for step in 1..=DASH_SAMPLES {
+                    let s = s0 + BOARD_SIM_DASH_LEN * (step as f32 / DASH_SAMPLES as f32);
+                    builder.line_to(to_pt(board_sim_perimeter_point(s)));
+                }
+                if let Ok(path) = builder.build() {
+                    window.paint_path(path, color);
+                }
+            }
+        },
+    )
+    .size_full()
 }
 
 struct BugLeg {

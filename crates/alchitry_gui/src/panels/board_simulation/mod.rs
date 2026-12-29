@@ -558,6 +558,10 @@ impl BoardSimulationPanel {
         if let Some(group) = self.tab_group.as_ref().and_then(WeakEntity::upgrade) {
             group.update(cx, |_, cx| cx.notify());
         }
+        let shell = self.shell.clone();
+        cx.defer(move |cx| {
+            let _ = shell.update(cx, |_, cx| cx.notify());
+        });
     }
 
     fn current_board_and_io(&self) -> (Option<Board>, Option<ConverterVersion>, bool) {
@@ -1252,7 +1256,6 @@ impl BoardSimulationPanel {
         &self.io_svg
     }
 
-    #[cfg(test)]
     pub(crate) fn is_running(&self) -> bool {
         matches!(
             &self.phase,
