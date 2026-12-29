@@ -10,7 +10,7 @@ use gpui_kit::{
 
 /// Global multiplier applied to all tactile widget drop and inset shadow
 /// opacities (`1.0` matches the original calibrated shadow intensity).
-pub(crate) const WIDGET_SHADOW_INTENSITY: f32 = 2.0 / 3.0;
+pub(crate) const WIDGET_SHADOW_INTENSITY: f32 = 0.6;
 
 #[inline]
 pub(crate) fn scaled_shadow_alpha(base_alpha: f32) -> f32 {
