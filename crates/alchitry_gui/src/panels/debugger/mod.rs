@@ -2443,6 +2443,7 @@ impl HardwareDebuggerPanel {
         let panel_for_pre = cx.entity();
         let pre_trigger_dropdown =
             dropdown_button("dbg-pre-trigger-picker", format!("{current_pre_pct}%"), cx)
+                .xsmall()
                 .flex_shrink_0()
                 .tooltip("Percentage of capture buffer recorded before the trigger")
                 .dropdown_menu(move |mut menu, _, _| {
@@ -2513,196 +2514,212 @@ impl HardwareDebuggerPanel {
             }
         });
 
-        let row2 =
-            div()
-                .flex_none()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .px_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.background)
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap_2()
-                        .when(!self.state.streaming_mode, |el| {
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Pre-trigger"),
-                                    )
-                                    .child(pre_trigger_dropdown),
-                            )
-                        })
-                        .when(supports_rle, |el| {
-                            let rle_on = self.state.rle_enabled;
-                            el.child(
-                                toggle_button("dbg-toggle-rle", "RLE", rle_on, cx)
-                                    .tooltip(
-                                        "Run-length encode repeated cycles to extend capture depth",
-                                    )
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.rle_enabled = !this.state.rle_enabled;
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .when(is_full && supports_rle && self.state.rle_enabled, |el| {
-                            let delta_on = self.state.delta_enabled;
-                            el.child(
-                                toggle_button("dbg-toggle-delta", "Delta", delta_on, cx)
-                                    .tooltip("Toggle sparse-byte delta compression (Full profile)")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.delta_enabled = !this.state.delta_enabled;
-                                        cx.notify();
-                                    })),
-                            )
-                        })
-                        .child(
-                            toggle_button("dbg-more-options", "More", self.show_more_options, cx)
-                                .tooltip("Configure holdoff cycles and decimation divider")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.show_more_options = !this.show_more_options;
-                                    cx.notify();
-                                })),
-                        )
-                        .when(self.show_more_options, |el| {
-                            let holdoff_invalid = self
-                                .holdoff_input
-                                .read(cx)
-                                .value()
-                                .trim()
-                                .parse::<u16>()
-                                .is_err();
-                            let decim_invalid = !self
-                                .decim_input
-                                .read(cx)
-                                .value()
-                                .trim()
-                                .parse::<u32>()
-                                .is_ok_and(|v| v >= 1);
-                            el.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Holdoff"),
-                                    )
-                                    .child(div().w(px(76.)).child(
-                                        text_input(&self.holdoff_input).invalid(holdoff_invalid),
-                                    ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(theme.muted_foreground)
-                                            .pl_1()
-                                            .child("Decim ÷"),
-                                    )
-                                    .child(div().w(px(72.)).child(
-                                        text_input(&self.decim_input).invalid(decim_invalid),
-                                    )),
-                            )
-                        })
-                        .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
-                        .child(
+        let row2 = div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .when(!self.state.streaming_mode, |el| {
+                        el.child(
                             div()
-                                .id("dbg-depth-readout")
-                                .test_support()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_xs()
-                                .text_color(theme.foreground)
-                                .child(depth_text),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .children(cursor_readout.map(|txt| {
-                            div()
-                                .font_family(theme.mono_font_family.clone())
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .pr_1p5()
-                                .child(txt)
-                        }))
-                        .child(
-                            ghost_button("dbg-wave-zoom-out", "−")
-                                .disabled_flat(!has_wave)
-                                .tooltip("Zoom Out")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.waveform_viewport.borrow_mut().zoom_around(0.5, 1.35);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            ghost_button("dbg-wave-zoom-in", "+")
-                                .disabled_flat(!has_wave)
-                                .tooltip("Zoom In")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.waveform_viewport.borrow_mut().zoom_around(0.5, 0.72);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            ghost_button("dbg-wave-fit", "Fit")
-                                .disabled_flat(!has_wave)
-                                .tooltip("Fit Waveform")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.waveform_viewport.borrow_mut().fit_to_duration();
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            ghost_button("dbg-wave-trigger", "T")
-                                .disabled_flat(
-                                    !has_wave
-                                        || self
-                                            .state
-                                            .last_waveform
-                                            .as_ref()
-                                            .is_none_or(|w| w.trigger_marker.is_none()),
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Pre-trigger"),
                                 )
-                                .tooltip("Jump to Trigger")
+                                .child(pre_trigger_dropdown),
+                        )
+                    })
+                    .when(supports_rle, |el| {
+                        let rle_on = self.state.rle_enabled;
+                        el.child(
+                            toggle_button("dbg-toggle-rle", "RLE", rle_on, cx)
+                                .xsmall()
+                                .tooltip(
+                                    "Run-length encode repeated cycles to extend capture depth",
+                                )
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.jump_to_trigger(cx);
+                                    this.state.rle_enabled = !this.state.rle_enabled;
+                                    cx.notify();
                                 })),
                         )
-                        .child(
-                            ghost_button("dbg-wave-prev-edge", "‹")
-                                .disabled_flat(!has_wave)
-                                .tooltip("Previous edge on selected signal")
+                    })
+                    .when(is_full && supports_rle && self.state.rle_enabled, |el| {
+                        let delta_on = self.state.delta_enabled;
+                        el.child(
+                            toggle_button("dbg-toggle-delta", "Delta", delta_on, cx)
+                                .xsmall()
+                                .tooltip("Toggle sparse-byte delta compression (Full profile)")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.jump_edge(false, cx);
+                                    this.state.delta_enabled = !this.state.delta_enabled;
+                                    cx.notify();
                                 })),
                         )
-                        .child(
-                            ghost_button("dbg-wave-next-edge", "›")
-                                .disabled_flat(!has_wave)
-                                .tooltip("Next edge on selected signal")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.jump_edge(true, cx);
-                                })),
-                        ),
-                );
+                    })
+                    .child(
+                        toggle_button("dbg-more-options", "More", self.show_more_options, cx)
+                            .xsmall()
+                            .tooltip("Configure holdoff cycles and decimation divider")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_more_options = !this.show_more_options;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.show_more_options, |el| {
+                        let holdoff_invalid = self
+                            .holdoff_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .parse::<u16>()
+                            .is_err();
+                        let decim_invalid = !self
+                            .decim_input
+                            .read(cx)
+                            .value()
+                            .trim()
+                            .parse::<u32>()
+                            .is_ok_and(|v| v >= 1);
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Holdoff"),
+                                )
+                                .child(
+                                    div().w(px(56.)).child(
+                                        text_input(&self.holdoff_input)
+                                            .invalid(holdoff_invalid)
+                                            .xsmall(),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .pl_1()
+                                        .child("Decim ÷"),
+                                )
+                                .child(
+                                    div().w(px(52.)).child(
+                                        text_input(&self.decim_input)
+                                            .invalid(decim_invalid)
+                                            .xsmall(),
+                                    ),
+                                ),
+                        )
+                    })
+                    .child(div().w(px(1.)).h(px(14.)).bg(theme.border))
+                    .child(
+                        div()
+                            .id("dbg-depth-readout")
+                            .test_support()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(depth_text),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(cursor_readout.map(|txt| {
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .pr_1p5()
+                            .child(txt)
+                    }))
+                    .child(
+                        ghost_button("dbg-wave-zoom-out", "−")
+                            .xsmall()
+                            .disabled_flat(!has_wave)
+                            .tooltip("Zoom Out")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.waveform_viewport.borrow_mut().zoom_around(0.5, 1.35);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ghost_button("dbg-wave-zoom-in", "+")
+                            .xsmall()
+                            .disabled_flat(!has_wave)
+                            .tooltip("Zoom In")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.waveform_viewport.borrow_mut().zoom_around(0.5, 0.72);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ghost_button("dbg-wave-fit", "Fit")
+                            .xsmall()
+                            .disabled_flat(!has_wave)
+                            .tooltip("Fit Waveform")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.waveform_viewport.borrow_mut().fit_to_duration();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ghost_button("dbg-wave-trigger", "T")
+                            .xsmall()
+                            .disabled_flat(
+                                !has_wave
+                                    || self
+                                        .state
+                                        .last_waveform
+                                        .as_ref()
+                                        .is_none_or(|w| w.trigger_marker.is_none()),
+                            )
+                            .tooltip("Jump to Trigger")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.jump_to_trigger(cx);
+                            })),
+                    )
+                    .child(
+                        ghost_button("dbg-wave-prev-edge", "‹")
+                            .xsmall()
+                            .disabled_flat(!has_wave)
+                            .tooltip("Previous edge on selected signal")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.jump_edge(false, cx);
+                            })),
+                    )
+                    .child(
+                        ghost_button("dbg-wave-next-edge", "›")
+                            .xsmall()
+                            .disabled_flat(!has_wave)
+                            .tooltip("Next edge on selected signal")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.jump_edge(true, cx);
+                            })),
+                    ),
+            );
 
         // If no probes are loaded at all (neither manifest nor connected core), show clean empty state
         if self.state.rows.is_empty() {
@@ -3331,7 +3348,7 @@ impl HardwareDebuggerPanel {
             let (title, subtitle) = if !has_core {
                 (
                     "Connect to a Board",
-                    "Connect to an instrumented Alchitry board above to capture waveforms. You can set triggers and radices on the left.",
+                    "Connect to an Alchitry board with debugging enabled above to capture waveforms. You can set triggers and radices on the left.",
                 )
             } else if is_streaming_active {
                 (
