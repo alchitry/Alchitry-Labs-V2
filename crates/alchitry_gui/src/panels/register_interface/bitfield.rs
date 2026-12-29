@@ -1,7 +1,7 @@
 //! Expandable 32-bit interactive bitfield toggle strip for Register Interface rows.
 
 use gpui_kit::{
-    base::{Disableable, Selectable, StyledExt, TestSupportExt},
+    base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Theme,
         button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
@@ -9,6 +9,8 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
     *,
 };
+
+use crate::ui::LabsButtonExt;
 
 /// Minimum text size in the bitfield UI (`0.75rem`, matching `text_xs` / the prior 0/1 button text).
 pub(crate) const BITFIELD_LABEL_TEXT_REMS: f32 = 0.75;
@@ -98,9 +100,7 @@ pub(crate) fn render_bitfield_strip(
                 let on_toggle = on_toggle_bit.clone();
 
                 let bit_btn = Button::new(bit_id)
-                    .selected(is_set)
                     .toggled(is_set)
-                    .disabled(disabled)
                     .custom(
                         ButtonCustomVariant::new(cx)
                             .color(colors.bg)
@@ -109,9 +109,11 @@ pub(crate) fn render_bitfield_strip(
                             .hover_foreground(colors.hover_fg)
                             .active(colors.active_bg),
                     )
+                    .bg(colors.bg)
                     .rounded(ButtonRounded::Small)
-                    .border_1()
-                    .border_color(colors.border)
+                    .when(is_set, |btn| btn.pressed_in(cx))
+                    .when(!is_set, |btn| btn.raised(cx))
+                    .disabled_flat(disabled)
                     .flex_shrink_0()
                     .w(rems(1.5))
                     .h(rems(1.6))

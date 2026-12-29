@@ -23,10 +23,9 @@ use alchitry_sim::{
 };
 use alchitry_toolchain::Toolchain;
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt},
+    base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{
             Editor, EditorState, GutterStyle, Input, InputEvent, InputState, RopeExt,
@@ -46,8 +45,9 @@ use crate::{
     },
     services::project::load_saved_workspace_with_library,
     ui::{
-        PanelToolbar, fading_tab_close_button, sash_handle_appearance, svg_image::ScalableSvgLayer,
-        tab_close_button, toggle_button,
+        LabsButtonExt, PanelToolbar, danger_button, dropdown_button, fading_tab_close_button,
+        icon_button, primary_button, sash_handle_appearance, secondary_button,
+        secondary_icon_button, svg_image::ScalableSvgLayer, tab_close_button, toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -1344,38 +1344,15 @@ impl BoardSimulationPanel {
             label
         };
 
-        let small_btn = |id: &'static str, label: String| {
-            Button::new(id)
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(theme.muted.alpha(0.45))
-                        .foreground(theme.foreground)
-                        .hover(theme.muted)
-                        .hover_foreground(theme.foreground)
-                        .active(theme.border),
-                )
-                .small()
-                .label(label)
-        };
+        let small_btn = |id: &'static str, label: String| secondary_button(id, label, cx).small();
 
         let icon_btn = |id: &'static str, icon_path: &'static str, tooltip: &'static str| {
-            Button::new(id)
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(theme.muted.alpha(0.45))
-                        .foreground(theme.foreground)
-                        .hover(theme.muted)
-                        .hover_foreground(theme.foreground)
-                        .active(theme.border),
-                )
-                .small()
-                .icon(Icon::default().path(icon_path))
-                .tooltip(tooltip)
+            secondary_icon_button(id, Icon::default().path(icon_path), tooltip, cx)
         };
 
         let play_pause_btn = if is_running {
             icon_btn("board-sim-pause", "alchitry/icons/pause.svg", "Pause (P)")
-                .disabled(is_compiling || is_error || is_crashed)
+                .disabled_flat(is_compiling || is_error || is_crashed)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.send_sim_command(SimCommand::Pause);
                     this.notify_tab_group(cx);
@@ -1384,7 +1361,7 @@ impl BoardSimulationPanel {
                 .into_any_element()
         } else {
             icon_btn("board-sim-play", "alchitry/icons/play.svg", "Start (P)")
-                .disabled(is_compiling || is_error || is_crashed || !rate_valid)
+                .disabled_flat(is_compiling || is_error || is_crashed || !rate_valid)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.send_sim_command(SimCommand::Resume);
                     this.notify_tab_group(cx);
@@ -1394,7 +1371,7 @@ impl BoardSimulationPanel {
         };
 
         let restart_btn = icon_btn("board-sim-restart", "alchitry/icons/replay.svg", "Restart")
-            .disabled(is_compiling || (!is_error && !rate_valid))
+            .disabled_flat(is_compiling || (!is_error && !rate_valid))
             .on_click(cx.listener(|this, _, window, cx| {
                 if matches!(this.phase, BoardSimPhase::Error { .. }) {
                     let board = this.current_board_and_io().0;
@@ -1408,41 +1385,32 @@ impl BoardSimulationPanel {
 
         let step_1_btn = small_btn("board-sim-step-1", "+1".to_owned())
             .tooltip("Step 1 cycle (.)")
-            .disabled(!is_paused)
+            .disabled_flat(!is_paused)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.send_sim_command(SimCommand::Step(1));
                 cx.notify();
             }));
         let step_10_btn = small_btn("board-sim-step-10", "+10".to_owned())
             .tooltip("Step 10 cycles")
-            .disabled(!is_paused)
+            .disabled_flat(!is_paused)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.send_sim_command(SimCommand::Step(10));
                 cx.notify();
             }));
         let step_100_btn = small_btn("board-sim-step-100", "+100".to_owned())
             .tooltip("Step 100 cycles")
-            .disabled(!is_paused)
+            .disabled_flat(!is_paused)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.send_sim_command(SimCommand::Step(100));
                 cx.notify();
             }));
 
         let capture_btn = if capturing_wave {
-            Button::new("board-sim-capture-wave")
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(theme.danger.alpha(0.22))
-                        .foreground(theme.foreground)
-                        .hover(theme.danger.alpha(0.32))
-                        .hover_foreground(theme.foreground)
-                        .active(theme.danger.alpha(0.4)),
-                )
+            danger_button("board-sim-capture-wave", "Stop Capture", cx)
                 .small()
-                .label("Stop Capture")
                 .icon(Icon::default().path("alchitry/icons/cancel.svg"))
                 .tooltip("Stop waveform capture early and open captured cycles in Simulation panel")
-                .disabled(!is_live_phase || is_crashed)
+                .disabled_flat(!is_live_phase || is_crashed)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.stop_capture_waveform(cx);
                 }))
@@ -1458,55 +1426,47 @@ impl BoardSimulationPanel {
             small_btn("board-sim-capture-wave", "Capture Wave".to_owned())
                 .icon(Icon::default().path("alchitry/icons/simulate.svg"))
                 .tooltip(capture_tooltip)
-                .disabled(!is_live_phase || is_crashed || !can_start_capture)
+                .disabled_flat(!is_live_phase || is_crashed || !can_start_capture)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.trigger_capture_waveform(cx);
                 }))
         };
 
         let capture_view = view.clone();
-        let capture_presets_btn = Button::new("board-sim-capture-presets")
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(theme.muted.alpha(0.45))
-                    .foreground(theme.foreground)
-                    .hover(theme.muted)
-                    .hover_foreground(theme.foreground)
-                    .active(theme.border),
-            )
-            .small()
-            .icon(IconName::ChevronDown)
-            .tooltip("Quick-select capture duration (seconds)")
-            .disabled(!is_live_phase || is_crashed || capturing_wave)
-            .dropdown_menu(move |mut menu, window, _cx| {
-                for &preset in CAPTURE_SECOND_PRESETS {
-                    let label = format!("{} s", format_capture_seconds(preset));
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(
-                                capture_seconds_valid && (capture_seconds - preset).abs() < 1e-9,
-                            )
-                            .on_click(window.listener_for(
-                                &capture_view,
-                                move |this, _, window, cx| {
-                                    this.set_capture_seconds(preset, window, cx);
-                                },
-                            )),
-                    );
-                }
-                menu
-            });
+        let capture_presets_btn = secondary_icon_button(
+            "board-sim-capture-presets",
+            IconName::ChevronDown,
+            "Quick-select capture duration (seconds)",
+            cx,
+        )
+        .disabled_flat(!is_live_phase || is_crashed || capturing_wave)
+        .dropdown_menu(move |mut menu, window, _cx| {
+            for &preset in CAPTURE_SECOND_PRESETS {
+                let label = format!("{} s", format_capture_seconds(preset));
+                menu = menu.item(
+                    PopupMenuItem::new(label)
+                        .checked(capture_seconds_valid && (capture_seconds - preset).abs() < 1e-9)
+                        .on_click(window.listener_for(
+                            &capture_view,
+                            move |this, _, window, cx| {
+                                this.set_capture_seconds(preset, window, cx);
+                            },
+                        )),
+                );
+            }
+            menu
+        });
 
         let uart_label = if !uart_open && unread_uart > 0 {
             format!("UART ({unread_uart})")
         } else {
             "UART".to_owned()
         };
-        let uart_btn = toggle_button("board-sim-uart-toggle", uart_label, uart_open)
+        let uart_btn = toggle_button("board-sim-uart-toggle", uart_label, uart_open, cx)
             .small()
             .icon(Icon::default().path("alchitry/icons/terminal.svg"))
             .tooltip("Toggle Virtual UART terminal")
-            .disabled(!is_live_phase)
+            .disabled_flat(!is_live_phase)
             .on_click(cx.listener(|this, _, window, cx| {
                 this.uart_open = !this.uart_open;
                 if this.uart_open {
@@ -1579,7 +1539,7 @@ impl BoardSimulationPanel {
                     )
                     .child(
                         small_btn("board-sim-rebuild", "Rebuild".to_owned())
-                            .disabled(is_compiling)
+                            .disabled_flat(is_compiling)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let board = this.current_board_and_io().0;
                                 this.start_compile_and_run(board, window, cx);
@@ -1616,8 +1576,9 @@ impl BoardSimulationPanel {
                             ),
                     )
                     .child(
-                        small_btn("board-sim-backend", sim_label.to_owned()).dropdown_menu(
-                            move |menu, window, _cx| {
+                        dropdown_button("board-sim-backend", sim_label, cx)
+                            .small()
+                            .dropdown_menu(move |menu, window, _cx| {
                                 menu.item(
                                     PopupMenuItem::new("Icarus Verilog")
                                         .checked(simulator == Simulator::Icarus)
@@ -1646,8 +1607,7 @@ impl BoardSimulationPanel {
                                             },
                                         )),
                                 )
-                            },
-                        ),
+                            }),
                     )
                     .child(
                         div()
@@ -1776,22 +1736,15 @@ impl BoardSimulationPanel {
                                 .child("Virtual UART"),
                         )
                         .child(
-                            Button::new("board-sim-uart-close")
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(theme.muted.alpha(0.35))
-                                        .foreground(theme.foreground)
-                                        .hover(theme.muted)
-                                        .hover_foreground(theme.foreground)
-                                        .active(theme.border),
-                                )
-                                .small()
-                                .icon(Icon::default().path("alchitry/icons/close.svg"))
-                                .tooltip("Hide Virtual UART")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.uart_open = false;
-                                    cx.notify();
-                                })),
+                            icon_button(
+                                "board-sim-uart-close",
+                                Icon::default().path("alchitry/icons/close.svg"),
+                                "Hide Virtual UART",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.uart_open = false;
+                                cx.notify();
+                            })),
                         ),
                 )
                 .child(
@@ -1836,18 +1789,9 @@ impl BoardSimulationPanel {
                                 ),
                         )
                         .child(
-                            Button::new("board-sim-uart-clear")
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(theme.muted.alpha(0.45))
-                                        .foreground(theme.foreground)
-                                        .hover(theme.muted)
-                                        .hover_foreground(theme.foreground)
-                                        .active(theme.border),
-                                )
+                            secondary_button("board-sim-uart-clear", "Clear", cx)
                                 .small()
-                                .label("Clear")
-                                .disabled(!has_rx_data)
+                                .disabled_flat(!has_rx_data)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.clear_uart_log(cx);
                                 })),
@@ -1932,222 +1876,225 @@ impl Render for BoardSimulationPanel {
         let (board, io_version, has_io) = self.current_board_and_io();
         let spec = BoardVisualSpec::for_board(board, io_version);
 
-        let body = match &self.phase {
-            BoardSimPhase::Compiling { message, .. } => div()
-                .id("board-sim-compiling")
-                .test_support()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .text_color(theme.muted_foreground)
-                .child(div().text_sm().font_semibold().child(message.clone()))
-                .child(
+        let body =
+            match &self.phase {
+                BoardSimPhase::Compiling { message, .. } => {
                     div()
-                        .text_sm()
-                        .child("Translating design and building interactive simulation harness…"),
-                )
-                .into_any_element(),
-            BoardSimPhase::Error { message, .. } => div()
-                .id("board-sim-error")
-                .test_support()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .p_6()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap_3()
-                .child(
-                    div()
-                        .max_w(px(640.0))
-                        .p_4()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.danger.alpha(0.5))
-                        .bg(theme.danger.alpha(0.08))
+                        .id("board-sim-compiling")
+                        .test_support()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
                         .flex()
                         .flex_col()
+                        .items_center()
+                        .justify_center()
                         .gap_2()
-                        .child(
-                            div()
-                                .text_sm()
-                                .font_semibold()
-                                .text_color(theme.danger)
-                                .child("Interactive Simulation Failed"),
-                        )
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(theme.foreground)
-                                .child(message.clone()),
-                        )
-                        .child(
-                            div().flex().justify_end().mt_1().child(
-                                Button::new("board-sim-retry")
-                                    .primary()
-                                    .small()
-                                    .label("Retry")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        let board = this.current_board_and_io().0;
-                                        this.start_compile_and_run(board, window, cx);
-                                    })),
-                            ),
-                        ),
-                )
-                .into_any_element(),
-            BoardSimPhase::Running { snapshot, .. } => {
-                let panel_entity = cx.entity().downgrade();
-                let on_command = Rc::new(move |cmd: SimCommand, cx: &mut App| {
-                    let _ = panel_entity.update(cx, |this, cx| {
-                        this.send_sim_command(cmd);
-                        cx.notify();
-                    });
-                });
-
-                let paused = !snapshot.running && snapshot.crashed.is_none();
-                let crashed = snapshot.crashed.clone();
-                let total_cycles = snapshot.total_cycles;
-                let canvas = BoardCanvas {
-                    id: ElementId::Name("board-sim-canvas".into()),
-                    spec,
-                    has_io,
-                    done_led: if snapshot.running { 1.0 } else { 0.4 },
-                    snapshot: snapshot.clone(),
-                    main_svg: self.main_svg.clone(),
-                    io_svg: self.io_svg.clone(),
-                    interaction: self.interaction.clone(),
-                    interactive: snapshot.running,
-                    on_command,
-                };
-
-                div()
-                    .id("board-sim-stage")
+                        .text_color(theme.muted_foreground)
+                        .child(div().text_sm().font_semibold().child(message.clone()))
+                        .child(div().text_sm().child(
+                            "Translating design and building interactive simulation harness…",
+                        ))
+                        .into_any_element()
+                }
+                BoardSimPhase::Error { message, .. } => div()
+                    .id("board-sim-error")
                     .test_support()
-                    .relative()
                     .size_full()
                     .min_w_0()
                     .min_h_0()
-                    .overflow_hidden()
-                    .bg(theme.background)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, window, cx| {
-                            this.focus_handle.focus(window, cx);
-                        }),
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .max_w(px(640.0))
+                            .p_4()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(theme.danger.alpha(0.5))
+                            .bg(theme.danger.alpha(0.08))
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(theme.danger)
+                                    .child("Interactive Simulation Failed"),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child(message.clone()),
+                            )
+                            .child(
+                                div().flex().justify_end().mt_1().child(
+                                    primary_button("board-sim-retry", "Retry", cx)
+                                        .small()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            let board = this.current_board_and_io().0;
+                                            this.start_compile_and_run(board, window, cx);
+                                        })),
+                                ),
+                            ),
                     )
-                    .child(canvas)
-                    .when(paused, |this| {
-                        this.child(
-                            div()
-                                .id("board-sim-paused-overlay")
-                                .test_support()
-                                .absolute()
-                                .top_3()
-                                .left_0()
-                                .right_0()
-                                .flex()
-                                .justify_center()
-                                .child(
-                                    div()
-                                        .px_3()
-                                        .py_1p5()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .bg(theme.title_bar.alpha(0.95))
-                                        .flex()
-                                        .items_center()
-                                        .gap_2p5()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(theme.warning)
-                                                .child("Paused"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(theme.muted_foreground)
-                                                .child(format!("Cycle {total_cycles}")),
-                                        )
-                                        .child(
-                                            Button::new("board-sim-overlay-resume")
-                                                .primary()
+                    .into_any_element(),
+                BoardSimPhase::Running { snapshot, .. } => {
+                    let panel_entity = cx.entity().downgrade();
+                    let on_command = Rc::new(move |cmd: SimCommand, cx: &mut App| {
+                        let _ = panel_entity.update(cx, |this, cx| {
+                            this.send_sim_command(cmd);
+                            cx.notify();
+                        });
+                    });
+
+                    let paused = !snapshot.running && snapshot.crashed.is_none();
+                    let crashed = snapshot.crashed.clone();
+                    let total_cycles = snapshot.total_cycles;
+                    let canvas = BoardCanvas {
+                        id: ElementId::Name("board-sim-canvas".into()),
+                        spec,
+                        has_io,
+                        done_led: if snapshot.running { 1.0 } else { 0.4 },
+                        snapshot: snapshot.clone(),
+                        main_svg: self.main_svg.clone(),
+                        io_svg: self.io_svg.clone(),
+                        interaction: self.interaction.clone(),
+                        interactive: snapshot.running,
+                        on_command,
+                    };
+
+                    div()
+                        .id("board-sim-stage")
+                        .test_support()
+                        .relative()
+                        .size_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .bg(theme.background)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.focus_handle.focus(window, cx);
+                            }),
+                        )
+                        .child(canvas)
+                        .when(paused, |this| {
+                            this.child(
+                                div()
+                                    .id("board-sim-paused-overlay")
+                                    .test_support()
+                                    .absolute()
+                                    .top_3()
+                                    .left_0()
+                                    .right_0()
+                                    .flex()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .px_3()
+                                            .py_1p5()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .bg(theme.title_bar.alpha(0.95))
+                                            .flex()
+                                            .items_center()
+                                            .gap_2p5()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(theme.warning)
+                                                    .child("Paused"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(format!("Cycle {total_cycles}")),
+                                            )
+                                            .child(
+                                                primary_button(
+                                                    "board-sim-overlay-resume",
+                                                    "Resume",
+                                                    cx,
+                                                )
                                                 .small()
-                                                .label("Resume")
-                                                .disabled(!self.rate_valid)
+                                                .disabled_flat(!self.rate_valid)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.send_sim_command(SimCommand::Resume);
                                                     this.notify_tab_group(cx);
                                                     cx.notify();
                                                 })),
-                                        ),
-                                ),
-                        )
-                    })
-                    .when_some(crashed, |this, crash_message| {
-                        this.child(
-                            div()
-                                .id("board-sim-crashed-overlay")
-                                .test_support()
-                                .absolute()
-                                .inset_0()
-                                .bg(hsla(0.0, 0.0, 0.0, 0.65))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .p_6()
-                                .child(
-                                    div()
-                                        .max_w(px(520.0))
-                                        .p_4()
-                                        .rounded_md()
-                                        .border_1()
-                                        .border_color(theme.danger)
-                                        .bg(theme.background)
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .text_color(theme.danger)
-                                                .child("Simulation Harness Stopped"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .text_color(theme.muted_foreground)
-                                                .child(crash_message),
-                                        )
-                                        .child(
-                                            div().flex().justify_end().gap_2().mt_1().child(
-                                                Button::new("board-sim-crash-restart")
-                                                    .primary()
+                                            ),
+                                    ),
+                            )
+                        })
+                        .when_some(crashed, |this, crash_message| {
+                            this.child(
+                                div()
+                                    .id("board-sim-crashed-overlay")
+                                    .test_support()
+                                    .absolute()
+                                    .inset_0()
+                                    .bg(hsla(0.0, 0.0, 0.0, 0.65))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .p_6()
+                                    .child(
+                                        div()
+                                            .max_w(px(520.0))
+                                            .p_4()
+                                            .rounded_md()
+                                            .border_1()
+                                            .border_color(theme.danger)
+                                            .bg(theme.background)
+                                            .flex()
+                                            .flex_col()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_semibold()
+                                                    .text_color(theme.danger)
+                                                    .child("Simulation Harness Stopped"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(crash_message),
+                                            )
+                                            .child(
+                                                div().flex().justify_end().gap_2().mt_1().child(
+                                                    primary_button(
+                                                        "board-sim-crash-restart",
+                                                        "Restart",
+                                                        cx,
+                                                    )
                                                     .small()
-                                                    .label("Restart")
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.send_sim_command(SimCommand::Restart);
                                                         this.notify_tab_group(cx);
                                                         cx.notify();
                                                     })),
+                                                ),
                                             ),
-                                        ),
-                                ),
-                        )
-                    })
-                    .into_any_element()
-            }
-        };
+                                    ),
+                            )
+                        })
+                        .into_any_element()
+                }
+            };
 
         let content = if let Some(uart_pane) = self.render_uart_drawer(cx) {
             h_resizable("board-sim-uart-split")

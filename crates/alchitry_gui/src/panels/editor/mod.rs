@@ -32,8 +32,7 @@ use gpui_kit::{
         },
     },
     component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
+        ActiveTheme, Icon, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState, TabGroup},
         input::{Editor, EditorState, InputEvent, InputState, TabSize, default_context_menu},
     },
@@ -56,7 +55,7 @@ use crate::{
     ui::{
         EditorChrome, EditorSearchBar, Minimap, MinimapState, PanelToolbar, SmoothEditorScroll,
         SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
-        horizontal_only_scrollbar_renderer, tab_close_button,
+        horizontal_only_scrollbar_renderer, primary_button, secondary_button, tab_close_button,
     },
     workspace::{
         SharedWorkspace, TimingEditorHighlight, WorkspaceShell,
@@ -1638,22 +1637,15 @@ impl EditorTabPanel {
         let theme = cx.theme().clone();
         let file = self.file;
         let panel_entity_id = cx.entity_id();
-        let secondary_variant = ButtonCustomVariant::new(cx)
-            .color(theme.muted.alpha(0.55))
-            .foreground(theme.foreground)
-            .hover(theme.muted)
-            .hover_foreground(theme.foreground)
-            .active(theme.border);
 
         let shell_restore = self.shell.clone();
         let shell_close = self.shell.clone();
-        let restore_btn = Button::new(SharedString::from(format!(
-            "editor-banner-restore-deleted-{}",
-            file.0
-        )))
-        .primary()
+        let restore_btn = primary_button(
+            SharedString::from(format!("editor-banner-restore-deleted-{}", file.0)),
+            "Restore from Editor",
+            cx,
+        )
         .small()
-        .label("Restore from Editor")
         .on_click(move |_, window, cx| {
             let shell = shell_restore.clone();
             window.defer(cx, move |_, cx| {
@@ -1662,13 +1654,12 @@ impl EditorTabPanel {
                 });
             });
         });
-        let close_btn = Button::new(SharedString::from(format!(
-            "editor-banner-close-tab-{}",
-            file.0
-        )))
-        .custom(secondary_variant)
+        let close_btn = secondary_button(
+            SharedString::from(format!("editor-banner-close-tab-{}", file.0)),
+            "Remove from Project",
+            cx,
+        )
         .small()
-        .label("Remove from Project")
         .on_click(move |_, window, cx| {
             let shell = shell_close.clone();
             window.defer(cx, move |window, cx| {
@@ -1764,17 +1755,9 @@ impl EditorTabPanel {
                 let path_for_test = path.clone();
                 let test_for_click = test_name.clone();
                 let shell = self.shell.clone();
-                Button::new(("editor-run-single-test", idx))
-                    .custom(
-                        ButtonCustomVariant::new(cx)
-                            .color(theme.muted.alpha(0.55))
-                            .foreground(theme.foreground)
-                            .hover(theme.muted)
-                            .hover_foreground(theme.foreground)
-                            .active(theme.border),
-                    )
+                secondary_button(("editor-run-single-test", idx), test_name, cx)
                     .small()
-                    .label(format!("▶ {test_name}"))
+                    .icon(Icon::default().path("alchitry/icons/play.svg"))
                     .on_click(move |_, window, cx| {
                         let path = path_for_test.clone();
                         let name = test_for_click.clone();
@@ -1798,10 +1781,9 @@ impl EditorTabPanel {
         Some(
             PanelToolbar::new("editor-testbench-bar")
                 .child(
-                    Button::new("editor-run-testbench-file")
-                        .primary()
+                    primary_button("editor-run-testbench-file", "Run File", cx)
                         .small()
-                        .label("▶ Run File")
+                        .icon(Icon::default().path("alchitry/icons/play.svg"))
                         .on_click(move |_, window, cx| {
                             let path = path_for_file.clone();
                             let shell = shell_for_file.clone();
@@ -1821,17 +1803,8 @@ impl EditorTabPanel {
                 .children(status_badge)
                 .when(has_results, |this| {
                     this.child(
-                        Button::new("editor-view-sim-results")
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .color(theme.muted.alpha(0.45))
-                                    .foreground(theme.foreground)
-                                    .hover(theme.muted)
-                                    .hover_foreground(theme.foreground)
-                                    .active(theme.border),
-                            )
+                        secondary_button("editor-view-sim-results", "View Results", cx)
                             .small()
-                            .label("View Results")
                             .on_click(move |_, window, cx| {
                                 let shell = shell_for_results.clone();
                                 window.defer(cx, move |window, cx| {

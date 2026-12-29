@@ -12,12 +12,11 @@ use alchitry_lsp::lsp_convert::{LineIndex, to_lsp_inlay_hint};
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
 use gpui_kit::{
     base::{
-        Disableable, StyledExt, TestSupportExt,
+        StyledExt, TestSupportExt,
         input::{InlayHintProvider, Rope},
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
         input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
         scroll::ScrollableElement,
     },
@@ -31,9 +30,10 @@ use crate::{
     language::highlighter_factory,
     panels::{code_editor_style, code_gutter_style},
     ui::{
-        AlchitryDialogOptions, EditorChrome, MultiSliderOption, SmoothEditorScroll,
+        AlchitryDialogOptions, EditorChrome, LabsButtonExt, MultiSliderOption, SmoothEditorScroll,
         SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState,
-        dialog_footer, form_error, multi_slider_compact, smooth_vertical_scroll_region,
+        dialog_footer, form_error, icon_button, multi_slider_compact, primary_button,
+        secondary_button, smooth_vertical_scroll_region,
     },
     workspace::WorkspaceShell,
 };
@@ -1076,12 +1076,13 @@ impl Render for ComponentLibraryWindow {
             );
         if !raw_query.is_empty() {
             search_field = search_field.suffix(
-                Button::new("component-library-search-clear")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip("Clear search")
-                    .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                icon_button(
+                    "component-library-search-clear",
+                    IconName::Close,
+                    "Clear search",
+                )
+                .xsmall()
+                .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
             );
         }
 
@@ -1134,10 +1135,8 @@ impl Render for ComponentLibraryWindow {
                         .child("Try a different name, category, or keyword."),
                 )
                 .child(
-                    Button::new("component-library-empty-clear")
-                        .outline()
+                    secondary_button("component-library-empty-clear", "Clear Search", cx)
                         .small()
-                        .label("Clear Search")
                         .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
                 .into_any_element()
@@ -1194,10 +1193,8 @@ impl Render for ComponentLibraryWindow {
                         this.child(form_error(error, cx).flex_1())
                     })
                     .child(
-                        Button::new("add-components")
-                            .primary()
-                            .label("Add Components")
-                            .disabled(!can_add)
+                        primary_button("add-components", "Add Components", cx)
+                            .disabled_flat(!can_add)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.add_components(window, cx)),
                             ),

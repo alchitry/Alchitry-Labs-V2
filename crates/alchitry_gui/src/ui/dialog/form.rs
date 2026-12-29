@@ -3,14 +3,15 @@ use std::path::Path;
 use gpui_kit::{
     App, AppContext, ClickEvent, Div, ElementId, Entity, InteractiveElement, IntoElement,
     ParentElement, Pixels, Rems, SharedString, StatefulInteractiveElement, Styled, Window,
-    base::{Disableable, StyledExt, TestSupportExt},
+    base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
         input::{Input, InputState},
     },
     div, px,
 };
+
+use crate::ui::{LabsButtonExt, ghost_button, secondary_button};
 
 /// Matches the width and opacity of the theme's focus ring.
 const ERROR_RING_WIDTH: Pixels = px(3.);
@@ -229,10 +230,8 @@ impl<'a> PathField<'a> {
         );
 
         if let Some((browse_id, disabled, on_browse)) = self.browse {
-            let mut button = Button::new(browse_id)
-                .outline()
-                .label("Browse…")
-                .disabled(disabled)
+            let mut button = secondary_button(browse_id, "Browse…", cx)
+                .disabled_flat(disabled)
                 .on_click(on_browse);
             if self.small_buttons {
                 button = button.small();
@@ -241,10 +240,7 @@ impl<'a> PathField<'a> {
         }
 
         if let Some((clear_id, on_clear)) = self.clear {
-            let mut button = Button::new(clear_id)
-                .ghost()
-                .label("Clear")
-                .on_click(on_clear);
+            let mut button = ghost_button(clear_id, "Clear").on_click(on_clear);
             if self.small_buttons {
                 button = button.small();
             }

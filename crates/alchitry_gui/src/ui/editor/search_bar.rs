@@ -5,7 +5,7 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render,
     StatefulInteractiveElement as _, Styled, Subscription, WeakEntity, Window,
     base::{
-        Disableable, TestSupportExt,
+        TestSupportExt,
         input::{
             Enter, Escape, IndentInline, OutdentInline, RangeDecoration, RangeDecorationCollection,
             RangeDecorationStyle, Replace, RopeExt as _, Search,
@@ -13,7 +13,6 @@ use gpui_kit::{
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
         input::{EditorState, Input, InputEvent, InputState},
         label::Label,
         tooltip::Tooltip,
@@ -24,7 +23,7 @@ use gpui_kit::{
 };
 use regex::{Regex, RegexBuilder};
 
-use crate::ui::buttons::toggle_icon_button;
+use crate::ui::{LabsButtonExt, icon_button, secondary_button, toggle_icon_button};
 
 const SEARCH_BAR_CONTEXT: &str = "AlchitrySearchBar";
 
@@ -711,23 +710,13 @@ impl Render for EditorSearchBar {
                                 .on_click(cx.listener(|this, _, _, cx| this.toggle_regex(cx))),
                             )
                             .child(
-                                Button::new("search-prev")
-                                    .ghost()
-                                    .size_7()
-                                    .p_0()
-                                    .icon(IconName::ChevronLeft)
-                                    .tooltip("Previous Match")
-                                    .disabled(!has_matches)
+                                icon_button("search-prev", IconName::ChevronLeft, "Previous Match")
+                                    .disabled_flat(!has_matches)
                                     .on_click(cx.listener(|this, _, _, cx| this.prev_match(cx))),
                             )
                             .child(
-                                Button::new("search-next")
-                                    .ghost()
-                                    .size_7()
-                                    .p_0()
-                                    .icon(IconName::ChevronRight)
-                                    .tooltip("Next Match")
-                                    .disabled(!has_matches)
+                                icon_button("search-next", IconName::ChevronRight, "Next Match")
+                                    .disabled_flat(!has_matches)
                                     .on_click(cx.listener(|this, _, _, cx| this.next_match(cx))),
                             )
                             .child(
@@ -751,15 +740,11 @@ impl Render for EditorSearchBar {
                                     })),
                             )
                             .child(
-                                Button::new("search-close")
-                                    .ghost()
-                                    .size_7()
-                                    .p_0()
-                                    .icon(IconName::Close)
-                                    .tooltip("Close")
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                icon_button("search-close", IconName::Close, "Close").on_click(
+                                    cx.listener(|this, _, window, cx| {
                                         this.close(true, window, cx);
-                                    })),
+                                    }),
+                                ),
                             ),
                     )
                     .when(self.replace_mode && allow_replace, |this| {
@@ -770,21 +755,17 @@ impl Render for EditorSearchBar {
                                 .items_center()
                                 .gap_1p5()
                                 .child(
-                                    Button::new("search-replace-one")
-                                        .outline()
+                                    secondary_button("search-replace-one", "Replace", cx)
                                         .small()
-                                        .label("Replace")
-                                        .disabled(!has_matches)
+                                        .disabled_flat(!has_matches)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.replace_current(window, cx);
                                         })),
                                 )
                                 .child(
-                                    Button::new("search-replace-all")
-                                        .outline()
+                                    secondary_button("search-replace-all", "Replace All", cx)
                                         .small()
-                                        .label("Replace All")
-                                        .disabled(!has_matches)
+                                        .disabled_flat(!has_matches)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.replace_all(window, cx);
                                         })),

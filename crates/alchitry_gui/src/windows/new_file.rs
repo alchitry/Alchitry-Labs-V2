@@ -1,14 +1,14 @@
 use alchitry_project::NewFileKind;
 use gpui_kit::{
-    base::{Disableable, StyledExt},
-    component::{
-        button::{Button, ButtonVariants},
-        input::{InputEvent, InputState},
-    },
+    base::StyledExt,
+    component::input::{InputEvent, InputState},
     *,
 };
 
-use crate::ui::{ValidatedInput, dialog_footer, section_description};
+use crate::ui::{
+    LabsButtonExt, ValidatedInput, dialog_footer, primary_button, secondary_button,
+    section_description,
+};
 
 use crate::workspace::WorkspaceShell;
 
@@ -190,16 +190,12 @@ impl Render for NewFileDialog {
             .child(
                 dialog_footer(cx)
                     .child(
-                        Button::new("cancel-create-file")
-                            .outline()
-                            .label("Cancel")
+                        secondary_button("cancel-create-file", "Cancel", cx)
                             .on_click(|_, window, _| window.remove_window()),
                     )
                     .child(
-                        Button::new("create-project-file")
-                            .primary()
-                            .label("Create")
-                            .disabled(has_error)
+                        primary_button("create-project-file", "Create", cx)
+                            .disabled_flat(has_error)
                             .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
                     ),
             )

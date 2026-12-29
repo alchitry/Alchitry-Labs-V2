@@ -6,7 +6,6 @@ use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
         ActiveTheme,
-        button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::{InputEvent, InputState},
         scroll::ScrollableElement,
@@ -17,8 +16,9 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 
 use crate::ui::{
-    MultiSlider, MultiSliderOption, PathField, SmoothScrollExt, SmoothScrollHandle, ValidatedInput,
-    dialog_footer, selectable_card, smooth_vertical_scroll_region,
+    LabsButtonExt, MultiSlider, MultiSliderOption, PathField, SmoothScrollExt, SmoothScrollHandle,
+    ValidatedInput, dialog_footer, primary_button, secondary_button, selectable_card,
+    smooth_vertical_scroll_region,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -453,16 +453,12 @@ impl Render for NewProjectDialog {
                 dialog_footer(cx)
                     .child(footer_message)
                     .child(
-                        Button::new("cancel-create")
-                            .outline()
-                            .label("Cancel")
+                        secondary_button("cancel-create", "Cancel", cx)
                             .on_click(|_, window, _| window.remove_window()),
                     )
                     .child(
-                        Button::new("create-project")
-                            .primary()
-                            .label("Create")
-                            .disabled(has_name_error)
+                        primary_button("create-project", "Create", cx)
+                            .disabled_flat(has_name_error)
                             .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
                     ),
             )

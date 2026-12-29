@@ -23,7 +23,6 @@ use gpui_kit::{
     },
     component::{
         ActiveTheme, Icon, Sizable,
-        button::Button,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Editor, EditorState, GutterStyle, InputState, RopeExt, default_context_menu},
     },
@@ -37,7 +36,8 @@ use crate::{
     panels::editor::minimal_text_edit,
     ui::{
         BoardConnectionControls, BoardConnectionState, EditorSearchBar, MultiSliderOption,
-        fading_tab_close_button, multi_slider_compact, tab_close_button, toggle_button,
+        fading_tab_close_button, multi_slider_compact, secondary_button, tab_close_button,
+        toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -827,6 +827,7 @@ impl Render for SerialTerminalPanel {
             |panel, _, cx| panel.connect(cx),
             |panel, _, cx| panel.disconnect(cx),
         )
+        .small()
         .baud_input(self.baud_input.clone(), px(116.))
         .disable_connect_when_none(false)
         .primary_when_connected(false)
@@ -894,6 +895,7 @@ impl Render for SerialTerminalPanel {
                             "serial-auto-reconnect-toggle",
                             "Reconnect on load",
                             auto_reconnect_on_load,
+                            cx,
                         )
                         .small()
                         .tooltip(
@@ -958,6 +960,7 @@ impl Render for SerialTerminalPanel {
                             "serial-timestamps-toggle",
                             "Timestamps",
                             show_timestamps,
+                            cx,
                         )
                         .small()
                         .tooltip("Prefix each line/packet with [HH:MM:SS.mmm] in local time")
@@ -968,6 +971,7 @@ impl Render for SerialTerminalPanel {
                             "serial-local-echo-toggle",
                             "Local Echo",
                             local_echo,
+                            cx,
                         )
                         .small()
                         .tooltip("Echo transmitted bytes into the terminal buffer")
@@ -978,6 +982,7 @@ impl Render for SerialTerminalPanel {
                             "serial-autoscroll-toggle",
                             "Auto-Scroll",
                             auto_scroll,
+                            cx,
                         )
                         .small()
                         .tooltip(if auto_scroll {
@@ -989,18 +994,14 @@ impl Render for SerialTerminalPanel {
                     )
                     .child(div().flex_1())
                     .child(
-                        Button::new("serial-clear-button")
+                        secondary_button("serial-clear-button", "Clear", cx)
                             .small()
-                            .outline()
-                            .label("Clear")
                             .tooltip("Clear terminal buffer")
                             .on_click(cx.listener(|panel, _, _, cx| panel.clear_terminal(cx))),
                     )
                     .child(
-                        Button::new("serial-export-button")
+                        secondary_button("serial-export-button", "Export Log…", cx)
                             .small()
-                            .outline()
-                            .label("Export Log…")
                             .tooltip("Save current terminal output to a file")
                             .on_click(
                                 cx.listener(|panel, _, window, cx| panel.export_log(window, cx)),

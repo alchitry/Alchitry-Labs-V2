@@ -29,10 +29,9 @@ use alchitry_project::{
 };
 use alchitry_waveform::ValueRadix;
 use gpui_kit::{
-    base::{Disableable as _, StyledExt as _, TestSupportExt as _},
+    base::{StyledExt as _, TestSupportExt as _},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
         checkbox::Checkbox,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Input, InputEvent, InputState},
@@ -51,8 +50,9 @@ use worker::{
 use crate::ui::spawn_board_scan;
 use crate::{
     ui::{
-        BoardConnectionControls, BoardConnectionState, MultiSlider, MultiSliderOption,
-        SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button, multi_slider_compact,
+        BoardConnectionControls, BoardConnectionState, LabsButtonExt, MultiSlider,
+        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button,
+        ghost_button, icon_button, multi_slider_compact, primary_button, secondary_button,
         tab_close_button, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
@@ -931,43 +931,39 @@ impl HardwareDebuggerPanel {
         }
         let connection_controls = connection_controls.render(cx);
 
-        let arm_btn = Button::new("dbg-arm-capture")
-            .small()
-            .primary()
-            .flex_shrink_0()
-            .disabled(!has_core)
-            .icon(Icon::default().path("alchitry/icons/play.svg"))
-            .label(if self.state.streaming_mode {
+        let arm_btn = primary_button(
+            "dbg-arm-capture",
+            if self.state.streaming_mode {
                 "Start Stream"
             } else {
                 "Arm"
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.arm_capture(cx)));
+            },
+            cx,
+        )
+        .small()
+        .flex_shrink_0()
+        .disabled_flat(!has_core)
+        .icon(Icon::default().path("alchitry/icons/play.svg"))
+        .on_click(cx.listener(|this, _, _, cx| this.arm_capture(cx)));
 
-        let force_btn = Button::new("dbg-force-trigger")
+        let force_btn = secondary_button("dbg-force-trigger", "Force Trigger", cx)
             .small()
-            .outline()
             .flex_shrink_0()
-            .disabled(!has_core || self.state.streaming_mode)
-            .label("Force Trigger")
+            .disabled_flat(!has_core || self.state.streaming_mode)
             .on_click(cx.listener(|this, _, _, cx| this.force_trigger(cx)));
 
-        let stop_btn = Button::new("dbg-stop-capture")
+        let stop_btn = secondary_button("dbg-stop-capture", "Stop", cx)
             .small()
-            .outline()
             .flex_shrink_0()
-            .disabled(!has_core || !is_running)
+            .disabled_flat(!has_core || !is_running)
             .icon(Icon::default().path("alchitry/icons/pause.svg"))
-            .label("Stop")
             .on_click(cx.listener(|this, _, _, cx| this.stop_capture(cx)));
 
-        let view_wave_btn = Button::new("dbg-open-waveform")
+        let view_wave_btn = secondary_button("dbg-open-waveform", "View Waveform", cx)
             .small()
-            .outline()
             .flex_shrink_0()
-            .disabled(self.state.last_waveform.is_none())
+            .disabled_flat(self.state.last_waveform.is_none())
             .icon(Icon::default().path("alchitry/icons/chart.svg"))
-            .label("View Waveform")
             .on_click(cx.listener(|this, _, window, cx| this.view_last_waveform(window, cx)));
 
         let panel_for_tabs = cx.weak_entity();
@@ -1201,28 +1197,34 @@ impl HardwareDebuggerPanel {
                     .when(supports_rle, |el| {
                         let rle_on = self.state.rle_enabled;
                         el.child(
-                            Button::new("dbg-toggle-rle")
-                                .xsmall()
-                                .outline()
-                                .label(if rle_on { "RLE: On" } else { "RLE: Off" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.rle_enabled = !this.state.rle_enabled;
-                                    cx.notify();
-                                })),
+                            toggle_button(
+                                "dbg-toggle-rle",
+                                if rle_on { "RLE: On" } else { "RLE: Off" },
+                                rle_on,
+                                cx,
+                            )
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.rle_enabled = !this.state.rle_enabled;
+                                cx.notify();
+                            })),
                         )
                     })
                     .when(is_full && supports_rle && self.state.rle_enabled, |el| {
                         let delta_on = self.state.delta_enabled;
                         el.child(
-                            Button::new("dbg-toggle-delta")
-                                .xsmall()
-                                .outline()
-                                .label(if delta_on { "Delta: On" } else { "Delta: Off" })
-                                .tooltip("Toggle sparse-byte delta compression (Full profile)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.delta_enabled = !this.state.delta_enabled;
-                                    cx.notify();
-                                })),
+                            toggle_button(
+                                "dbg-toggle-delta",
+                                if delta_on { "Delta: On" } else { "Delta: Off" },
+                                delta_on,
+                                cx,
+                            )
+                            .xsmall()
+                            .tooltip("Toggle sparse-byte delta compression (Full profile)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.delta_enabled = !this.state.delta_enabled;
+                                cx.notify();
+                            })),
                         )
                     })
                     .children(capture_mode_slider),
@@ -1279,10 +1281,8 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         div().pt_1().child(
-                            Button::new("dbg-go-to-setup")
+                            primary_button("dbg-go-to-setup", "Configure Probes (Probe Setup)", cx)
                                 .small()
-                                .primary()
-                                .label("Configure Probes (Probe Setup)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_tab = DebuggerViewTab::ProbeSetup;
                                     cx.notify();
@@ -1320,12 +1320,9 @@ impl HardwareDebuggerPanel {
                                 .gap_2()
                                 .min_w_0()
                                 .child(
-                                    Button::new(("dbg-en", idx))
+                                    toggle_button(("dbg-en", idx), en_label, row.enabled, cx)
                                         .xsmall()
-                                        .when(row.enabled, |b| b.primary())
-                                        .when(!row.enabled, |b| b.outline())
-                                        .disabled(!masking_enabled)
-                                        .label(en_label)
+                                        .disabled_flat(!masking_enabled)
                                         .tooltip(if masking_enabled {
                                             "Toggle capture enable to reclaim BRAM depth for other signals"
                                         } else {
@@ -1361,10 +1358,8 @@ impl HardwareDebuggerPanel {
                                 .gap_1p5()
                                 .flex_shrink_0()
                                 .child(
-                                    Button::new(("dbg-radix", idx))
+                                    ghost_button(("dbg-radix", idx), radix_label)
                                         .xsmall()
-                                        .ghost()
-                                        .label(radix_label)
                                         .tooltip("Cycle waveform display radix")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.state.cycle_signal_radix(idx);
@@ -1372,20 +1367,18 @@ impl HardwareDebuggerPanel {
                                         })),
                                 )
                                 .child(
-                                    Button::new(("dbg-trig", idx))
-                                        .xsmall()
-                                        .when(row.trigger_rule != TriggerRule::DontCare, |b| {
-                                            b.primary()
-                                        })
-                                        .when(row.trigger_rule == TriggerRule::DontCare, |b| {
-                                            b.outline()
-                                        })
-                                        .label(format!("Trig: {trig_label}"))
-                                        .tooltip("Cycle trigger rule (X, 0, 1, Rise, Fall, Any)")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.cycle_trigger_rule(idx);
-                                            cx.notify();
-                                        })),
+                                    toggle_button(
+                                        ("dbg-trig", idx),
+                                        format!("Trig: {trig_label}"),
+                                        row.trigger_rule != TriggerRule::DontCare,
+                                        cx,
+                                    )
+                                    .xsmall()
+                                    .tooltip("Cycle trigger rule (X, 0, 1, Rise, Fall, Any)")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.cycle_trigger_rule(idx);
+                                        cx.notify();
+                                    })),
                                 ),
                         ),
                 );
@@ -1576,7 +1569,9 @@ impl HardwareDebuggerPanel {
                                         "Instrumentation: Disabled"
                                     },
                                     self.config.enabled,
+                                    cx,
                                 )
+                                .small()
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.config.enabled = !this.config.enabled;
@@ -1592,12 +1587,10 @@ impl HardwareDebuggerPanel {
                             ),
                     )
                     .child(
-                        Button::new("dbg-build-project")
+                        primary_button("dbg-build-project", "Build with Debugger", cx)
                             .small()
-                            .primary()
-                            .disabled(project_info.is_none())
+                            .disabled_flat(project_info.is_none())
                             .icon(Icon::default().path("alchitry/icons/build.svg"))
-                            .label("Build with Debugger")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.sync_domain_metadata_from_inputs(cx);
                                 window.dispatch_action(Box::new(BuildProject), cx);
@@ -1719,11 +1712,9 @@ impl HardwareDebuggerPanel {
                                 .child(Input::new(&self.custom_signal_input).small()),
                         )
                         .child(
-                            Button::new("dbg-add-custom-signal")
+                            secondary_button("dbg-add-custom-signal", "Add", cx)
                                 .small()
-                                .outline()
                                 .icon(Icon::default().path("alchitry/icons/add.svg"))
-                                .label("Add")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_custom_signal_from_input(window, cx);
                                 })),
@@ -1777,22 +1768,24 @@ impl HardwareDebuggerPanel {
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    Button::new(("dbg-cfg-radix", idx))
+                                    ghost_button(("dbg-cfg-radix", idx), radix_label)
                                         .xsmall()
-                                        .ghost()
-                                        .label(radix_label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.cycle_probe_config_radix(idx, cx);
                                         })),
                                 )
                                 .child(
-                                    Button::new(("dbg-cfg-remove", idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(Icon::default().path("alchitry/icons/close.svg"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    icon_button(
+                                        ("dbg-cfg-remove", idx),
+                                        Icon::default().path("alchitry/icons/close.svg"),
+                                        "Remove Probe",
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             this.remove_probe_signal(idx, cx);
-                                        })),
+                                        },
+                                    )),
                                 ),
                         ),
                 );
@@ -1828,10 +1821,8 @@ impl HardwareDebuggerPanel {
                             )
                             .when(has_expanded, |el| {
                                 el.child(
-                                    Button::new("dbg-tree-collapse-all")
+                                    ghost_button("dbg-tree-collapse-all", "Collapse All")
                                         .xsmall()
-                                        .ghost()
-                                        .label("Collapse All")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.expanded_tree_nodes.clear();
                                             cx.notify();

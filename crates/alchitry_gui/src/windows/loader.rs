@@ -18,7 +18,6 @@ use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Colorize, Icon, TitleBar,
-        button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
         tooltip::Tooltip,
@@ -37,9 +36,10 @@ use crate::{
     },
     theme::LabsTheme,
     ui::{
-        AlchitryDialogOptions, MultiSlider, MultiSliderOption, SmoothScrollHandle, card,
-        modal_backdrop, multi_slider_compact, open_alchitry_dialog, path_input_state,
-        smooth_vertical_scroll_region,
+        AlchitryDialogOptions, LabsButtonExt, MultiSlider, MultiSliderOption, SmoothScrollHandle,
+        card, danger_button, dropdown_button, modal_backdrop, multi_slider_compact,
+        open_alchitry_dialog, path_input_state, primary_button, secondary_button,
+        smooth_vertical_scroll_region, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
         titlebar_close_button, toolbar_action_button, toolbar_icon_button,
     },
@@ -1191,25 +1191,25 @@ impl LoaderWindow {
         let view = cx.entity();
 
         let selector = if boards.is_empty() {
-            Button::new("loader-board-selector")
-                .flex_1()
-                .outline()
-                .label("No boards detected — Click to scan")
-                .tooltip("Scan USB for connected Alchitry boards")
-                .disabled(busy)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.scan_boards(window, cx);
-                }))
-                .into_any_element()
+            secondary_button(
+                "loader-board-selector",
+                "No boards detected — Click to scan",
+                cx,
+            )
+            .flex_1()
+            .tooltip("Scan USB for connected Alchitry boards")
+            .disabled_flat(busy)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.scan_boards(window, cx);
+            }))
+            .into_any_element()
         } else {
             let selector_label = selected
                 .map(|entry| entry.display_label(&counts))
                 .unwrap_or_else(|| "Select a board".to_owned());
-            Button::new("loader-board-selector")
+            dropdown_button("loader-board-selector", selector_label, cx)
                 .flex_1()
-                .outline()
-                .label(selector_label)
-                .disabled(busy)
+                .disabled_flat(busy)
                 .dropdown_menu(move |menu, window, _cx| {
                     let view_for_items = view.clone();
                     let counts_for_items = counts.clone();
@@ -1455,10 +1455,8 @@ impl LoaderWindow {
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(input))
                     .child(
-                        Button::new("loader-browse-bin")
-                            .outline()
-                            .label("Browse…")
-                            .disabled(busy || self.browse_pending)
+                        secondary_button("loader-browse-bin", "Browse…", cx)
+                            .disabled_flat(busy || self.browse_pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_bin_file(window, cx);
                             })),
@@ -1488,11 +1486,9 @@ impl LoaderWindow {
             .justify_between()
             .gap_2()
             .child(
-                Button::new("loader-erase-flash")
-                    .outline()
+                subtle_danger_button("loader-erase-flash", "Erase Flash", cx)
                     .icon(Icon::default().path("alchitry/icons/erase.svg"))
-                    .label("Erase Flash")
-                    .disabled(!has_board || busy)
+                    .disabled_flat(!has_board || busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.start_load(LoadTarget::Erase, window, cx);
                     })),
@@ -1503,11 +1499,9 @@ impl LoaderWindow {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("loader-cancel")
-                            .danger()
+                        danger_button("loader-cancel", "Cancel", cx)
                             .icon(Icon::default().path("alchitry/icons/cancel.svg"))
-                            .label("Cancel")
-                            .disabled(!can_cancel)
+                            .disabled_flat(!can_cancel)
                             .tooltip(if can_cancel {
                                 "Cancel board load"
                             } else {
@@ -1524,11 +1518,9 @@ impl LoaderWindow {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("loader-program-ram")
-                            .outline()
+                        secondary_button("loader-program-ram", "Program RAM", cx)
                             .icon(Icon::default().path("alchitry/icons/load_temp.svg"))
-                            .label("Program RAM")
-                            .disabled(!has_board || !bin_valid || !supports_ram)
+                            .disabled_flat(!has_board || !bin_valid || !supports_ram)
                             .tooltip(if is_ice40 {
                                 "Program RAM is not supported on iCE40 boards (Cu / Cu V2)"
                             } else {
@@ -1539,11 +1531,9 @@ impl LoaderWindow {
                             })),
                     )
                     .child(
-                        Button::new("loader-program-flash")
-                            .primary()
+                        primary_button("loader-program-flash", "Program Flash", cx)
                             .icon(Icon::default().path("alchitry/icons/load.svg"))
-                            .label("Program Flash")
-                            .disabled(!has_board || !bin_valid)
+                            .disabled_flat(!has_board || !bin_valid)
                             .tooltip("Write persistent bitstream to onboard flash")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_load(LoadTarget::Flash, window, cx);

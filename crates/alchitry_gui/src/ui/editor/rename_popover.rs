@@ -7,13 +7,14 @@ use gpui_kit::{
     base::{StyledExt, TestSupportExt, input::Escape},
     component::{
         ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
         input::{Input, InputState},
     },
     deferred, div,
     prelude::FluentBuilder as _,
     px,
 };
+
+use crate::ui::{ghost_button, primary_button};
 
 type RenameCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -160,20 +161,16 @@ impl RenameSymbolPopover {
                                     .items_center()
                                     .gap_1()
                                     .child(
-                                        Button::new("rename-symbol-cancel")
-                                            .ghost()
+                                        ghost_button("rename-symbol-cancel", "Cancel")
                                             .small()
-                                            .label("Cancel")
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 on_dismiss_btn(window, cx);
                                             }),
                                     )
                                     .child(
-                                        Button::new("rename-symbol-submit")
-                                            .primary()
+                                        primary_button("rename-symbol-submit", "Rename", cx)
                                             .small()
-                                            .label("Rename")
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 on_submit_btn(window, cx);

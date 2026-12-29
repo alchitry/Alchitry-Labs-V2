@@ -3,10 +3,9 @@ use std::rc::Rc;
 use alchitry_build::BuildTimingStrategy;
 use alchitry_project::default_board_bitstream_xdc;
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt, input::RopeExt as _},
+    base::{StyledExt, TestSupportExt, input::RopeExt as _},
     component::{
         ActiveTheme, Sizable,
-        button::Button,
         checkbox::Checkbox,
         input::{Editor, NumberInput},
         slider::Slider,
@@ -26,8 +25,8 @@ use crate::{
         MAX_UI_SCALE, MIN_EDITOR_FONT_SIZE, MIN_UI_SCALE,
     },
     ui::{
-        EditorChrome, MultiSlider, MultiSliderOption, SmoothScrollEditor, form_error, multi_slider,
-        section_description,
+        EditorChrome, LabsButtonExt, MultiSlider, MultiSliderOption, SmoothScrollEditor,
+        form_error, multi_slider, secondary_button, section_description,
     },
 };
 
@@ -432,11 +431,9 @@ impl SettingsWindow {
                         )
                         .child(
                             div().flex().items_center().gap_2().child(
-                                Button::new("settings-bitstream-reset")
-                                    .outline()
+                                secondary_button("settings-bitstream-reset", "Reset to Default", cx)
                                     .small()
-                                    .label("Reset to Default")
-                                    .disabled(is_default)
+                                    .disabled_flat(is_default)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_project_bitstream(window, cx);
                                     })),
@@ -637,11 +634,9 @@ impl SettingsWindow {
                                     ),
                             )
                             .child(
-                                Button::new("settings-editor-font-size-reset")
-                                    .outline()
+                                secondary_button("settings-editor-font-size-reset", "Reset", cx)
                                     .small()
-                                    .label("Reset")
-                                    .disabled(is_default)
+                                    .disabled_flat(is_default)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_editor_font_size(window, cx);
                                     })),
@@ -817,11 +812,9 @@ impl SettingsWindow {
                                     ),
                             )
                             .child(
-                                Button::new("settings-ui-scale-reset")
-                                    .outline()
+                                secondary_button("settings-ui-scale-reset", "Reset", cx)
                                     .small()
-                                    .label("Reset")
-                                    .disabled(is_default)
+                                    .disabled_flat(is_default)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_ui_scale(window, cx);
                                     })),

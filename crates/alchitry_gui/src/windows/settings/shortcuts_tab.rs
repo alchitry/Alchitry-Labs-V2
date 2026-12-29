@@ -1,18 +1,16 @@
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt},
-    component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
-        input::Input,
-        kbd::Kbd,
-    },
+    base::{StyledExt, TestSupportExt},
+    component::{ActiveTheme, Sizable, input::Input, kbd::Kbd},
     prelude::FluentBuilder,
     *,
 };
 
 use crate::{
     services::settings::KeymapPreset,
-    ui::{MultiSliderOption, multi_slider, section_description},
+    ui::{
+        LabsButtonExt, MultiSliderOption, ghost_button, multi_slider, secondary_button,
+        section_description,
+    },
     workspace::shortcuts::{
         SHORTCUTS, ShortcutCategory, ShortcutSpec, effective_bindings, effective_keystrokes,
         find_conflicts, is_modified,
@@ -118,11 +116,13 @@ impl SettingsWindow {
                             .child(Input::new(&self.shortcut_search_input).id("settings-shortcuts-search")),
                     )
                     .child(
-                        Button::new("settings-shortcuts-reset-all")
-                            .outline()
-                            .small()
-                            .label("Reset all to defaults")
-                            .disabled(!has_any_modified)
+                        secondary_button(
+                            "settings-shortcuts-reset-all",
+                            "Reset all to defaults",
+                            cx,
+                        )
+                        .small()
+                        .disabled_flat(!has_any_modified)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.reset_all_shortcuts(cx);
                             })),
@@ -301,24 +301,30 @@ impl SettingsWindow {
                             .flex_shrink_0()
                             .child(recorder)
                             .child(
-                                Button::new(format!("settings-shortcut-clear-{}", spec.id))
-                                    .ghost()
-                                    .small()
-                                    .label("Clear")
-                                    .disabled(!has_binding)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                ghost_button(
+                                    format!("settings-shortcut-clear-{}", spec.id),
+                                    "Clear",
+                                )
+                                .small()
+                                .disabled_flat(!has_binding)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.clear_shortcut(spec, cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                Button::new(format!("settings-shortcut-reset-{}", spec.id))
-                                    .ghost()
-                                    .small()
-                                    .label("Reset")
-                                    .disabled(!modified)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                ghost_button(
+                                    format!("settings-shortcut-reset-{}", spec.id),
+                                    "Reset",
+                                )
+                                .small()
+                                .disabled_flat(!modified)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
                                         this.reset_shortcut(spec, cx);
-                                    })),
+                                    },
+                                )),
                             ),
                     );
                 list = list.child(row);

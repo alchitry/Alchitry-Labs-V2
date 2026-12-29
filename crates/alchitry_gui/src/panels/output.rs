@@ -3,12 +3,11 @@ use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::LazyLock};
 use alchitry_diagnostics::FileId;
 use gpui_kit::{
     base::{
-        Disableable, StyledExt, TestSupportExt,
+        StyledExt, TestSupportExt,
         input::{Escape, Replace, Search},
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         input::{
             Editor, EditorState, RopeExt, TextDecoration, TextDecorationCollection,
@@ -24,8 +23,9 @@ use crate::{
     panels::editor::minimal_text_edit,
     services::settings::ScrollbarStyle,
     ui::{
-        EditorSearchBar, Minimap, MinimapState, MultiSliderOption, SmoothEditorScroll,
-        SmoothScrollEditor, horizontal_only_scrollbar_renderer, multi_slider_compact,
+        EditorSearchBar, LabsButtonExt, Minimap, MinimapState, MultiSliderOption,
+        SmoothEditorScroll, SmoothScrollEditor, ghost_button, horizontal_only_scrollbar_renderer,
+        multi_slider_compact,
     },
     workspace::{BuildState, SharedWorkspace, WorkspaceShell, actions::ToggleBuildLogLineWrap},
 };
@@ -630,24 +630,20 @@ impl OutputPanel {
             .items_center()
             .gap_1()
             .child(
-                Button::new("output-copy-log")
-                    .ghost()
-                    .xsmall()
-                    .disabled(copy_disabled)
+                ghost_button("output-copy-log", "Copy Log")
+                    .small()
+                    .disabled_flat(copy_disabled)
                     .icon(Icon::new(IconName::Copy).size(rems(0.8)))
-                    .label("Copy Log")
                     .tooltip(copy_tooltip)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.copy_log(cx);
                     })),
             )
             .child(
-                Button::new("output-clear-log")
-                    .ghost()
-                    .xsmall()
-                    .disabled(clear_disabled)
+                ghost_button("output-clear-log", "Clear")
+                    .small()
+                    .disabled_flat(clear_disabled)
                     .icon(Icon::new(IconName::Close).size(rems(0.8)))
-                    .label("Clear")
                     .tooltip("Clear build log")
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.clear_log(cx);

@@ -10,10 +10,9 @@ use std::{
 };
 
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt},
+    base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Sizable, VirtualListScrollHandle,
-        button::{Button, ButtonVariants},
         checkbox::Checkbox,
         diff::{Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffMode, DiffState},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
@@ -30,7 +29,9 @@ use crate::{
     services::git::{self, GitFileEntry, GitRepoSnapshot, GitStatusKind},
     theme::SyntaxPalette,
     ui::{
-        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, multi_slider_compact, toggle_button,
+        LabsButtonExt, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, dropdown_button,
+        ghost_button, multi_slider_compact, primary_button, secondary_button, subtle_danger_button,
+        toggle_button,
     },
     windows::SettingsSection,
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -865,10 +866,8 @@ impl GitPanel {
                     )
                     .when(is_openable, |this| {
                         this.child(
-                            Button::new(("git-file-open", index))
-                                .ghost()
+                            ghost_button(("git-file-open", index), "Open")
                                 .xsmall()
-                                .label("Open")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let shell = this.shell.clone();
                                     let path = path_for_open.clone();
@@ -882,10 +881,8 @@ impl GitPanel {
                     })
                     .when(is_unstaged, |this| {
                         this.child(
-                            Button::new(("git-file-discard", index))
-                                .ghost()
+                            ghost_button(("git-file-discard", index), "Discard")
                                 .xsmall()
-                                .label("Discard")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let shell = this.shell.clone();
                                     let entry = entry_for_discard.clone();
@@ -962,19 +959,21 @@ impl Render for GitPanel {
         self.refresh_openable_paths_if_needed(current_revision, snapshot.repo_root.as_deref());
         if !snapshot.git_available {
             let shell = self.shell.clone();
-            let button = Button::new("git-open-toolchain-settings")
-                .primary()
-                .small()
-                .label("Open External Tools Settings…")
-                .on_click(move |_, window, cx| {
-                    let shell = shell.clone();
-                    window.defer(cx, move |window, cx| {
-                        let _ = shell.update(cx, |shell, cx| {
-                            shell.open_settings_at(SettingsSection::OpenSource, window, cx);
-                        });
+            let button = primary_button(
+                "git-open-toolchain-settings",
+                "Open External Tools Settings…",
+                cx,
+            )
+            .small()
+            .on_click(move |_, window, cx| {
+                let shell = shell.clone();
+                window.defer(cx, move |window, cx| {
+                    let _ = shell.update(cx, |shell, cx| {
+                        shell.open_settings_at(SettingsSection::OpenSource, window, cx);
                     });
-                })
-                .into_any_element();
+                });
+            })
+            .into_any_element();
             return self.render_empty_center(
                 "git-empty-missing-git",
                 "Git is not installed. Install Git on your system or download it in Settings → External Tools.",
@@ -989,10 +988,8 @@ impl Render for GitPanel {
         if !snapshot.is_repo() {
             let panel = panel_handle.clone();
             let shell = shell_handle.clone();
-            let button = Button::new("git-init-repo")
-                .primary()
+            let button = primary_button("git-init-repo", "Initialize Git Repository", cx)
                 .small()
-                .label("Initialize Git Repository")
                 .on_click(move |_, _, cx| {
                     let Some(shell) = shell.upgrade() else {
                         return;
@@ -1024,9 +1021,9 @@ impl Render for GitPanel {
         let theme = cx.theme().clone();
         let branch_label = snapshot.branch.clone().unwrap_or_else(|| "HEAD".to_owned());
         let branch_button_label = if snapshot.detached {
-            format!("{branch_label} (detached) ▾")
+            format!("{branch_label} (detached)")
         } else {
-            format!("{branch_label} ▾")
+            branch_label.to_owned()
         };
 
         let mut toolbar = div()
@@ -1055,10 +1052,8 @@ impl Render for GitPanel {
             .items_center()
             .gap_1p5()
             .child(
-                Button::new("git-branch-picker-button")
-                    .outline()
+                dropdown_button("git-branch-picker-button", branch_button_label, cx)
                     .small()
-                    .label(branch_button_label)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.branch_menu_open = !this.branch_menu_open;
                         if this.branch_menu_open {
@@ -1068,10 +1063,8 @@ impl Render for GitPanel {
                     })),
             )
             .child(
-                Button::new("git-new-branch-button")
-                    .outline()
+                secondary_button("git-new-branch-button", "+ New Branch", cx)
                     .small()
-                    .label("+ New Branch")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.creating_branch = !this.creating_branch;
                         if this.creating_branch {
@@ -1092,19 +1085,15 @@ impl Render for GitPanel {
                         .child(Input::new(&self.new_branch_input).small()),
                 )
                 .child(
-                    Button::new("git-new-branch-confirm")
-                        .primary()
+                    primary_button("git-new-branch-confirm", "Create", cx)
                         .small()
-                        .label("Create")
                         .on_click(move |_, window, cx| {
                             run_create_branch(panel.clone(), shell.clone(), window, cx);
                         }),
                 )
                 .child(
-                    Button::new("git-new-branch-cancel")
-                        .ghost()
+                    ghost_button("git-new-branch-cancel", "Cancel")
                         .small()
-                        .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.creating_branch = false;
                             cx.notify();
@@ -1201,11 +1190,21 @@ impl Render for GitPanel {
                         name.clone()
                     },
                     is_current,
+                    cx,
                 )
                 .small();
-                list = list.child(btn.disabled(is_current).on_click(move |_, window, cx| {
-                    run_switch_branch(panel.clone(), shell.clone(), name.clone(), window, cx);
-                }));
+                list = list.child(
+                    btn.disabled_flat(is_current)
+                        .on_click(move |_, window, cx| {
+                            run_switch_branch(
+                                panel.clone(),
+                                shell.clone(),
+                                name.clone(),
+                                window,
+                                cx,
+                            );
+                        }),
+                );
             }
             list
         });
@@ -1240,10 +1239,8 @@ impl Render for GitPanel {
                     let panel = panel_handle.clone();
                     let shell = shell_handle.clone();
                     stage_actions = stage_actions.child(
-                        Button::new("git-stage-all")
-                            .ghost()
+                        ghost_button("git-stage-all", "Stage All")
                             .xsmall()
-                            .label("Stage All")
                             .on_click(move |_, _, cx| {
                                 let Some(shell) = shell.upgrade() else {
                                     return;
@@ -1260,10 +1257,8 @@ impl Render for GitPanel {
                     let panel = panel_handle.clone();
                     let shell = shell_handle.clone();
                     stage_actions = stage_actions.child(
-                        Button::new("git-unstage-all")
-                            .ghost()
+                        ghost_button("git-unstage-all", "Unstage All")
                             .xsmall()
-                            .label("Unstage All")
                             .on_click(move |_, _, cx| {
                                 let Some(shell) = shell.upgrade() else {
                                     return;
@@ -1347,12 +1342,10 @@ impl Render for GitPanel {
                             .child(Input::new(&self.commit_input).small()),
                     )
                     .child(
-                        Button::new("git-commit-submit")
-                            .primary()
+                        primary_button("git-commit-submit", commit_label, cx)
                             .small()
                             .w_full()
-                            .label(commit_label)
-                            .disabled(!can_commit)
+                            .disabled_flat(!can_commit)
                             .on_click(move |_, window, cx| {
                                 run_commit(commit_panel.clone(), commit_shell.clone(), window, cx);
                             }),
@@ -1688,10 +1681,8 @@ impl Render for GitPanel {
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    Button::new("git-commit-revert")
-                                        .outline()
+                                    secondary_button("git-commit-revert", "Revert", cx)
                                         .xsmall()
-                                        .label("Revert")
                                         .tooltip("Create a new commit that undoes this commit")
                                         .on_click(move |_, window, cx| {
                                             let shell = revert_shell.clone();
@@ -1706,11 +1697,9 @@ impl Render for GitPanel {
                                         }),
                                 )
                                 .child(
-                                    Button::new("git-commit-reset")
-                                        .outline()
+                                    subtle_danger_button("git-commit-reset", "Reset to Here", cx)
                                         .xsmall()
-                                        .label("Reset to Here")
-                                        .disabled(reset_disabled)
+                                        .disabled_flat(reset_disabled)
                                         .tooltip(if reset_disabled {
                                             "Already at this commit with a clean working tree"
                                         } else {

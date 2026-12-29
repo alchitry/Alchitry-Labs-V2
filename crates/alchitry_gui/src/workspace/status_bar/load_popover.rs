@@ -1,16 +1,13 @@
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
-    component::{
-        ActiveTheme, IconName, Sizable,
-        button::{Button, ButtonVariants},
-        tooltip::Tooltip,
-    },
+    component::{ActiveTheme, IconName, Sizable, tooltip::Tooltip},
     prelude::FluentBuilder as _,
     *,
 };
 
 use crate::{
     services::jobs::{LoadFailureKind, LoadTarget},
+    ui::{ghost_button, icon_button, primary_button},
     workspace::{
         WorkspaceShell,
         load_status::{
@@ -522,17 +519,19 @@ impl WorkspaceShell {
                                     .child(load.header_title()),
                             )
                             .child(
-                                Button::new("load-popover-collapse")
-                                    .ghost()
-                                    .small()
-                                    .icon(IconName::Close)
-                                    .accessibility_label("Hide loader details")
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                icon_button(
+                                    "load-popover-collapse",
+                                    IconName::Close,
+                                    "Hide loader details",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         if let Some(load) = this.load_status.as_mut() {
                                             load.popover_open = false;
                                         }
                                         cx.notify();
-                                    })),
+                                    },
+                                )),
                             ),
                     )
                     .when(!meta_left.is_empty() || meta_duration.is_some(), |header| {
@@ -586,10 +585,8 @@ impl WorkspaceShell {
             LoadOutcome::Running => {
                 if load.can_cancel() {
                     actions = actions.child(
-                        Button::new("load-popover-cancel")
-                            .ghost()
+                        ghost_button("load-popover-cancel", "Cancel")
                             .small()
-                            .label("Cancel")
                             .on_click(cx.listener(|this, _, _, cx| this.cancel_job(cx))),
                     );
                 } else {
@@ -602,10 +599,8 @@ impl WorkspaceShell {
             }
             LoadOutcome::Succeeded { .. } => {
                 actions = actions.child(
-                    Button::new("load-popover-dismiss")
-                        .ghost()
+                    ghost_button("load-popover-dismiss", "Dismiss")
                         .small()
-                        .label("Dismiss")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.load_status = None;
                             cx.notify();
@@ -614,10 +609,8 @@ impl WorkspaceShell {
             }
             LoadOutcome::Failed { kind, .. } => {
                 actions = actions.child(
-                    Button::new("load-popover-dismiss")
-                        .ghost()
+                    ghost_button("load-popover-dismiss", "Dismiss")
                         .small()
-                        .label("Dismiss")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.load_status = None;
                             cx.notify();
@@ -626,10 +619,8 @@ impl WorkspaceShell {
                 match kind {
                     LoadFailureKind::MissingBitstream => {
                         actions = actions.child(
-                            Button::new("load-popover-build-and-load")
-                                .primary()
+                            primary_button("load-popover-build-and-load", "Build & Load", cx)
                                 .small()
-                                .label("Build & Load")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     if let Some(load) = this.load_status.as_mut() {
                                         load.popover_open = false;
@@ -640,10 +631,8 @@ impl WorkspaceShell {
                     }
                     LoadFailureKind::UnsupportedRam => {
                         actions = actions.child(
-                            Button::new("load-popover-load-flash")
-                                .primary()
+                            primary_button("load-popover-load-flash", "Load to Flash", cx)
                                 .small()
-                                .label("Load to Flash")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_load(LoadTarget::Flash, window, cx);
                                 })),
@@ -651,10 +640,8 @@ impl WorkspaceShell {
                     }
                     LoadFailureKind::NoBoardSelected => {
                         actions = actions.child(
-                            Button::new("load-popover-pick-board")
-                                .primary()
+                            primary_button("load-popover-pick-board", "Choose Board", cx)
                                 .small()
-                                .label("Choose Board")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(load) = this.load_status.as_mut() {
                                         load.popover_open = false;
@@ -669,10 +656,8 @@ impl WorkspaceShell {
                     | LoadFailureKind::Hardware
                     | LoadFailureKind::Other => {
                         actions = actions.child(
-                            Button::new("load-popover-retry")
-                                .primary()
+                            primary_button("load-popover-retry", "Retry", cx)
                                 .small()
-                                .label("Retry")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.start_load(target, window, cx);
                                 })),
@@ -683,20 +668,16 @@ impl WorkspaceShell {
             LoadOutcome::Cancelled => {
                 actions = actions
                     .child(
-                        Button::new("load-popover-dismiss")
-                            .ghost()
+                        ghost_button("load-popover-dismiss", "Dismiss")
                             .small()
-                            .label("Dismiss")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.load_status = None;
                                 cx.notify();
                             })),
                     )
                     .child(
-                        Button::new("load-popover-retry")
-                            .primary()
+                        primary_button("load-popover-retry", "Retry", cx)
                             .small()
-                            .label("Retry")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.start_load(target, window, cx);
                             })),

@@ -253,8 +253,33 @@ impl LabsTheme {
             } else {
                 background
             };
+            let secondary_bg: Hsla = if is_dark {
+                rgb(0x363636).into()
+            } else {
+                rgb(0xf7f8fa).into()
+            };
+            let secondary_hover: Hsla = if is_dark {
+                rgb(0x404040).into()
+            } else {
+                rgb(0xffffff).into()
+            };
+            let secondary_active: Hsla = if is_dark {
+                rgb(0x2c2c2c).into()
+            } else {
+                rgb(0xe8eaef).into()
+            };
+            colors.secondary = secondary_bg;
+            colors.secondary_hover = secondary_hover;
+            colors.secondary_active = secondary_active;
             colors.secondary_foreground = foreground;
+            colors.button = secondary_bg;
+            colors.button_hover = secondary_hover;
+            colors.button_active = secondary_active;
             colors.button_foreground = foreground;
+            colors.button_secondary = secondary_bg;
+            colors.button_secondary_hover = secondary_hover;
+            colors.button_secondary_active = secondary_active;
+            colors.button_secondary_foreground = foreground;
             colors.primary = accent;
             colors.primary_foreground = primary_foreground;
             // Primary buttons (e.g. "Save" in dialogs) use the Alchitry accent.

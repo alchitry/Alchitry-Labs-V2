@@ -20,10 +20,10 @@ use std::{
 use alchitry_boards::Board;
 use gpui_base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack, motion::spring};
 use gpui_kit::{
-    base::{Disableable, Selectable, StyledExt, TestSupportExt},
+    base::{StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Colorize, Icon, Sizable as _,
-        button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
+        ActiveTheme, Colorize, Icon, Sizable as _, Size,
+        button::{Button, ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -40,9 +40,10 @@ use crate::{
     services::settings::{load_project_workspace, update_project_workspace},
     ui::{
         ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
-        DragSessionListener, MultiSliderOption, ReorderBoundsRegistry, SmoothScrollExt,
-        SmoothScrollHandle, VisibilityTransition, animated_visibility, fading_tab_close_button,
-        multi_slider, tab_close_button, toggle_button, toggle_icon_button,
+        DragSessionListener, LabsButtonExt, MultiSliderOption, ReorderBoundsRegistry,
+        SmoothScrollExt, SmoothScrollHandle, VisibilityTransition, animated_visibility,
+        dropdown_button, fading_tab_close_button, icon_button, multi_slider, secondary_button,
+        secondary_icon_button, tab_close_button, toggle_button, toggle_icon_button,
         waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -1788,44 +1789,13 @@ fn register_wide_toggle_button(
     active: bool,
     cx: &App,
 ) -> Button {
-    let theme = cx.theme();
     let tooltip = tooltip.into();
-    let (bg, hover_bg, active_bg, fg, hover_fg, border) = if active {
-        (
-            theme.button_primary,
-            theme.button_primary_hover,
-            theme.button_primary_active,
-            theme.button_primary_foreground,
-            theme.button_primary_foreground,
-            theme.button_primary,
-        )
-    } else {
-        (
-            theme.muted,
-            theme.accent,
-            theme.muted.blend(theme.foreground.alpha(0.14)),
-            theme.foreground.alpha(0.85),
-            theme.foreground,
-            theme.border,
-        )
-    };
 
     // Match the old Compose RegisterRow toggle buttons (70dp x 45dp ≈ 1.56:1)
     // at the exact same `h_8()` height as the adjacent Read / Write buttons.
     Button::new(id)
-        .selected(active)
         .toggled(active)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(bg)
-                .foreground(fg)
-                .hover(hover_bg)
-                .hover_foreground(hover_fg)
-                .active(active_bg),
-        )
         .rounded(ButtonRounded::Medium)
-        .border_1()
-        .border_color(border)
         .flex_shrink_0()
         .w(rems(2.0 * 70.0 / 45.0))
         .h_8()
@@ -1833,6 +1803,8 @@ fn register_wide_toggle_button(
         .child(icon.into().size_6())
         .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
+        .when(active, |btn| btn.primary().pressed_in(cx))
+        .when(!active, |btn| btn.secondary().raised(cx))
 }
 
 fn radix_selector(
@@ -2195,15 +2167,14 @@ impl RegisterInterfacePanel {
                                             .child(graph_title.clone()),
                                     )
                                     .child(
-                                        Button::new((
-                                            "overlay-register-graph-export-csv",
-                                            address as usize,
-                                        ))
+                                        secondary_button(
+                                            ("overlay-register-graph-export-csv", address as usize),
+                                            "Export CSV",
+                                            cx,
+                                        )
                                         .xsmall()
-                                        .outline()
                                         .icon(Icon::default().path("alchitry/icons/download.svg"))
-                                        .label("Export CSV")
-                                        .disabled(true),
+                                        .disabled_flat(true),
                                     ),
                             )
                             .child(
@@ -2237,7 +2208,7 @@ impl RegisterInterfacePanel {
                 VisibilityTransition::expand_vertically(),
                 window,
                 cx,
-                move |_, _| {
+                move |_, cx| {
                     let export_view = export_view.clone();
                     div()
                         .id(("register-graph-container", address as usize))
@@ -2274,24 +2245,26 @@ impl RegisterInterfacePanel {
                                                 .child(graph_title.clone()),
                                         )
                                         .child(
-                                            Button::new((
-                                                "register-graph-export-csv",
-                                                address as usize,
-                                            ))
+                                            secondary_button(
+                                                ("register-graph-export-csv", address as usize),
+                                                "Export CSV",
+                                                cx,
+                                            )
                                             .xsmall()
-                                            .outline()
                                             .icon(
                                                 Icon::default().path("alchitry/icons/download.svg"),
                                             )
-                                            .label("Export CSV")
                                             .tooltip("Export captured graph samples to CSV")
-                                            .disabled(sample_count == 0)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = export_view.update(cx, |panel, cx| {
-                                                    panel
-                                                        .prompt_export_row_csv(address, window, cx);
-                                                });
-                                            }),
+                                            .disabled_flat(sample_count == 0)
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    let _ = export_view.update(cx, |panel, cx| {
+                                                        panel.prompt_export_row_csv(
+                                                            address, window, cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
                                         ),
                                 )
                                 .child(div().flex_1().min_h_0().w_full().child(
@@ -2348,34 +2321,38 @@ impl RegisterInterfacePanel {
                     .size_4(),
             );
 
-        let read_btn = Button::new((
-            if is_overlay {
-                "overlay-register-read"
-            } else {
-                "register-read"
-            },
-            address as usize,
-        ))
-        .label("Read")
-        .outline()
-        .disabled(!connected || running || is_overlay)
+        let read_btn = secondary_button(
+            (
+                if is_overlay {
+                    "overlay-register-read"
+                } else {
+                    "register-read"
+                },
+                address as usize,
+            ),
+            "Read",
+            cx,
+        )
+        .disabled_flat(!connected || running || is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.trigger_read(address, cx);
             }))
         });
 
-        let write_btn = Button::new((
-            if is_overlay {
-                "overlay-register-write"
-            } else {
-                "register-write"
-            },
-            address as usize,
-        ))
-        .label("Write")
-        .outline()
-        .disabled(!connected || running || !row_valid || is_overlay)
+        let write_btn = secondary_button(
+            (
+                if is_overlay {
+                    "overlay-register-write"
+                } else {
+                    "register-write"
+                },
+                address as usize,
+            ),
+            "Write",
+            cx,
+        )
+        .disabled_flat(!connected || running || !row_valid || is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.trigger_write(address, cx);
@@ -2396,7 +2373,7 @@ impl RegisterInterfacePanel {
             watching,
             cx,
         )
-        .disabled((running && !watching) || is_overlay)
+        .disabled_flat((running && !watching) || is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.toggle_watch(address, cx);
@@ -2417,7 +2394,7 @@ impl RegisterInterfacePanel {
             show_graph,
             cx,
         )
-        .disabled(is_overlay)
+        .disabled_flat(is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.toggle_graph(address, cx);
@@ -2438,14 +2415,14 @@ impl RegisterInterfacePanel {
             show_bits,
             cx,
         )
-        .disabled(is_overlay)
+        .disabled_flat(is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.toggle_bits(address, cx);
             }))
         });
 
-        let remove_btn = toggle_icon_button(
+        let remove_btn = icon_button(
             (
                 if is_overlay {
                     "overlay-register-remove"
@@ -2456,10 +2433,9 @@ impl RegisterInterfacePanel {
             ),
             Icon::default().path("alchitry/icons/close.svg"),
             "Remove Register",
-            false,
-            cx,
         )
-        .disabled(is_overlay)
+        .with_size(Size::Medium)
+        .disabled_flat(is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.remove_register(address, cx);
@@ -2660,11 +2636,9 @@ impl Render for RegisterInterfacePanel {
             input
         };
 
-        let mut add_btn = Button::new("register-add-address")
-            .label("Add Address")
-            .outline()
+        let mut add_btn = secondary_button("register-add-address", "Add Address", cx)
             .flex_shrink_0()
-            .disabled(!can_add)
+            .disabled_flat(!can_add)
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.add_current_address(window, cx);
             }));
@@ -2673,9 +2647,7 @@ impl Render for RegisterInterfacePanel {
         }
 
         let map_menu_entity = panel_entity.clone();
-        let map_menu_btn = Button::new("register-map-menu")
-            .label("Map")
-            .outline()
+        let map_menu_btn = dropdown_button("register-map-menu", "Map", cx)
             .flex_shrink_0()
             .tooltip("Save, load, export, or clear register maps")
             .dropdown_menu(move |menu, window, _cx| {
@@ -2741,19 +2713,20 @@ impl Render for RegisterInterfacePanel {
                             collecting,
                             cx,
                         )
-                        .disabled(!connected)
+                        .with_size(Size::Medium)
+                        .disabled_flat(!connected)
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.toggle_collecting(cx);
                         })),
                     )
                     .child(
-                        toggle_icon_button(
+                        secondary_icon_button(
                             "register-reset-data",
                             Icon::default().path("alchitry/icons/replay.svg"),
                             "Reset",
-                            false,
                             cx,
                         )
+                        .with_size(Size::Medium)
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.reset_all_data(cx);
                         })),
@@ -2788,6 +2761,7 @@ impl Render for RegisterInterfacePanel {
                     "register-auto-reconnect-toggle",
                     "Reconnect on load",
                     auto_reconnect_on_load,
+                    cx,
                 )
                 .flex_shrink_0()
                 .tooltip(
@@ -2824,6 +2798,7 @@ impl Render for RegisterInterfacePanel {
                                     show_labels,
                                     cx,
                                 )
+                                .with_size(Size::Medium)
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
                                         panel.toggle_labels(cx);
@@ -2838,6 +2813,7 @@ impl Render for RegisterInterfacePanel {
                                     show_config,
                                     cx,
                                 )
+                                .with_size(Size::Medium)
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
                                         panel.toggle_config(cx);
@@ -2846,13 +2822,13 @@ impl Render for RegisterInterfacePanel {
                             )
                             .when(any_graph_samples, |this| {
                                 this.child(
-                                    toggle_icon_button(
+                                    secondary_icon_button(
                                         "register-export-all-csv",
                                         Icon::default().path("alchitry/icons/download.svg"),
                                         "Export All Graphs CSV",
-                                        false,
                                         cx,
                                     )
+                                    .with_size(Size::Medium)
                                     .on_click(cx.listener(
                                         |panel, _, window, cx| {
                                             panel.prompt_export_all_graphs_csv(window, cx);

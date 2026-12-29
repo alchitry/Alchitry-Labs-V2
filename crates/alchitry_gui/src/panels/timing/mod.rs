@@ -20,7 +20,6 @@ use gpui_kit::{
     base::{ElementExt, SelectableText, StyledExt, TestSupportExt, TextSelection},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Input, InputEvent, InputState},
         scroll::ScrollableElement,
@@ -34,7 +33,8 @@ use crate::{
     ui::{
         MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, SmoothUniformListExt,
         SmoothUniformListScrollHandle, fading_tab_close_button, multi_slider, multi_slider_compact,
-        smooth_vertical_scroll_region, tab_close_button, toggle_button,
+        primary_button, secondary_button, smooth_vertical_scroll_region, tab_close_button,
+        toggle_button,
     },
     workspace::{BuildState, SharedWorkspace, TimingEditorHighlight, WorkspaceShell},
 };
@@ -927,6 +927,7 @@ impl TimingPanel {
                                             "timing-clock-rel-show-all",
                                             format!("Show all {total_count} pairs"),
                                             self.show_all_clock_pairs,
+                                            cx,
                                         )
                                         .xsmall()
                                         .tooltip(format!(
@@ -1421,6 +1422,7 @@ impl TimingPanel {
                                 "timing-highlight-toggle",
                                 "Highlight in Editor",
                                 highlight_active,
+                                cx,
                             )
                             .small()
                             .tooltip(
@@ -1433,10 +1435,8 @@ impl TimingPanel {
                     })
                     .when_some(raw_report, |bar, path| {
                         bar.child(
-                            Button::new("timing-open-raw-report")
+                            secondary_button("timing-open-raw-report", "Raw Report", cx)
                                 .small()
-                                .outline()
-                                .label("Raw Report")
                                 .on_click(move |_, window, cx| {
                                     let shell = shell_for_raw.clone();
                                     let path = path.clone();
@@ -1449,10 +1449,8 @@ impl TimingPanel {
                         )
                     })
                     .child(
-                        Button::new("timing-retry-high-effort")
+                        secondary_button("timing-retry-high-effort", "High Effort Build", cx)
                             .small()
-                            .outline()
-                            .label("High Effort Build")
                             .tooltip(
                                 "Rebuild with aggressive timing-closure optimization directives",
                             )
@@ -1468,10 +1466,8 @@ impl TimingPanel {
                     // Backend-specific action slot
                     .when_some(has_vivado_dcp, |bar, dcp| {
                         bar.child(
-                            Button::new("timing-open-in-vivado")
+                            primary_button("timing-open-in-vivado", "Open in Vivado", cx)
                                 .small()
-                                .primary()
-                                .label("Open in Vivado")
                                 .tooltip(
                                     "Open build/routed.dcp directly in Vivado GUI for schematic & timing inspection",
                                 )
@@ -1488,10 +1484,8 @@ impl TimingPanel {
                     })
                     .when(is_nextpnr, |bar| {
                         bar.child(
-                            Button::new("timing-retry-nextpnr-seed")
+                            primary_button("timing-retry-nextpnr-seed", "Retry Seed", cx)
                                 .small()
-                                .primary()
-                                .label("Retry Seed")
                                 .tooltip("Re-run nextpnr place & route with a fresh random seed")
                                 .on_click(move |_, window, cx| {
                                     let shell = shell_for_seed.clone();
@@ -2376,15 +2370,20 @@ impl TimingPanel {
             .child(div().flex_none().child(check_filter_slider))
             .child(
                 div().flex_none().child(
-                    toggle_button("timing-filter-failing", "Failing Only", self.failing_only)
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.failing_only = !this.failing_only;
-                            this.paths_list_scroll
-                                .scroll_to_item(0, ScrollStrategy::Top);
-                            this.sync_editor_highlight_current(cx);
-                            cx.notify();
-                        })),
+                    toggle_button(
+                        "timing-filter-failing",
+                        "Failing Only",
+                        self.failing_only,
+                        cx,
+                    )
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.failing_only = !this.failing_only;
+                        this.paths_list_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.sync_editor_highlight_current(cx);
+                        cx.notify();
+                    })),
                 ),
             )
             .child(
@@ -2858,10 +2857,12 @@ impl TimingPanel {
                                     };
                                     row.child(
                                         div().flex_shrink_0().child(
-                                            Button::new(btn_id)
-                                                .xsmall()
-                                                .outline()
-                                                .label(format!("Mark {clk_a} ↔ {clk_b} Async"))
+                                            secondary_button(
+                                                btn_id,
+                                                format!("Mark {clk_a} ↔ {clk_b} Async"),
+                                                cx,
+                                            )
+                                            .xsmall()
                                                 .tooltip(
                                                     "Add `clock_group async` for these two clocks in your project ACF file",
                                                 )
@@ -2941,10 +2942,12 @@ impl TimingPanel {
                 )
                 .child(
                     div().flex_shrink_0().child(
-                        Button::new("timing-quickfix-mark-untimed")
-                            .xsmall()
-                            .outline()
-                            .label(format!("Mark `{port_name}` Untimed"))
+                        secondary_button(
+                            "timing-quickfix-mark-untimed",
+                            format!("Mark `{port_name}` Untimed"),
+                            cx,
+                        )
+                        .xsmall()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.mark_port_untimed(port_for_click.clone(), direction, window, cx);
                             })),
@@ -3398,17 +3401,17 @@ impl TimingPanel {
                                 .when_some(src_loc, |row, loc| {
                                     row.child(
                                         div().flex_shrink_0().child(
-                                            Button::new("timing-jump-source")
-                                                .xsmall()
-                                                .outline()
-                                                .label("Jump to Source")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.jump_to_lucid_location(
-                                                            &loc, window, cx,
-                                                        );
-                                                    },
-                                                )),
+                                            secondary_button(
+                                                "timing-jump-source",
+                                                "Jump to Source",
+                                                cx,
+                                            )
+                                            .xsmall()
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.jump_to_lucid_location(&loc, window, cx);
+                                                }),
+                                            ),
                                         ),
                                     )
                                 }),
@@ -3433,17 +3436,17 @@ impl TimingPanel {
                                 .when_some(dst_loc, |row, loc| {
                                     row.child(
                                         div().flex_shrink_0().child(
-                                            Button::new("timing-jump-dest")
-                                                .xsmall()
-                                                .outline()
-                                                .label("Jump to Dest")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.jump_to_lucid_location(
-                                                            &loc, window, cx,
-                                                        );
-                                                    },
-                                                )),
+                                            secondary_button(
+                                                "timing-jump-dest",
+                                                "Jump to Dest",
+                                                cx,
+                                            )
+                                            .xsmall()
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.jump_to_lucid_location(&loc, window, cx);
+                                                }),
+                                            ),
                                         ),
                                     )
                                 }),
@@ -3602,11 +3605,14 @@ impl TimingPanel {
                                         )),
                                 )
                                 .child(
-                                    Button::new(("timing-hotspot-filter", i))
-                                        .xsmall()
-                                        .outline()
-                                        .label("Filter Paths")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    secondary_button(
+                                        ("timing-hotspot-filter", i),
+                                        "Filter Paths",
+                                        cx,
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             this.clock_filter = None;
                                             this.check_filter = hotspot_check_filter;
                                             this.failing_only = false;
@@ -3619,17 +3625,22 @@ impl TimingPanel {
                                                 .scroll_to_item(0, ScrollStrategy::Top);
                                             this.sync_editor_highlight_current(cx);
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .when_some(lucid_file.filter(|f| !f.is_empty()), |row, file| {
                                     row.child(
-                                        Button::new(("timing-hotspot-open", i))
-                                            .xsmall()
-                                            .outline()
-                                            .label("Open File")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                        secondary_button(
+                                            ("timing-hotspot-open", i),
+                                            "Open File",
+                                            cx,
+                                        )
+                                        .xsmall()
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
                                                 this.jump_to_lucid_file(&file, window, cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                 }),
                         )
@@ -3975,10 +3986,8 @@ impl Render for TimingPanel {
                                     .child("Build the project to inspect clocks, critical paths, and module hotspots."),
                             )
                             .child(
-                                Button::new("timing-empty-build")
-                                    .primary()
+                                primary_button("timing-empty-build", "Build Project", cx)
                                     .small()
-                                    .label("Build Project")
                                     .on_click(move |_, window, cx| {
                                         let shell = shell_build.clone();
                                         window.defer(cx, move |window, cx| {

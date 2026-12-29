@@ -13,12 +13,11 @@ use std::{
 use alchitry_diagnostics::FileId;
 use gpui_kit::{
     base::{
-        Disableable, StyledExt, TestSupportExt,
+        StyledExt, TestSupportExt,
         input::{Escape, IndentInline, OutdentInline},
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::Button,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         input::{Input, InputEvent, InputState},
         label::Label,
@@ -34,7 +33,7 @@ use crate::{
         MAX_PROJECT_SEARCH_MATCHES, ProjectSearchOptions, ProjectSearchResults,
         search_documents_snapshot, snapshot_documents,
     },
-    ui::toggle_icon_button,
+    ui::{LabsButtonExt, secondary_button, toggle_icon_button},
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
@@ -1018,16 +1017,16 @@ impl Render for ProjectSearchPanel {
                                     .when(self.replace_expanded, |this| {
                                         this.child(
                                             div().h_8().flex().items_center().gap_1p5().child(
-                                                Button::new("project-search-replace-all")
-                                                    .outline()
-                                                    .small()
-                                                    .label("Replace All")
-                                                    .disabled(!can_replace_all)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.trigger_replace_all(window, cx);
-                                                        },
-                                                    )),
+                                                secondary_button(
+                                                    "project-search-replace-all",
+                                                    "Replace All",
+                                                    cx,
+                                                )
+                                                .small()
+                                                .disabled_flat(!can_replace_all)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.trigger_replace_all(window, cx);
+                                                })),
                                             ),
                                         )
                                     }),

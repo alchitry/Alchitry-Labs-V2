@@ -12,7 +12,6 @@ use gpui_kit::{
     base::TestSupportExt,
     component::{
         ActiveTheme,
-        button::{Button, ButtonVariants},
         input::{EditorState, InputEvent, InputState, TabSize},
         slider::{SliderEvent, SliderState, SliderValue},
     },
@@ -40,7 +39,8 @@ use crate::{
     ui::{
         AlchitryDialogOptions, ConfirmationDialog, ConfirmationPrompt, PathField,
         SmoothEditorScroll, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
-        modal_backdrop, open_alchitry_dialog, path_input_state, smooth_vertical_scroll_region,
+        modal_backdrop, open_alchitry_dialog, path_input_state, primary_button, secondary_button,
+        smooth_vertical_scroll_region,
     },
     workspace::{
         WorkspaceShell,
@@ -1298,21 +1298,15 @@ impl Render for SettingsWindow {
                             .child(
                                 dialog_footer(cx)
                                     .child(
-                                        Button::new("cancel-settings")
-                                            .outline()
-                                            .label("Cancel")
-                                            .on_click(cx.listener(|_, _, window, _| {
+                                        secondary_button("cancel-settings", "Cancel", cx).on_click(
+                                            cx.listener(|_, _, window, _| {
                                                 window.remove_window();
-                                            })),
+                                            }),
+                                        ),
                                     )
-                                    .child(
-                                        Button::new("save-settings")
-                                            .primary()
-                                            .label("Save")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.save(window, cx)
-                                            })),
-                                    ),
+                                    .child(primary_button("save-settings", "Save", cx).on_click(
+                                        cx.listener(|this, _, window, cx| this.save(window, cx)),
+                                    )),
                             ),
                     ),
             )

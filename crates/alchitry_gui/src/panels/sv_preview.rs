@@ -13,8 +13,7 @@ use gpui_kit::{
         input::{RopeExt as _, Search},
     },
     component::{
-        ActiveTheme, Disableable, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
+        ActiveTheme, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{
             Editor, EditorState, Input, InputEvent, InputState, TabSize, default_context_menu,
@@ -33,10 +32,10 @@ use crate::{
         settings::ScrollbarStyle,
     },
     ui::{
-        EditorChrome, EditorSearchBar, Minimap, MinimapState, MultiSliderOption,
+        EditorChrome, EditorSearchBar, LabsButtonExt, Minimap, MinimapState, MultiSliderOption,
         SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
         fading_tab_close_button, horizontal_only_scrollbar_renderer, multi_slider_compact,
-        tab_close_button,
+        secondary_button, tab_close_button, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::ToggleEditorLineWrap},
 };
@@ -864,29 +863,17 @@ impl SvPreviewPanel {
             )
         });
 
-        let follow_variant = if self.follow_active {
-            ButtonCustomVariant::new(cx)
-                .color(theme.primary.alpha(0.18))
-                .foreground(theme.primary)
-                .hover(theme.primary.alpha(0.24))
-                .hover_foreground(theme.primary)
-                .active(theme.primary.alpha(0.30))
-        } else {
-            ButtonCustomVariant::new(cx)
-                .color(theme.muted.alpha(0.45))
-                .foreground(theme.muted_foreground)
-                .hover(theme.muted)
-                .hover_foreground(theme.foreground)
-                .active(theme.border)
-        };
-        let follow_button = Button::new("sv-preview-follow-toggle")
-            .custom(follow_variant)
-            .small()
-            .label("Follow Active Lucid File")
-            .tooltip("Auto-switch preview when focusing a different .luc tab")
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.toggle_follow_active(window, cx);
-            }));
+        let follow_button = toggle_button(
+            "sv-preview-follow-toggle",
+            "Follow Active Lucid File",
+            self.follow_active,
+            cx,
+        )
+        .small()
+        .tooltip("Auto-switch preview when focusing a different .luc tab")
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_follow_active(window, cx);
+        }));
 
         let has_sv = self.displayed_sv_text().is_some();
         let copy_label = if self.copied_feedback {
@@ -894,18 +881,9 @@ impl SvPreviewPanel {
         } else {
             "Copy SV"
         };
-        let copy_button = Button::new("sv-preview-copy")
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .color(theme.muted.alpha(0.55))
-                    .foreground(theme.foreground)
-                    .hover(theme.muted)
-                    .hover_foreground(theme.foreground)
-                    .active(theme.border),
-            )
+        let copy_button = secondary_button("sv-preview-copy", copy_label, cx)
             .small()
-            .disabled(!has_sv)
-            .label(copy_label)
+            .disabled_flat(!has_sv)
             .tooltip("Copy generated SystemVerilog to clipboard")
             .on_click(cx.listener(|this, _, window, cx| {
                 this.copy_sv(window, cx);
@@ -1068,17 +1046,8 @@ impl SvPreviewPanel {
             .collect();
 
         let reset_button = any_modified.then(|| {
-            Button::new("sv-preview-params-reset")
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(theme.muted.alpha(0.45))
-                        .foreground(theme.muted_foreground)
-                        .hover(theme.muted)
-                        .hover_foreground(theme.foreground)
-                        .active(theme.border),
-                )
+            secondary_button("sv-preview-params-reset", "Reset", cx)
                 .xsmall()
-                .label("Reset")
                 .tooltip("Reset preview parameters to module default/test values")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.reset_active_params(window, cx);

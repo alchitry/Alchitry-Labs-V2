@@ -586,12 +586,18 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
     let slots_for_record = measured_slots.clone();
 
     let theme = cx.theme();
-    let track_bg = theme.muted;
+    let is_dark = theme.is_dark();
+    let track_bg: Hsla = if is_dark {
+        rgb(0x1f1f1f).into()
+    } else {
+        rgb(0xe2e4e9).into()
+    };
     let highlight = theme.button_primary;
     let hover_highlight = theme.foreground.alpha(0.09);
     let active_fg = theme.button_primary_foreground;
     let inactive_fg = theme.muted_foreground;
     let hover_fg = theme.foreground;
+    let container_inset_shadow = crate::ui::recessed_container_shadow(is_dark);
 
     let indicator_id = (id.clone(), "indicator");
     let indicator_aria = match (selected_index, hovered_index) {
@@ -630,6 +636,16 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
             hovered_index,
             hover_color: hover_highlight,
         }))
+        // Paint the container's recessed inner shadow above the flat sliding
+        // indicator (and beneath option labels) so the indicator visually
+        // slides inside the sunken slot.
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .rounded(px(corner_radius_px))
+                .shadow(container_inset_shadow),
+        )
         .child(
             div()
                 .relative()
