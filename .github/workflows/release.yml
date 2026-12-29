@@ -129,6 +129,7 @@ jobs:
     environment: ${{ inputs.channel || 'beta' }}
     permissions:
       contents: write
+      id-token: write
     outputs:
       channel: ${{ steps.config.outputs.channel }}
       version: ${{ steps.config.outputs.version }}
@@ -239,6 +240,12 @@ jobs:
           CONVEYOR_LOCAL_CONF: ${{ secrets.CONVEYOR_LOCAL_CONF }}
           MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
           WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT || vars.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT || vars.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE || vars.AZURE_SIGNING_PROFILE }}
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
@@ -256,6 +263,7 @@ jobs:
           fi
 
           HAS_MS_STORE=false
+          AZURE_SIGNING_AUTH="none"
 
           if [ -n "$CONVEYOR_LOCAL_CONF" ]; then
             printf '%s\n' "$CONVEYOR_LOCAL_CONF" > "$LOCAL_CONF"
@@ -273,9 +281,67 @@ jobs:
             echo 'app.mac.certificate = "apple.cer"' >> conveyor-ci.conf
           fi
 
-          if [ -n "$WINDOWS_CERTIFICATE" ]; then
+          if [ -n "$AZURE_SIGNING_ENDPOINT" ] || [ -n "$AZURE_SIGNING_ACCOUNT" ] || [ -n "$AZURE_SIGNING_PROFILE" ] || [ -n "$AZURE_TENANT_ID" ] || [ -n "$AZURE_CLIENT_ID" ] || [ -n "$AZURE_CLIENT_SECRET" ]; then
+            NORMALIZED_ENDPOINT="$(printf '%s' "$AZURE_SIGNING_ENDPOINT" | tr -d '[:space:]')"
+            NORMALIZED_ENDPOINT="${NORMALIZED_ENDPOINT#https://}"
+            NORMALIZED_ENDPOINT="${NORMALIZED_ENDPOINT#http://}"
+            NORMALIZED_ENDPOINT="${NORMALIZED_ENDPOINT%%/*}"
+            NORMALIZED_ACCOUNT="$(printf '%s' "$AZURE_SIGNING_ACCOUNT" | tr -d '[:space:]')"
+            NORMALIZED_PROFILE="$(printf '%s' "$AZURE_SIGNING_PROFILE" | tr -d '[:space:]')"
+            NORMALIZED_TENANT_ID="$(printf '%s' "$AZURE_TENANT_ID" | tr -d '[:space:]')"
+            NORMALIZED_CLIENT_ID="$(printf '%s' "$AZURE_CLIENT_ID" | tr -d '[:space:]')"
+
+            MISSING=()
+            [ -z "$NORMALIZED_ENDPOINT" ] && MISSING+=(AZURE_SIGNING_ENDPOINT)
+            [ -z "$NORMALIZED_ACCOUNT" ] && MISSING+=(AZURE_SIGNING_ACCOUNT)
+            [ -z "$NORMALIZED_PROFILE" ] && MISSING+=(AZURE_SIGNING_PROFILE)
+            [ -z "$NORMALIZED_TENANT_ID" ] && MISSING+=(AZURE_TENANT_ID)
+            [ -z "$NORMALIZED_CLIENT_ID" ] && MISSING+=(AZURE_CLIENT_ID)
+            if [ "${#MISSING[@]}" -gt 0 ]; then
+              echo "Incomplete Azure Artifact Signing configuration; missing or empty: ${MISSING[*]}" >&2
+              exit 1
+            fi
+
+            if [ -n "$AZURE_CLIENT_SECRET" ]; then
+              if [ -z "$(printf '%s' "$AZURE_CLIENT_SECRET" | tr -d '[:space:]')" ]; then
+                echo "AZURE_CLIENT_SECRET is set but contains only whitespace." >&2
+                exit 1
+              fi
+              AZURE_SIGNING_AUTH="secret"
+            else
+              AZURE_SIGNING_AUTH="oidc"
+            fi
+
+            if [ "$NORMALIZED_CLIENT_ID" != "$AZURE_CLIENT_ID" ]; then
+              echo "::add-mask::$NORMALIZED_CLIENT_ID"
+            fi
+            if [ "$NORMALIZED_TENANT_ID" != "$AZURE_TENANT_ID" ]; then
+              echo "::add-mask::$NORMALIZED_TENANT_ID"
+            fi
+
+            echo "AZURE_SIGNING_ENDPOINT=$NORMALIZED_ENDPOINT" >> "$GITHUB_ENV"
+            echo "AZURE_SIGNING_ALIAS=${NORMALIZED_ACCOUNT}/${NORMALIZED_PROFILE}" >> "$GITHUB_ENV"
+            echo "AZURE_SIGNING_CLIENT_ID=$NORMALIZED_CLIENT_ID" >> "$GITHUB_ENV"
+            echo "AZURE_SIGNING_TENANT_ID=$NORMALIZED_TENANT_ID" >> "$GITHUB_ENV"
+
+            cat >> conveyor-ci.conf <<'EOF'
+          app.windows {
+              signing-key {
+                  azure-trusted-signing {
+                      endpoint = ${env.AZURE_SIGNING_ENDPOINT}
+                      api-access-token = ${env.AZURE_SIGNING_ACCESS_TOKEN}
+                  }
+              }
+              signing-key-alias = ${env.AZURE_SIGNING_ALIAS}
+          }
+          EOF
+          fi
+
+          if [ "$AZURE_SIGNING_AUTH" = "none" ] && [ -n "$WINDOWS_CERTIFICATE" ]; then
             printf '%s\n' "$WINDOWS_CERTIFICATE" > windows.cer
             echo 'app.windows.certificate = "windows.cer"' >> conveyor-ci.conf
+          elif [ "$AZURE_SIGNING_AUTH" != "none" ] && [ -n "$WINDOWS_CERTIFICATE" ]; then
+            echo "::notice::Azure Artifact Signing is enabled; ignoring WINDOWS_CERTIFICATE."
           fi
 
           if [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_SPECIFIC_PASSWORD" ]; then
@@ -304,6 +370,7 @@ jobs:
           fi
 
           echo "has_ms_store=$HAS_MS_STORE" >> "$GITHUB_OUTPUT"
+          echo "azure_signing_auth=$AZURE_SIGNING_AUTH" >> "$GITHUB_OUTPUT"
 
       - name: Cache Hydraulic Conveyor
         uses: actions/cache@v6
@@ -325,6 +392,42 @@ jobs:
             rm -f conveyor.tar.gz
           fi
           echo "$PWD/.conveyor/install/conveyor-${CONVEYOR_VERSION}/bin" >> "$GITHUB_PATH"
+
+      - name: Log in to Azure (OIDC)
+        if: steps.secrets.outputs.azure_signing_auth == 'oidc'
+        uses: azure/login@v2
+        with:
+          client-id: ${{ env.AZURE_SIGNING_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_SIGNING_TENANT_ID }}
+          allow-no-subscriptions: true
+
+      - name: Log in to Azure (Service Principal)
+        if: steps.secrets.outputs.azure_signing_auth == 'secret'
+        shell: bash
+        env:
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+        run: |
+          az login --service-principal \
+            --username="$AZURE_SIGNING_CLIENT_ID" \
+            --password="$AZURE_CLIENT_SECRET" \
+            --tenant="$AZURE_SIGNING_TENANT_ID" \
+            --allow-no-subscriptions \
+            --output none
+
+      - name: Acquire Azure Artifact Signing access token
+        if: steps.secrets.outputs.azure_signing_auth != 'none'
+        shell: bash
+        run: |
+          TOKEN="$(az account get-access-token \
+            --resource https://codesigning.azure.net \
+            --query accessToken \
+            --output tsv)"
+          if [ -z "$TOKEN" ]; then
+            echo "Failed to acquire Azure Artifact Signing access token." >&2
+            exit 1
+          fi
+          echo "::add-mask::$TOKEN"
+          echo "AZURE_SIGNING_ACCESS_TOKEN=$TOKEN" >> "$GITHUB_ENV"
 
       - name: Run Hydraulic Conveyor (${{ steps.config.outputs.command }})
         shell: bash
@@ -403,7 +506,13 @@ jobs:
       - name: Clean up temporary secret files
         if: always()
         shell: bash
-        run: rm -f conveyor-ci.conf conveyor-local.conf conveyor-local-beta.conf conveyor-local-nightly.conf apple.cer windows.cer
+        env:
+          AZURE_SIGNING_AUTH: ${{ steps.secrets.outputs.azure_signing_auth }}
+        run: |
+          rm -f conveyor-ci.conf conveyor-local.conf conveyor-local-beta.conf conveyor-local-nightly.conf apple.cer windows.cer
+          if [ -n "$AZURE_SIGNING_AUTH" ] && [ "$AZURE_SIGNING_AUTH" != "none" ]; then
+            az logout 2>/dev/null || true
+          fi
 
   update-aur:
     name: Update AUR (${{ needs.package.outputs.channel }})
