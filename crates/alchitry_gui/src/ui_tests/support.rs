@@ -131,3 +131,34 @@ pub(super) fn tab_group_panels(node: &PaneNode, target: PanelId) -> Option<Vec<P
             .find_map(|child| tab_group_panels(child, target)),
     }
 }
+
+pub(super) fn double_click(
+    window: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &mut gpui_kit::App,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let center = window.find(id).bounds().center();
+    for click_count in [1, 2] {
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: center,
+                modifiers: Default::default(),
+                click_count,
+                first_mouse: false,
+            }),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: center,
+                modifiers: Default::default(),
+                click_count,
+            }),
+            cx,
+        );
+    }
+}

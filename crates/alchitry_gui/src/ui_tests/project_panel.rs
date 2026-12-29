@@ -8,7 +8,7 @@ use gpui_kit::{
 
 use crate::workspace::WorkspaceShell;
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, double_click, open_project_for_ui_test, project, workspace};
 
 fn open_project_with_helper_file(
     cx: &mut TestAppContext,
@@ -189,7 +189,14 @@ fn project_panel_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
                 button_bounds.bottom() <= panel_bounds.bottom() + px(1.),
                 "expected bottom project file to scroll into view: button={button_bounds:?}, panel={panel_bounds:?}"
             );
-            window.click(button_id, cx);
+            window.click(button_id.clone(), cx);
+            window.render_frame(cx);
+            assert_ne!(
+                *shell.read(cx).shared.active_file.borrow(),
+                Some(last_file_id),
+                "single-clicking a file in the Files tree should not open it"
+            );
+            double_click(window, button_id, cx);
             window.render_frame(cx);
             last_file_id
         })
@@ -790,8 +797,16 @@ fn project_panel_switches_files_and_hierarchy_and_opens_module_definitions(
                     .is_some()
             );
 
-            // Clicking a Lucid hierarchy instance opens its module definition file
+            // Single-clicking a hierarchy node selects it without opening its file;
+            // double-clicking opens its module definition file.
             window.click("hierarchy-node-alchitry_top/ctr", cx);
+            window.render_frame(cx);
+            assert_ne!(
+                *shell.read(cx).shared.active_file.borrow(),
+                Some(counter_id),
+                "single-clicking a hierarchy node should not open its file"
+            );
+            double_click(window, "hierarchy-node-alchitry_top/ctr", cx);
             window.render_frame(cx);
             (counter_id, sv_id)
         })
@@ -812,8 +827,8 @@ fn project_panel_switches_files_and_hierarchy_and_opens_module_definitions(
                 .any(|entry| entry.panel.read(cx).file == counter_id)
         );
 
-        // Clicking a SystemVerilog hierarchy instance opens its .sv module definition file
-        window.click("hierarchy-node-alchitry_top/u_sv", cx);
+        // Double-clicking a SystemVerilog hierarchy instance opens its .sv module definition file
+        double_click(window, "hierarchy-node-alchitry_top/u_sv", cx);
         window.render_frame(cx);
     })
     .unwrap();

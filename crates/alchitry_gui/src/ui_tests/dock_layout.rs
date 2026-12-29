@@ -18,7 +18,7 @@ use crate::{
 };
 
 use super::support::{
-    has_split_axis, open_project_for_ui_test, project, tab_group_panels, workspace,
+    double_click, has_split_axis, open_project_for_ui_test, project, tab_group_panels, workspace,
 };
 
 fn saved_tab_groups(pane: &SavedPane) -> Vec<Vec<PathBuf>> {
@@ -179,7 +179,7 @@ fn split_editors_share_edits_and_close_duplicates(cx: &mut TestAppContext) {
     let editors = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click(format!("project-file-{}", file.0), cx);
+            double_click(window, format!("project-file-{}", file.0), cx);
             assert_eq!(*shell.read(cx).shared.active_file.borrow(), Some(file));
 
             shell.update(cx, |shell, cx| {
@@ -387,7 +387,7 @@ fn closing_all_file_tabs_restores_placeholder_and_reopening_replaces_it(cx: &mut
         assert_eq!(*shell.read(cx).shared.active_file.borrow(), None);
         let empty_id = PanelId::from(shell.read(cx).empty_editor_panel.entity_id());
         assert!(shell.read(cx).dock_area.read(cx).panel(empty_id).is_some());
-        window.click(format!("project-file-{}", file.0), cx);
+        double_click(window, format!("project-file-{}", file.0), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -437,7 +437,7 @@ fn moving_and_splitting_editor_tabs_preserves_project_panel_width(cx: &mut TestA
         let initial_project_width = window.find("project-region").bounds().size.width;
         assert_eq!(initial_project_width, px(260.));
 
-        window.click(format!("project-file-{}", second_file.0), cx);
+        double_click(window, format!("project-file-{}", second_file.0), cx);
         window.render_frame(cx);
         assert_eq!(
             window.find("project-region").bounds().size.width,
@@ -625,7 +625,7 @@ fn editor_and_summary_tabs_hide_zoom_and_close_menus(cx: &mut TestAppContext) {
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         // Open a second editor tab and switch the output dock to Project Summary.
-        window.click(format!("project-file-{}", second_file.0), cx);
+        double_click(window, format!("project-file-{}", second_file.0), cx);
         let summary_id = PanelId::from(shell.read(cx).summary_panel.entity_id());
         let output_dock = shell.read(cx).output_dock_area.clone();
         output_dock.update(cx, |area, cx| area.select_panel(summary_id, window, cx));

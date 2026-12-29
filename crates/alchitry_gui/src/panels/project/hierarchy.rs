@@ -244,10 +244,15 @@ fn build_hierarchy_node(
         })
         .collect();
 
+    let is_selected = panel
+        .selected_hierarchy_key
+        .as_deref()
+        .map_or(is_active, |selected| selected == tree_key);
+
     let mut item = if children.is_empty() {
-        TreeItem::leaf(tree_key, element_id, primary_label)
+        TreeItem::leaf(tree_key.clone(), element_id, primary_label)
     } else {
-        TreeItem::branch(tree_key, element_id, primary_label)
+        TreeItem::branch(tree_key.clone(), element_id, primary_label)
             .chevron_toggles(true)
             .children(children)
     };
@@ -261,7 +266,7 @@ fn build_hierarchy_node(
         )
         .text_color(text_color)
         .emphasized(is_root)
-        .selected(is_active);
+        .selected(is_selected);
 
     if !is_root && node.instantiation.is_some() {
         item = item.secondary_label(
@@ -279,8 +284,20 @@ fn build_hierarchy_node(
     }
 
     if let Some(target) = click_target {
-        item = item.on_click(move |this: &mut ProjectPanel, _, window, cx| {
-            this.navigate_to_location(target.file, usize::from(target.range.start()), window, cx);
+        let select_key = tree_key;
+        item = item.on_click(move |this: &mut ProjectPanel, event, window, cx| {
+            if event.click_count() >= 2 {
+                this.selected_hierarchy_key = None;
+                this.navigate_to_location(
+                    target.file,
+                    usize::from(target.range.start()),
+                    window,
+                    cx,
+                );
+            } else if this.selected_hierarchy_key.as_deref() != Some(select_key.as_str()) {
+                this.selected_hierarchy_key = Some(select_key.clone());
+                cx.notify();
+            }
         });
     }
 

@@ -14,7 +14,7 @@ use text_size::TextSize;
 
 use crate::{language, panels::EditorTabPanel, workspace::WorkspaceShell};
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, double_click, open_project_for_ui_test, project, workspace};
 
 const HOVER_FIXTURE_SOURCE: &str = "module alchitry_top (input clk, output led[8]) {\n    sig my_sig[8] = 8b0 // clean sig\n    sig err_sig[4]\n    sig warn_sig[4]\n    always {\n        my_sig = 8b0\n        led = my_sig\n        err_sig = 4b0\n        warn_sig = 4b0\n    }\n    always {\n        err_sig = 4b1\n    }\n}\n";
 
@@ -168,7 +168,7 @@ fn same_editor_definition_navigation_waits_for_lease_and_rejects_stale_requests(
                 .id;
             window.render_frame(cx);
             window.render_frame(cx);
-            window.click(format!("project-file-{}", file.0), cx);
+            double_click(window, format!("project-file-{}", file.0), cx);
             let editor = shell
                 .read(cx)
                 .editor_panels

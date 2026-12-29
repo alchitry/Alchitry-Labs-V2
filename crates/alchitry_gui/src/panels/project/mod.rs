@@ -79,6 +79,9 @@ pub(crate) struct ProjectPanel {
     mode: SidebarMode,
     tree_state: TreeViewState,
     hierarchy_tree_state: TreeViewState,
+    selected_file: Option<FileId>,
+    pub(super) selected_hierarchy_key: Option<String>,
+    last_active_file: Option<FileId>,
     context_target_file: Rc<Cell<Option<FileId>>>,
     context_target_ip_core: Rc<RefCell<Option<String>>>,
     pub(super) context_hierarchy_definition: Rc<Cell<Option<HierarchyLocation>>>,
@@ -102,6 +105,9 @@ impl ProjectPanel {
             mode: SidebarMode::Files,
             tree_state: TreeViewState::default(),
             hierarchy_tree_state: TreeViewState::default(),
+            selected_file: None,
+            selected_hierarchy_key: None,
+            last_active_file: None,
             context_target_file: Rc::new(Cell::new(None)),
             context_target_ip_core: Rc::new(RefCell::new(None)),
             context_hierarchy_definition: Rc::new(Cell::new(None)),
@@ -115,6 +121,9 @@ impl ProjectPanel {
         self.scroll.reset_to_origin();
         self.hierarchy_scroll.reset_to_origin();
         self.hierarchy_tree_state = TreeViewState::default();
+        self.selected_file = None;
+        self.selected_hierarchy_key = None;
+        self.last_active_file = None;
     }
 
     pub(crate) fn set_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
@@ -398,6 +407,9 @@ impl ProjectPanel {
                     (true, false) => "Active project file",
                     (false, false) => "Project file",
                 };
+                let is_selected = self
+                    .selected_file
+                    .map_or(is_active, |selected| selected == id);
                 let item = TreeItem::leaf(
                     format!("project-file:{}", id.0),
                     format!("project-file-{}", id.0),
@@ -405,13 +417,19 @@ impl ProjectPanel {
                 )
                 .icon(icon)
                 .text_color(text_color)
-                .selected(is_active)
+                .selected(is_selected)
                 .aria_label(aria_label)
-                .on_click(move |this: &mut ProjectPanel, _, window, cx| {
-                    *this.shared.active_file.borrow_mut() = Some(id);
-                    let _ = this.shell.update(cx, |shell, cx| {
-                        shell.open_file(id, window, cx);
-                    });
+                .on_click(move |this: &mut ProjectPanel, event, window, cx| {
+                    if event.click_count() >= 2 {
+                        this.selected_file = None;
+                        *this.shared.active_file.borrow_mut() = Some(id);
+                        let _ = this.shell.update(cx, |shell, cx| {
+                            shell.open_file(id, window, cx);
+                        });
+                    } else if this.selected_file != Some(id) {
+                        this.selected_file = Some(id);
+                        cx.notify();
+                    }
                 })
                 .context_menu(move |menu| {
                     target_cell.set(Some(id));
@@ -790,6 +808,11 @@ impl Render for ProjectPanel {
                 .or_insert(diagnostic.severity);
         }
         let active_file = *self.shared.active_file.borrow();
+        if active_file != self.last_active_file {
+            self.last_active_file = active_file;
+            self.selected_file = None;
+            self.selected_hierarchy_key = None;
+        }
 
         let mode_switcher = self.render_mode_switcher(window, cx);
         let primary_pane = match self.mode {
