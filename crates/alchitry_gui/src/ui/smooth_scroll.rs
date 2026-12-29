@@ -764,10 +764,13 @@ impl Element for SmoothScrollArea {
     }
 }
 
+type WheelObserver = Rc<dyn Fn(&ScrollEvent, &mut Window, &mut App)>;
+
 pub(crate) struct SmoothScrollEditor {
     id: ElementId,
     smooth: SmoothEditorScroll,
     child: AnyElement,
+    on_wheel: Option<WheelObserver>,
 }
 
 impl SmoothScrollEditor {
@@ -780,7 +783,16 @@ impl SmoothScrollEditor {
             id: id.into(),
             smooth: smooth.clone(),
             child: child.into_any_element(),
+            on_wheel: None,
         }
+    }
+
+    pub(crate) fn on_wheel(
+        mut self,
+        callback: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_wheel = Some(Rc::new(callback));
+        self
     }
 }
 
@@ -832,9 +844,13 @@ impl Element for SmoothScrollEditor {
         cx: &mut App,
     ) {
         let smooth = self.smooth.clone();
+        let on_wheel = self.on_wheel.clone();
         let hitbox_id = hitbox.id;
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture && hitbox_id.should_handle_scroll(window) {
+                if let Some(observer) = &on_wheel {
+                    observer(event, window, cx);
+                }
                 smooth.handle_wheel(event, true, window, cx);
             }
         });

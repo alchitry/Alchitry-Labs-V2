@@ -35,8 +35,8 @@ use crate::{
     services::board_connections::{BoardConnections, BoardSnapshot},
     ui::{
         BoardConnectionControls, BoardConnectionState, EditorSearchBar, MultiSliderOption,
-        SerialBoardConnectionControls, fading_tab_close_button, multi_slider, secondary_button,
-        tab_close_button, toggle_button,
+        SerialBoardConnectionControls, SmoothEditorScroll, SmoothScrollEditor,
+        fading_tab_close_button, multi_slider, secondary_button, tab_close_button, toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -87,6 +87,7 @@ pub(crate) fn export_log_to_path(path: &Path, content: &str) -> std::io::Result<
 
 pub(crate) struct SerialTerminalPanel {
     pub(crate) editor: Entity<EditorState>,
+    smooth_scroll: SmoothEditorScroll,
     panel_focus_handle: FocusHandle,
     search_bar: Entity<EditorSearchBar>,
     pub(crate) baud_input: Entity<InputState>,
@@ -224,6 +225,7 @@ impl SerialTerminalPanel {
             editor.set_readonly(true, cx);
             editor
         });
+        let smooth_scroll = SmoothEditorScroll::new(&editor);
         let search_bar = EditorSearchBar::new(&editor, window, cx);
         let baud_input = cx.new(|cx| InputState::new(window, cx).placeholder("Baud rate"));
         baud_input.update(cx, |input, cx| {
@@ -237,6 +239,7 @@ impl SerialTerminalPanel {
         let initial_snapshot = board_connections.read(cx).snapshot().clone();
         let mut panel = Self {
             editor,
+            smooth_scroll,
             panel_focus_handle: cx.focus_handle(),
             search_bar,
             baud_input,
@@ -612,6 +615,7 @@ impl SerialTerminalPanel {
     pub(crate) fn set_auto_scroll(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.auto_scroll = enabled;
         if enabled {
+            self.smooth_scroll.stop();
             self.editor.update(cx, |state, cx| {
                 state.set_scroll_y_f64(-1_000_000_000.0, cx);
             });
@@ -709,15 +713,20 @@ impl SerialTerminalPanel {
         let current_text = self.editor.read(cx).value().to_string();
         let cursor = raw_cursor.min(updated_text.len());
         let mut auto_scroll = self.auto_scroll;
+        let mut tailing_to_bottom = false;
+        let smooth_scroll = &self.smooth_scroll;
         if current_text != updated_text
             && let Some((range, replacement)) = minimal_text_edit(&current_text, &updated_text)
         {
             self.editor.update(cx, |state, cx| {
+                let prev_scroll = state.scroll_offset();
                 let prev_scroll_y = state.scroll_y_f64();
+                let effective = smooth_scroll
+                    .effective_offset(point(f64::from(f32::from(prev_scroll.x)), prev_scroll_y));
                 let viewport_height = f64::from(f32::from(state.input_bounds().size.height));
                 let content_height = state.content_height_f64();
                 if auto_scroll
-                    && is_scrolled_above_bottom(viewport_height, content_height, prev_scroll_y)
+                    && is_scrolled_above_bottom(viewport_height, content_height, effective.y)
                 {
                     auto_scroll = false;
                 }
@@ -736,17 +745,21 @@ impl SerialTerminalPanel {
                         state.set_selected_range(cursor..cursor, cx);
                     }
                     state.set_scroll_y_f64(-1_000_000_000.0, cx);
+                    tailing_to_bottom = true;
                 } else {
-                    state.set_scroll_y_f64(prev_scroll_y, cx);
+                    state.set_scroll_y_f64(effective.y, cx);
                 }
             });
         } else {
             self.editor.update(cx, |state, cx| {
+                let prev_scroll = state.scroll_offset();
                 let prev_scroll_y = state.scroll_y_f64();
+                let effective = smooth_scroll
+                    .effective_offset(point(f64::from(f32::from(prev_scroll.x)), prev_scroll_y));
                 let viewport_height = f64::from(f32::from(state.input_bounds().size.height));
                 let content_height = state.content_height_f64();
                 if auto_scroll
-                    && is_scrolled_above_bottom(viewport_height, content_height, prev_scroll_y)
+                    && is_scrolled_above_bottom(viewport_height, content_height, effective.y)
                 {
                     auto_scroll = false;
                 }
@@ -759,10 +772,14 @@ impl SerialTerminalPanel {
                         state.set_selected_range(cursor..cursor, cx);
                     }
                     state.set_scroll_y_f64(-1_000_000_000.0, cx);
+                    tailing_to_bottom = true;
                 } else {
-                    state.set_scroll_y_f64(prev_scroll_y, cx);
+                    state.set_scroll_y_f64(effective.y, cx);
                 }
             });
+        }
+        if tailing_to_bottom {
+            self.smooth_scroll.stop();
         }
         self.auto_scroll = auto_scroll;
     }
@@ -847,19 +864,29 @@ impl Render for SerialTerminalPanel {
         let muted_fg = theme.muted_foreground;
         let mono_font = theme.mono_font_family.clone();
 
-        let editor = Editor::new(&self.editor)
-            .gutter_style(GutterStyle::default())
-            .aria_label("Serial terminal output")
-            .size_full()
-            .bordered(false)
-            .appearance(false)
-            .readonly(true)
-            .context_menu(move |menu, _, cx| {
-                let capabilities = editor_state.read(cx).context_menu_capabilities();
-                default_context_menu(menu, capabilities)
-                    .separator()
-                    .menu("Clear All", Box::new(ClearSerialTerminal))
+        let panel_for_scroll = cx.weak_entity();
+        let editor = SmoothScrollEditor::new(
+            "smooth-scroll-serial-terminal",
+            &self.smooth_scroll,
+            Editor::new(&self.editor)
+                .gutter_style(GutterStyle::default())
+                .aria_label("Serial terminal output")
+                .size_full()
+                .bordered(false)
+                .appearance(false)
+                .readonly(true)
+                .context_menu(move |menu, _, cx| {
+                    let capabilities = editor_state.read(cx).context_menu_capabilities();
+                    default_context_menu(menu, capabilities)
+                        .separator()
+                        .menu("Clear All", Box::new(ClearSerialTerminal))
+                }),
+        )
+        .on_wheel(move |event, window, cx| {
+            let _ = panel_for_scroll.update(cx, |panel, cx| {
+                panel.on_terminal_scroll(event, window, cx);
             });
+        });
 
         div()
             .id("serial-terminal-panel")

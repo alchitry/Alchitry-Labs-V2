@@ -32,7 +32,10 @@ use crate::{
         MAX_PROJECT_SEARCH_MATCHES, ProjectSearchOptions, ProjectSearchResults,
         search_documents_snapshot, snapshot_documents,
     },
-    ui::{LabsButtonExt, secondary_button, text_input, toggle_icon_button},
+    ui::{
+        LabsButtonExt, SmoothUniformListExt, SmoothUniformListScrollHandle, secondary_button,
+        text_input, toggle_icon_button,
+    },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
@@ -64,7 +67,7 @@ pub(crate) struct ProjectSearchPanel {
     shell: WeakEntity<WorkspaceShell>,
     pub(crate) query_input: Entity<InputState>,
     pub(crate) replace_input: Entity<InputState>,
-    list_scroll: UniformListScrollHandle,
+    list_scroll: SmoothUniformListScrollHandle,
     replace_expanded: bool,
     case_sensitive: bool,
     whole_word: bool,
@@ -131,7 +134,7 @@ impl ProjectSearchPanel {
             shell,
             query_input,
             replace_input,
-            list_scroll: UniformListScrollHandle::new(),
+            list_scroll: SmoothUniformListScrollHandle::new(),
             replace_expanded: false,
             case_sensitive: false,
             whole_word: false,
@@ -1112,7 +1115,7 @@ impl Render for ProjectSearchPanel {
                 }),
             )
             .size_full()
-            .track_scroll(&self.list_scroll);
+            .smooth_scroll_uniform_list(&self.list_scroll);
 
             div()
                 .id("project-search-results")
@@ -1125,7 +1128,7 @@ impl Render for ProjectSearchPanel {
                 .px_1()
                 .py_1()
                 .child(list)
-                .vertical_scrollbar(&self.list_scroll)
+                .vertical_scrollbar(self.list_scroll.scroll_handle())
                 .into_any_element()
         };
 

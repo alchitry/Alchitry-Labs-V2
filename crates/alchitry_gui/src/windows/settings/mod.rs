@@ -111,6 +111,7 @@ pub(crate) struct SettingsWindow {
     host: SettingsHost,
     main_window: AnyWindowHandle,
     focus_handle: FocusHandle,
+    nav_scroll: SmoothScrollHandle,
     content_scroll: SmoothScrollHandle,
     base_settings: ToolSettings,
     selected_section: SettingsSection,
@@ -467,6 +468,7 @@ impl SettingsWindow {
             host,
             main_window,
             focus_handle: cx.focus_handle(),
+            nav_scroll: SmoothScrollHandle::default(),
             content_scroll: SmoothScrollHandle::default(),
             base_settings: settings.clone(),
             selected_section: SettingsSection::Theme,
@@ -1269,15 +1271,17 @@ impl Render for SettingsWindow {
                     .flex_1()
                     .min_h_0()
                     .child(
-                        div()
-                            .id("settings-navigation")
-                            .w(rems(13.5))
-                            .flex_shrink_0()
-                            .overflow_y_scroll()
-                            .border_r_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().tab_active)
-                            .child(self.render_settings_tree(window, cx)),
+                        smooth_vertical_scroll_region(
+                            "settings-navigation",
+                            "settings-navigation-scroll",
+                            &self.nav_scroll,
+                            self.render_settings_tree(window, cx),
+                        )
+                        .w(rems(13.5))
+                        .flex_shrink_0()
+                        .border_r_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().tab_active),
                     )
                     .child(
                         div()
