@@ -12,7 +12,7 @@ use std::rc::Rc;
 use gpui_base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack, motion::spring};
 use gpui_kit::{
     AnyElement, App, ElementId, Hsla, IntoElement, ParentElement, SharedString, Styled, Window,
-    component::{ActiveTheme, Colorize, Theme},
+    component::{ActiveTheme, Theme},
     prelude::FluentBuilder as _,
     px, rgb,
 };
@@ -31,7 +31,7 @@ pub(crate) fn switch_surface_colors(progress: f32, disabled: bool, theme: &Theme
     let is_dark = theme.is_dark();
     let off_track = input_well_background(is_dark, false, false, false);
     let on_track = theme.primary;
-    let mut track = off_track.mix(on_track, t);
+    let mut track = off_track.blend(on_track.alpha(t));
     let off_thumb: Hsla = if is_dark {
         rgb(0xe8e8e8).into()
     } else {
@@ -42,15 +42,15 @@ pub(crate) fn switch_surface_colors(progress: f32, disabled: bool, theme: &Theme
     } else {
         rgb(0xffffff).into()
     };
-    let mut thumb = off_thumb.mix(on_thumb, t);
+    let mut thumb = off_thumb.blend(on_thumb.alpha(t));
     if disabled {
         let dis_off_track: Hsla = if is_dark {
             rgb(0x323232).into()
         } else {
             rgb(0xd6dce5).into()
         };
-        let dis_on_track = theme.primary.mix(theme.background, 0.55);
-        track = dis_off_track.mix(dis_on_track, t);
+        let dis_on_track = theme.background.blend(theme.primary.alpha(0.45));
+        track = dis_off_track.blend(dis_on_track.alpha(t));
         thumb = if is_dark {
             rgb(0x7c7c7c).into()
         } else {

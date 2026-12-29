@@ -1,8 +1,6 @@
 use gpui_kit::{
     App, BoxShadow, Div, ElementId, InteractiveElement, Stateful, StatefulInteractiveElement,
-    Styled,
-    component::{ActiveTheme, Colorize},
-    div, px,
+    Styled, component::ActiveTheme, div, px,
 };
 
 use super::buttons::{pressed_button_shadow, raised_button_shadow};
@@ -28,7 +26,7 @@ pub(crate) fn selectable_card(id: impl Into<ElementId>, selected: bool, cx: &App
     let hover_bg = if selected {
         theme
             .background
-            .mix(theme.primary, if is_dark { 0.25 } else { 0.20 })
+            .blend(theme.primary.alpha(if is_dark { 0.30 } else { 0.24 }))
     } else {
         theme.button_secondary_hover
     };
@@ -52,7 +50,7 @@ pub(crate) fn selectable_card(id: impl Into<ElementId>, selected: bool, cx: &App
             .cursor_pointer()
             .bg(theme
                 .background
-                .mix(theme.primary, if is_dark { 0.20 } else { 0.14 }))
+                .blend(theme.primary.alpha(if is_dark { 0.24 } else { 0.18 })))
             .shadow(selected_shadows)
             .hover(move |style| style.bg(hover_bg))
     } else {

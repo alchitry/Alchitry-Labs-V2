@@ -14,9 +14,7 @@ use gpui_kit::{
     AnyElement, App, BoxShadow, ElementId, Hsla, InteractiveElement, IntoElement, ParentElement,
     RenderOnce, SharedString, StatefulInteractiveElement, StyleRefinement, Styled, Window,
     base::{Disableable, StyledExt},
-    component::{
-        ActiveTheme, Colorize, Icon, IconName, Selectable, Sizable, Size, Theme, tooltip::Tooltip,
-    },
+    component::{ActiveTheme, Icon, IconName, Selectable, Sizable, Size, Theme, tooltip::Tooltip},
     div,
     prelude::FluentBuilder as _,
     px, relative, rems, rgb,
@@ -37,7 +35,7 @@ pub(crate) fn checkbox_indicator_appearance(
 ) -> (Hsla, Hsla, Vec<BoxShadow>) {
     if disabled {
         let bg = if filled {
-            theme.primary.mix(theme.background, 0.55)
+            theme.background.blend(theme.primary.alpha(0.45))
         } else if is_dark {
             rgb(0x323232).into()
         } else {

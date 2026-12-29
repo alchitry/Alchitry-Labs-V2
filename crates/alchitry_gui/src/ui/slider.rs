@@ -20,7 +20,7 @@ use gpui_kit::{
     IntoElement, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Rems, RenderOnce,
     SharedString, StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
     base::StyledExt,
-    component::{ActiveTheme, Colorize, Theme},
+    component::{ActiveTheme, Theme},
     div,
     prelude::FluentBuilder as _,
     px, relative, rems, rgb,
@@ -67,12 +67,12 @@ pub(crate) fn slider_appearance(
         recessed_container_shadow(is_dark)
     };
     let fill_color = if disabled {
-        theme.primary.mix(theme.background, 0.55)
+        theme.background.blend(theme.primary.alpha(0.45))
     } else {
         theme.primary
     };
     let dot_color = if disabled {
-        theme.muted_foreground.mix(theme.background, 0.35)
+        theme.background.blend(theme.muted_foreground.alpha(0.65))
     } else {
         theme.primary
     };
