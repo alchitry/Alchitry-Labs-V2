@@ -16,6 +16,7 @@ use gpui_kit::{
         diff::{Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffMode, DiffState},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         input::{InputEvent, InputState},
+        resizable::{ResizableState, h_resizable, resizable_panel},
         scroll::ScrollableElement,
         v_virtual_list,
     },
@@ -30,7 +31,7 @@ use crate::{
     ui::{
         LabsButtonExt, LabsCheckbox as Checkbox, MultiSliderOption, SmoothScrollExt,
         SmoothScrollHandle, dropdown_button, ghost_button, multi_slider, primary_button,
-        secondary_button, subtle_danger_button, text_input, toggle_button,
+        sash_handle_appearance, secondary_button, subtle_danger_button, text_input, toggle_button,
     },
     windows::SettingsSection,
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -87,6 +88,7 @@ pub(crate) struct GitPanel {
     shared: SharedWorkspace,
     shell: WeakEntity<WorkspaceShell>,
     active_tab: GitPanelTab,
+    split_state: Entity<ResizableState>,
     file_list_scroll: SmoothScrollHandle,
     file_list_virtual_scroll: VirtualListScrollHandle,
     file_list_item_sizes: Rc<Vec<Size<Pixels>>>,
@@ -259,6 +261,7 @@ impl GitPanel {
             shared,
             shell,
             active_tab: GitPanelTab::Changes,
+            split_state: cx.new(|_| ResizableState::default()),
             file_list_scroll,
             file_list_virtual_scroll,
             file_list_item_sizes: Rc::new(Vec::new()),
@@ -1356,13 +1359,14 @@ impl Render for GitPanel {
                     );
 
                 let left_pane = div()
-                    .w(px(320.))
-                    .flex_none()
-                    .h_full()
+                    .id("git-changes-pane")
+                    .test_support()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .border_r_1()
-                    .border_color(theme.border)
+                    .overflow_hidden()
                     .child(changes_header)
                     .child(file_scroll_region)
                     .child(commit_box);
@@ -1504,18 +1508,18 @@ impl Render for GitPanel {
                     };
 
                     div()
-                        .flex_1()
+                        .size_full()
                         .min_w_0()
-                        .h_full()
+                        .min_h_0()
                         .flex()
                         .flex_col()
                         .child(diff_header)
                         .child(diff_body)
                 } else {
                     div()
-                        .flex_1()
+                        .size_full()
                         .min_w_0()
-                        .h_full()
+                        .min_h_0()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1589,13 +1593,14 @@ impl Render for GitPanel {
                     .vertical_scrollbar(&self.commit_list_virtual_scroll);
 
                 let left_pane = div()
-                    .w(px(320.))
-                    .flex_none()
-                    .h_full()
+                    .id("git-commits-pane")
+                    .test_support()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .border_r_1()
-                    .border_color(theme.border)
+                    .overflow_hidden()
                     .child(commits_header)
                     .child(commit_scroll_region);
 
@@ -1781,18 +1786,18 @@ impl Render for GitPanel {
                     };
 
                     div()
-                        .flex_1()
+                        .size_full()
                         .min_w_0()
-                        .h_full()
+                        .min_h_0()
                         .flex()
                         .flex_col()
                         .child(commit_header)
                         .child(diff_body)
                 } else {
                     div()
-                        .flex_1()
+                        .size_full()
                         .min_w_0()
-                        .h_full()
+                        .min_h_0()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -1815,13 +1820,22 @@ impl Render for GitPanel {
             .child(toolbar)
             .children(branch_strip)
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .child(left_pane)
-                    .child(right_pane),
+                div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                    h_resizable("git-panel-split")
+                        .with_state(&self.split_state)
+                        .with_handle_appearance(sash_handle_appearance())
+                        .child(
+                            resizable_panel()
+                                .size(px(320.))
+                                .size_range(px(200.)..Pixels::MAX)
+                                .child(left_pane),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size_range(px(240.)..Pixels::MAX)
+                                .child(right_pane),
+                        ),
+                ),
             )
             .into_any_element()
     }
