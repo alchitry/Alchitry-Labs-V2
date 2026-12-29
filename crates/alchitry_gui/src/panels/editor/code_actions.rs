@@ -338,13 +338,18 @@ impl EditorTabPanel {
                     )
                 };
                 let (new_text, new_cursor) = apply_text_edits(&old_text, &edits, old_cursor);
-                if new_text != old_text {
+                if let Some((changed_range, replacement)) =
+                    super::formatting::minimal_text_edit(&old_text, &new_text)
+                {
                     self.editor.update(cx, |state, cx| {
-                        state.replace_all(new_text.clone(), window, cx);
+                        let rope = state.text();
+                        let range_utf16 = rope.offset_to_offset_utf16(changed_range.start)
+                            ..rope.offset_to_offset_utf16(changed_range.end);
+                        state.replace_text_in_range(Some(range_utf16), &replacement, window, cx);
                         state.set_selected_range(new_cursor..new_cursor, cx);
                         let new_line = state.text().offset_to_position(new_cursor).line as f64;
                         state.set_scroll_y_f64(
-                            old_scroll_y - (new_line - old_line as f64) * line_height,
+                            (old_scroll_y - (new_line - old_line as f64) * line_height).min(0.0),
                             cx,
                         );
                     });
