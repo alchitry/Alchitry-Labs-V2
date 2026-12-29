@@ -43,7 +43,7 @@ use crate::{
         ReorderBoundsRegistry, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt,
         SmoothScrollHandle, danger_button,
         drag_reorder::{DRAG_ALPHA, pick_drop_slot},
-        dropdown_button, fading_tab_close_button, icon_button, multi_slider_compact,
+        dropdown_button, fading_tab_close_button, icon_button, multi_slider, multi_slider_compact,
         primary_button, sash_handle_appearance, secondary_button, secondary_icon_button,
         subtle_danger_button, tab_close_button, text_input, toggle_button,
     },
@@ -856,7 +856,7 @@ impl SimulationPanel {
 
         let scope_slider = has_waveform.then(|| {
             let panel = cx.weak_entity();
-            multi_slider_compact(
+            multi_slider(
                 "sim-scope-slider",
                 vec![
                     MultiSliderOption::new(

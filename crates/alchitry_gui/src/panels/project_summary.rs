@@ -14,9 +14,7 @@ use gpui_kit::{
 
 use crate::{
     panels::simulation::SimulationRunState,
-    ui::{
-        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, multi_slider_compact, text_input,
-    },
+    ui::{MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, multi_slider, text_input},
     workspace::{BuildState, SharedWorkspace, WorkspaceShell},
 };
 
@@ -619,7 +617,7 @@ impl Render for ProjectSummaryPanel {
         let filtered_problems = filter_problems(&problems, self.severity_filter, &filter_query);
 
         let panel = cx.weak_entity();
-        let severity_slider = multi_slider_compact(
+        let severity_slider = multi_slider(
             "summary-filter-slider",
             vec![
                 MultiSliderOption::new(

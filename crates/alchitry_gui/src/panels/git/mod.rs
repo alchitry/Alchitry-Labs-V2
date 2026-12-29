@@ -29,7 +29,7 @@ use crate::{
     theme::SyntaxPalette,
     ui::{
         LabsButtonExt, LabsCheckbox as Checkbox, MultiSliderOption, SmoothScrollExt,
-        SmoothScrollHandle, dropdown_button, ghost_button, multi_slider_compact, primary_button,
+        SmoothScrollHandle, dropdown_button, ghost_button, multi_slider, primary_button,
         secondary_button, subtle_danger_button, text_input, toggle_button,
     },
     windows::SettingsSection,
@@ -1106,7 +1106,7 @@ impl Render for GitPanel {
         }
 
         let panel_for_tabs = cx.weak_entity();
-        let tab_slider = multi_slider_compact(
+        let tab_slider = multi_slider(
             "git-tab-slider",
             vec![
                 MultiSliderOption::new(GitPanelTab::Changes, changes_tab_label, "git-tab-changes"),
@@ -1421,7 +1421,7 @@ impl Render for GitPanel {
                         .child({
                             let diff_source_slider = has_both.then(|| {
                                 let panel = cx.weak_entity();
-                                multi_slider_compact(
+                                multi_slider(
                                     "git-diff-source-slider",
                                     vec![
                                         MultiSliderOption::new(
@@ -1442,7 +1442,7 @@ impl Render for GitPanel {
                                 )
                             });
                             let panel_for_mode = cx.weak_entity();
-                            let diff_mode_slider = multi_slider_compact(
+                            let diff_mode_slider = multi_slider(
                                 "git-diff-mode-slider",
                                 vec![
                                     MultiSliderOption::new(
@@ -1723,7 +1723,7 @@ impl Render for GitPanel {
                                 )
                                 .child({
                                     let panel = cx.weak_entity();
-                                    multi_slider_compact(
+                                    multi_slider(
                                         "git-commit-diff-mode-slider",
                                         vec![
                                             MultiSliderOption::new(

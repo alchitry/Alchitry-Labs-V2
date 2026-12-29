@@ -778,7 +778,6 @@ impl Render for CommandPalette {
                 let _ = palette.update(cx, |this, cx| this.switch_mode(target_mode, window, cx));
             },
         )
-        .compact()
         .stop_mouse_down_propagation()
         .render(window, cx);
 

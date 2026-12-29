@@ -35,8 +35,8 @@ use crate::{
     services::board_connections::{BoardConnections, BoardSnapshot},
     ui::{
         BoardConnectionControls, BoardConnectionState, EditorSearchBar, MultiSliderOption,
-        SerialBoardConnectionControls, fading_tab_close_button, multi_slider_compact,
-        secondary_button, tab_close_button, toggle_button,
+        SerialBoardConnectionControls, fading_tab_close_button, multi_slider, secondary_button,
+        tab_close_button, toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -924,7 +924,7 @@ impl Render for SerialTerminalPanel {
                     .border_color(border_color)
                     .child({
                         let panel = cx.weak_entity();
-                        multi_slider_compact(
+                        multi_slider(
                             "serial-mode-slider",
                             vec![
                                 MultiSliderOption::new(

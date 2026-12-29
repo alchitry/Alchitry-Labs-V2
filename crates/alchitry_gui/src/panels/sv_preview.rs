@@ -31,7 +31,7 @@ use crate::{
     ui::{
         EditorChrome, EditorSearchBar, LabsButtonExt, Minimap, MinimapState, MultiSliderOption,
         SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
-        fading_tab_close_button, horizontal_only_scrollbar_renderer, multi_slider_compact,
+        fading_tab_close_button, horizontal_only_scrollbar_renderer, multi_slider,
         secondary_button, tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::ToggleEditorLineWrap},
@@ -858,7 +858,7 @@ impl SvPreviewPanel {
                 })
                 .collect();
             let panel = cx.weak_entity();
-            multi_slider_compact(
+            multi_slider(
                 "sv-preview-module-selector",
                 options,
                 selected_index,

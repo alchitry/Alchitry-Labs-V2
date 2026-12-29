@@ -31,9 +31,9 @@ use gpui_kit::{
 use crate::{
     ui::{
         MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, SmoothUniformListExt,
-        SmoothUniformListScrollHandle, fading_tab_close_button, multi_slider, multi_slider_compact,
-        primary_button, secondary_button, smooth_vertical_scroll_region, tab_close_button,
-        text_input, toggle_button,
+        SmoothUniformListScrollHandle, fading_tab_close_button, multi_slider, primary_button,
+        secondary_button, smooth_vertical_scroll_region, tab_close_button, text_input,
+        toggle_button,
     },
     workspace::{BuildState, SharedWorkspace, TimingEditorHighlight, WorkspaceShell},
 };
@@ -696,7 +696,7 @@ impl TimingPanel {
         let clk_b = pair.clock_b.clone();
         let control = if is_exclusive {
             div()
-                .h(px(24.))
+                .h(px(30.))
                 .flex()
                 .items_center()
                 .whitespace_nowrap()
@@ -704,7 +704,7 @@ impl TimingPanel {
                 .child("Exclusive in ACF")
                 .into_any_element()
         } else {
-            multi_slider_compact(
+            multi_slider(
                 SharedString::from(format!("timing-clock-rel-slider-{i}")),
                 vec![
                     MultiSliderOption::new(false, "Timed", format!("timing-clock-rel-timed-{i}"))
@@ -811,7 +811,7 @@ impl TimingPanel {
             )
             .child(
                 div()
-                    .w(px(132.))
+                    .w(px(152.))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1010,7 +1010,7 @@ impl TimingPanel {
                                 )
                                 .child(
                                     div()
-                                        .w(px(132.))
+                                        .w(px(152.))
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
                                         .child("Mode"),
@@ -2293,7 +2293,7 @@ impl TimingPanel {
             .map(|p| p.index);
 
         let panel_for_filter = cx.weak_entity();
-        let check_filter_slider = multi_slider_compact(
+        let check_filter_slider = multi_slider(
             "timing-filter-check-slider",
             vec![
                 MultiSliderOption::new(CheckFilter::All, "All", "timing-filter-all")
@@ -2326,7 +2326,7 @@ impl TimingPanel {
         );
 
         let panel_for_sort = cx.weak_entity();
-        let sort_slider = multi_slider_compact(
+        let sort_slider = multi_slider(
             "timing-sort-slider",
             vec![
                 MultiSliderOption::new(PathSort::Slack, "Slack", "timing-sort-slack")

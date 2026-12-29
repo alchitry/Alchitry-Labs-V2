@@ -33,7 +33,7 @@ use crate::{
     ui::{
         AlchitryDialogOptions, EditorChrome, LabsButtonExt, MultiSliderOption, SmoothEditorScroll,
         SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState,
-        dialog_footer, form_error, icon_button, multi_slider_compact, primary_button,
+        dialog_footer, form_error, icon_button, multi_slider, primary_button,
         sash_handle_appearance, secondary_button, smooth_vertical_scroll_region, text_input,
     },
     workspace::WorkspaceShell,
@@ -410,7 +410,7 @@ impl ComponentLibraryWindow {
         };
 
         let view = cx.weak_entity();
-        let tab_slider = multi_slider_compact(
+        let tab_slider = multi_slider(
             "component-tab-slider",
             vec![
                 MultiSliderOption::new(DetailTab::Overview, "Overview", "component-tab-overview"),

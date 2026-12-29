@@ -37,9 +37,9 @@ use crate::{
     theme::LabsTheme,
     ui::{
         AlchitryDialogOptions, LabsButtonExt, LabsDropdownMenu, MultiSlider, MultiSliderOption,
-        SmoothScrollHandle, card, danger_button, dropdown_button, modal_backdrop,
-        multi_slider_compact, open_alchitry_dialog, path_input_state, primary_button,
-        secondary_button, smooth_vertical_scroll_region, subtle_danger_button,
+        SmoothScrollHandle, card, danger_button, dropdown_button, modal_backdrop, multi_slider,
+        open_alchitry_dialog, path_input_state, primary_button, secondary_button,
+        smooth_vertical_scroll_region, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
         text_input, titlebar_close_button, toolbar_action_button, toolbar_icon_button,
     },
@@ -1847,7 +1847,7 @@ impl LoaderWindow {
                             })
                             .when(has_logs, |row| {
                                 let view = cx.weak_entity();
-                                row.child(multi_slider_compact(
+                                row.child(multi_slider(
                                     "loader-view-slider",
                                     vec![
                                         MultiSliderOption::new(

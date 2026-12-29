@@ -26,7 +26,7 @@ use crate::{
     theme::embedded_asset_bytes,
     ui::{
         LabsDropdownMenu, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, card,
-        dropdown_button, fading_tab_close_button, ghost_button, icon_button, multi_slider_compact,
+        dropdown_button, fading_tab_close_button, ghost_button, icon_button, multi_slider,
         primary_button, sash_handle_appearance, secondary_button, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
         tab_close_button, text_input, toggle_button,
@@ -1789,7 +1789,7 @@ impl PinPlannerPanel {
         let border_color = cx.theme().border;
         let danger = cx.theme().danger;
         let panel = cx.weak_entity();
-        let filter_slider = multi_slider_compact(
+        let filter_slider = multi_slider(
             "pin-filter-slider",
             vec![
                 MultiSliderOption::new(PinFilter::All, format!("All ({total})"), "pin-filter-all"),

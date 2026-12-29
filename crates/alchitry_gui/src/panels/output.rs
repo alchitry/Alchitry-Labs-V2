@@ -25,7 +25,7 @@ use crate::{
     ui::{
         EditorSearchBar, LabsButtonExt, Minimap, MinimapState, MultiSliderOption,
         SmoothEditorScroll, SmoothScrollEditor, ghost_button, horizontal_only_scrollbar_renderer,
-        multi_slider_compact,
+        multi_slider,
     },
     workspace::{BuildState, SharedWorkspace, WorkspaceShell, actions::ToggleBuildLogLineWrap},
 };
@@ -554,7 +554,7 @@ impl OutputPanel {
         };
 
         let panel = cx.weak_entity();
-        let filter_group = multi_slider_compact(
+        let filter_group = multi_slider(
             "output-filter-slider",
             vec![
                 MultiSliderOption::new(LogSeverityFilter::All, all_label, "output-filter-all")

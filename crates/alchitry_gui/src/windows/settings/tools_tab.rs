@@ -594,7 +594,6 @@ impl SettingsWindow {
                         });
                     },
                 )
-                .compact()
                 .render(window, cx);
                 form = form
                     .child(section_description(
@@ -772,7 +771,6 @@ impl SettingsWindow {
                         });
                     },
                 )
-                .compact()
                 .render(window, cx);
                 form = form
                     .child(section_description(

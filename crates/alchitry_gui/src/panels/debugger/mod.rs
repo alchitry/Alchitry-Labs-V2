@@ -52,9 +52,8 @@ use crate::{
     ui::{
         BoardConnectionControls, BoardConnectionState, LabsButtonExt, LabsCheckbox as Checkbox,
         MultiSlider, MultiSliderOption, SerialBoardConnectionControls, SmoothScrollExt,
-        SmoothScrollHandle, fading_tab_close_button, ghost_button, icon_button,
-        multi_slider_compact, primary_button, secondary_button, tab_close_button, text_input,
-        toggle_button,
+        SmoothScrollHandle, fading_tab_close_button, ghost_button, icon_button, multi_slider,
+        primary_button, secondary_button, tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -1003,7 +1002,6 @@ impl HardwareDebuggerPanel {
                 });
             },
         )
-        .compact()
         .disabled(connected)
         .render(window, cx);
 
@@ -1069,7 +1067,7 @@ impl HardwareDebuggerPanel {
             .on_click(cx.listener(|this, _, window, cx| this.view_last_waveform(window, cx)));
 
         let panel_for_tabs = cx.weak_entity();
-        let tab_slider = multi_slider_compact(
+        let tab_slider = multi_slider(
             "dbg-tab-slider",
             vec![
                 MultiSliderOption::new(
@@ -1201,12 +1199,11 @@ impl HardwareDebuggerPanel {
                 });
             },
         )
-        .compact()
         .render(window, cx);
 
         let capture_mode_slider = supports_stream.then(|| {
             let panel = cx.weak_entity();
-            multi_slider_compact(
+            multi_slider(
                 "dbg-capture-mode-slider",
                 vec![
                     MultiSliderOption::new(false, "Trigger", "dbg-mode-trigger")
@@ -1566,7 +1563,7 @@ impl HardwareDebuggerPanel {
         }
 
         let panel_for_profile = cx.weak_entity();
-        let profile_slider = multi_slider_compact(
+        let profile_slider = multi_slider(
             "dbg-prof-slider",
             vec![
                 MultiSliderOption::new(DebugProfileChoice::Auto, "Auto", "dbg-prof-auto"),
@@ -1592,7 +1589,7 @@ impl HardwareDebuggerPanel {
         );
 
         let panel_for_transport = cx.weak_entity();
-        let transport_slider = multi_slider_compact(
+        let transport_slider = multi_slider(
             "dbg-tr-slider",
             vec![
                 MultiSliderOption::new(DebugTransportChoice::Auto, "Auto", "dbg-tr-auto"),
@@ -1639,7 +1636,6 @@ impl HardwareDebuggerPanel {
                 });
             },
         )
-        .compact()
         .render(window, cx);
 
         let settings_card = div()
