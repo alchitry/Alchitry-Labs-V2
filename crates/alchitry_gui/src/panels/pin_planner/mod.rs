@@ -4,6 +4,7 @@ pub(crate) mod model;
 use std::{
     cell::{Cell, RefCell},
     ops::Range,
+    path::PathBuf,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -1678,6 +1679,7 @@ pub(crate) struct PinPlannerPanel {
     pub(crate) selected_signal: Option<String>,
     pub(crate) pending_assign_signal: Option<String>,
     pub(crate) converter_index: usize,
+    selected_target_acf: Option<PathBuf>,
 }
 
 impl EventEmitter<PanelEvent> for PinPlannerPanel {}
@@ -1824,6 +1826,7 @@ impl PinPlannerPanel {
             selected_signal: None,
             pending_assign_signal: None,
             converter_index: 0,
+            selected_target_acf: None,
         }
     }
 
@@ -2330,7 +2333,9 @@ impl PinPlannerPanel {
             return;
         }
 
-        let target_file = existing_writable_file.or_else(|| snap.primary_writable_acf());
+        self.prune_stale_target_acf(&snap);
+        let target_file =
+            existing_writable_file.or_else(|| self.resolve_target_acf(&snap).map(|(id, _)| id));
         let board = snap.board;
         let side = snap.converter_side;
         let non_default_pinout = (snap.converter_index > 0).then_some(snap.converter_version);
@@ -2523,6 +2528,39 @@ impl PinPlannerPanel {
         });
     }
 
+    fn prune_stale_target_acf(&mut self, snap: &PinPlannerSnapshot) {
+        let Some(selected_path) = self.selected_target_acf.as_deref() else {
+            return;
+        };
+        let documents = self.shared.documents.borrow();
+        let still_present = snap.writable_acf_files.iter().any(|(id, _)| {
+            documents
+                .get(*id)
+                .is_some_and(|doc| doc.path == selected_path)
+        });
+        if !still_present {
+            self.selected_target_acf = None;
+        }
+    }
+
+    fn resolve_target_acf<'a>(&self, snap: &'a PinPlannerSnapshot) -> Option<(FileId, &'a str)> {
+        if let Some(selected_path) = self.selected_target_acf.as_deref() {
+            let documents = self.shared.documents.borrow();
+            if let Some((id, label)) = snap.writable_acf_files.iter().find(|(id, _)| {
+                documents
+                    .get(*id)
+                    .is_some_and(|doc| doc.path == selected_path)
+            }) {
+                return Some((*id, label.as_str()));
+            }
+        }
+        let primary = snap.primary_writable_acf()?;
+        snap.writable_acf_files
+            .iter()
+            .find(|(id, _)| *id == primary)
+            .map(|(id, label)| (*id, label.as_str()))
+    }
+
     fn render_header(&self, snap: &PinPlannerSnapshot, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let view = cx.entity();
@@ -2531,18 +2569,86 @@ impl PinPlannerPanel {
             .map(|board| format!("{} · {}", board.name(), board.fpga_part()))
             .unwrap_or_else(|| "No Board Selected".to_owned());
 
-        let has_writable = !snap.writable_acf_files.is_empty();
-        let writable_label = snap
-            .writable_acf_files
-            .first()
-            .map(|(_, label)| format!("Target: {label}"))
-            .unwrap_or_else(|| {
-                if let Some((_, lib_label)) = snap.readonly_acf_files.first() {
-                    format!("{lib_label} (Read-only)")
-                } else {
-                    "No writable ACF file".to_owned()
-                }
-            });
+        let active_target = self.resolve_target_acf(snap);
+        let has_writable = active_target.is_some();
+        let target_control: AnyElement = if let Some((selected_id, selected_label)) = active_target
+        {
+            let writable_entries: Vec<(FileId, String, Option<PathBuf>)> = {
+                let documents = self.shared.documents.borrow();
+                snap.writable_acf_files
+                    .iter()
+                    .map(|(id, label)| {
+                        let path = documents.get(*id).map(|doc| doc.path.clone());
+                        let duplicate_label = snap
+                            .writable_acf_files
+                            .iter()
+                            .filter(|(_, other)| other == label)
+                            .count()
+                            > 1;
+                        let display = if duplicate_label
+                            && let Some(parent) = path
+                                .as_deref()
+                                .and_then(|p| p.parent())
+                                .and_then(|p| p.file_name())
+                                .map(|n| n.to_string_lossy())
+                        {
+                            format!("{parent}/{label}")
+                        } else {
+                            label.clone()
+                        };
+                        (*id, display, path)
+                    })
+                    .collect()
+            };
+            let button_label = writable_entries
+                .iter()
+                .find(|(id, _, _)| *id == selected_id)
+                .map(|(_, display, _)| format!("Target: {display}"))
+                .unwrap_or_else(|| format!("Target: {selected_label}"));
+            let readonly_files = snap.readonly_acf_files.clone();
+            let view = view.clone();
+            dropdown_button("pin-planner-target-acf", button_label, cx)
+                .tooltip("Select target ACF file for new pin assignments")
+                .dropdown_menu(move |mut menu, window, _| {
+                    menu = menu.max_h(px(320.0)).scrollable(true);
+                    for (file_id, display, path) in &writable_entries {
+                        let path_clone = path.clone();
+                        let is_checked = *file_id == selected_id;
+                        let view = view.clone();
+                        menu = menu.item(
+                            PopupMenuItem::new(display.clone())
+                                .checked(is_checked)
+                                .on_click(window.listener_for(&view, move |this, _, _, cx| {
+                                    this.selected_target_acf = path_clone.clone();
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    if !readonly_files.is_empty() {
+                        menu = menu.separator();
+                        for (_, label) in &readonly_files {
+                            menu = menu.item(
+                                PopupMenuItem::new(format!("{label} (Read-only)")).disabled(true),
+                            );
+                        }
+                    }
+                    menu
+                })
+                .into_any_element()
+        } else {
+            let readonly_label = if let Some((_, lib_label)) = snap.readonly_acf_files.first() {
+                format!("{lib_label} (Read-only)")
+            } else {
+                "No writable ACF file".to_owned()
+            };
+            div()
+                .id("pin-planner-target-acf")
+                .test_support()
+                .text_xs()
+                .text_color(theme.warning)
+                .child(readonly_label)
+                .into_any_element()
+        };
 
         div()
             .id("pin-planner-header")
@@ -2674,18 +2780,7 @@ impl PinPlannerPanel {
                                 this.redo(window, cx);
                             })),
                     )
-                    .child(
-                        div()
-                            .id("pin-planner-target-acf")
-                            .test_support()
-                            .text_xs()
-                            .text_color(if has_writable {
-                                theme.muted_foreground
-                            } else {
-                                theme.warning
-                            })
-                            .child(writable_label),
-                    )
+                    .child(target_control)
                     .when(!has_writable && snap.board.is_some(), |row| {
                         row.child(
                             primary_button("pin-planner-create-acf", "Create custom.acf", cx)
@@ -3566,6 +3661,7 @@ impl Render for PinPlannerPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_history_generation();
         let snap = self.snapshot();
+        self.prune_stale_target_acf(&snap);
 
         if snap.board.is_none() {
             let theme = cx.theme();

@@ -1660,3 +1660,147 @@ fn pin_planner_auto_create_custom_acf_on_assign_keeps_planner_focused_and_undo_w
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn pin_planner_target_acf_dropdown_selects_target_file_for_assignments(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let (_directory, project_path, custom_acf_path) = pin_planner_test_project();
+    let second_acf_path = create_project_file(
+        &project_path,
+        "constraint/io_pins.acf",
+        NewFileKind::Acf,
+        "// Secondary writable constraints\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (custom_acf_id, second_acf_id, planner) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let planner = shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                shell.open_pin_planner(window, cx)
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let docs = shell.read(cx).shared.documents.borrow();
+            let custom_id = docs
+                .iter()
+                .find(|doc| doc.path == custom_acf_path)
+                .expect("custom.acf loaded")
+                .id;
+            let second_id = docs
+                .iter()
+                .find(|doc| doc.path == second_acf_path)
+                .expect("io_pins.acf loaded")
+                .id;
+            (custom_id, second_id, planner)
+        })
+        .unwrap();
+
+    // Open Target dropdown, confirm read-only alchitry.acf is shown, and switch target to io_pins.acf.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(
+            window.find("pin-planner-target-acf").label(),
+            Some("Target: constraint/custom.acf")
+        );
+        window.click("pin-planner-target-acf", cx);
+        window.render_frame(cx);
+
+        let _ = window
+            .within("popup-menu")
+            .find_by_label("alchitry.acf (Read-only)");
+        let second_item = window
+            .within("popup-menu")
+            .find_by_label("constraint/io_pins.acf");
+        window.click(second_item.path().last().unwrap().clone(), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Assign unassigned port extra_sig to A3 and verify it lands in io_pins.acf, not custom.acf.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("pin-planner-target-acf").label(),
+            Some("Target: constraint/io_pins.acf")
+        );
+        window.click("pin-filter-unassigned", cx);
+        window.render_frame(cx);
+        window.click("pin-pick-map-extra_sig", cx);
+        window.render_frame(cx);
+        assert!(planner.update(cx, |p, cx| p.scroll_map_to_pin("A3", cx)));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.click("pin-chip-A3", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Reassigning an already-assigned writable signal (conflict_sig in custom.acf) must update
+    // custom.acf in place rather than duplicating it into io_pins.acf.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("pin-filter-conflicts", cx);
+        window.render_frame(cx);
+        window.click("pin-pick-map-conflict_sig", cx);
+        window.render_frame(cx);
+        assert!(planner.update(cx, |p, cx| p.scroll_map_to_pin("A4", cx)));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.click("pin-chip-A4", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let docs = shell.read(cx).shared.documents.borrow();
+        let custom_text = docs.get(custom_acf_id).unwrap().text.clone();
+        let second_text = docs.get(second_acf_id).unwrap().text.clone();
+        assert!(
+            !custom_text.contains("extra_sig"),
+            "custom.acf must not receive new assignments when io_pins.acf is selected:\n{custom_text}"
+        );
+        assert!(
+            custom_text.contains("pin conflict_sig A4;"),
+            "existing writable assignment conflict_sig should update in place in custom.acf:\n{custom_text}"
+        );
+        assert!(
+            second_text.contains("pin extra_sig A3;"),
+            "selected target io_pins.acf must receive the new pin assignment:\n{second_text}"
+        );
+        assert!(
+            !second_text.contains("conflict_sig"),
+            "reassigning conflict_sig must not duplicate it into io_pins.acf:\n{second_text}"
+        );
+    })
+    .unwrap();
+
+    // Switching to another project with identically named ACF files must not leak the previous
+    // project's selected target (io_pins.acf) into the new project.
+    let (_other_dir, other_project_path, _) = pin_planner_test_project();
+    let _other_second_acf = create_project_file(
+        &other_project_path,
+        "constraint/io_pins.acf",
+        NewFileKind::Acf,
+        "// Other project secondary constraints\n",
+    )
+    .unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, other_project_path, window, cx);
+            shell.open_pin_planner(window, cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("pin-planner-target-acf").label(),
+            Some("Target: constraint/custom.acf"),
+            "switching projects must reset target ACF to the new project's primary writable file"
+        );
+    })
+    .unwrap();
+}
