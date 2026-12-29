@@ -109,6 +109,7 @@ pub(crate) struct BoardSimulationPanel {
     component_library: ComponentLibrary,
     simulator: Simulator,
     target_rate_hz: u64,
+    ungoverned: bool,
     rate_input: Entity<InputState>,
     _rate_subscription: Subscription,
     rate_valid: bool,
@@ -422,6 +423,7 @@ impl BoardSimulationPanel {
             component_library,
             simulator,
             target_rate_hz: DEFAULT_TARGET_RATE_HZ,
+            ungoverned: false,
             rate_input: inputs.rate_input,
             _rate_subscription: inputs.rate_subscription,
             rate_valid: true,
@@ -504,6 +506,7 @@ impl BoardSimulationPanel {
             component_library: ComponentLibrary::default(),
             simulator: Simulator::Icarus,
             target_rate_hz: DEFAULT_TARGET_RATE_HZ,
+            ungoverned: false,
             rate_input: inputs.rate_input,
             _rate_subscription: inputs.rate_subscription,
             rate_valid: true,
@@ -1111,6 +1114,9 @@ impl BoardSimulationPanel {
                     }
                     match result {
                         Ok((sim, binding)) => {
+                            if this.ungoverned {
+                                sim.send(SimCommand::SetUngoverned(true));
+                            }
                             if this.uart_cpb != DEFAULT_UART_CYCLES_PER_BIT {
                                 sim.send(SimCommand::SetUartCyclesPerBit(this.uart_cpb));
                             }
@@ -1326,6 +1332,7 @@ impl BoardSimulationPanel {
             _ => (0.0, 0, 0),
         };
         let target_rate = self.target_rate_hz;
+        let ungoverned = self.ungoverned;
         let rate_valid = self.rate_valid;
         let simulator = self.simulator;
         let capture_seconds = self.capture_seconds;
@@ -1489,17 +1496,21 @@ impl BoardSimulationPanel {
             }));
 
         let rate_readout = if is_running {
-            let ratio = if target_rate > 0 {
-                rate_hz / target_rate as f64
-            } else {
-                1.0
-            };
-            let color = if rate_hz > 0.0 && ratio < 0.75 {
-                theme.danger
-            } else if rate_hz > 0.0 && ratio < 0.90 {
-                theme.warning
-            } else {
+            let color = if ungoverned {
                 theme.foreground
+            } else {
+                let ratio = if target_rate > 0 {
+                    rate_hz / target_rate as f64
+                } else {
+                    1.0
+                };
+                if rate_hz > 0.0 && ratio < 0.75 {
+                    theme.danger
+                } else if rate_hz > 0.0 && ratio < 0.90 {
+                    theme.warning
+                } else {
+                    theme.foreground
+                }
             };
             Some(
                 div()
@@ -1508,7 +1519,7 @@ impl BoardSimulationPanel {
                     .text_sm()
                     .font_semibold()
                     .text_color(color)
-                    .child(format!("Running at {} Hz", rate_hz.round() as u64)),
+                    .child(format!("Running at {}", format_rate_hz(rate_hz))),
             )
         } else {
             None
@@ -1573,7 +1584,10 @@ impl BoardSimulationPanel {
                                     .test_support()
                                     .w(px(96.0))
                                     .child(
-                                        text_input(&self.rate_input).small().invalid(!rate_valid),
+                                        text_input(&self.rate_input)
+                                            .small()
+                                            .invalid(!rate_valid && !ungoverned)
+                                            .disabled(ungoverned),
                                     ),
                             )
                             .child(
@@ -1581,6 +1595,25 @@ impl BoardSimulationPanel {
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child("Hz"),
+                            )
+                            .child(
+                                toggle_button("board-sim-ungoverned", "Max Speed", ungoverned, cx)
+                                    .small()
+                                    .tooltip(
+                                        "Run simulation as fast as possible without a clock rate governor",
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.ungoverned = !this.ungoverned;
+                                        this.send_sim_command(SimCommand::SetUngoverned(
+                                            this.ungoverned,
+                                        ));
+                                        if !this.ungoverned {
+                                            this.send_sim_command(SimCommand::SetRate(
+                                                this.target_rate_hz,
+                                            ));
+                                        }
+                                        cx.notify();
+                                    })),
                             ),
                     )
                     .child(
@@ -2208,6 +2241,16 @@ fn format_capture_seconds(seconds: f64) -> String {
         format!("{}", seconds as i64)
     } else {
         format!("{seconds}")
+    }
+}
+
+fn format_rate_hz(rate_hz: f64) -> String {
+    if rate_hz >= 1_000_000.0 {
+        format!("{:.2} MHz", rate_hz / 1_000_000.0)
+    } else if rate_hz >= 10_000.0 {
+        format!("{:.1} kHz", rate_hz / 1_000.0)
+    } else {
+        format!("{} Hz", rate_hz.round() as u64)
     }
 }
 

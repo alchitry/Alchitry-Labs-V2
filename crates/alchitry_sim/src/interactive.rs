@@ -590,6 +590,8 @@ pub enum SimCommand {
     /// Pauses continuous execution (if running) and deterministically advances `N` clock cycles.
     Step(u64),
     SetRate(u64),
+    /// Disables (`true`) or re-enables (`false`) the target-rate clock governor so the simulator runs as fast as possible.
+    SetUngoverned(bool),
     Reset(bool),
     Button(usize, bool),
     Dip(usize, usize, bool),
@@ -1119,6 +1121,8 @@ fn worker_loop_with_spawner<H, F>(
     };
 
     let mut running = true;
+    let mut ungoverned = false;
+    let mut ungoverned_batch_cycles = 10_000u64;
     let mut inputs = InputState::default();
     let frame_period = Duration::from_millis(16); // ~60 Hz snapshots
     let mut deferred = Vec::<WorkerMsg>::new();
@@ -1234,6 +1238,15 @@ fn worker_loop_with_spawner<H, F>(
                         target_rate_hz = hz.max(1);
                         rate_window_start = Instant::now();
                         rate_window_cycles = 0;
+                    }
+                    SimCommand::SetUngoverned(next) => {
+                        if ungoverned != next {
+                            ungoverned = next;
+                            ungoverned_batch_cycles = 10_000;
+                            rate_window_start = Instant::now();
+                            rate_window_cycles = 0;
+                            smoothed_rate_hz = 0.0;
+                        }
                     }
                     SimCommand::Restart => {
                         if let Some(old) = live.take() {
@@ -1476,16 +1489,25 @@ fn worker_loop_with_spawner<H, F>(
             continue;
         };
 
-        let cycles = ((target_rate_hz as f64) * frame_period.as_secs_f64())
-            .round()
-            .max(1.0) as u64;
-        // Cap per-batch cycles so pause/input/stop-capture commands remain responsive even at high target rates.
-        let max_batch = if active_capture.is_some() {
-            20_000
+        let mut batch_cycles = if ungoverned {
+            let max_batch = if active_capture.is_some() {
+                50_000
+            } else {
+                5_000_000
+            };
+            ungoverned_batch_cycles.clamp(1_000, max_batch)
         } else {
-            200_000
+            let cycles = ((target_rate_hz as f64) * frame_period.as_secs_f64())
+                .round()
+                .max(1.0) as u64;
+            // Cap per-batch cycles so pause/input/stop-capture commands remain responsive even at high target rates.
+            let max_batch = if active_capture.is_some() {
+                20_000
+            } else {
+                200_000
+            };
+            cycles.clamp(1, max_batch)
         };
-        let mut batch_cycles = cycles.clamp(1, max_batch);
         if let Some(active) = active_capture.as_ref() {
             match active.limit {
                 CaptureLimit::Cycles(_) => {
@@ -1495,9 +1517,16 @@ fn worker_loop_with_spawner<H, F>(
                 }
                 CaptureLimit::Duration(_) => {
                     if let Some(rem) = active.remaining_duration(Instant::now()) {
-                        let rem_cycles = ((target_rate_hz as f64) * rem.as_secs_f64())
-                            .round()
-                            .max(1.0) as u64;
+                        let rate_est = if ungoverned {
+                            if smoothed_rate_hz > 0.0 {
+                                smoothed_rate_hz
+                            } else {
+                                ungoverned_batch_cycles as f64 / frame_period.as_secs_f64()
+                            }
+                        } else {
+                            target_rate_hz as f64
+                        };
+                        let rem_cycles = (rate_est * rem.as_secs_f64()).round().max(1.0) as u64;
                         batch_cycles = batch_cycles.min(rem_cycles);
                     }
                 }
@@ -1535,6 +1564,14 @@ fn worker_loop_with_spawner<H, F>(
 
         if let Some(parsed) = parse_snapshot_line(&reply, built.has_io) {
             let now = Instant::now();
+            if ungoverned {
+                let batch_secs = batch_start.elapsed().as_secs_f64().max(1e-5);
+                let ideal = (parsed.batch_cycles as f64 * (frame_period.as_secs_f64() / batch_secs))
+                    .round() as u64;
+                let lo = (ungoverned_batch_cycles / 2).max(1_000);
+                let hi = ungoverned_batch_cycles.saturating_mul(2).min(5_000_000);
+                ungoverned_batch_cycles = ideal.clamp(lo, hi);
+            }
             rate_window_cycles += parsed.batch_cycles;
             let window_secs = rate_window_start.elapsed().as_secs_f64();
             if window_secs >= 0.5 {
@@ -1542,8 +1579,12 @@ fn worker_loop_with_spawner<H, F>(
                 rate_window_start = now;
                 rate_window_cycles = 0;
             } else if smoothed_rate_hz == 0.0 && window_secs > 1e-4 {
-                smoothed_rate_hz =
-                    (rate_window_cycles as f64 / window_secs).min(target_rate_hz as f64);
+                let raw_rate = rate_window_cycles as f64 / window_secs;
+                smoothed_rate_hz = if ungoverned {
+                    raw_rate
+                } else {
+                    raw_rate.min(target_rate_hz as f64)
+                };
             }
             if let Some(active) = active_capture.as_mut() {
                 active.captured_cycles = active.captured_cycles.saturating_add(parsed.batch_cycles);
@@ -1570,6 +1611,10 @@ fn worker_loop_with_spawner<H, F>(
             if live.is_none() {
                 continue;
             }
+        }
+
+        if ungoverned {
+            continue;
         }
 
         // Pace low and high target rates accurately while waking immediately on commands.
