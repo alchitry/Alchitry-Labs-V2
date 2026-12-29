@@ -15,7 +15,7 @@ use gpui_kit::{
     base::TestSupportExt,
     component::{
         ActiveTheme, IconName, ThemeMode, VirtualListScrollHandle,
-        dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
+        dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelId, TabGroup},
         input::{InputEvent, InputState},
         menu::{PopupMenu, PopupMenuItem},
         resizable::{ResizableState, h_resizable, resizable_panel},
@@ -94,11 +94,18 @@ struct TableColumnWidths {
 }
 
 impl TableColumnWidths {
+    const READ_ONLY_BADGE_REMS: f32 = 5.5;
+
+    fn tag_rems(label: &str) -> f32 {
+        label.chars().count() as f32 * 0.54 + 0.95
+    }
+
     fn compute(snap: &PinPlannerSnapshot, indices: &[usize]) -> Self {
         let has_free_pins = !snap.free_pin_names.is_empty();
         let mut max_signal_chars: usize = 6;
         let mut max_pin_chars: usize = 4;
         let mut has_unassigned_pin = false;
+        let mut max_status_rems: f32 = 5.5;
         let mut max_actions_rems: f32 = 3.8;
 
         for &idx in indices {
@@ -117,6 +124,45 @@ impl TableColumnWidths {
                     has_unassigned_pin = true;
                 }
             }
+
+            let row_status_rems = match row.status {
+                PortRowStatus::Assigned => {
+                    let tags = row
+                        .assignment
+                        .as_ref()
+                        .map(PinAssignment::attribute_badges)
+                        .unwrap_or(&[]);
+                    let mut badges_rems: f32 = 0.0;
+                    let mut badge_count = 0usize;
+                    if row.read_only {
+                        badges_rems += Self::READ_ONLY_BADGE_REMS;
+                        badge_count += 1;
+                    }
+                    for tag in tags {
+                        if badge_count > 0 {
+                            badges_rems += 0.25;
+                        }
+                        badges_rems += Self::tag_rems(tag.as_ref());
+                        badge_count += 1;
+                    }
+                    if badge_count > 0 {
+                        (badges_rems + 0.4).max(5.5)
+                    } else {
+                        5.5
+                    }
+                }
+                PortRowStatus::Conflict => {
+                    if row.read_only {
+                        // Reserve room for the non-shrinking Read-only badge without pushing
+                        // Conflict row actions off-screen at 1400px.
+                        Self::READ_ONLY_BADGE_REMS.max(5.5)
+                    } else {
+                        5.5
+                    }
+                }
+                PortRowStatus::InvalidPin | PortRowStatus::Unassigned => 5.5,
+            };
+            max_status_rems = max_status_rems.max(row_status_rems);
 
             let row_actions_rems = if !row.read_only {
                 if row.assignment.is_some() {
@@ -141,7 +187,7 @@ impl TableColumnWidths {
         let signal_rems = (2.2 + max_signal_chars as f32 * 0.42).clamp(5.8, 14.0);
         let pin_min = if has_unassigned_pin { 4.8 } else { 3.5 };
         let pin_rems = (max_pin_chars as f32 * 0.48 + 0.5).clamp(pin_min, 7.2);
-        let status_min_rems = 5.5;
+        let status_min_rems = max_status_rems;
 
         Self {
             signal_rems,
@@ -2306,6 +2352,7 @@ impl PinPlannerPanel {
                 if Self::current_history_generation(&shell.shared) != expected_generation {
                     return;
                 }
+                let created_acf = target_file.is_none();
                 let Some(file_id) =
                     target_file.or_else(|| shell.ensure_writable_acf_file(window, cx))
                 else {
@@ -2314,6 +2361,15 @@ impl PinPlannerPanel {
                     cx.notify();
                     return;
                 };
+                if created_acf {
+                    let panel_id = PanelId::from(panel_entity.entity_id());
+                    shell.dock_area.update(cx, |area, cx| {
+                        area.select_panel(panel_id, window, cx);
+                    });
+                    let _ = panel_entity.update(cx, |panel, cx| {
+                        window.focus(&panel.focus_handle, cx);
+                    });
+                }
                 let existing_text = {
                     let docs = shell.shared.documents.borrow();
                     let Some(doc) = docs.get(file_id) else {
@@ -2454,7 +2510,8 @@ impl PinPlannerPanel {
         let panel_entity = cx.entity().downgrade();
         window.defer(cx, move |window, cx| {
             let _ = shell.update(cx, |shell, cx| {
-                if shell.ensure_writable_acf_file(window, cx).is_some() {
+                if let Some(file_id) = shell.ensure_writable_acf_file(window, cx) {
+                    shell.open_file(file_id, window, cx);
                     *shell.shared.status.borrow_mut() =
                         "Created constraint/custom.acf for project pin edits.".to_owned();
                     cx.notify();
@@ -3311,13 +3368,15 @@ impl PinPlannerPanel {
                 let tags = assignment
                     .map(PinAssignment::attribute_badges)
                     .unwrap_or(&[]);
+                let has_badges = row.read_only || !tags.is_empty();
                 div()
                     .flex_1()
                     .min_w(rems(columns.status_min_rems))
                     .overflow_hidden()
                     .flex()
-                    .items_center()
-                    .gap_1()
+                    .flex_col()
+                    .justify_center()
+                    .gap_0p5()
                     .child(
                         div()
                             .min_w_0()
@@ -3328,20 +3387,29 @@ impl PinPlannerPanel {
                             .text_color(theme.muted_foreground)
                             .child(src),
                     )
-                    .when(row.read_only, |d| {
-                        d.child(badge("Read-only", theme.primary, theme))
+                    .when(has_badges, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .when(row.read_only, |row_div| {
+                                    row_div.child(badge("Read-only", theme.primary, theme))
+                                })
+                                .children(tags.iter().map(|tag| {
+                                    div()
+                                        .flex_shrink_0()
+                                        .whitespace_nowrap()
+                                        .px_1p5()
+                                        .py_0p5()
+                                        .rounded(px(3.0))
+                                        .bg(theme.muted)
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child(tag.clone())
+                                })),
+                        )
                     })
-                    .children(tags.iter().take(2).map(|tag| {
-                        div()
-                            .flex_shrink_0()
-                            .px_1p5()
-                            .py_0p5()
-                            .rounded(px(3.0))
-                            .bg(theme.muted)
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(tag.clone())
-                    }))
             }
             PortRowStatus::Unassigned => div()
                 .flex_1()
@@ -3921,6 +3989,7 @@ fn metric_pill(
 fn badge(label: &str, color: Hsla, theme: &gpui_kit::component::Theme) -> Div {
     div()
         .flex_shrink_0()
+        .whitespace_nowrap()
         .px_2()
         .py_0p5()
         .rounded(theme.radius)

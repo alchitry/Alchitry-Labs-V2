@@ -1379,3 +1379,284 @@ fn pin_planner_toolbar_button_launches_pin_planner(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn pin_planner_status_tags_trigger_horizontal_scroll_without_clipping(cx: &mut TestAppContext) {
+    let (_directory, project_path, custom_acf_path) = pin_planner_test_project();
+    // Give extra_sig multiple attribute tags so the Status / ACF tag row exceeds the
+    // default right-pane width and must widen scrollable table content instead of clipping.
+    fs::write(
+        &custom_acf_path,
+        "// Project pin overrides\n\
+         STANDARD(LVCMOS33) {\n\
+             PULLDOWN {\n\
+                 FREQUENCY(100MHz) {\n\
+                     SLEW(FAST) {\n\
+                         pin extra_sig A3;\n\
+                     }\n\
+                 }\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let _planner = shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            shell.open_pin_planner(window, cx)
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // Filter to extra_sig so the multi-tagged row sits at row 0 of the virtualized list.
+        window
+            .within("pin-planner-right-pane")
+            .click("input-state", cx);
+        window.input("extra_sig", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let table_section = window.find("pin-planner-table-section").bounds();
+        let table_content = window.find("pin-planner-table-content").bounds();
+        let unassign_before = window.find("pin-unassign-extra_sig").bounds();
+
+        assert!(
+            table_content.size.width > table_section.size.width,
+            "Status / ACF tags should widen scrollable table content past the right pane so tags scroll instead of clipping: section={table_section:?}, content={table_content:?}"
+        );
+        assert!(
+            unassign_before.right() <= table_content.right() + gpui_kit::px(1.0),
+            "tags and actions must fit cleanly inside scrollable table content width: content={table_content:?}, unassign={unassign_before:?}"
+        );
+
+        let scroll_pos = table_section.center();
+        for _ in 0..10 {
+            window.dispatch_event(
+                gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                    position: scroll_pos,
+                    delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(-6.0, 0.0)),
+                    modifiers: window.modifiers(),
+                    ..Default::default()
+                }),
+                cx,
+            );
+            window.render_frame(cx);
+        }
+
+        let unassign_after = window.find("pin-unassign-extra_sig").bounds();
+        assert!(
+            unassign_after.origin.x < unassign_before.origin.x - gpui_kit::px(10.0),
+            "horizontal scroll must move tagged Status / ACF rows into view: before={unassign_before:?}, after={unassign_after:?}"
+        );
+        assert!(
+            unassign_after.right() <= table_section.right() + gpui_kit::px(2.0),
+            "scrolling horizontally to the end must reveal all tags and rightmost action button: section={table_section:?}, unassign={unassign_after:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pin_planner_create_custom_acf_opens_new_file_instead_of_alchitry_acf(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let directory = TestDirectory::new();
+    let template = list_templates()
+        .unwrap()
+        .into_iter()
+        .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
+        .unwrap();
+    let session = ProjectSession::create(
+        &template,
+        "Create Custom ACF Project",
+        Board::AuV2T35,
+        directory.0.join("project"),
+    )
+    .unwrap();
+    let project_path = session.info.path.clone();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            // Open read-only alchitry.acf first so active_file points to it before opening Pin Planner.
+            let lib_acf_id = shell
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.read_only && doc.path.to_string_lossy().contains("alchitry.acf"))
+                .expect("read-only alchitry.acf should exist in base project")
+                .id;
+            shell.open_file(lib_acf_id, window, cx);
+            shell.open_pin_planner(window, cx);
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // Click "Create custom.acf" in the Pin Planner header.
+        window.click("pin-planner-create-acf", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let active_path = shell.read(cx).shared.active_file.borrow().and_then(|id| {
+            shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .get(id)
+                .map(|doc| doc.path.clone())
+        });
+        let active_path =
+            active_path.expect("an editor file should be active after creating custom.acf");
+        assert!(
+            active_path.ends_with("constraint/custom.acf"),
+            "Create custom.acf must jump to the newly created constraint/custom.acf, not alchitry.acf: got {active_path:?}"
+        );
+        let focused_editor_path = shell.read(cx).editor_panels.iter().find_map(|entry| {
+            let panel = entry.panel.read(cx);
+            gpui_kit::Focusable::focus_handle(&panel.editor, cx)
+                .contains_focused(window, cx)
+                .then(|| {
+                    shell
+                        .read(cx)
+                        .shared
+                        .documents
+                        .borrow()
+                        .get(panel.file)
+                        .map(|doc| doc.path.clone())
+                })
+                .flatten()
+        });
+        assert!(
+            focused_editor_path
+                .as_ref()
+                .is_some_and(|path| path.ends_with("constraint/custom.acf")),
+            "focused editor tab must be the newly created custom.acf: got {focused_editor_path:?}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pin_planner_auto_create_custom_acf_on_assign_keeps_planner_focused_and_undo_working(
+    cx: &mut TestAppContext,
+) {
+    cx.executor().allow_parking();
+    let directory = TestDirectory::new();
+    let template = list_templates()
+        .unwrap()
+        .into_iter()
+        .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
+        .unwrap();
+    let session = ProjectSession::create(
+        &template,
+        "Auto Create ACF Focus Project",
+        Board::AuV2T35,
+        directory.0.join("project"),
+    )
+    .unwrap();
+    let project_path = session.info.path.clone();
+    let project_root = project_path.parent().unwrap();
+    fs::write(
+        project_root.join("source/alchitry_top.luc"),
+        "module alchitry_top (\n\
+             input clk,\n\
+             input rst_n,\n\
+             output led[8],\n\
+             input usb_rx,\n\
+             output usb_tx,\n\
+             output extra_sig\n\
+         ) {\n\
+             always {\n\
+                 led = 8h00;\n\
+                 usb_tx = usb_rx;\n\
+                 extra_sig = 1b0;\n\
+             }\n\
+         }\n",
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let planner = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let planner = shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+                let lib_acf_id = shell
+                    .shared
+                    .documents
+                    .borrow()
+                    .iter()
+                    .find(|doc| {
+                        doc.read_only && doc.path.to_string_lossy().contains("alchitry.acf")
+                    })
+                    .expect("read-only alchitry.acf should exist in base project")
+                    .id;
+                shell.open_file(lib_acf_id, window, cx);
+                shell.open_pin_planner(window, cx)
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // Pick extra_sig and assign it to free pin A3 (auto-creating constraint/custom.acf).
+            window.click("pin-filter-unassigned", cx);
+            window.render_frame(cx);
+            window.click("pin-pick-map-extra_sig", cx);
+            window.render_frame(cx);
+            assert!(planner.update(cx, |p, cx| p.scroll_map_to_pin("A3", cx)));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.click("pin-chip-A3", cx);
+            window.render_frame(cx);
+            planner
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pin-planner-region").is_some(),
+            "Pin Planner must remain active after auto-creating custom.acf during assignment"
+        );
+        assert!(
+            gpui_kit::Focusable::focus_handle(&planner, cx).is_focused(window),
+            "Pin Planner must retain keyboard focus after auto-creating custom.acf so Undo/Redo keep working"
+        );
+        assert!(
+            matches!(
+                planner.read(cx).snapshot().find_pin("A3").map(|p| &p.status),
+                Some(PinStatus::Assigned(a)) if a.signal.as_ref() == "extra_sig"
+            ),
+            "extra_sig should be assigned to A3 in newly created custom.acf"
+        );
+
+        // Keyboard Undo should immediately undo the assignment without needing to refocus Pin Planner.
+        window.dispatch_action(Box::new(PinPlannerUndo), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            matches!(
+                planner
+                    .read(cx)
+                    .snapshot()
+                    .find_pin("A3")
+                    .map(|p| &p.status),
+                Some(PinStatus::Free)
+            ),
+            "PinPlannerUndo should immediately revert the assignment on A3"
+        );
+    })
+    .unwrap();
+}
