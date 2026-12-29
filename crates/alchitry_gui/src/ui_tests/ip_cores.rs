@@ -290,8 +290,16 @@ fn ip_core_stubs_group_under_ip_cores_and_toggle_expand_collapse(cx: &mut TestAp
         window.simulate_next_frame(cx);
         window.render_frame(cx);
         window.click_with_options(
-            stub_el_id,
+            stub_el_id.clone(),
             gpui_kit::test::ClickOptions::new().with_offset(gpui_kit::point(px(30.), px(15.))),
+            cx,
+        );
+        assert_ne!(*shell.read(cx).shared.active_file.borrow(), Some(stub_id));
+        window.click_with_options(
+            stub_el_id,
+            gpui_kit::test::ClickOptions::new()
+                .with_offset(gpui_kit::point(px(30.), px(15.)))
+                .with_count(2),
             cx,
         );
         let active = *shell.read(cx).shared.active_file.borrow();

@@ -624,6 +624,13 @@ fn register_value_and_address_inputs_use_embedded_radix_dropdowns(cx: &mut TestA
         );
         window.render_frame(cx);
         assert_eq!(panel.read(cx).rows[0].value_state.radix, Radix::Binary);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none());
 
         // Switch row 0 to Hex via the embedded radix dropdown.
         window.click("register-row-0-radix", cx);

@@ -69,7 +69,7 @@ fn run_bench_on_available_simulators(
         }
     } else {
         let sv_files = staged.sources.clone();
-        let iverilog_out = std::process::Command::new("iverilog")
+        if let Ok(iverilog_out) = std::process::Command::new("iverilog")
             .arg("-g2012")
             .arg("-s")
             .arg(top_tb)
@@ -78,28 +78,29 @@ fn run_bench_on_available_simulators(
             .args(&sv_files)
             .arg(tb_path)
             .output()
-            .expect("failed to execute iverilog");
-        assert!(
-            iverilog_out.status.success(),
-            "iverilog compile failed:\n{}\n{}",
-            String::from_utf8_lossy(&iverilog_out.stdout),
-            String::from_utf8_lossy(&iverilog_out.stderr)
-        );
-        let vvp_out = std::process::Command::new("vvp")
-            .arg(out.join(format!("{top_tb}.vvp")))
-            .output()
-            .expect("failed to execute vvp");
-        let stdout = String::from_utf8_lossy(&vvp_out.stdout);
-        let stderr = String::from_utf8_lossy(&vvp_out.stderr);
-        assert!(
-            vvp_out.status.success()
-                && !stdout.contains("ERROR")
-                && !stderr.contains("ERROR")
-                && stdout.contains(pass_banner),
-            "iverilog simulation failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
+        {
+            assert!(
+                iverilog_out.status.success(),
+                "iverilog compile failed:\n{}\n{}",
+                String::from_utf8_lossy(&iverilog_out.stdout),
+                String::from_utf8_lossy(&iverilog_out.stderr)
+            );
+            let vvp_out = std::process::Command::new("vvp")
+                .arg(out.join(format!("{top_tb}.vvp")))
+                .output()
+                .expect("failed to execute vvp");
+            let stdout = String::from_utf8_lossy(&vvp_out.stdout);
+            let stderr = String::from_utf8_lossy(&vvp_out.stderr);
+            assert!(
+                vvp_out.status.success()
+                    && !stdout.contains("ERROR")
+                    && !stderr.contains("ERROR")
+                    && stdout.contains(pass_banner),
+                "iverilog simulation failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
 
-        let verilator_out = std::process::Command::new("verilator")
+        if let Ok(verilator_out) = std::process::Command::new("verilator")
             .arg("--binary")
             .arg("--timing")
             .arg("--build-jobs")
@@ -122,25 +123,26 @@ fn run_bench_on_available_simulators(
             .args(&sv_files)
             .arg(tb_path)
             .output()
-            .expect("failed to execute verilator");
-        assert!(
-            verilator_out.status.success(),
-            "verilator build failed:\n{}\n{}",
-            String::from_utf8_lossy(&verilator_out.stdout),
-            String::from_utf8_lossy(&verilator_out.stderr)
-        );
-        let sim_out = std::process::Command::new(out.join(format!("verilator_obj/V{top_tb}")))
-            .output()
-            .expect("failed to execute Verilator binary");
-        let stdout = String::from_utf8_lossy(&sim_out.stdout);
-        let stderr = String::from_utf8_lossy(&sim_out.stderr);
-        assert!(
-            sim_out.status.success()
-                && !stdout.contains("%Error")
-                && !stderr.contains("%Error")
-                && stdout.contains(pass_banner),
-            "verilator simulation failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-        );
+        {
+            assert!(
+                verilator_out.status.success(),
+                "verilator build failed:\n{}\n{}",
+                String::from_utf8_lossy(&verilator_out.stdout),
+                String::from_utf8_lossy(&verilator_out.stderr)
+            );
+            let sim_out = std::process::Command::new(out.join(format!("verilator_obj/V{top_tb}")))
+                .output()
+                .expect("failed to execute Verilator binary");
+            let stdout = String::from_utf8_lossy(&sim_out.stdout);
+            let stderr = String::from_utf8_lossy(&sim_out.stderr);
+            assert!(
+                sim_out.status.success()
+                    && !stdout.contains("%Error")
+                    && !stderr.contains("%Error")
+                    && stdout.contains(pass_banner),
+                "verilator simulation failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
     }
 }
 
