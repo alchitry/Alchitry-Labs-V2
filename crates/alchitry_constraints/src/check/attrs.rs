@@ -80,7 +80,7 @@ impl Checker<'_> {
                     Severity::Error,
                     DUPLICATE_ATTRIBUTE,
                     format!(
-                        "The attribute \"{}\" has already been defined.",
+                        "Attribute \"{}\" is already defined in this scope. Remove the duplicate attribute.",
                         parsed.name
                     ),
                     file.file,
@@ -268,7 +268,9 @@ impl Checker<'_> {
                 self.emit(
                     Severity::Error,
                     ATTRIBUTE,
-                    format!("Unknown attribute \"{name}\"."),
+                    format!(
+                        "Unknown ACF attribute \"{name}\". Supported attributes are STANDARD, PINOUT, SIDE, PULL, DRIVE, SLEW, FREQUENCY, DIFF_TERM, UNTIMED, INPUT_DELAY, and OUTPUT_DELAY."
+                    ),
                     file,
                     range,
                 );
@@ -318,7 +320,9 @@ impl Checker<'_> {
             self.emit(
                 Severity::Error,
                 MISSING_STANDARD,
-                format!("The signal \"{port}\" is missing the STANDARD attribute."),
+                format!(
+                    "Pin constraint for \"{port}\" is missing a STANDARD attribute (e.g. 'STANDARD(LVCMOS33)'). Add STANDARD(...) on this pin or wrap it in a 'STANDARD(...) {{ ... }}' block."
+                ),
                 file,
                 range,
             );
@@ -341,12 +345,17 @@ impl Checker<'_> {
                 PortDirection::Output => PinDirection::Output,
                 PortDirection::InOut => PinDirection::InOut,
             };
+            let dir_name = match direction {
+                PinDirection::Input => "input",
+                PinDirection::Output => "output",
+                PinDirection::InOut => "inout",
+            };
             if !io_standard.directions.contains(&direction) {
                 self.emit(
                     Severity::Error,
                     STANDARD_DIRECTION,
                     format!(
-                        "The STANDARD \"{}\" does not support the direction \"{direction:?}\".",
+                        "IO standard \"{}\" does not support {dir_name} ports. Choose a standard compatible with {dir_name} signals.",
                         io_standard.name
                     ),
                     file,
@@ -395,7 +404,7 @@ impl Checker<'_> {
                         Severity::Error,
                         BANK_VCCO,
                         format!(
-                            "The STANDARD \"{}\" requires a VCCO of {} but bank {} requires {} from previous constraints.",
+                            "IO standard \"{}\" requires VCCO = {}, which conflicts with bank {} (already using {} from another constraint). Use a compatible standard or a pin in another bank.",
                             io_standard.name, io_standard.vcco, resolved.bank, previous_standard.vcco
                         ),
                         file,
@@ -423,7 +432,7 @@ impl Checker<'_> {
                     Severity::Error,
                     BANK_VCCO,
                     format!(
-                        "The STANDARD \"{}\" requires a VCCO of {} but bank {} has {}.",
+                        "IO standard \"{}\" requires VCCO = {}, but bank {} only supports {}. Choose a compatible standard or a pin in a different bank.",
                         io_standard.name,
                         io_standard.vcco,
                         resolved.bank,
@@ -446,7 +455,7 @@ impl Checker<'_> {
                 self.emit(
                     Severity::Error,
                     PULL,
-                    "The Alchitry Cu board only supports PULL(UP).",
+                    "The Alchitry Cu (iCE40) only supports 'PULL(UP)'. Change this to 'PULL(UP)' or remove the PULL attribute.",
                     pull.file,
                     pull.range,
                 );
@@ -458,7 +467,7 @@ impl Checker<'_> {
                         Severity::Error,
                         DRIVE,
                         format!(
-                            "The STANDARD \"{}\" does not support drive values.",
+                            "IO standard \"{}\" does not support a DRIVE strength attribute. Remove 'DRIVE(...)'.",
                             io_standard.name
                         ),
                         drive.file,
@@ -474,7 +483,7 @@ impl Checker<'_> {
                         Severity::Error,
                         DRIVE,
                         format!(
-                            "The STANDARD \"{}\" does not support the drive value \"{}\". Expected {}.",
+                            "IO standard \"{}\" does not support DRIVE({}). Supported drive strengths: {}.",
                             io_standard.name,
                             drive.value,
                             quote_list(&supported.iter().map(|v| v.to_string()).collect::<Vec<_>>())
@@ -496,7 +505,7 @@ impl Checker<'_> {
                         Severity::Error,
                         SLEW,
                         format!(
-                            "The STANDARD \"{}\" does not support slew values.",
+                            "IO standard \"{}\" does not support a SLEW rate attribute. Remove 'SLEW(...)'.",
                             io_standard.name
                         ),
                         slew.file,
@@ -505,12 +514,21 @@ impl Checker<'_> {
                     return None;
                 };
                 if !parsed_slew.is_some_and(|value| supported.contains(&value)) {
+                    let supported_names: Vec<_> = supported
+                        .iter()
+                        .map(|s| match s {
+                            PinSlew::Fast => "FAST".to_owned(),
+                            PinSlew::Slow => "SLOW".to_owned(),
+                        })
+                        .collect();
                     self.emit(
                         Severity::Error,
                         SLEW,
                         format!(
-                            "The STANDARD \"{}\" does not support the slew value \"{}\".",
-                            io_standard.name, slew.value
+                            "IO standard \"{}\" does not support SLEW({}). Supported slew rates: {}.",
+                            io_standard.name,
+                            slew.value,
+                            quote_list(&supported_names)
                         ),
                         slew.file,
                         slew.range,
@@ -524,7 +542,7 @@ impl Checker<'_> {
                         Severity::Error,
                         DIFF_TERM,
                         format!(
-                            "The STANDARD \"{}\" does not support differential termination.",
+                            "IO standard \"{}\" does not support differential termination. Remove 'DIFF_TERM(...)'.",
                             io_standard.name
                         ),
                         diff_term.file,
@@ -547,7 +565,7 @@ impl Checker<'_> {
                         Severity::Error,
                         DIFF_TERM,
                         format!(
-                            "Differential termination requires that VCCO be set to {} but bank {} does not use it.",
+                            "Differential termination requires VCCO = {}, but bank {} uses a different voltage. Move the pin or set 'DIFF_TERM(FALSE)'.",
                             io_standard.vcco, resolved.bank
                         ),
                         diff_term.file,
@@ -586,7 +604,9 @@ impl Checker<'_> {
             self.emit(
                 Severity::Error,
                 TIMING_DIRECTION,
-                format!("INPUT_DELAY cannot be applied to output port \"{port}\"."),
+                format!(
+                    "'INPUT_DELAY' cannot be applied to output port \"{port}\". Use 'OUTPUT_DELAY' instead."
+                ),
                 delay.file,
                 delay.range,
             );
@@ -598,7 +618,9 @@ impl Checker<'_> {
             self.emit(
                 Severity::Error,
                 TIMING_DIRECTION,
-                format!("OUTPUT_DELAY cannot be applied to input port \"{port}\"."),
+                format!(
+                    "'OUTPUT_DELAY' cannot be applied to input port \"{port}\". Use 'INPUT_DELAY' instead."
+                ),
                 delay.file,
                 delay.range,
             );

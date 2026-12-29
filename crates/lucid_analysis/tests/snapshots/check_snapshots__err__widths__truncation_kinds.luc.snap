@@ -2,11 +2,11 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-truncation_kinds.luc:33:21: warning[L0205]: Signal initializer value will be truncated
-truncation_kinds.luc:34:13: warning[L0205]: Port connection value will be truncated
-truncation_kinds.luc:37:33: warning[L0205]: DFF INIT value will be truncated
-truncation_kinds.luc:59:23: warning[L0205]: Assignment value will be truncated
-truncation_kinds.luc:60:24: warning[L0205]: Assignment value will be truncated
-truncation_kinds.luc:61:23: warning[L0205]: Assignment value will be truncated
-truncation_kinds.luc:62:20: warning[L0205]: Assignment value will be truncated
-truncation_kinds.luc:63:28: warning[L0205]: Assignment value will be truncated
+truncation_kinds.luc:33:21: warning[L0205]: Signal initializer value ([8]) is wider than target ([4]) and will be truncated. Slice the desired bits or widen the target.
+truncation_kinds.luc:34:13: warning[L0205]: Port connection value ([8]) is wider than target ([4]) and will be truncated. Slice the desired bits or widen the target.
+truncation_kinds.luc:37:33: warning[L0205]: DFF '#INIT' value ([8]) is wider than the DFF ([4]) and will be truncated. Narrow the value or widen the DFF.
+truncation_kinds.luc:59:23: warning[L0205]: Assignment value ([8]) is wider than target ([4]) and will be truncated. Slice the desired bits or widen the target.
+truncation_kinds.luc:60:24: warning[L0205]: Assignment value ([8]) is wider than target ([4]) and will be truncated. Slice the desired bits or widen the target.
+truncation_kinds.luc:61:23: warning[L0205]: Assignment value ([16]) is wider than target ([4]) and will be truncated. Slice the desired bits or widen the target.
+truncation_kinds.luc:62:20: warning[L0205]: Assignment value ([16]) is wider than target ([4]) and will be truncated. Slice the desired bits or widen the target.
+truncation_kinds.luc:63:28: warning[L0205]: Assignment value ([9]) is wider than target ([4]) and will be truncated. Slice the desired bits or widen the target.

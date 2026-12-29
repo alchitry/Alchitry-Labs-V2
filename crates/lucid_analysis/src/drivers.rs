@@ -46,7 +46,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 range_of(signal),
                 Severity::Warning,
                 crate::codes::INPUT_NEVER_READ,
-                format!("Input '{}' is never read", signal.name),
+                format!(
+                    "Input '{}' is never read. Use it in the module or remove the unused port.",
+                    signal.name
+                ),
                 Vec::new(),
             ),
             SignalKind::Output if signal_writes.is_empty() => emit(
@@ -55,7 +58,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 range_of(signal),
                 Severity::Error,
                 crate::codes::OUTPUT_NEVER_DRIVEN,
-                format!("Output '{}' is never driven", signal.name),
+                format!(
+                    "Output '{}' is never driven. Assign a value to '{}' in an always block or connect it to an instance output.",
+                    signal.name, signal.name
+                ),
                 Vec::new(),
             ),
             SignalKind::InOut | SignalKind::InstanceInOut => {
@@ -66,7 +72,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                         range_of(signal),
                         Severity::Warning,
                         crate::codes::INOUT_NOT_CONNECTED,
-                        format!("Inout '{}' is not connected", signal.name),
+                        format!(
+                            "Inout '{}' is not connected. Connect '{}' to an inout port or remove it.",
+                            signal.name, signal.name
+                        ),
                         Vec::new(),
                     );
                 }
@@ -77,7 +86,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                         range_of(signal),
                         Severity::Warning,
                         crate::codes::INOUT_NEVER_READ,
-                        format!("Inout '{}' is never read", signal.name),
+                        format!(
+                            "Inout '{}' is never read. Read its value or change the port to an output if it is only driven.",
+                            signal.name
+                        ),
                         Vec::new(),
                     );
                 }
@@ -88,7 +100,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                         range_of(signal),
                         Severity::Error,
                         crate::codes::INOUT_NEVER_DRIVEN,
-                        format!("Inout '{}' is never driven", signal.name),
+                        format!(
+                            "Inout '{}' is never driven. Assign a value to '{}' in an always block, connect it to an instance inout, or change it to an input.",
+                            signal.name, signal.name
+                        ),
                         Vec::new(),
                     );
                 }
@@ -101,7 +116,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                         range_of(signal),
                         Severity::Error,
                         crate::codes::SIGNAL_NO_DRIVER,
-                        format!("Signal '{}' is read but has no driver", signal.name),
+                        format!(
+                            "Signal '{}' is read but never driven. Assign a value to '{}' in an always block or add an initializer.",
+                            signal.name, signal.name
+                        ),
                         Vec::new(),
                     );
                 }
@@ -112,7 +130,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                         range_of(signal),
                         Severity::Warning,
                         crate::codes::SIGNAL_NEVER_READ,
-                        format!("Signal '{}' is never read", signal.name),
+                        format!(
+                            "Signal '{}' is never read. Read its value or remove the unused signal.",
+                            signal.name
+                        ),
                         Vec::new(),
                     );
                 }
@@ -125,7 +146,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                         range_of(signal),
                         Severity::Warning,
                         crate::codes::SIGNAL_NEVER_READ,
-                        format!("Variable '{}' is never used", signal.name),
+                        format!(
+                            "Variable '{}' is never used. Use it in the module or remove the unused declaration.",
+                            signal.name
+                        ),
                         Vec::new(),
                     );
                 } else if signal_reads.is_empty() {
@@ -135,7 +159,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                         range_of(signal),
                         Severity::Warning,
                         crate::codes::SIGNAL_NEVER_READ,
-                        format!("Variable '{}' is never read", signal.name),
+                        format!(
+                            "Variable '{}' is never read. Read its value or remove the unused variable.",
+                            signal.name
+                        ),
                         Vec::new(),
                     );
                 }
@@ -148,7 +175,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                         range_of(signal),
                         Severity::Warning,
                         crate::codes::SIGNAL_NEVER_READ,
-                        format!("Memory '{}' is never accessed", signal.name),
+                        format!(
+                            "Memory '{}' is never accessed. Read or write it in the module, or remove the unused memory.",
+                            signal.name
+                        ),
                         Vec::new(),
                     );
                 }
@@ -159,7 +189,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 range_of(signal),
                 Severity::Warning,
                 crate::codes::CONST_NEVER_USED,
-                format!("Const '{}' is never used", signal.name),
+                format!(
+                    "Constant '{}' is never used. Reference it in an expression or remove the unused declaration.",
+                    signal.name
+                ),
                 Vec::new(),
             ),
             SignalKind::DffD if signal_writes.is_empty() => emit(
@@ -168,7 +201,10 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 range_of(signal),
                 Severity::Error,
                 crate::codes::DFF_D_NEVER_DRIVEN,
-                format!("DFF d signal '{}' is never driven", signal.name),
+                format!(
+                    "DFF input '{}' is never driven. Assign a value to '{}' in an always block or connect '.d(...)' on the dff.",
+                    signal.name, signal.name
+                ),
                 Vec::new(),
             ),
             SignalKind::DffQ if signal_reads.is_empty() => emit(
@@ -177,18 +213,31 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 range_of(signal),
                 Severity::Warning,
                 crate::codes::DFF_Q_NEVER_READ,
-                format!("DFF q signal '{}' is never read", signal.name),
+                format!(
+                    "DFF output '{}' is never read. Read '{}', connect '.q(...)', or remove the unused dff.",
+                    signal.name, signal.name
+                ),
                 Vec::new(),
             ),
-            SignalKind::InstanceOutput if !signal.connected && !signal.allow_unconnected => emit(
-                db,
-                file,
-                range_of(signal),
-                Severity::Warning,
-                crate::codes::INSTANCE_OUTPUT_UNCONNECTED,
-                format!("Instance output '{}' is not connected", signal.name),
-                Vec::new(),
-            ),
+            SignalKind::InstanceOutput if !signal.connected && !signal.allow_unconnected => {
+                let port_name = signal
+                    .name
+                    .rsplit_once('.')
+                    .map(|(_, port)| port)
+                    .unwrap_or(&signal.name);
+                emit(
+                    db,
+                    file,
+                    range_of(signal),
+                    Severity::Warning,
+                    crate::codes::INSTANCE_OUTPUT_UNCONNECTED,
+                    format!(
+                        "Instance output '{}' is never used. Connect or read '{}', or add '#[allow(unconnected({port_name}))]' above the instance.",
+                        signal.name, signal.name
+                    ),
+                    Vec::new(),
+                );
+            }
             _ => {}
         }
     }
@@ -202,7 +251,7 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 Severity::Error,
                 crate::codes::LATCH_IN_ALWAYS,
                 format!(
-                    "Signal '{}' is not driven on every path of its always block",
+                    "Signal '{}' is not assigned on every path of this always block (would infer a latch). Assign a default value at the top of the always block or cover all branches.",
                     latch.name
                 ),
                 Vec::new(),
@@ -216,8 +265,8 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 Severity::Error,
                 crate::codes::PARTIAL_DRIVER,
                 format!(
-                    "Signal '{}' is only partially driven (mask: {})",
-                    partial.access.name, partial.mask
+                    "Signal '{}' is only partially driven (bit mask: {}, where 0 = undriven, x = conditional, 1 = driven). Assign a default value to '{}' or drive all remaining bits.",
+                    partial.access.name, partial.mask, partial.access.name
                 ),
                 Vec::new(),
             );
@@ -230,8 +279,8 @@ fn analyze_facts(db: &dyn Db, file: alchitry_diagnostics::FileId, facts: &Module
                 Severity::Error,
                 crate::codes::READ_BEFORE_WRITE,
                 format!(
-                    "Signal '{}' is read before it is written in its always block",
-                    read.name
+                    "Signal '{}' is read before it is assigned in this always block. Assign a value to '{}' before reading it.",
+                    read.name, read.name
                 ),
                 Vec::new(),
             );
@@ -256,7 +305,9 @@ fn check_multiple_drivers(
                         range_of_access(write),
                         Severity::Error,
                         crate::codes::MULTIPLE_DRIVERS,
-                        format!("Signal '{name}' has multiple drivers"),
+                        format!(
+                            "Signal '{name}' is driven from multiple sources. Drive '{name}' in only one always block, initializer, or port connection."
+                        ),
                         vec![Label {
                             file,
                             range: range_of_access(first),

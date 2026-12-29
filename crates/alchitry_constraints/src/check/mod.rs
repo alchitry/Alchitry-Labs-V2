@@ -107,7 +107,10 @@ pub fn check_coverage(
             diagnostics.push(diagnostic(
                 Severity::Error,
                 COVERAGE,
-                format!("Top level port {} isn't constrained.", port.name),
+                format!(
+                    "Top-level port '{}' is not constrained. Add a 'pin' entry for '{}' in an ACF constraint file or remove the unused port.",
+                    port.name, port.name
+                ),
                 port.file,
                 port.range,
             ));
@@ -127,7 +130,7 @@ pub fn check_coverage(
                 Severity::Warning,
                 PARTIAL_COVERAGE,
                 format!(
-                    "Top level port {} is only partially constrained. Missing: {shown}{suffix}.",
+                    "Top-level port '{}' is only partially constrained. Add 'pin' constraints for: {shown}{suffix}.",
                     port.name
                 ),
                 port.file,
@@ -149,7 +152,7 @@ pub fn unsupported_format_diagnostic(
         Severity::Error,
         NATIVE_UNSUPPORTED,
         format!(
-            "{} constraint files are only supported on {vendor} boards, not {}.",
+            "{} constraint files are only supported on {vendor} boards, not {}. Remove this file or use an ACF constraint file instead.",
             format.name(),
             board.name()
         ),
@@ -166,7 +169,10 @@ pub fn not_checked_diagnostic(
     diagnostic(
         Severity::Info,
         NATIVE_UNCHECKED,
-        format!("{} constraints are not checked yet.", format.name()),
+        format!(
+            "{} constraints are not validated in the editor; they will be checked during synthesis and place-and-route.",
+            format.name()
+        ),
         file,
         range,
     )
@@ -242,7 +248,7 @@ impl Checker<'_> {
                     Severity::Error,
                     ATTRIBUTE,
                     format!(
-                        "Unknown clock_group kind \"{other}\". Expected async, exclusive, or physically_exclusive."
+                        "Unknown clock_group kind \"{other}\". Use 'async', 'exclusive', or 'physically_exclusive'."
                     ),
                     file.file,
                     kind_token.text_range(),
@@ -266,7 +272,7 @@ impl Checker<'_> {
             self.emit(
                 Severity::Error,
                 ATTRIBUTE,
-                "clock_group requires at least two clock entries.",
+                "clock_group requires at least two clock entries to declare a relationship between them.",
                 file.file,
                 group.syntax().text_range(),
             );

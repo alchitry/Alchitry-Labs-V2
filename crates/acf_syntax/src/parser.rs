@@ -213,7 +213,10 @@ impl<'a> Parser<'a> {
         self.parse_port_name();
         let pin_name = self.start();
         if !self.eat_name() {
-            self.error("expected pin name", self.current_range());
+            self.error(
+                "Expected a board pin name (e.g. 'P49' or 'B2').",
+                self.current_range(),
+            );
         }
         pin_name.complete(self, K::PIN_NAME);
 
@@ -227,12 +230,15 @@ impl<'a> Parser<'a> {
     fn parse_port_name(&mut self) {
         let marker = self.start();
         if !self.eat_name() {
-            self.error("expected port name", self.current_range());
+            self.error("Expected a top-level port name.", self.current_range());
         }
         self.parse_indices();
         while self.eat(K::DOT) {
             if !self.eat_name() {
-                self.error("expected port member name", self.current_range());
+                self.error(
+                    "Expected a struct member name after '.'.",
+                    self.current_range(),
+                );
                 break;
             }
             self.parse_indices();
@@ -273,7 +279,10 @@ impl<'a> Parser<'a> {
     fn parse_attribute_value(&mut self) {
         let marker = self.start();
         if self.at(K::R_PAREN) || self.at(K::NEWLINE) || self.at_eof() {
-            self.error("expected attribute value", self.current_range());
+            self.error(
+                "Expected an attribute value inside '(...)'.",
+                self.current_range(),
+            );
             marker.complete(self, K::ATTRIBUTE_VALUE);
             return;
         }
@@ -351,10 +360,13 @@ impl<'a> Parser<'a> {
             self.bump();
         } else if !self.at_eof() && !self.at(K::R_BRACE) {
             self.error(
-                "expected newline, semicolon, or end of file",
+                "Expected a newline or ';' after pin constraint.",
                 self.current_range(),
             );
-            self.recover_line("unexpected tokens after pin constraint", true);
+            self.recover_line(
+                "Unexpected tokens after pin constraint. Place attributes before the end of the line or start a new constraint on the next line.",
+                true,
+            );
         }
     }
 
@@ -376,7 +388,10 @@ impl<'a> Parser<'a> {
                 Some(K::CLOCK_GROUP_KW) => self.parse_clock_group(),
                 Some(K::NATIVE_BLOCK) => self.parse_native(),
                 _ if self.looks_like_attribute_block() => self.parse_attribute_block(),
-                _ => self.recover_line("unexpected token in attribute block", true),
+                _ => self.recover_line(
+                    "Unexpected token in attribute block. Expected 'pin', 'clock_group', 'native', or a nested attribute block.",
+                    true,
+                ),
             }
             debug_assert!(self.at_eof() || self.position() > before);
         }
@@ -439,7 +454,10 @@ impl<'a> Parser<'a> {
                     item.complete(self, K::CLOCK_GROUP_ITEM);
                 }
                 _ => {
-                    self.recover_line("unexpected token in clock_group block", true);
+                    self.recover_line(
+                        "Unexpected token in 'clock_group' block. Expected a clock name or '(clk1, clk2)' group.",
+                        true,
+                    );
                 }
             }
             debug_assert!(self.at_eof() || self.position() > before);
@@ -467,7 +485,10 @@ impl<'a> Parser<'a> {
                 Some(K::CLOCK_GROUP_KW) => self.parse_clock_group(),
                 Some(K::NATIVE_BLOCK) => self.parse_native(),
                 _ if self.looks_like_attribute_block() => self.parse_attribute_block(),
-                _ => self.recover_line("unexpected token at top level", false),
+                _ => self.recover_line(
+                    "Unexpected token at top level. Expected 'pin', 'clock_group', 'native', or an attribute block (e.g. 'STANDARD(LVCMOS33) { ... }').",
+                    false,
+                ),
             }
             debug_assert!(self.at_eof() || self.position() > before);
         }

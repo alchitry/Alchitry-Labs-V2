@@ -407,7 +407,7 @@ impl<'db> CheckContext<'db> {
                         range,
                         Severity::Error,
                         codes::INVALID_ATTRIBUTE,
-                        "`#[async_reg]` must be placed on a `dff` or module instance, not on a `module`",
+                        "'#[async_reg]' must be placed on a 'dff' or module instance, not on a 'module' declaration.",
                         Vec::new(),
                     );
                 }
@@ -422,7 +422,7 @@ impl<'db> CheckContext<'db> {
                                 Severity::Error,
                                 codes::INVALID_ATTRIBUTE,
                                 format!(
-                                    "unknown timing attribute endpoint `{}` (expected a port, `dff`, or module instance in this module)",
+                                    "Unknown timing attribute endpoint '{}'. Use the name of a port, 'dff', or module instance declared in this module.",
                                     endpoint.name
                                 ),
                                 Vec::new(),
@@ -435,7 +435,9 @@ impl<'db> CheckContext<'db> {
                         range,
                         Severity::Warning,
                         codes::INVALID_ATTRIBUTE,
-                        format!("unknown attribute `#[{name}]`"),
+                        format!(
+                            "Unknown module attribute '#[{name}]'. Supported attributes are '#[cdc_max_delay(src -> dst)]' and '#[false_path(src -> dst)]'."
+                        ),
                         Vec::new(),
                     );
                 }
@@ -473,7 +475,7 @@ impl<'db> CheckContext<'db> {
                                 range,
                                 Severity::Error,
                                 codes::INVALID_ATTRIBUTE,
-                                "CDC path attributes (`#[cdc_max_delay]` / `#[false_path]`) must be placed on the `module` declaration",
+                                "CDC path attributes ('#[cdc_max_delay]' / '#[false_path]') must be placed on the 'module' declaration, not on a 'dff' or module instance.",
                                 Vec::new(),
                             );
                         }
@@ -486,7 +488,9 @@ impl<'db> CheckContext<'db> {
                                     range,
                                     Severity::Warning,
                                     codes::INVALID_ATTRIBUTE,
-                                    format!("unknown attribute `#[{name}]`"),
+                                    format!(
+                                        "Unknown dff attribute '#[{name}]'. The only supported dff attribute is '#[async_reg]'."
+                                    ),
                                     Vec::new(),
                                 );
                             }
@@ -547,6 +551,22 @@ impl<'db> CheckContext<'db> {
             origin: Origin::LucidSemantic,
         })
         .accumulate(self.db);
+    }
+
+    pub(crate) fn missing_dff_suffix(&self, signal: &ast::Signal) -> Option<String> {
+        let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+        let base = names.first()?;
+        if !self.scope.is_dff(base) {
+            return None;
+        }
+        if (1..=names.len()).any(|count| self.scope.resolve_signal(&names[..count]).is_some()) {
+            return None;
+        }
+        if names.len() == 1 || self.scope.dff_has_struct_member(base, &names[1]) {
+            Some(base.clone())
+        } else {
+            None
+        }
     }
 
     pub(crate) fn evaluate(&self, expression: &ast::Expr) -> ExprInfo {
@@ -744,12 +764,18 @@ impl<'db> CheckContext<'db> {
             return;
         }
         let source = value.width();
+        let format_width =
+            |w: &Width| w.format_with(&|id| self.scope.struct_type(id).map(|s| s.name));
         if !target.can_assign(&source) {
             self.emit(
                 range,
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                format!("{context} width is incompatible with the target"),
+                format!(
+                    "{context} width {} is incompatible with target width {}. Match the dimensions or use '$flatten()' / '$build()'.",
+                    format_width(&source),
+                    format_width(target),
+                ),
                 Vec::new(),
             );
         } else if expression.is_none_or(|expression| {
@@ -761,7 +787,11 @@ impl<'db> CheckContext<'db> {
                 range,
                 Severity::Warning,
                 WIDTH_TRUNCATION,
-                format!("{context} value will be truncated"),
+                format!(
+                    "{context} value ({}) is wider than target ({}) and will be truncated. Slice the desired bits or widen the target.",
+                    format_width(&source),
+                    format_width(target),
+                ),
                 Vec::new(),
             );
         }
@@ -783,7 +813,10 @@ impl<'db> CheckContext<'db> {
                         struct_path.syntax().text_range(),
                         Severity::Error,
                         codes::UNKNOWN_STRUCT,
-                        format!("Unknown struct type '{}'", path.join(".")),
+                        format!(
+                            "Unknown struct type '{}'. Check the spelling or declare the struct in this module or a global block.",
+                            path.join(".")
+                        ),
                         Vec::new(),
                     );
                     Width::Unknown
@@ -831,7 +864,7 @@ impl<'db> CheckContext<'db> {
                     expression.syntax().text_range(),
                     Severity::Error,
                     INVALID_CONSTANT,
-                    "Array size must be greater than zero",
+                    "Array size must be greater than zero. Specify a positive constant integer.",
                     Vec::new(),
                 );
                 None
@@ -842,7 +875,7 @@ impl<'db> CheckContext<'db> {
                     expression.syntax().text_range(),
                     Severity::Error,
                     INVALID_CONSTANT,
-                    "Array size must be a constant number that fits in an integer",
+                    "Array size must be a positive compile-time constant integer (a literal, const, or parameter).",
                     Vec::new(),
                 );
                 None

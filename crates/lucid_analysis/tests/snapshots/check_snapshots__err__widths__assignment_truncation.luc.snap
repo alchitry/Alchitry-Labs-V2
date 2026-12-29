@@ -2,7 +2,7 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-assignment_truncation.luc:2:9: warning[L0507]: Signal 'narrow' is never read
-assignment_truncation.luc:3:9: error[L0506]: Signal 'wide' is read but has no driver
-assignment_truncation.luc:5:18: error[L0514]: Signal 'wide' is read before it is written in its always block
-assignment_truncation.luc:5:18: warning[L0205]: Assignment value will be truncated
+assignment_truncation.luc:2:9: warning[L0507]: Signal 'narrow' is never read. Read its value or remove the unused signal.
+assignment_truncation.luc:3:9: error[L0506]: Signal 'wide' is read but never driven. Assign a value to 'wide' in an always block or add an initializer.
+assignment_truncation.luc:5:18: error[L0514]: Signal 'wide' is read before it is assigned in this always block. Assign a value to 'wide' before reading it.
+assignment_truncation.luc:5:18: warning[L0205]: Assignment value ([8]) is wider than target ([4]) and will be truncated. Slice the desired bits or widen the target.

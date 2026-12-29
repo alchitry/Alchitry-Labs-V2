@@ -52,7 +52,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
 
     fn eval_signal(&mut self, signal: &ast::Signal) -> ExprInfo {
         enum Part {
-            Name(String),
+            Name(String, TextRange),
             Selection(ast::BitSelection),
         }
 
@@ -61,7 +61,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             .children()
             .filter_map(|child| {
                 if let Some(name) = ast::Name::cast(child.clone()) {
-                    Some(Part::Name(name.text()))
+                    Some(Part::Name(name.text(), name.syntax().text_range()))
                 } else {
                     ast::BitSelection::cast(child).map(Part::Selection)
                 }
@@ -70,7 +70,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let names: Vec<_> = parts
             .iter()
             .filter_map(|part| match part {
-                Part::Name(name) => Some(name.clone()),
+                Part::Name(name, _) => Some(name.clone()),
                 Part::Selection(_) => None,
             })
             .collect();
@@ -86,14 +86,19 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let Some((mut resolved_names, mut current)) = resolved else {
             if let Some((code, message)) = self.scope.unresolved_signal(&names) {
                 self.emit(signal.syntax().text_range(), Severity::Error, code, message);
+                if code == crate::codes::MISSING_DFF_SUFFIX {
+                    for expression in crate::eval::select::signal_selection_exprs(signal) {
+                        let _ = self.evaluate(&expression);
+                    }
+                }
             }
             return ExprInfo::poison();
         };
         for part in parts {
             match part {
-                Part::Name(_) if resolved_names > 0 => resolved_names -= 1,
-                Part::Name(name) => {
-                    current = self.select_member(current, &name, signal.syntax().text_range());
+                Part::Name(_, _) if resolved_names > 0 => resolved_names -= 1,
+                Part::Name(name, name_range) => {
+                    current = self.select_member(current, &name, name_range);
                 }
                 Part::Selection(selection) => {
                     if resolved_names > 0
@@ -107,7 +112,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                             selection.syntax().text_range(),
                             Severity::Error,
                             INVALID_DIMENSIONS,
-                            "Bit selection cannot be applied to a non-array namespace or instance",
+                            "Bit selection '[...]' cannot be applied to a non-array namespace or instance. Remove the index.",
                         );
                         return ExprInfo::poison();
                     }
@@ -132,11 +137,20 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     {
                         Value::Undefined(member_type.width.clone())
                     } else {
+                        let available: Vec<_> = struct_type
+                            .members
+                            .iter()
+                            .map(|m| m.name.as_str())
+                            .collect();
                         self.emit(
                             range,
                             Severity::Error,
                             crate::codes::UNKNOWN_STRUCT_MEMBER,
-                            format!("Unknown struct member '{member}'"),
+                            format!(
+                                "Unknown member '{member}' on struct '{}'. Available members: {}.",
+                                struct_type.name,
+                                available.join(", ")
+                            ),
                         );
                         return ExprInfo::poison();
                     }
@@ -150,11 +164,20 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 };
                 let Some(member_type) = struct_type.members.iter().find(|item| item.name == member)
                 else {
+                    let available: Vec<_> = struct_type
+                        .members
+                        .iter()
+                        .map(|m| m.name.as_str())
+                        .collect();
                     self.emit(
                         range,
                         Severity::Error,
                         crate::codes::UNKNOWN_STRUCT_MEMBER,
-                        format!("Unknown struct member '{member}'"),
+                        format!(
+                            "Unknown member '{member}' on struct '{}'. Available members: {}.",
+                            struct_type.name,
+                            available.join(", ")
+                        ),
                     );
                     return ExprInfo::poison();
                 };
@@ -165,7 +188,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     range,
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    format!("Cannot select member '{member}' on a non-struct value"),
+                    format!(
+                        "Cannot access member '.{member}' on a non-struct value. Only structs, dffs ('.d'/'.q'), enums, globals, and module instances support '.' access."
+                    ),
                 );
                 return ExprInfo::poison();
             }
@@ -187,7 +212,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         range,
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "Floating-point literals are only supported in HLS modules or $fixed_point()",
+                        "Floating-point literals are only supported in HLS modules or inside '$fixed_point()' / '$c_fixed_point()' / '$f_fixed_point()'.",
                     );
                 }
                 ExprInfo::poison()
@@ -242,7 +267,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         range,
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "Number width is out of range",
+                        format!(
+                            "Literal width exceeds the maximum supported width ({} bits).",
+                            super::MAX_EVAL_BITS
+                        ),
                     );
                     return ExprInfo::poison();
                 }
@@ -292,7 +320,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 INVALID_CONSTANT,
-                "Invalid numeric literal",
+                format!(
+                    "Invalid numeric literal '{text}'. Check that all digits match the radix ('b' = 0/1/x/z, 'd' = 0-9/x/z, 'h' = 0-9/a-f/x/z)."
+                ),
             );
             return ExprInfo::poison();
         };
@@ -320,12 +350,16 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 .unwrap_or_else(|| u32::try_from(digits.len()).unwrap_or(u32::MAX)),
             _ => 0,
         };
-        if explicit_width.is_some_and(|width| natural_width > width) {
+        if let Some(width) = explicit_width
+            && natural_width > width
+        {
             self.emit(
                 range,
                 Severity::Warning,
                 WIDTH_TRUNCATION,
-                "Literal value is wider than its declared width and will be truncated",
+                format!(
+                    "Literal '{text}' requires {natural_width} bits, which exceeds its declared {width}-bit width and will be truncated. Increase the width prefix or narrow the value."
+                ),
             );
         }
         ExprInfo::new(Value::Bits(bits), Constness::Constant)
@@ -344,7 +378,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 INVALID_CONSTANT,
-                "An empty string is not allowed",
+                "Empty string literal \"\" is not allowed in hardware expressions. Use a non-empty string.",
             );
             return ExprInfo::poison();
         }
@@ -375,7 +409,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 struct_type_ast.syntax().text_range(),
                 Severity::Error,
                 crate::codes::UNKNOWN_STRUCT,
-                format!("Unknown struct type '{}'", path.join(".")),
+                format!(
+                    "Unknown struct type '{}'. Check the spelling or declare the struct in this module or a global block.",
+                    path.join(".")
+                ),
             );
             return ExprInfo::poison();
         };
@@ -386,11 +423,20 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 continue;
             };
             let Some(definition) = struct_type.members.iter().find(|item| item.name == name) else {
+                let available: Vec<_> = struct_type
+                    .members
+                    .iter()
+                    .map(|m| m.name.as_str())
+                    .collect();
                 self.emit(
                     member.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    format!("Unknown struct member '{name}'"),
+                    format!(
+                        "Unknown member '{name}' on struct '{}'. Available members: {}.",
+                        struct_type.name,
+                        available.join(", ")
+                    ),
                 );
                 continue;
             };
@@ -409,7 +455,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     expression.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    format!("Struct member '{name}' has an incompatible width"),
+                    format!(
+                        "Struct member '{name}' has an incompatible width ({actual_width} vs expected {}). Match the member's declared dimensions.",
+                        definition.width
+                    ),
                 );
                 continue;
             }
@@ -418,7 +467,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     expression.syntax().text_range(),
                     Severity::Warning,
                     WIDTH_TRUNCATION,
-                    format!("Struct member '{name}' will be truncated"),
+                    format!(
+                        "Struct member '{name}' value ({actual_width}) is wider than the member ({}) and will be truncated. Slice the desired bits or widen the member.",
+                        definition.width
+                    ),
                 );
             }
             let resized = evaluated
@@ -433,7 +485,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     value.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    format!("Missing struct member '{}'", member.name),
+                    format!(
+                        "Missing required member '{}' in struct literal for '{}'. Add '.{}(...)' to initialize it.",
+                        member.name, struct_type.name, member.name
+                    ),
                 );
             }
         }
@@ -460,7 +515,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     concat.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    "Concatenated values must have compatible dimensions and cannot be structs",
+                    "Concatenation 'c{...}' requires operands with compatible dimensions (all flat bit vectors or arrays with matching element types) and cannot contain structs.",
                 );
                 return ExprInfo::poison();
             }
@@ -512,7 +567,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         prefix.syntax().text_range(),
                         Severity::Error,
                         INVALID_DIMENSIONS,
-                        "Bitwise invert cannot be applied to structs",
+                        "Bitwise invert '~' cannot be applied to a struct. Invert individual members or flatten with '$flatten()' first.",
                     );
                     ExprInfo::poison()
                 }
@@ -543,7 +598,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                "Only single-dimensional values can be negated",
+                "Unary negation '-' only works on flat bit vectors, not multi-dimensional arrays or structs.",
             );
             return ExprInfo::poison();
         }
@@ -588,7 +643,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     range,
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    "Reduction operators cannot be applied to structs",
+                    "Reduction operators ('|', '&', '^') cannot be applied to a struct. Flatten with '$flatten()' first.",
                 );
                 ExprInfo::poison()
             }
@@ -614,7 +669,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 condition_expr.syntax().text_range(),
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                "Ternary condition must be a simple value",
+                "Ternary condition must be a flat bit value, not an array or struct.",
             );
             return ExprInfo::poison();
         }
@@ -623,7 +678,11 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 ternary.syntax().text_range(),
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                "Ternary branches must have compatible dimensions",
+                format!(
+                    "Ternary branches have incompatible dimensions ({} vs {}). Ensure both branches have matching dimensions.",
+                    then_value.width(),
+                    else_value.width()
+                ),
             );
             return ExprInfo::poison();
         };
@@ -667,7 +726,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     array.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    "Array elements must have matching dimensions",
+                    format!(
+                        "Array literal elements must have matching dimensions (expected {element_width}, found {other})."
+                    ),
                 );
                 return ExprInfo::poison();
             }
@@ -701,7 +762,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 count_expr.syntax().text_range(),
                 Severity::Error,
                 INVALID_CONSTANT,
-                "Duplication count must be constant",
+                "Duplication count in 'Nx{...}' must be a compile-time constant integer.",
             );
             return ExprInfo::poison();
         }
@@ -716,7 +777,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 count_expr.syntax().text_range(),
                 Severity::Error,
                 INVALID_CONSTANT,
-                "Duplication count must be a number without x or z values",
+                "Duplication count cannot contain 'x' or 'z' bits.",
             );
             return ExprInfo::poison();
         };
@@ -734,7 +795,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 count_expr.syntax().text_range(),
                 Severity::Error,
                 INVALID_CONSTANT,
-                "Duplication count must be greater than zero",
+                "Duplication count must be greater than zero.",
             );
             return ExprInfo::poison();
         }
@@ -803,7 +864,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     dup.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    "Struct values cannot be duplicated",
+                    "Struct values cannot be duplicated directly with 'Nx{...}'. Use an array literal or flatten with '$flatten()' first.",
                 );
                 return ExprInfo::poison();
             }

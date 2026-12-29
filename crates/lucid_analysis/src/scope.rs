@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::codes;
 use crate::eval::EvalScope;
 use crate::global::GlobalScope;
-use crate::value::{ExprInfo, StructType};
+use crate::value::{ExprInfo, StructType, Width};
 
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
     locals: HashMap<Vec<String>, ExprInfo>,
+    dffs: HashSet<String>,
     params: HashMap<String, ExprInfo>,
     ports: HashMap<String, ExprInfo>,
     globals: GlobalScope,
@@ -24,6 +25,32 @@ impl Scope {
 
     pub fn add_local(&mut self, path: Vec<String>, value: ExprInfo) {
         self.locals.insert(path, value);
+    }
+
+    pub fn add_dff(&mut self, name: impl Into<String>) {
+        self.dffs.insert(name.into());
+    }
+
+    pub fn is_dff(&self, name: &str) -> bool {
+        self.dffs.contains(name)
+    }
+
+    pub fn dff_has_struct_member(&self, dff_name: &str, member: &str) -> bool {
+        let Some(info) = self.locals.get(&vec![dff_name.to_owned(), "q".to_owned()]) else {
+            return false;
+        };
+        let mut width = info.width();
+        loop {
+            match width {
+                Width::Array(_, element) | Width::UnknownArray(element) => width = *element,
+                Width::Struct(id) => {
+                    return self
+                        .struct_type(id)
+                        .is_some_and(|st| st.members.iter().any(|m| m.name == member));
+                }
+                _ => return false,
+            }
+        }
     }
 
     pub fn remove_local(&mut self, path: &[String]) -> Option<ExprInfo> {
@@ -90,6 +117,23 @@ impl EvalScope for Scope {
         {
             return None;
         }
+        if self.dffs.contains(name) {
+            if path.len() == 1 || self.dff_has_struct_member(name, &path[1]) {
+                return Some((
+                    codes::MISSING_DFF_SUFFIX,
+                    format!(
+                        "DFF '{name}' requires a '.d' or '.q' suffix. Use '{name}.q' to read the DFF's value."
+                    ),
+                ));
+            }
+            return Some((
+                codes::UNKNOWN_SIGNAL,
+                format!(
+                    "Unknown member '{}' on DFF '{name}'. Use '{name}.q' to read or '{name}.d' to write a DFF.",
+                    path[1]
+                ),
+            ));
+        }
         if path.len() > 1 {
             if self
                 .globals
@@ -99,7 +143,10 @@ impl EvalScope for Scope {
             {
                 return Some((
                     codes::UNKNOWN_GLOBAL,
-                    format!("Unknown global member '{}.{}'", name, path[1]),
+                    format!(
+                        "Unknown member '{}' in global '{name}'. Check the spelling or declare it inside 'global {name}'.",
+                        path[1]
+                    ),
                 ));
             }
             if name
@@ -109,11 +156,18 @@ impl EvalScope for Scope {
             {
                 return Some((
                     codes::UNKNOWN_GLOBAL,
-                    format!("Unknown global namespace '{name}'"),
+                    format!(
+                        "Unknown global namespace '{name}'. Check the spelling or declare 'global {name}' in a source file."
+                    ),
                 ));
             }
         }
-        Some((codes::UNKNOWN_SIGNAL, format!("Unknown signal '{name}'")))
+        Some((
+            codes::UNKNOWN_SIGNAL,
+            format!(
+                "Unknown signal '{name}'. Check the spelling or declare '{name}' as a port, sig, dff, const, or parameter."
+            ),
+        ))
     }
 
     fn struct_type(&self, id: u32) -> Option<StructType> {
@@ -183,21 +237,21 @@ mod tests {
             scope.unresolved_signal(&["Pins".to_owned(), "MISSING".to_owned()]),
             Some((
                 crate::codes::UNKNOWN_GLOBAL,
-                "Unknown global member 'Pins.MISSING'".to_owned()
+                "Unknown member 'MISSING' in global 'Pins'. Check the spelling or declare it inside 'global Pins'.".to_owned()
             ))
         );
         assert_eq!(
             scope.unresolved_signal(&["Ghost".to_owned(), "VAL".to_owned()]),
             Some((
                 crate::codes::UNKNOWN_GLOBAL,
-                "Unknown global namespace 'Ghost'".to_owned()
+                "Unknown global namespace 'Ghost'. Check the spelling or declare 'global Ghost' in a source file.".to_owned()
             ))
         );
         assert_eq!(
             scope.unresolved_signal(&["missing".to_owned()]),
             Some((
                 crate::codes::UNKNOWN_SIGNAL,
-                "Unknown signal 'missing'".to_owned()
+                "Unknown signal 'missing'. Check the spelling or declare 'missing' as a port, sig, dff, const, or parameter.".to_owned()
             ))
         );
     }

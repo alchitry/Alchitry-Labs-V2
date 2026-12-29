@@ -103,7 +103,7 @@ fn stat(parser: &mut Parser<'_>) {
                 let marker = parser.start();
                 attributes(parser);
                 parser.error(
-                    "attributes are only allowed before modules, dffs, and module instances",
+                    "Attributes '#[...]' are only allowed before modules, dffs, and module instances.",
                     parser.current_range(),
                 );
                 marker.complete(parser, SyntaxKind::ERROR);
@@ -313,7 +313,7 @@ fn assign_block(parser: &mut Parser<'_>) {
                     let err_marker = parser.start();
                     attributes(parser);
                     parser.error(
-                        "attributes inside assignment blocks are only allowed before dffs and module instances",
+                        "Attributes '#[...]' inside connection blocks are only allowed before dffs and module instances.",
                         parser.current_range(),
                     );
                     err_marker.complete(parser, SyntaxKind::ERROR);

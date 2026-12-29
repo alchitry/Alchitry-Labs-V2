@@ -974,20 +974,40 @@ impl CheckContext<'_> {
             .find(|name| self.widths.contains_key(name))
             .unwrap_or_else(|| base_name.clone());
         let target_range = target.syntax().text_range();
-        let target_value = self.evaluate(&ast::Expr::Signal(target.clone()));
+        let missing_dff = self.missing_dff_suffix(&target);
+        let target_value = if let Some(dff_name) = &missing_dff {
+            self.emit(
+                target_range,
+                Severity::Error,
+                crate::codes::MISSING_DFF_SUFFIX,
+                format!(
+                    "DFF '{dff_name}' requires a '.d' or '.q' suffix. Use '{dff_name}.d' to write to the DFF."
+                ),
+                Vec::new(),
+            );
+            for expression in crate::eval::select::signal_selection_exprs(&target) {
+                let _ = self.evaluate(&expression);
+            }
+            ExprInfo::poison()
+        } else {
+            self.evaluate(&ast::Expr::Signal(target.clone()))
+        };
         for expression in crate::eval::select::signal_selection_exprs(&target) {
             self.record_reads(&expression);
         }
-        if self.readonly.contains(&full_name)
-            || self.readonly.contains(&write_name)
-            || self.readonly.contains(base_name)
-            || (!target_value.is_poisoned() && target_value.constness.is_known())
+        if missing_dff.is_none()
+            && (self.readonly.contains(&full_name)
+                || self.readonly.contains(&write_name)
+                || self.readonly.contains(base_name)
+                || (!target_value.is_poisoned() && target_value.constness.is_known()))
         {
             self.emit(
                 target_range,
                 Severity::Error,
                 super::WRITE_READ_ONLY,
-                format!("Cannot write to read-only signal '{full_name}'"),
+                format!(
+                    "Cannot assign to read-only signal '{full_name}'. Only output ports, inout ports, local 'sig's, 'dff.d', and instance inputs can be written."
+                ),
                 Vec::new(),
             );
         }
@@ -1014,7 +1034,9 @@ impl CheckContext<'_> {
             value_expr.syntax().text_range(),
             "Assignment",
         );
-        self.record_write(&write_name, target_range);
+        if missing_dff.is_none() {
+            self.record_write(&write_name, target_range);
+        }
     }
 
     fn check_if(&mut self, if_stat: ast::IfStat) {
@@ -1026,7 +1048,7 @@ impl CheckContext<'_> {
                     condition.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    "If condition must be a simple value",
+                    "If condition must be a single-dimensional bit value, not a multi-dimensional array or struct. Index or compare it to produce a bit value.",
                     Vec::new(),
                 );
             }
@@ -1056,7 +1078,7 @@ impl CheckContext<'_> {
                 expression.syntax().text_range(),
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                "Case expression must be a simple value",
+                "Case selector must be a single-dimensional bit value, not a multi-dimensional array or struct.",
                 Vec::new(),
             );
         }
@@ -1069,7 +1091,7 @@ impl CheckContext<'_> {
                         element.syntax().text_range(),
                         Severity::Error,
                         crate::codes::DUPLICATE_CASE_VALUE,
-                        "Duplicate default case",
+                        "Duplicate 'default:' branch in case statement. Remove the extra 'default:' branch.",
                         Vec::new(),
                     );
                 }
@@ -1082,7 +1104,7 @@ impl CheckContext<'_> {
                         value_expr.syntax().text_range(),
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "Case values must be constant",
+                        "Case branch label must be a compile-time constant (literal, const, enum variant, or parameter).",
                         Vec::new(),
                     );
                 }
@@ -1092,7 +1114,7 @@ impl CheckContext<'_> {
                         value_expr.syntax().text_range(),
                         Severity::Error,
                         INVALID_DIMENSIONS,
-                        "Case value must be a simple value",
+                        "Case branch label must be a single-dimensional bit value, not an array or struct.",
                         Vec::new(),
                     );
                 }
@@ -1104,7 +1126,7 @@ impl CheckContext<'_> {
                             value_expr.syntax().text_range(),
                             Severity::Error,
                             crate::codes::DUPLICATE_CASE_VALUE,
-                            "Duplicate case value",
+                            "Duplicate case branch value. Each branch in a case statement must match a unique constant.",
                             Vec::new(),
                         );
                     }
@@ -1116,7 +1138,9 @@ impl CheckContext<'_> {
                             value_expr.syntax().text_range(),
                             Severity::Error,
                             INVALID_DIMENSIONS,
-                            "Case value is wider than the case expression",
+                            format!(
+                                "Case branch value ({value_width} bits) is wider than the case selector ({selector_width} bits) and can never match. Narrow the case value or widen the selector."
+                            ),
                             Vec::new(),
                         );
                     }
@@ -1128,7 +1152,7 @@ impl CheckContext<'_> {
                         case_block.syntax().text_range(),
                         Severity::Error,
                         crate::codes::CASE_JUNK,
-                        "Unexpected content in case block",
+                        "Unexpected content inside case branch. Place only valid always-block statements after ':'.",
                         Vec::new(),
                     );
                 }
@@ -1144,7 +1168,7 @@ impl CheckContext<'_> {
                 repeat.syntax().text_range(),
                 Severity::Error,
                 INVALID_STATEMENT,
-                "Repeat statement requires 1 to 4 arguments",
+                "Repeat statement requires 1 to 4 arguments: 'repeat (count)' or 'repeat (var, count [, start [, step]])'.",
                 Vec::new(),
             );
             if let Some(block) = repeat.block() {
@@ -1185,7 +1209,7 @@ impl CheckContext<'_> {
                 expressions[0].syntax().text_range(),
                 Severity::Error,
                 crate::codes::INVALID_REPEAT_VARIABLE,
-                "Repeat loop variable must be a signal name",
+                "Repeat loop variable must be a simple identifier name (e.g. 'repeat (i, 8)').",
                 Vec::new(),
             );
         }
@@ -1208,7 +1232,7 @@ impl CheckContext<'_> {
                     step_expr.syntax().text_range(),
                     Severity::Error,
                     INVALID_CONSTANT,
-                    "Repeat step must not be zero",
+                    "Repeat step cannot be 0 (would loop infinitely). Use a non-zero constant integer.",
                     Vec::new(),
                 );
             }
@@ -1245,7 +1269,7 @@ impl CheckContext<'_> {
                             repeat.syntax().text_range(),
                             Severity::Error,
                             INVALID_CONSTANT,
-                            "Repeat loop value is out of range",
+                            "Repeat loop index overflowed 64-bit integer range. Reduce the count, start, or step.",
                             Vec::new(),
                         );
                         break;
@@ -1299,7 +1323,9 @@ impl CheckContext<'_> {
                 range,
                 Severity::Error,
                 INVALID_CONSTANT,
-                format!("{label} must be constant"),
+                format!(
+                    "{label} must be a compile-time constant integer (literal, const, or parameter)."
+                ),
                 Vec::new(),
             );
             return None;
@@ -1311,7 +1337,7 @@ impl CheckContext<'_> {
                 range,
                 Severity::Error,
                 INVALID_CONSTANT,
-                format!("{label} must fit in an integer"),
+                format!("{label} must fit in a 64-bit integer."),
                 Vec::new(),
             );
         }

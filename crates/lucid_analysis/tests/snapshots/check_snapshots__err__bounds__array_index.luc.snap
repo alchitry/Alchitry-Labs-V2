@@ -2,5 +2,5 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-array_index.luc:2:9: warning[L0507]: Signal 'matrix' is never read
-array_index.luc:4:15: error[L0203]: Selection is out of bounds
+array_index.luc:2:9: warning[L0507]: Signal 'matrix' is never read. Read its value or remove the unused signal.
+array_index.luc:4:15: error[L0203]: Index or slice is out of bounds for width [4][8].

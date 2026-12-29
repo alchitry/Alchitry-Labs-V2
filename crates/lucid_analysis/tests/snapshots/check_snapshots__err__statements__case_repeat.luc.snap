@@ -2,12 +2,12 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-case_repeat.luc:2:9: error[L0506]: Signal 'data' is read but has no driver
-case_repeat.luc:3:9: warning[L0507]: Signal 'outputValue' is never read
-case_repeat.luc:5:13: error[L0201]: If condition must be a simple value
-case_repeat.luc:6:13: error[L0513]: Signal 'outputValue' is not driven on every path of its always block
-case_repeat.luc:8:15: error[L0514]: Signal 'data' is read before it is written in its always block
-case_repeat.luc:9:13: error[L0201]: Case value is wider than the case expression
-case_repeat.luc:10:13: error[L0201]: Case value is wider than the case expression
-case_repeat.luc:10:13: error[L0310]: Duplicate case value
-case_repeat.luc:12:9: error[L0304]: Repeat statement requires 1 to 4 arguments
+case_repeat.luc:2:9: error[L0506]: Signal 'data' is read but never driven. Assign a value to 'data' in an always block or add an initializer.
+case_repeat.luc:3:9: warning[L0507]: Signal 'outputValue' is never read. Read its value or remove the unused signal.
+case_repeat.luc:5:13: error[L0201]: If condition must be a single-dimensional bit value, not a multi-dimensional array or struct. Index or compare it to produce a bit value.
+case_repeat.luc:6:13: error[L0513]: Signal 'outputValue' is not assigned on every path of this always block (would infer a latch). Assign a default value at the top of the always block or cover all branches.
+case_repeat.luc:8:15: error[L0514]: Signal 'data' is read before it is assigned in this always block. Assign a value to 'data' before reading it.
+case_repeat.luc:9:13: error[L0201]: Case branch value (8 bits) is wider than the case selector (4 bits) and can never match. Narrow the case value or widen the selector.
+case_repeat.luc:10:13: error[L0201]: Case branch value (8 bits) is wider than the case selector (4 bits) and can never match. Narrow the case value or widen the selector.
+case_repeat.luc:10:13: error[L0310]: Duplicate case branch value. Each branch in a case statement must match a unique constant.
+case_repeat.luc:12:9: error[L0304]: Repeat statement requires 1 to 4 arguments: 'repeat (count)' or 'repeat (var, count [, start [, step]])'.

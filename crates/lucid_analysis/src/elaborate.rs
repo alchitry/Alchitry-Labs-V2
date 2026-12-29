@@ -30,7 +30,9 @@ pub fn elaborate<'db>(db: &'db dyn Db, project: Project) -> Option<Elaboration<'
         Diagnostics(Diagnostic {
             severity: Severity::Error,
             code: crate::codes::UNKNOWN_TOP,
-            message: format!("Unknown top module '{top}'"),
+            message: format!(
+                "Top module '{top}' was not found in the project. Check the project's top module setting or declare 'module {top}'."
+            ),
             file: file.id(db),
             range: TextRange::empty(TextSize::from(0)),
             labels: Vec::new(),
@@ -128,7 +130,7 @@ fn elaborate_node<'db>(
                         severity: Severity::Error,
                         code: crate::codes::INSTANTIATION_LOOP,
                         message: format!(
-                            "Instantiation loop detected for module '{child_module_name}'"
+                            "Instantiation loop detected involving module '{child_module_name}'. Hardware modules cannot instantiate themselves directly or indirectly."
                         ),
                         file: module_id.file(db).id(db),
                         range: TextRange::new(start, end),

@@ -93,7 +93,9 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                 file.id(db),
                                 range,
                                 codes::GLOBAL_NAME_CASE,
-                                format!("Global constant '{name_text}' must use uppercase letters"),
+                                format!(
+                                    "Global constant '{name_text}' must be SCREAMING_SNAKE_CASE (uppercase letters, digits, and underscores)."
+                                ),
                                 Vec::new(),
                             );
                         }
@@ -106,7 +108,9 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                 file.id(db),
                                 range,
                                 DUPLICATE_GLOBAL_MEMBER,
-                                format!("Duplicate global name '{name_text}'"),
+                                format!(
+                                    "Duplicate member '{name_text}' in global '{global_name}'. Rename or remove one of the declarations."
+                                ),
                                 vec![Label {
                                     file: previous_file,
                                     range: previous_range,
@@ -135,7 +139,7 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                 name.syntax().text_range(),
                                 codes::GLOBAL_NAME_CASE,
                                 format!(
-                                    "Enum name '{enum_name}' must start uppercase and contain a lowercase letter"
+                                    "Enum name '{enum_name}' must be PascalCase (start with an uppercase letter and contain at least one lowercase letter, e.g. 'State')."
                                 ),
                                 Vec::new(),
                             );
@@ -152,7 +156,9 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                 file.id(db),
                                 name.syntax().text_range(),
                                 DUPLICATE_GLOBAL_MEMBER,
-                                format!("Duplicate global name '{enum_name}'"),
+                                format!(
+                                    "Duplicate member '{enum_name}' in global '{global_name}'. Rename or remove one of the declarations."
+                                ),
                                 Vec::new(),
                             );
                         }
@@ -169,7 +175,7 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                     file.id(db),
                                     variant_range,
                                     ENUM_WIDTH_RESERVED,
-                                    "WIDTH is reserved inside enums".to_owned(),
+                                    "'WIDTH' is a reserved built-in member on enums. Rename this enum member.".to_owned(),
                                     Vec::new(),
                                 );
                             }
@@ -180,7 +186,7 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                     variant_range,
                                     codes::GLOBAL_NAME_CASE,
                                     format!(
-                                        "Enum member '{variant_name}' must use uppercase letters"
+                                        "Enum member '{variant_name}' must be SCREAMING_SNAKE_CASE (uppercase letters, digits, and underscores)."
                                     ),
                                     Vec::new(),
                                 );
@@ -193,7 +199,9 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                     file.id(db),
                                     variant_range,
                                     DUPLICATE_GLOBAL_MEMBER,
-                                    format!("Duplicate enum member '{variant_name}'"),
+                                    format!(
+                                        "Duplicate enum member '{variant_name}' in enum '{enum_name}'. Rename or remove the duplicate."
+                                    ),
                                     vec![Label {
                                         file: file.id(db),
                                         range: previous_range,
@@ -240,7 +248,7 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                 name.syntax().text_range(),
                                 codes::MODULE_NAME_CASE,
                                 format!(
-                                    "Struct name '{struct_name}' must start with a lowercase letter"
+                                    "Struct name '{struct_name}' must start with a lowercase letter (snake_case)."
                                 ),
                                 Vec::new(),
                             );
@@ -254,7 +262,9 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                 file.id(db),
                                 name.syntax().text_range(),
                                 DUPLICATE_GLOBAL_MEMBER,
-                                format!("Duplicate global name '{struct_name}'"),
+                                format!(
+                                    "Duplicate member '{struct_name}' in global '{global_name}'. Rename or remove one of the declarations."
+                                ),
                                 vec![Label {
                                     file: previous_file,
                                     range: previous_range,
@@ -278,7 +288,7 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                     member_range,
                                     codes::MODULE_NAME_CASE,
                                     format!(
-                                        "Struct member '{member_text}' must start with a lowercase letter"
+                                        "Struct member '{member_text}' must start with a lowercase letter (snake_case)."
                                     ),
                                     Vec::new(),
                                 );
@@ -291,7 +301,9 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
                                     file.id(db),
                                     member_range,
                                     DUPLICATE_GLOBAL_MEMBER,
-                                    format!("Duplicate struct member '{member_text}'"),
+                                    format!(
+                                        "Duplicate struct member '{member_text}' in struct '{struct_name}'. Rename or remove the duplicate."
+                                    ),
                                     vec![Label {
                                         file: file.id(db),
                                         range: previous_range,

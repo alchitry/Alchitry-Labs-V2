@@ -345,9 +345,87 @@ module m #(
         .filter(|d| d.severity == Severity::Warning && d.code == "L0205")
         .collect();
     assert_eq!(warnings.len(), 1, "{diags:#?}");
-    assert_eq!(warnings[0].message, "DFF INIT value will be truncated");
+    assert!(
+        warnings[0].message.contains("DFF '#INIT' value")
+            && warnings[0].message.contains("will be truncated"),
+        "{}",
+        warnings[0].message
+    );
     assert!(
         diags.iter().all(|d| d.severity != Severity::Error),
         "{diags:#?}"
+    );
+}
+
+#[test]
+fn missing_dff_suffix_suggests_q_for_reads_and_d_for_writes() {
+    let diags = diagnostics(
+        "\
+module child (input a[8], output b[8]) {
+    always {
+        b = a
+    }
+}
+module top (input clk, output out[8]) {
+    struct pkt { val[8] }
+    .clk(clk) {
+        dff count[8]
+        dff arr[4][8]
+        dff idx[2]
+        dff p<pkt>
+        dff sink[8]
+        dff src[8] (.d(count), .q(sink))
+    }
+    child u (.a(count), .b(sink))
+    always {
+        count = 8d1
+        arr[idx] = p.val
+        p.val = arr[idx]
+        out = count + src.q + u.b
+    }
+}
+",
+    );
+    let dff_diags: Vec<_> = diags.iter().filter(|d| d.code == "L0115").collect();
+    let msgs: Vec<&str> = dff_diags.iter().map(|d| d.message.as_str()).collect();
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Use 'count.d' to write to the DFF.")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Use 'count.q' to read the DFF's value.")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Use 'arr.d' to write to the DFF.")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Use 'arr.q' to read the DFF's value.")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Use 'idx.q' to read the DFF's value.")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Use 'p.d' to write to the DFF.")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Use 'p.q' to read the DFF's value.")),
+        "{msgs:#?}"
+    );
+    assert!(
+        msgs.iter()
+            .any(|m| m.contains("Use 'sink.d' to write to the DFF.")),
+        "{msgs:#?}"
     );
 }

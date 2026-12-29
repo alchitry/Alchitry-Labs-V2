@@ -56,8 +56,8 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             let Some(evaluated) = self.eval_selection_index(
                 &index_expr,
                 true,
-                "Array index must be a simple value",
-                "Array index must fit into an integer",
+                "Array index must be a flat bit value, not a multi-dimensional array or struct.",
+                "Array index must fit in a 64-bit integer.",
             ) else {
                 return ExprInfo::poison();
             };
@@ -84,8 +84,8 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     let Some(evaluated) = self.eval_selection_index(
                         index_expr,
                         false,
-                        "Bit index must be a simple value",
-                        "Bit index must fit into an integer",
+                        "Bit index must be a flat bit value, not a multi-dimensional array or struct.",
+                        "Bit index must fit in a 64-bit integer.",
                     ) else {
                         return ExprInfo::poison();
                     };
@@ -112,25 +112,25 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     if !self.validate_index_width(
                         &high_info,
                         selector_range,
-                        "Bit selection values must be simple",
+                        "Bit selection bounds must be flat bit values, not arrays or structs.",
                     ) || !self.validate_index_width(
                         &low_info,
                         selector_range,
-                        "Bit selection values must be simple",
+                        "Bit selection bounds must be flat bit values, not arrays or structs.",
                     ) {
                         return ExprInfo::poison();
                     }
                     let Some(high_int) = self.extract_index_integer(
                         &high_info,
                         selector_range,
-                        "Bit selection must fit into an integer",
+                        "Bit selection bound must fit in a 64-bit integer.",
                     ) else {
                         return ExprInfo::poison();
                     };
                     let Some(low_int) = self.extract_index_integer(
                         &low_info,
                         selector_range,
-                        "Bit selection must fit into an integer",
+                        "Bit selection bound must fit in a 64-bit integer.",
                     ) else {
                         return ExprInfo::poison();
                     };
@@ -143,12 +143,14 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                             .checked_sub(low)
                             .and_then(|diff| diff.checked_add(1))
                             .and_then(|width| u32::try_from(width).ok()),
-                        (Some(_), Some(_)) => {
+                        (Some(high), Some(low)) => {
                             self.emit(
                                 selector_range,
                                 Severity::Error,
                                 INVALID_BOUNDS,
-                                "Bit selection upper bound must be greater than or equal to its lower bound",
+                                format!(
+                                    "Bit slice upper bound ({high}) must be greater than or equal to lower bound ({low}). Write '[{low}:{high}]' (high:low) instead."
+                                ),
                             );
                             return ExprInfo::poison();
                         }
@@ -182,7 +184,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             if !self.validate_index_width(
                 &start_info,
                 start_expr.syntax().text_range(),
-                "Bit selector start must be a simple value",
+                "Bit selector start must be a flat bit value, not an array or struct.",
             ) {
                 return ExprInfo::poison();
             }
@@ -198,7 +200,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     size_expr.syntax().text_range(),
                     Severity::Error,
                     INVALID_CONSTANT,
-                    "Fixed-width selector size must be a constant positive integer",
+                    "Fixed-width selector size must be a positive compile-time constant integer (e.g. 'sig[start+:8]').",
                 );
                 return ExprInfo::poison();
             };
@@ -207,14 +209,14 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     size_expr.syntax().text_range(),
                     Severity::Error,
                     INVALID_CONSTANT,
-                    "Fixed-width selector size must be greater than zero",
+                    "Fixed-width selector size must be greater than zero.",
                 );
                 return ExprInfo::poison();
             }
             let Some(start) = self.extract_index_integer(
                 &start_info,
                 start_expr.syntax().text_range(),
-                "Bit selector start must fit into an integer",
+                "Bit selector start must fit in a 64-bit integer.",
             ) else {
                 return ExprInfo::poison();
             };
@@ -292,15 +294,24 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
 
     fn selection_error(
         &mut self,
-        _value: ExprInfo,
+        value: ExprInfo,
         error: SelectionError,
         range: TextRange,
     ) -> ExprInfo {
+        let width = value.width();
         let message = match error {
-            SelectionError::NotArray => "Selection applied to a value that is not an array",
-            SelectionError::NotSimple => "Bit selection requires a simple value",
-            SelectionError::OutOfBounds => "Selection is out of bounds",
-            SelectionError::InvalidRange => "Invalid bit selection range",
+            SelectionError::NotArray => format!(
+                "Array index '[...]' cannot be applied to a value of type {width} (not an array or bit vector)."
+            ),
+            SelectionError::NotSimple => {
+                format!("Bit selection requires a bit vector or array, not {width}.")
+            }
+            SelectionError::OutOfBounds => {
+                format!("Index or slice is out of bounds for width {width}.")
+            }
+            SelectionError::InvalidRange => format!(
+                "Invalid bit selection range for width {width}. Ensure bounds are within range and ordered high:low."
+            ),
         };
         self.emit(range, Severity::Error, INVALID_BOUNDS, message);
         ExprInfo::poison()

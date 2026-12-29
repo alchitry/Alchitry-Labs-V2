@@ -161,7 +161,9 @@ impl Workspace {
             self.project_load_diagnostics.push(project_diagnostic(
                 Severity::Error,
                 UNKNOWN_BOARD,
-                format!("Unknown board \"{board_name}\"."),
+                format!(
+                    "Unknown board \"{board_name}\". Select a supported Alchitry board in Project Settings."
+                ),
                 alp_file,
                 string_value_range(&text, board_name),
             ));
@@ -418,7 +420,7 @@ impl Workspace {
                 self.project_load_diagnostics.push(Diagnostic {
                     severity: Severity::Error,
                     code: MULTIPLE_TOPS,
-                    message: "Multiple top files are selected in the project.".to_owned(),
+                    message: "Multiple top files are selected in the project. Keep '\"top\": true' on only one source file.".to_owned(),
                     file: alp_file,
                     range: extra.range,
                     labels: vec![Label {
@@ -435,7 +437,7 @@ impl Workspace {
             self.project_load_diagnostics.push(project_diagnostic(
                 Severity::Error,
                 MISSING_TOP,
-                "No top source file is selected in the project.",
+                "No top source file is selected in the project. Mark one source file as the top module.",
                 alp_file,
                 key_value_range(&text, "sourceFiles"),
             ));
@@ -447,7 +449,9 @@ impl Workspace {
                 self.project_load_diagnostics.push(project_diagnostic(
                     Severity::Error,
                     UNKNOWN_TOP,
-                    format!("Top module \"{explicit_top}\" was not found."),
+                    format!(
+                        "Top module \"{explicit_top}\" was not found. Check the module name or update the project's top setting."
+                    ),
                     alp_file,
                     string_value_range(&text, explicit_top),
                 ));
@@ -463,7 +467,7 @@ impl Workspace {
                         Severity::Error,
                         TOP_WITHOUT_MODULE,
                         format!(
-                            "Top source file {} does not contain a module.",
+                            "Top source file {} does not contain a module declaration. Add a module or select a different top file.",
                             candidate.path.display()
                         ),
                         alp_file,
@@ -740,7 +744,7 @@ impl Workspace {
                     severity: Severity::Error,
                     code: IP_PART_MISMATCH,
                     message: format!(
-                        "IP core \"{}\" targets FPGA part \"{part}\", but the selected board uses \"{}\".",
+                        "IP core \"{}\" targets FPGA part \"{part}\", which does not match the selected board's FPGA (\"{}\"). Regenerate the IP core for this board.",
                         core.name,
                         board.fpga_part()
                     ),

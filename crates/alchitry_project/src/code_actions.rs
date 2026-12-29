@@ -30,9 +30,6 @@ impl Workspace {
         let Some(file_data) = self.file(file).cloned() else {
             return Vec::new();
         };
-        if file_data.language != Language::Lucid {
-            return Vec::new();
-        }
         let diagnostics: Vec<Diagnostic> = self
             .diagnostics()
             .into_iter()
@@ -40,10 +37,18 @@ impl Workspace {
             .collect();
         let text = &file_data.text;
         let query_range = normalize_query_range(text, range);
+
+        if file_data.language == Language::Acf {
+            return self.acf_code_actions(file, text, query_range, &diagnostics);
+        }
+        if file_data.language != Language::Lucid {
+            return Vec::new();
+        }
         let parsed = lucid_syntax::parse(text);
         let root = parsed.tree();
 
         let mut actions = Vec::new();
+        self.collect_lucid_file_actions(file, text, &root, query_range, &diagnostics, &mut actions);
         for item in root.items() {
             let ast::Item::Module(module) = item else {
                 continue;
@@ -104,6 +109,7 @@ impl Workspace {
                         diagnostics,
                         actions,
                     );
+                    self.collect_dff_diagnostic_actions(file, text, &dff, diagnostics, actions);
                 } else if let Some(instance) = ast::ModuleInst::cast(node.clone()) {
                     self.collect_instance_connection_actions(
                         file,
@@ -111,6 +117,13 @@ impl Workspace {
                         &instance,
                         &scope_signals,
                         &wired_instance_ports,
+                        diagnostics,
+                        actions,
+                    );
+                    self.collect_instance_diagnostic_actions(
+                        file,
+                        text,
+                        &instance,
                         diagnostics,
                         actions,
                     );
@@ -832,7 +845,7 @@ fn collect_dff_connection_actions(
     }
 }
 
-fn insert_connections_edit(
+pub(crate) fn insert_connections_edit(
     text: &str,
     decl_node: &SyntaxNode,
     inst_cons: Option<ast::InstCons>,
@@ -1104,7 +1117,7 @@ fn collect_drive_signal_actions(
                     .or_else(|| extract_single_quoted(&diag.message))
                     .map(|name| (name, None))
             }
-            codes::LATCH_IN_ALWAYS => {
+            codes::LATCH_IN_ALWAYS | codes::PARTIAL_DRIVER => {
                 if !ranges_intersect(diag.range, range) {
                     continue;
                 }
@@ -1289,6 +1302,42 @@ fn collect_removal_actions(
                     diagnostic_code: Some(codes::SIGNAL_NEVER_READ.to_owned()),
                 });
             }
+            codes::DFF_Q_NEVER_READ => {
+                let Some(dff) = find_dff_for_diag(module, diag.range) else {
+                    continue;
+                };
+                let Some(dff_name) = dff.name().map(|name| name.text()) else {
+                    continue;
+                };
+                let dff_range = dff.syntax().text_range();
+                if !ranges_intersect(dff_range, range) && !ranges_intersect(diag.range, range) {
+                    continue;
+                }
+                let mut edits = vec![(file, removal_range(text, dff_range), String::new())];
+                if let Some(body) = module.body() {
+                    for assign in body
+                        .syntax()
+                        .descendants()
+                        .filter_map(ast::AssignStat::cast)
+                    {
+                        if assign_target_base(&assign).as_deref() == Some(dff_name.as_str()) {
+                            edits.push((
+                                file,
+                                removal_range(text, assign.syntax().text_range()),
+                                String::new(),
+                            ));
+                        }
+                    }
+                }
+                edits = merge_non_overlapping_removals(edits);
+                actions.push(WorkspaceCodeAction {
+                    title: format!("Remove unused DFF '{dff_name}'"),
+                    kind: CodeActionKind::QuickFix,
+                    edits,
+                    is_preferred: true,
+                    diagnostic_code: Some(codes::DFF_Q_NEVER_READ.to_owned()),
+                });
+            }
             codes::CONST_NEVER_USED => {
                 let Some(constant) = find_const_for_diag(module, diag.range) else {
                     continue;
@@ -1455,7 +1504,7 @@ fn assign_target_display(assign: &ast::AssignStat) -> Option<String> {
     (!names.is_empty()).then(|| names.join("."))
 }
 
-fn extract_single_quoted(message: &str) -> Option<String> {
+pub(crate) fn extract_single_quoted(message: &str) -> Option<String> {
     let start = message.find('\'')? + 1;
     let end = message[start..].find('\'')? + start;
     Some(message[start..end].to_owned())
@@ -1480,7 +1529,7 @@ fn brace_offsets(node: &SyntaxNode) -> Option<(usize, usize)> {
     Some((l_end?, r_start?))
 }
 
-fn removal_range(text: &str, node_range: TextRange) -> TextRange {
+pub(crate) fn removal_range(text: &str, node_range: TextRange) -> TextRange {
     let bytes = text.as_bytes();
     let mut start = usize::from(node_range.start()).min(bytes.len());
     let mut end = usize::from(node_range.end()).min(bytes.len());
@@ -1567,7 +1616,7 @@ fn normalize_query_range(text: &str, range: TextRange) -> TextRange {
     range
 }
 
-fn ranges_intersect(a: TextRange, b: TextRange) -> bool {
+pub(crate) fn ranges_intersect(a: TextRange, b: TextRange) -> bool {
     if b.is_empty() {
         a.contains_inclusive(b.start())
     } else if a.is_empty() {
@@ -1577,12 +1626,12 @@ fn ranges_intersect(a: TextRange, b: TextRange) -> bool {
     }
 }
 
-fn line_start_offset(text: &str, offset: usize) -> usize {
+pub(crate) fn line_start_offset(text: &str, offset: usize) -> usize {
     let clamped = offset.min(text.len());
     text[..clamped].rfind('\n').map_or(0, |newline| newline + 1)
 }
 
-fn line_indent(text: &str, offset: usize) -> &str {
+pub(crate) fn line_indent(text: &str, offset: usize) -> &str {
     let start = line_start_offset(text, offset);
     let end = text[start..]
         .bytes()
@@ -1590,6 +1639,60 @@ fn line_indent(text: &str, offset: usize) -> &str {
         .count()
         + start;
     &text[start..end]
+}
+
+pub(crate) fn best_name_suggestions(
+    needle: &str,
+    candidates: &[String],
+    max_results: usize,
+) -> Vec<String> {
+    if needle.is_empty() || candidates.is_empty() || max_results == 0 {
+        return Vec::new();
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    let max_dist = match needle.len() {
+        0..=2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    };
+    let mut scored: Vec<(usize, String)> = Vec::new();
+    let mut seen = HashSet::new();
+    for candidate in candidates {
+        if candidate == needle || !seen.insert(candidate.as_str()) {
+            continue;
+        }
+        let cand_lower = candidate.to_ascii_lowercase();
+        if cand_lower == needle_lower {
+            scored.push((0, candidate.clone()));
+            continue;
+        }
+        let dist = levenshtein(&needle_lower, &cand_lower);
+        if dist <= max_dist {
+            scored.push((dist, candidate.clone()));
+        }
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, name)| name)
+        .collect()
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }
 
 fn indent_unit(text: &str) -> &'static str {
@@ -2261,6 +2364,863 @@ module top (output out) {
         assert!(
             lucid_syntax::parse(&updated).errors().is_empty(),
             "{updated}"
+        );
+    }
+
+    #[test]
+    fn quick_fix_adds_and_updates_allow_unconnected_annotation_for_unused_outputs() {
+        let source = "\
+module child (input clk, output used_out, output unused_a, output unused_b) {
+    always {
+        used_out = clk
+        unused_a = 0
+        unused_b = 1
+    }
+}
+module top (input clk, output led) {
+    child u_child (.clk(clk))
+    always {
+        led = u_child.used_out
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+        let diags = workspace.diagnostics();
+        let l0511: Vec<_> = diags
+            .iter()
+            .filter(|d| d.file == file && d.code == "L0511")
+            .collect();
+        assert_eq!(l0511.len(), 2, "{diags:#?}");
+        assert!(
+            l0511[0].message.contains("#[allow(unconnected("),
+            "{}",
+            l0511[0].message
+        );
+
+        let actions = workspace.code_actions(file, offset_of(source, "u_child"));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Add #[allow(unconnected(unused_a, unused_b))]")
+            .expect("expected pre-populated #[allow(unconnected(...))] quick fix");
+        assert_eq!(fix.kind, CodeActionKind::QuickFix);
+        assert!(fix.is_preferred);
+        assert_eq!(fix.diagnostic_code.as_deref(), Some("L0511"));
+
+        let updated = apply_edits(source, file, fix);
+        assert!(
+            updated.contains(
+                "    #[allow(unconnected(unused_a, unused_b))]\n    child u_child (.clk(clk))"
+            ),
+            "{updated}"
+        );
+        assert!(
+            lucid_syntax::parse(&updated).errors().is_empty(),
+            "{updated}"
+        );
+        workspace
+            .upsert_file("top.luc", &updated, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == file && d.code == "L0511")),
+            "expected L0511 resolved, got: {:?}",
+            workspace.diagnostics()
+        );
+
+        // When an existing `#[allow(unconnected(unused_a))]` is present, applying the quick fix
+        // appends the remaining unused output instead of adding a duplicate attribute.
+        let partial_source = source.replace(
+            "    child u_child (.clk(clk))",
+            "    #[allow(unconnected(unused_a))]\n    child u_child (.clk(clk))",
+        );
+        workspace
+            .upsert_file("top.luc", &partial_source, FileRole::Source)
+            .unwrap();
+        let partial_actions = workspace.code_actions(file, offset_of(&partial_source, "u_child"));
+        let append_fix = partial_actions
+            .iter()
+            .find(|a| a.title == "Add 'unused_b' to #[allow(unconnected(...))]")
+            .expect("expected append quick fix for existing #[allow(unconnected(...))]");
+        let appended = apply_edits(&partial_source, file, append_fix);
+        assert!(
+            appended.contains("#[allow(unconnected(unused_a, unused_b))]"),
+            "{appended}"
+        );
+        workspace
+            .upsert_file("top.luc", &appended, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == file && d.code == "L0511")),
+            "expected L0511 resolved after append, got: {:?}",
+            workspace.diagnostics()
+        );
+    }
+
+    #[test]
+    fn quick_fix_adds_missing_required_parameters_on_module_instance() {
+        let source = "\
+module child #(WIDTH : WIDTH > 0, OFFSET) (input clk, output q[WIDTH]) {
+    always {
+        q = clk ? OFFSET : 0
+    }
+}
+module top (input clk, output led) {
+    child u_child (.clk(clk))
+    always {
+        led = u_child.q[0]
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .any(|d| d.file == file && d.code == "L0402")
+        );
+        let actions = workspace.code_actions(file, offset_of(source, "u_child"));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Add all missing required parameters")
+            .expect("expected missing parameters quick fix");
+        assert!(fix.is_preferred);
+        let updated = apply_edits(source, file, fix);
+        assert!(
+            updated.contains("child u_child (.clk(clk), #WIDTH(1), #OFFSET(0))"),
+            "{updated}"
+        );
+        workspace
+            .upsert_file("top.luc", &updated, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == file && d.code == "L0402")),
+            "expected L0402 resolved, got: {:?}",
+            workspace.diagnostics()
+        );
+    }
+
+    #[test]
+    fn quick_fix_resolves_dff_reset_conflict_and_unused_dff() {
+        let source = "\
+module top (input clk, input rst, output out) {
+    dff reg_a (.clk(clk), .rst(rst), .arst(rst))
+    dff dead_reg (.clk(clk))
+    always {
+        reg_a.d = !reg_a.q
+        dead_reg.d = 1
+        out = reg_a.q
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+        let actions = workspace.code_actions(file, offset_of(source, ".arst(rst)"));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Remove '.arst(...)' (keep synchronous reset)")
+            .expect("expected reset conflict quick fix");
+        assert_eq!(fix.diagnostic_code.as_deref(), Some("L0412"));
+        let updated = apply_edits(source, file, fix);
+        assert!(!updated.contains(".arst"), "{updated}");
+        assert!(
+            lucid_syntax::parse(&updated).errors().is_empty(),
+            "{updated}"
+        );
+
+        workspace
+            .upsert_file("top.luc", &updated, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == file && d.code == "L0412"))
+        );
+
+        // Unused DFF quick fix removes both declaration and dead `.d` assignment.
+        let dff_actions = workspace.code_actions(file, offset_of(&updated, "dead_reg"));
+        let remove_dff = dff_actions
+            .iter()
+            .find(|a| a.title == "Remove unused DFF 'dead_reg'")
+            .expect("expected remove unused DFF quick fix");
+        assert_eq!(remove_dff.diagnostic_code.as_deref(), Some("L0510"));
+        let cleaned = apply_edits(&updated, file, remove_dff);
+        assert!(!cleaned.contains("dead_reg"), "{cleaned}");
+        workspace
+            .upsert_file("top.luc", &cleaned, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace.diagnostics().iter().all(|d| d.file != file),
+            "expected zero diagnostics after both fixes, got: {:?}",
+            workspace.diagnostics()
+        );
+    }
+
+    #[test]
+    fn quick_fix_fixes_naming_case_deprecated_width_and_swapped_slice() {
+        let source = "\
+module top (input clk, input data[4][8], output out[4]) {
+    const myConst = $width(data, 1)
+    always {
+        out = data[0][0:3] + (clk ? myConst[3:0] : 0)
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+
+        // 1. Naming case fix renames both declaration and usage.
+        let case_actions = workspace.code_actions(file, offset_of(source, "myConst"));
+        let rename_fix = case_actions
+            .iter()
+            .find(|a| a.title == "Rename 'myConst' to 'MY_CONST'")
+            .expect("expected naming case quick fix");
+        let after_rename = apply_edits(source, file, rename_fix);
+        assert!(after_rename.contains("const MY_CONST ="), "{after_rename}");
+        assert!(after_rename.contains("MY_CONST[3:0]"), "{after_rename}");
+        workspace
+            .upsert_file("top.luc", &after_rename, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == file && d.code == "L0301"))
+        );
+
+        // 2. Deprecated `$width(data, 1)` -> `$width(data[0])`.
+        let width_actions = workspace.code_actions(file, offset_of(&after_rename, ", 1)"));
+        let width_fix = width_actions
+            .iter()
+            .find(|a| a.title == "Replace with '$width(data[0])'")
+            .expect("expected deprecated $width quick fix");
+        assert_eq!(width_fix.diagnostic_code.as_deref(), Some("L0206"));
+        let after_width = apply_edits(&after_rename, file, width_fix);
+        assert!(after_width.contains("$width(data[0])"), "{after_width}");
+        workspace
+            .upsert_file("top.luc", &after_width, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == file && d.code == "L0206"))
+        );
+
+        // 3. Reversed bit slice `[0:3]` -> `[3:0]`.
+        let slice_actions = workspace.code_actions(file, offset_of(&after_width, "[0:3]"));
+        let slice_fix = slice_actions
+            .iter()
+            .find(|a| a.title == "Swap slice bounds to '[3:0]'")
+            .expect("expected swapped slice quick fix");
+        assert_eq!(slice_fix.diagnostic_code.as_deref(), Some("L0203"));
+        let after_slice = apply_edits(&after_width, file, slice_fix);
+        assert!(after_slice.contains("data[0][3:0]"), "{after_slice}");
+        workspace
+            .upsert_file("top.luc", &after_slice, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == file && d.code == "L0203"))
+        );
+    }
+
+    #[test]
+    fn quick_fix_suggests_typos_and_fixes_partial_driver_and_struct_members() {
+        let source = "\
+module top (input clk, output out[8]) {
+    struct pkt { a[4], b[4] }
+    sig value[8]
+    const P = <pkt>(.a(4d1))
+    always {
+        value[3:0] = P.a
+        out = valu + clk
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+
+        // 1. Unknown signal typo `valu` -> `value`.
+        let typo_actions = workspace.code_actions(file, offset_of(source, "valu "));
+        let typo_fix = typo_actions
+            .iter()
+            .find(|a| a.title == "Replace 'valu' with 'value'")
+            .expect("expected typo quick fix for 'valu'");
+        assert_eq!(typo_fix.diagnostic_code.as_deref(), Some("L0110"));
+        let after_typo = apply_edits(source, file, typo_fix);
+        assert!(after_typo.contains("out = value + clk"), "{after_typo}");
+
+        // 2. Missing struct member `.b(0)`.
+        workspace
+            .upsert_file("top.luc", &after_typo, FileRole::Source)
+            .unwrap();
+        let struct_actions = workspace.code_actions(file, offset_of(&after_typo, "<pkt>"));
+        let struct_fix = struct_actions
+            .iter()
+            .find(|a| a.title == "Add missing struct member '.b(0)'")
+            .expect("expected missing struct member quick fix");
+        let after_struct = apply_edits(&after_typo, file, struct_fix);
+        assert!(
+            after_struct.contains("<pkt>(.a(4d1), .b(0))"),
+            "{after_struct}"
+        );
+
+        // 3. Partial driver on `value` -> assigns default `value = 0` at top of always block.
+        workspace
+            .upsert_file("top.luc", &after_struct, FileRole::Source)
+            .unwrap();
+        let partial_actions = workspace.code_actions(file, offset_of(&after_struct, "value[3:0]"));
+        let partial_fix = partial_actions
+            .iter()
+            .find(|a| a.title == "Assign default value (0) to 'value'")
+            .expect("expected partial driver quick fix");
+        assert_eq!(partial_fix.diagnostic_code.as_deref(), Some("L0515"));
+        let after_partial = apply_edits(&after_struct, file, partial_fix);
+        workspace
+            .upsert_file("top.luc", &after_partial, FileRole::Source)
+            .unwrap();
+        assert!(
+            workspace
+                .diagnostics()
+                .iter()
+                .all(|d| !(d.file == file && d.code == "L0515")),
+            "expected L0515 resolved, got: {:?}",
+            workspace.diagnostics()
+        );
+    }
+
+    #[test]
+    fn quick_fix_works_on_acf_constraint_diagnostics() {
+        let top = "module top (input clk, output led) {\n    always { led = clk }\n}\n";
+        let acf = "\
+pin clk CLOCK
+pin lde LED0 STANDARD(LVCMOS33) INPUT_DELAY(clk, 2ns)
+";
+        let mut workspace = Workspace::new();
+        workspace.set_board(Some(alchitry_boards::Board::Au));
+        workspace.set_top(Some("top".to_owned()));
+        workspace
+            .upsert_file("top.luc", top, FileRole::Source)
+            .unwrap();
+        let acf_file = workspace
+            .upsert_file("pins.acf", acf, FileRole::Source)
+            .unwrap();
+
+        // 1. Missing STANDARD on `pin clk CLOCK`.
+        let std_actions = workspace.code_actions(acf_file, offset_of(acf, "pin clk CLOCK"));
+        let std_fix = std_actions
+            .iter()
+            .find(|a| a.title.starts_with("Add 'STANDARD("))
+            .expect("expected missing STANDARD quick fix");
+        assert_eq!(std_fix.diagnostic_code.as_deref(), Some("C0203"));
+        let with_std = apply_edits(acf, acf_file, std_fix);
+        assert!(with_std.contains("pin clk CLOCK STANDARD("), "{with_std}");
+
+        // 2. Typo on unknown top-level port `lde` -> `led`.
+        workspace
+            .upsert_file("pins.acf", &with_std, FileRole::Source)
+            .unwrap();
+        let port_actions = workspace.code_actions(acf_file, offset_of(&with_std, "lde"));
+        let port_fix = port_actions
+            .iter()
+            .find(|a| a.title == "Replace port 'lde' with 'led'")
+            .expect("expected unknown ACF port typo quick fix");
+        assert_eq!(port_fix.diagnostic_code.as_deref(), Some("C0304"));
+        let fixed_port = apply_edits(&with_std, acf_file, port_fix);
+        assert!(fixed_port.contains("pin led LED0"), "{fixed_port}");
+
+        // 3. `INPUT_DELAY` on output port `led` -> `OUTPUT_DELAY`.
+        workspace
+            .upsert_file("pins.acf", &fixed_port, FileRole::Source)
+            .unwrap();
+        let delay_actions = workspace.code_actions(acf_file, offset_of(&fixed_port, "INPUT_DELAY"));
+        let delay_fix = delay_actions
+            .iter()
+            .find(|a| a.title == "Change 'INPUT_DELAY' to 'OUTPUT_DELAY'")
+            .expect("expected INPUT_DELAY -> OUTPUT_DELAY quick fix");
+        assert_eq!(delay_fix.diagnostic_code.as_deref(), Some("C0210"));
+        let fixed_delay = apply_edits(&fixed_port, acf_file, delay_fix);
+        assert!(
+            fixed_delay.contains("OUTPUT_DELAY(clk, 2ns)"),
+            "{fixed_delay}"
+        );
+    }
+
+    #[test]
+    fn quick_fix_handles_unknown_duplicate_and_empty_connections_and_invalid_attributes() {
+        let source = "\
+module child #(WIDTH = 8) (input clk, output out, output extra) {
+    always {
+        out = clk
+        extra = 0
+    }
+}
+module top (input clk, output led) {
+    #[allow(unconnected(extra, bogus))]
+    child u_child (.clck(clk), .clk(clk), #WIDT(4))
+    #[async_reg(1)]
+    dff reg_a (.clk())
+    always {
+        reg_a.d = !reg_a.q
+        led = u_child.out & reg_a.q
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+
+        // 1. Typo on unknown port `.clck` -> `.clk`.
+        let port_actions = workspace.code_actions(file, offset_of(source, ".clck"));
+        let port_typo = port_actions
+            .iter()
+            .find(|a| a.title == "Change '.clck' to '.clk'")
+            .expect("expected unknown port typo fix");
+        assert_eq!(port_typo.diagnostic_code.as_deref(), Some("L0405"));
+
+        // 2. Typo on unknown parameter `#WIDT` -> `#WIDTH`.
+        let param_actions = workspace.code_actions(file, offset_of(source, "#WIDT"));
+        let param_typo = param_actions
+            .iter()
+            .find(|a| a.title == "Change '#WIDT' to '#WIDTH'")
+            .expect("expected unknown parameter typo fix");
+        assert_eq!(param_typo.diagnostic_code.as_deref(), Some("L0403"));
+
+        // 3. Remove invalid port `bogus` from `#[allow(unconnected(extra, bogus))]`.
+        let attr_actions = workspace.code_actions(file, offset_of(source, "bogus"));
+        let attr_fix = attr_actions
+            .iter()
+            .find(|a| a.title == "Remove 'bogus' from #[allow(unconnected(...))]")
+            .expect("expected invalid allow port removal fix");
+        let after_attr = apply_edits(source, file, attr_fix);
+        assert!(
+            after_attr.contains("#[allow(unconnected(extra))]"),
+            "{after_attr}"
+        );
+
+        // 4. Remove unexpected arguments from `#[async_reg(1)]`.
+        let async_actions = workspace.code_actions(file, offset_of(source, "#[async_reg(1)]"));
+        let async_fix = async_actions
+            .iter()
+            .find(|a| a.title == "Change to '#[async_reg]'")
+            .expect("expected #[async_reg(1)] -> #[async_reg] fix");
+        let after_async = apply_edits(source, file, async_fix);
+        assert!(after_async.contains("#[async_reg]\n"), "{after_async}");
+
+        // 5. Empty parens `.clk()` -> shorthand `.clk`.
+        let empty_actions = workspace.code_actions(file, offset_of(source, ".clk()"));
+        let shorthand_fix = empty_actions
+            .iter()
+            .find(|a| a.title == "Use shorthand connection '.clk'")
+            .expect("expected shorthand connection quick fix");
+        let after_shorthand = apply_edits(source, file, shorthand_fix);
+        assert!(
+            after_shorthand.contains("dff reg_a (.clk)"),
+            "{after_shorthand}"
+        );
+    }
+
+    #[test]
+    fn quick_fix_handles_nested_case_duplicate_and_matching_struct_member_name() {
+        let source = "\
+module top (input a, input b, output out[4]) {
+    struct pkt { food[4], bar[4] }
+    sig foo<pkt>
+    always {
+        foo = <pkt>(.food(4d1), .bar(4d2))
+        out = foo.foo
+        case (a) {
+            1:
+                case (b) {
+                    0: out = 4d1
+                    0: out = 4d2
+                    default: out = 4d3
+                }
+            default:
+                out = 4d0
+        }
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+
+        // 1. Unknown struct member `foo.foo` -> replaces ONLY `.foo` with `.food`, keeping `foo.food`.
+        let member_offset = source.find("foo.foo").unwrap() + 4;
+        let member_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(member_offset as u32)));
+        let member_fix = member_actions
+            .iter()
+            .find(|a| a.title == "Replace '.foo' with '.food'")
+            .expect("expected struct member typo fix for foo.foo");
+        let fixed_member = apply_edits(source, file, member_fix);
+        assert!(fixed_member.contains("out = foo.food"), "{fixed_member}");
+        assert!(!fixed_member.contains("food.foo"), "{fixed_member}");
+
+        // 2. Duplicate inner case branch removes ONLY the inner `0: out = 4d2`, keeping outer `1:` branch.
+        let dup_pos = source.find("0: out = 4d2").unwrap();
+        let dup_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(dup_pos as u32)));
+        let dup_fix = dup_actions
+            .iter()
+            .find(|a| a.title == "Remove duplicate case branch")
+            .expect("expected duplicate case branch fix");
+        let fixed_case = apply_edits(source, file, dup_fix);
+        assert!(fixed_case.contains("0: out = 4d1"), "{fixed_case}");
+        assert!(!fixed_case.contains("0: out = 4d2"), "{fixed_case}");
+        assert!(fixed_case.contains("default: out = 4d3"), "{fixed_case}");
+        assert!(
+            lucid_syntax::parse(&fixed_case).errors().is_empty(),
+            "{fixed_case}"
+        );
+    }
+
+    #[test]
+    fn quick_fix_acf_respects_slew_unsupported_standards_and_attribute_block_headers() {
+        let top = "module top (input clk, output led) {\n    always { led = clk }\n}\n";
+        let acf = "\
+FOO(1) {
+    pin clk CLOCK STANDARD(LVCMOS33)
+}
+pin led LED0 STANDARD(LVCMOS33) SLEW(FAST)
+";
+        let mut workspace = Workspace::new();
+        workspace.set_board(Some(alchitry_boards::Board::Cu));
+        workspace.set_top(Some("top".to_owned()));
+        workspace
+            .upsert_file("top.luc", top, FileRole::Source)
+            .unwrap();
+        let acf_file = workspace
+            .upsert_file("pins.acf", acf, FileRole::Source)
+            .unwrap();
+
+        // 1. Unknown attribute in an ATTRIBUTE_BLOCK header must NOT offer a syntax-breaking removal.
+        let block_actions = workspace.code_actions(acf_file, offset_of(acf, "FOO(1)"));
+        assert!(
+            block_actions
+                .iter()
+                .all(|a| !a.title.contains("Remove unknown attribute")),
+            "should not offer raw removal on ATTRIBUTE_BLOCK header: {block_actions:?}"
+        );
+
+        // 2. SLEW on Cu LVCMOS33 (which has `slew: None`) must prefer removal and NOT suggest `SLEW(SLOW)`.
+        let slew_actions = workspace.code_actions(acf_file, offset_of(acf, "SLEW(FAST)"));
+        assert!(
+            slew_actions
+                .iter()
+                .all(|a| !a.title.contains("Change to 'SLEW(")),
+            "should not suggest SLEW values on slew-unsupported standard: {slew_actions:?}"
+        );
+        let remove_slew = slew_actions
+            .iter()
+            .find(|a| a.title == "Remove unsupported 'SLEW' attribute")
+            .expect("expected remove unsupported SLEW quick fix");
+        assert!(remove_slew.is_preferred);
+        let fixed = apply_edits(acf, acf_file, remove_slew);
+        assert!(
+            fixed.contains("pin led LED0 STANDARD(LVCMOS33)\n"),
+            "{fixed}"
+        );
+    }
+
+    #[test]
+    fn quick_fix_skips_naming_case_rename_when_referenced_by_readonly_library() {
+        let user_mod = "module BadMod (input clk, output out) {\n    always { out = clk }\n}\n";
+        let lib_user = "module lib_caller (input clk, output out) {\n    BadMod u (.clk(clk))\n    always { out = u.out }\n}\n";
+        let mut workspace = Workspace::new();
+        let user_file = workspace
+            .upsert_file("bad_mod.luc", user_mod, FileRole::Source)
+            .unwrap();
+        workspace
+            .upsert_file("lib_caller.luc", lib_user, FileRole::Library)
+            .unwrap();
+        let actions = workspace.code_actions(user_file, offset_of(user_mod, "BadMod"));
+        assert!(
+            actions
+                .iter()
+                .all(|a| !a.title.starts_with("Rename 'BadMod'")),
+            "should not offer partial single-token rename when library references exist: {actions:?}"
+        );
+    }
+
+    #[test]
+    fn quick_fix_nested_struct_literal_targets_outer_struct_and_acf_preserves_trailing_comment() {
+        let source = "\
+module top (output out[4]) {
+    struct inner { x[4] }
+    struct outer { a<inner>, b[4] }
+    sig s<outer>
+    always {
+        s = <outer>(.a(<inner>(.x(4d1))))
+        out = s.b
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+        let actions = workspace.code_actions(file, offset_of(source, "<outer>("));
+        let fix = actions
+            .iter()
+            .find(|a| a.title == "Add missing struct member '.b(0)'")
+            .expect("expected missing outer struct member '.b' fix");
+        let fixed = apply_edits(source, file, fix);
+        assert!(
+            fixed.contains("s = <outer>(.a(<inner>(.x(4d1))), .b(0))"),
+            "{fixed}"
+        );
+
+        // ACF pin with trailing line comment inserts STANDARD(...) before the comment.
+        let acf = "pin clk CLOCK // system clock\n";
+        let mut acf_ws = Workspace::new();
+        acf_ws.set_board(Some(alchitry_boards::Board::Au));
+        acf_ws.set_top(Some("top".to_owned()));
+        acf_ws
+            .upsert_file(
+                "top.luc",
+                "module top (input clk) {\n    always {}\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        let acf_file = acf_ws
+            .upsert_file("pins.acf", acf, FileRole::Source)
+            .unwrap();
+        let acf_actions = acf_ws.code_actions(acf_file, offset_of(acf, "CLOCK"));
+        let std_fix = acf_actions
+            .iter()
+            .find(|a| a.title.starts_with("Add 'STANDARD("))
+            .expect("expected Add STANDARD quick fix");
+        let fixed_acf = apply_edits(acf, acf_file, std_fix);
+        assert!(
+            fixed_acf.contains("pin clk CLOCK STANDARD(LVCMOS33) // system clock\n"),
+            "{fixed_acf}"
+        );
+    }
+
+    #[test]
+    fn quick_fix_handles_hls_signal_typo_and_allow_unconnected_trailing_comma() {
+        let source = "\
+module child (input clk, output used, output unused_a, output unused_b) {
+    always {
+        used = clk
+        unused_a = 0
+        unused_b = 0
+    }
+}
+module top (input clk, output out) {
+    #[allow(unconnected(unused_a, ))]
+    child u (.clk(clk))
+    always {
+        out = u.used
+    }
+}
+hls module hls_add (input clk, input a[8], output res[8]) {
+    var total[8] = a
+    res = totla
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+
+        // 1. Existing `#[allow(unconnected(unused_a, ))]` with trailing comma appends cleanly.
+        let allow_actions = workspace.code_actions(file, offset_of(source, "u (.clk"));
+        let allow_fix = allow_actions
+            .iter()
+            .find(|a| a.title == "Add 'unused_b' to #[allow(unconnected(...))]")
+            .expect("expected append to #[allow(unconnected(...))] fix");
+        let after_allow = apply_edits(source, file, allow_fix);
+        assert!(
+            after_allow.contains("#[allow(unconnected(unused_a, unused_b))]"),
+            "{after_allow}"
+        );
+        assert!(!after_allow.contains(", ,"), "{after_allow}");
+
+        // 2. Typo inside an `hls module` suggests `total` for `totla`.
+        let hls_actions = workspace.code_actions(file, offset_of(source, "totla"));
+        let hls_fix = hls_actions
+            .iter()
+            .find(|a| a.title == "Replace 'totla' with 'total'")
+            .expect("expected HLS signal typo fix");
+        let after_hls = apply_edits(source, file, hls_fix);
+        assert!(after_hls.contains("res = total"), "{after_hls}");
+    }
+
+    #[test]
+    fn quick_fix_adds_context_aware_dff_d_or_q_suffix() {
+        let source = "\
+module child (input in_sig[8], output out_sig[8]) {
+    always {
+        out_sig = in_sig
+    }
+}
+module top (input clk, output out[8]) {
+    struct pkt { val[8] }
+    .clk(clk) {
+        dff count[8]
+        dff arr[4][8]
+        dff idx[2]
+        dff p<pkt>
+        dff out_sig[8]
+        dff in_sig[8]
+    }
+    child u1 (.in_sig(count), .out_sig(arr[0]))
+    child u2 (.in_sig, .out_sig)
+    always {
+        count = 8d1
+        arr[idx] = p.val
+        p.val = count[7:0]
+        out = count + arr[idx] + p.val
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+
+        // 1. Write target `count = 8d1` -> `count.d = 8d1`.
+        let write_pos = source.find("count = 8d1").unwrap();
+        let write_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(write_pos as u32)));
+        let write_fix = write_actions
+            .iter()
+            .find(|a| a.title == "Add '.d' suffix to 'count'")
+            .expect("expected .d quick fix on write target");
+        assert_eq!(write_fix.diagnostic_code.as_deref(), Some("L0115"));
+        assert!(write_fix.is_preferred);
+        let after_write = apply_edits(source, file, write_fix);
+        assert!(after_write.contains("count.d = 8d1"), "{after_write}");
+
+        // 2. Read expression `count[7:0]` -> `count.q[7:0]`.
+        let read_pos = source.find("count[7:0]").unwrap();
+        let read_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(read_pos as u32)));
+        let read_fix = read_actions
+            .iter()
+            .find(|a| a.title == "Add '.q' suffix to 'count'")
+            .expect("expected .q quick fix on indexed read");
+        let after_read = apply_edits(source, file, read_fix);
+        assert!(after_read.contains("p.val = count.q[7:0]"), "{after_read}");
+
+        // 3. Nested DFF `arr[idx] = p.val`: outer `arr` -> `.d`, inner `idx` -> `.q`, RHS `p.val` -> `p.q.val`.
+        let nested_line = source.find("arr[idx] = p.val").unwrap();
+        let arr_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(nested_line as u32)));
+        let arr_fix = arr_actions
+            .iter()
+            .find(|a| a.title == "Add '.d' suffix to 'arr'")
+            .expect("expected .d quick fix on arr[idx] target");
+        let after_arr = apply_edits(source, file, arr_fix);
+        assert!(after_arr.contains("arr.d[idx] = p.val"), "{after_arr}");
+
+        let idx_actions = workspace.code_actions(
+            file,
+            TextRange::empty(TextSize::from((nested_line + 4) as u32)),
+        );
+        let idx_fix = idx_actions
+            .iter()
+            .find(|a| a.title == "Add '.q' suffix to 'idx'")
+            .expect("expected .q quick fix on nested idx inside arr[idx]");
+        let after_idx = apply_edits(source, file, idx_fix);
+        assert!(after_idx.contains("arr[idx.q] = p.val"), "{after_idx}");
+
+        // 4. Struct DFF write `p.val = ...` -> `p.d.val = ...`, read `p.val` -> `p.q.val`.
+        let p_write_pos = source.find("p.val = count").unwrap();
+        let p_write_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(p_write_pos as u32)));
+        let p_write_fix = p_write_actions
+            .iter()
+            .find(|a| a.title == "Add '.d' suffix to 'p'")
+            .expect("expected .d quick fix on struct DFF write");
+        let after_p_write = apply_edits(source, file, p_write_fix);
+        assert!(
+            after_p_write.contains("p.d.val = count[7:0]"),
+            "{after_p_write}"
+        );
+
+        let p_read_pos = source.find("= p.val").unwrap() + 2;
+        let p_read_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(p_read_pos as u32)));
+        let p_read_fix = p_read_actions
+            .iter()
+            .find(|a| a.title == "Add '.q' suffix to 'p'")
+            .expect("expected .q quick fix on struct DFF read");
+        let after_p_read = apply_edits(source, file, p_read_fix);
+        assert!(
+            after_p_read.contains("arr[idx] = p.q.val"),
+            "{after_p_read}"
+        );
+
+        // 5. Instance port connections: `.in_sig(count)` -> `.q`, `.out_sig(arr[0])` -> `.d`.
+        let in_conn_pos = source.find(".in_sig(count)").unwrap() + 8;
+        let in_conn_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(in_conn_pos as u32)));
+        let in_conn_fix = in_conn_actions
+            .iter()
+            .find(|a| a.title == "Add '.q' suffix to 'count'")
+            .expect("expected .q quick fix on input port connection");
+        assert!(apply_edits(source, file, in_conn_fix).contains(".in_sig(count.q)"));
+
+        let out_conn_pos = source.find(".out_sig(arr[0])").unwrap() + 9;
+        let out_conn_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(out_conn_pos as u32)));
+        let out_conn_fix = out_conn_actions
+            .iter()
+            .find(|a| a.title == "Add '.d' suffix to 'arr'")
+            .expect("expected .d quick fix on output port connection");
+        assert!(apply_edits(source, file, out_conn_fix).contains(".out_sig(arr.d[0])"));
+
+        // 6. Shorthand connections on `u2`: `.in_sig` -> `.in_sig(in_sig.q)`, `.out_sig` -> `.out_sig(out_sig.d)`.
+        let sh_in_pos = source.find("child u2 (.in_sig").unwrap() + 10;
+        let sh_in_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(sh_in_pos as u32)));
+        let sh_in_fix = sh_in_actions
+            .iter()
+            .find(|a| a.title == "Connect '.in_sig(in_sig.q)'")
+            .expect("expected shorthand input DFF connection fix");
+        assert!(
+            apply_edits(source, file, sh_in_fix).contains("child u2 (.in_sig(in_sig.q), .out_sig)")
+        );
+
+        let sh_out_pos = source.find(", .out_sig)").unwrap() + 2;
+        let sh_out_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(sh_out_pos as u32)));
+        let sh_out_fix = sh_out_actions
+            .iter()
+            .find(|a| a.title == "Connect '.out_sig(out_sig.d)'")
+            .expect("expected shorthand output DFF connection fix");
+        assert!(
+            apply_edits(source, file, sh_out_fix)
+                .contains("child u2 (.in_sig, .out_sig(out_sig.d))")
         );
     }
 }

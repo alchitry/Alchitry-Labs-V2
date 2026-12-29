@@ -50,9 +50,13 @@ impl CheckContext<'_> {
         }
         if !value.constness.is_known() {
             let message = if value.width().is_unknown() {
-                "Cannot determine the constant width; use $resize() to specify it"
+                format!(
+                    "Cannot determine the width of constant '{name_text}'. Use '$resize(value, WIDTH)' to specify an explicit bit width."
+                )
             } else {
-                "Const value must be constant"
+                format!(
+                    "Value for constant '{name_text}' must be known at compile time (use literals, parameters, or other constants)."
+                )
             };
             self.emit(
                 expression.syntax().text_range(),
@@ -136,6 +140,7 @@ impl CheckContext<'_> {
         let range = name.syntax().text_range();
         self.check_declaration_name(&name_text, range, false);
         self.declare(&name_text, range, false);
+        self.scope.add_dff(name_text.clone());
         let width = self.resolve_width(dff.width());
         self.signedness.insert(name_text.clone(), dff.is_signed());
         for field in ["d", "q", "clk", "rst", "arst"] {
@@ -176,7 +181,7 @@ impl CheckContext<'_> {
                 Severity::Error,
                 DECLARATION_NAME_CASE,
                 format!(
-                    "Enum name '{enum_name}' must start uppercase and contain a lowercase letter"
+                    "Enum name '{enum_name}' must be PascalCase (start with an uppercase letter and contain at least one lowercase letter, e.g. 'State')."
                 ),
                 Vec::new(),
             );
@@ -193,7 +198,7 @@ impl CheckContext<'_> {
                     member_range,
                     Severity::Error,
                     codes::ENUM_WIDTH_RESERVED,
-                    "WIDTH is reserved inside enums",
+                    "'WIDTH' is a reserved built-in member on enums. Rename this enum member.",
                     Vec::new(),
                 );
             }
@@ -203,7 +208,9 @@ impl CheckContext<'_> {
                     member_range,
                     Severity::Error,
                     DUPLICATE_BODY_NAME,
-                    format!("Duplicate enum member '{member}'"),
+                    format!(
+                        "Duplicate enum member '{member}' in enum '{enum_name}'. Rename or remove the duplicate."
+                    ),
                     vec![Label {
                         file: self.file.id(self.db),
                         range: previous_range,
@@ -248,7 +255,9 @@ impl CheckContext<'_> {
                 range,
                 Severity::Error,
                 DECLARATION_NAME_CASE,
-                format!("Struct name '{struct_name}' must start with a lowercase letter"),
+                format!(
+                    "Struct name '{struct_name}' must start with a lowercase letter (snake_case)."
+                ),
                 Vec::new(),
             );
         }
@@ -271,7 +280,9 @@ impl CheckContext<'_> {
                     member_range,
                     Severity::Error,
                     DUPLICATE_BODY_NAME,
-                    format!("Duplicate struct member '{member_name}'"),
+                    format!(
+                        "Duplicate struct member '{member_name}' in struct '{struct_name}'. Rename or remove the duplicate."
+                    ),
                     vec![Label {
                         file: self.file.id(self.db),
                         range: previous_range,
@@ -325,9 +336,11 @@ impl CheckContext<'_> {
                 Severity::Error,
                 DECLARATION_NAME_CASE,
                 if constant {
-                    format!("Name '{name}' must use uppercase letters")
+                    format!(
+                        "Constant name '{name}' must be SCREAMING_SNAKE_CASE (uppercase letters, digits, and underscores)."
+                    )
                 } else {
-                    format!("Name '{name}' must start with a lowercase letter")
+                    format!("Name '{name}' must start with a lowercase letter (snake_case).")
                 },
                 Vec::new(),
             );
@@ -343,7 +356,9 @@ impl CheckContext<'_> {
                 range,
                 Severity::Error,
                 DUPLICATE_BODY_NAME,
-                format!("Duplicate declaration '{name}'"),
+                format!(
+                    "Duplicate declaration '{name}'. Rename or remove one of the declarations."
+                ),
                 vec![Label {
                     file: self.file.id(self.db),
                     range: previous.range,

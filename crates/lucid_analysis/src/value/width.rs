@@ -165,4 +165,54 @@ impl Width {
             None
         }
     }
+
+    pub fn format_with<F>(&self, struct_name: &F) -> String
+    where
+        F: Fn(u32) -> Option<String>,
+    {
+        let mut out = String::new();
+        let mut current = self;
+        loop {
+            match current {
+                Self::Bits(bits) => {
+                    out.push_str(&format!("[{bits}]"));
+                    return out;
+                }
+                Self::Array(size, element) => {
+                    out.push_str(&format!("[{size}]"));
+                    current = element;
+                }
+                Self::Struct(id) => {
+                    if let Some(name) = struct_name(*id) {
+                        out.push_str(&format!("<{name}>"));
+                    } else {
+                        out.push_str("<struct>");
+                    }
+                    return out;
+                }
+                Self::UnknownBits => {
+                    out.push_str("[?]");
+                    return out;
+                }
+                Self::UnknownArray(element) => {
+                    out.push_str("[?]");
+                    current = element;
+                }
+                Self::Unknown => {
+                    if out.is_empty() {
+                        out.push_str("<unknown>");
+                    } else {
+                        out.push_str("[?]");
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for Width {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.format_with(&|_| None))
+    }
 }

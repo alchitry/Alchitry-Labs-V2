@@ -228,7 +228,7 @@ fn parses_real_frequency_bare_numbers_and_reports_missing_attribute_value() {
         missing_value
             .errors()
             .iter()
-            .any(|error| error.message == "expected attribute value"),
+            .any(|error| error.message.contains("attribute value")),
         "{:?}",
         missing_value.errors()
     );
@@ -295,7 +295,7 @@ fn reports_missing_member_missing_port_missing_pin_and_unterminated_native() {
         missing_member
             .errors()
             .iter()
-            .any(|error| error.message == "expected port member name"),
+            .any(|error| error.message.contains("member name")),
         "{:?}",
         missing_member.errors()
     );
@@ -305,7 +305,7 @@ fn reports_missing_member_missing_port_missing_pin_and_unterminated_native() {
         missing_port
             .errors()
             .iter()
-            .any(|error| error.message == "expected port name"),
+            .any(|error| error.message.contains("port name")),
         "{:?}",
         missing_port.errors()
     );
@@ -315,7 +315,7 @@ fn reports_missing_member_missing_port_missing_pin_and_unterminated_native() {
         missing_pin
             .errors()
             .iter()
-            .any(|error| error.message == "expected pin name"),
+            .any(|error| error.message.contains("pin name")),
         "{:?}",
         missing_pin.errors()
     );

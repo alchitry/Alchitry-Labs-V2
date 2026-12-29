@@ -624,3 +624,119 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
         );
     });
 }
+
+#[gpui_kit::test]
+fn quick_fix_undo_redo_keeps_caret_and_scroll_near_edit_site(cx: &mut TestAppContext) {
+    let mut source = String::from(
+        "\
+module child (input clk, output used, output unused_out) {
+    always {
+        used = clk
+        unused_out = 0
+    }
+}
+module alchitry_top (input clk, output led) {
+    child u_child (.clk(clk))
+    always {
+        led = u_child.used
+    }
+}
+",
+    );
+    for i in 0..80 {
+        source.push_str(&format!("// filler line {i}\n"));
+    }
+
+    let (_directory, window_handle, _shell, panel, editor, _events) = open_top_fixture(cx, &source);
+
+    let inst_offset = source.find("u_child (.clk").unwrap();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        editor.update(cx, |state, cx| {
+            state.set_selected_range(inst_offset..inst_offset, cx);
+            state.set_scroll_y_f64(0.0, cx);
+        });
+        let focus = editor.focus_handle(cx);
+        window.focus(&focus, cx);
+        window.render_frame(cx);
+        window.press("alt-enter", cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let menu = panel
+            .read(cx)
+            .code_actions_menu()
+            .expect("expected code actions popover for unused output");
+        let idx = menu
+            .titles()
+            .iter()
+            .position(|title| title == "Add #[allow(unconnected(unused_out))]")
+            .expect("expected Add #[allow(unconnected(unused_out))] action");
+        window.click(("code-action-item", idx), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let state = editor.read(cx);
+        let text = state.value().to_string();
+        assert!(
+            text.contains("#[allow(unconnected(unused_out))]\n    child u_child"),
+            "{text}"
+        );
+        let applied_cursor = state.cursor();
+        assert!(
+            applied_cursor < text.len() / 2,
+            "caret should stay near edit after quick fix, got {applied_cursor} / {}",
+            text.len()
+        );
+
+        let undo_key = if cfg!(target_os = "macos") {
+            "cmd-z"
+        } else {
+            "ctrl-z"
+        };
+        let redo_key = if cfg!(target_os = "macos") {
+            "cmd-shift-z"
+        } else {
+            "ctrl-shift-z"
+        };
+
+        // Undo removes only the annotation and restores the caret near the instance.
+        window.press(undo_key, cx);
+        window.render_frame(cx);
+        let after_undo_text = editor.read(cx).value().to_string();
+        assert_eq!(after_undo_text, source);
+        let undo_cursor = editor.read(cx).cursor();
+        assert_eq!(undo_cursor, inst_offset);
+
+        // Redo re-inserts only the annotation and keeps caret & scroll near the edit (not EOF).
+        window.press(redo_key, cx);
+        window.render_frame(cx);
+        let state = editor.read(cx);
+        let after_redo_text = state.value().to_string();
+        assert!(
+            after_redo_text.contains("#[allow(unconnected(unused_out))]\n    child u_child"),
+            "{after_redo_text}"
+        );
+        let redo_cursor = state.cursor();
+        let inst_after = after_redo_text.find("child u_child").unwrap();
+        assert!(
+            redo_cursor <= inst_after + 20,
+            "redo must keep caret near inserted annotation (<= {}), got {redo_cursor} (EOF is {})",
+            inst_after + 20,
+            after_redo_text.len()
+        );
+        let redo_scroll_y = state.scroll_y_f64();
+        assert!(
+            redo_scroll_y.abs() < 50.0,
+            "redo must not scroll to end of file, got scroll_y={redo_scroll_y}"
+        );
+    })
+    .unwrap();
+}

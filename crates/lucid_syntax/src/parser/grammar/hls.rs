@@ -41,7 +41,10 @@ pub(crate) fn hls_module(parser: &mut Parser<'_>) {
     if !parser.eat(SyntaxKind::MODULE_KW)
         && !parser.eat_contextual_kw("pipeline", SyntaxKind::PIPELINE_KW)
     {
-        parser.error("expected 'module' or 'pipeline'", parser.current_range());
+        parser.error(
+            "Expected 'module' or 'pipeline' after 'hls'.",
+            parser.current_range(),
+        );
     }
     parser.eat_nls();
     types::name(parser);
@@ -277,7 +280,7 @@ fn attributed_hls_stat(parser: &mut Parser<'_>) {
         while_stat(parser, Some(marker));
     } else {
         parser.error(
-            "attributes on statements are only supported before 'for', 'pipeline for', or 'while'",
+            "Attributes '#[...]' on statements are only supported before 'for', 'pipeline for', or 'while' loops.",
             parser.current_range(),
         );
         marker.complete(parser, SyntaxKind::ERROR);

@@ -20,4 +20,4 @@ SOURCE_FILE@0..22
       BASIC_NAME@19..21 "A1"
     NEWLINE@21..22 "\n"
 
-error 8..9: expected pin name
+error 8..9: Expected a board pin name (e.g. 'P49' or 'B2').
