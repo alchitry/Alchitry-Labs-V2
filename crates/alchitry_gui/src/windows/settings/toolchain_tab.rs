@@ -9,7 +9,7 @@ use crate::{
     services::toolchain::{
         DownloadSource, DownloadedVersion, PackageId, PackageSnapshot, ToolchainAction,
     },
-    ui::{LabsButtonExt, card, form_error, ghost_button, primary_button, secondary_button},
+    ui::{LabsButtonExt, card, form_error, primary_button, secondary_button, subtle_danger_button},
 };
 
 use super::SettingsWindow;
@@ -181,9 +181,10 @@ impl SettingsWindow {
             let id = download.id.clone();
             let version = download.version.clone();
             row = row.child(
-                ghost_button(
+                subtle_danger_button(
                     format!("settings-toolchain-{key}-remove-{}", download.id),
                     "Remove",
+                    cx,
                 )
                 .small()
                 .disabled_flat(self.toolchain_busy)
