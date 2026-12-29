@@ -7,7 +7,7 @@ use alchitry_project::{
 };
 use alchitry_waveform::ValueRadix;
 use gpui_kit::{
-    AppContext, TestAppContext,
+    AppContext, Focusable, TestAppContext,
     test::{TestQueryExt, TestWindowExt},
 };
 
@@ -738,4 +738,433 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
         assert_eq!(shell.read(cx).hardware_debuggers.len(), 1);
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn editor_context_menu_adds_unambiguous_and_ambiguous_signals_to_debugger(cx: &mut TestAppContext) {
+    use std::fs;
+
+    use crate::{
+        ui_tests::support::TestDirectory,
+        workspace::actions::{AddDebuggerProbeSignals, RemoveDebuggerProbeSignals},
+    };
+
+    const CHILD_SRC: &str = "\
+module child (
+    input clk,
+    output out[8]
+) {
+    .clk(clk) {
+        dff cnt[8]
+    }
+    always {
+        cnt.d = cnt.q + 1
+        out = cnt.q
+    }
+}
+";
+    const SOLO_SRC: &str = "\
+module solo (
+    input clk,
+    output z[8]
+) {
+    .clk(clk) {
+        dff reg_s[8]
+    }
+    always {
+        reg_s.d = reg_s.q + 1
+        z = reg_s.q
+    }
+}
+";
+    const TOP_SRC: &str = "\
+module alchitry_top (
+    input clk,
+    output led[8]
+) {
+    const LIMIT = 8
+    sig bus[8]
+    .clk(clk) {
+        child c1
+        child c2
+        solo u_solo
+    }
+    always {
+        bus = c1.out ^ c2.out ^ u_solo.z + LIMIT
+        led = bus
+    }
+}
+";
+
+    let directory = TestDirectory::new();
+    let source_dir = directory.0.join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(source_dir.join("alchitry_top.luc"), TOP_SRC).unwrap();
+    fs::write(source_dir.join("child.luc"), CHILD_SRC).unwrap();
+    fs::write(source_dir.join("solo.luc"), SOLO_SRC).unwrap();
+    let alp_path = directory.0.join("ProbeCtxProj.alp");
+    fs::write(
+        &alp_path,
+        serde_json::json!({
+            "project": {
+                "type": "V1.3",
+                "board": "Alchitry Au",
+                "projectName": "ProbeCtxProj",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true },
+                    { "file": { "type": "DiskFile", "path": "source/child.luc" }, "top": false },
+                    { "file": { "type": "DiskFile", "path": "source/solo.luc" }, "top": false }
+                ],
+                "constraintFiles": []
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, child_file, solo_file) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, alp_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            let docs = shell.read(cx).shared.documents.borrow();
+            let top = docs
+                .iter()
+                .find(|d| d.path.ends_with("alchitry_top.luc"))
+                .unwrap()
+                .id;
+            let child = docs
+                .iter()
+                .find(|d| d.path.ends_with("child.luc"))
+                .unwrap()
+                .id;
+            let solo = docs
+                .iter()
+                .find(|d| d.path.ends_with("solo.luc"))
+                .unwrap()
+                .id;
+            (top, child, solo)
+        })
+        .unwrap();
+
+    // Cross-platform action test: dispatching Add/Remove updates debug.json,
+    // shared state, and any open HardwareDebuggerPanel.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let top_editor = shell
+            .read(cx)
+            .editor_panels
+            .iter()
+            .find(|entry| entry.panel.read(cx).file == top_file)
+            .unwrap()
+            .panel
+            .read(cx)
+            .editor
+            .clone();
+        window.focus(&top_editor.focus_handle(cx), cx);
+        window.render_frame(cx);
+        window.dispatch_action(
+            Box::new(AddDebuggerProbeSignals {
+                paths: vec!["led".into()],
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(shell.read(cx).shared.hardware_debugger_enabled.get());
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .debugger_probe_paths
+                .borrow()
+                .contains("led")
+        );
+        let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+        assert!(cfg.enabled);
+        assert_eq!(cfg.domains[0].clock, "clk");
+        assert_eq!(
+            cfg.domains[0]
+                .signals
+                .iter()
+                .map(|s| s.path.as_str())
+                .collect::<Vec<_>>(),
+            vec!["led"]
+        );
+
+        window.dispatch_action(
+            Box::new(RemoveDebuggerProbeSignals {
+                paths: vec!["led".into()],
+            }),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+        assert!(cfg.domains[0].signals.is_empty());
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .debugger_probe_paths
+                .borrow()
+                .is_empty()
+        );
+    })
+    .unwrap();
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        use gpui_kit::{MouseButton, test::TestEventExt};
+
+        let right_click_at = |file: alchitry_diagnostics::FileId,
+                              needle: &str,
+                              within: usize,
+                              cx: &mut TestAppContext| {
+            let point = cx
+                .update_window(window_handle.into(), |_, window, cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.open_file(file, window, cx);
+                    });
+                    window.render_frame(cx);
+                    let editor = shell
+                        .read(cx)
+                        .editor_panels
+                        .iter()
+                        .find(|entry| entry.panel.read(cx).file == file)
+                        .unwrap()
+                        .panel
+                        .read(cx)
+                        .editor
+                        .clone();
+                    let text = editor.read(cx).value().to_string();
+                    let offset = text.find(needle).expect("needle in editor") + within;
+                    let range = offset..(offset + 1);
+                    editor
+                        .read(cx)
+                        .range_to_bounds(&range)
+                        .expect("signal bounds visible")
+                        .center()
+                })
+                .unwrap();
+
+            cx.update_window(window_handle.into(), |_, window, cx| {
+                window.pointer_move(point, None, cx);
+                window.pointer_down(point, MouseButton::Right, cx);
+                window.pointer_up(point, MouseButton::Right, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        // 1. Unambiguous signal (`bus`) in top module: direct "Add to Debugger" item.
+        right_click_at(top_file, "bus = c1.out", 1, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let add_item = window.find_by_label("Add to Debugger");
+            window.click(add_item.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+            assert_eq!(
+                cfg.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["bus"]
+            );
+        })
+        .unwrap();
+
+        // Right-clicking `bus` again exposes "Remove from Debugger" and removes it.
+        right_click_at(top_file, "bus = c1.out", 1, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Add to Debugger").is_none());
+            let remove_item = window.find_by_label("Remove from Debugger");
+            window.click(remove_item.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+            assert!(cfg.domains[0].signals.is_empty());
+        })
+        .unwrap();
+
+        // 2. Non-signal (`LIMIT` constant) does NOT expose debugger probe actions.
+        right_click_at(top_file, "+ LIMIT", 3, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Add to Debugger").is_none());
+            assert!(window.try_find_by_label("Remove from Debugger").is_none());
+            window.press("escape", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // 3. Single-instance submodule signal (`reg_s` in `solo.luc`) resolves unambiguously.
+        right_click_at(solo_file, "dff reg_s[8]", 5, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let add_item = window.find_by_label("Add to Debugger");
+            window.click(add_item.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+            assert_eq!(
+                cfg.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["u_solo.reg_s.q"]
+            );
+        })
+        .unwrap();
+
+        // Open the Hardware Debugger panel so subsequent editor actions also verify live sync.
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.click("hardware-debugger", cx);
+            window.render_frame(cx);
+            assert_eq!(shell.read(cx).hardware_debuggers.len(), 1);
+        })
+        .unwrap();
+
+        let click_menu_item = |label: &str, cx: &mut TestAppContext| {
+            cx.update_window(window_handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                let center = window.find_by_label(label).bounds().center();
+                window.pointer_move(center, None, cx);
+                window.pointer_down(center, MouseButton::Left, cx);
+                window.pointer_up(center, MouseButton::Left, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        // 4. Ambiguous signal (`cnt` in `child.luc`, instantiated as `c1` and `c2`):
+        //    opens submenu listing "Select All (2)", "c1.cnt.q", and "c2.cnt.q".
+        right_click_at(child_file, "dff cnt[8]", 5, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let submenu_trigger = window.find_by_label("Add to Debugger");
+            window.pointer_move(submenu_trigger.bounds().center(), None, cx);
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Select All (2)").is_some());
+            assert!(window.try_find_by_label("c1.cnt.q").is_some());
+            assert!(window.try_find_by_label("c2.cnt.q").is_some());
+        })
+        .unwrap();
+        click_menu_item("c1.cnt.q", cx);
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+            assert_eq!(
+                cfg.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["u_solo.reg_s.q", "c1.cnt.q"]
+            );
+            let panel = shell.read(cx).hardware_debuggers[0].clone();
+            assert_eq!(
+                panel.read(cx).config.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["u_solo.reg_s.q", "c1.cnt.q"]
+            );
+        })
+        .unwrap();
+
+        // 5. Clicking "Select All (2)" adds the remaining instance without duplicating `c1.cnt.q`.
+        right_click_at(child_file, "dff cnt[8]", 5, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let submenu_trigger = window.find_by_label("Add to Debugger");
+            window.pointer_move(submenu_trigger.bounds().center(), None, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        click_menu_item("Select All (2)", cx);
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+            assert_eq!(
+                cfg.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["u_solo.reg_s.q", "c1.cnt.q", "c2.cnt.q"]
+            );
+            let panel = shell.read(cx).hardware_debuggers[0].clone();
+            assert_eq!(
+                panel.read(cx).config.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["u_solo.reg_s.q", "c1.cnt.q", "c2.cnt.q"]
+            );
+        })
+        .unwrap();
+
+        // 6. Clicking "Select All (2)" when all are already probed removes both instances
+        //    while preserving unrelated probes (`u_solo.reg_s.q`).
+        right_click_at(child_file, "dff cnt[8]", 5, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let submenu_trigger = window.find_by_label("Add to Debugger");
+            window.pointer_move(submenu_trigger.bounds().center(), None, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        click_menu_item("Select All (2)", cx);
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+            assert_eq!(
+                cfg.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["u_solo.reg_s.q"]
+            );
+        })
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let _ = (top_file, child_file, solo_file);
+    }
 }

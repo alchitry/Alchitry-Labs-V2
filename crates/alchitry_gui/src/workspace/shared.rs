@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     rc::Rc,
 };
 
@@ -121,4 +122,5 @@ pub(crate) struct SharedWorkspace {
     pub(crate) editor_scrollbar: Rc<Cell<ScrollbarStyle>>,
     pub(crate) build_log_scrollbar: Rc<Cell<ScrollbarStyle>>,
     pub(crate) hardware_debugger_enabled: Rc<Cell<bool>>,
+    pub(crate) debugger_probe_paths: Rc<RefCell<HashSet<String>>>,
 }

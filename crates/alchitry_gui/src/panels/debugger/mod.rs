@@ -459,12 +459,31 @@ impl HardwareDebuggerPanel {
     fn notify_toolbar_enabled(&self, cx: &mut Context<Self>) {
         let enabled = self.config.enabled;
         self.shared.hardware_debugger_enabled.set(enabled);
+        *self.shared.debugger_probe_paths.borrow_mut() = collect_debug_probe_paths(&self.config);
         let shell = self.shell.clone();
         cx.defer(move |cx| {
             let _ = shell.update(cx, |shell, cx| {
                 shell.set_hardware_debugger_enabled(enabled, cx);
             });
         });
+    }
+
+    pub(crate) fn config_error(&self) -> Option<&str> {
+        self.config_error.as_deref()
+    }
+
+    pub(crate) fn sync_external_debug_config(
+        &mut self,
+        config: DebugConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.config = config;
+        self.config_error = None;
+        self.shared
+            .hardware_debugger_enabled
+            .set(self.config.enabled);
+        *self.shared.debugger_probe_paths.borrow_mut() = collect_debug_probe_paths(&self.config);
+        cx.notify();
     }
 
     fn current_project_info(&self) -> Option<(PathBuf, Option<Board>)> {
@@ -568,16 +587,7 @@ impl HardwareDebuggerPanel {
     }
 
     fn default_clock_signal(&self) -> String {
-        if let Some(root) = self.cached_signal_tree.as_ref() {
-            let candidates = collect_clock_candidates(root);
-            if let Some(clk) = candidates.iter().find(|c| c.likely_clock) {
-                return clk.full_path.clone();
-            }
-            if let Some(first) = candidates.first() {
-                return first.full_path.clone();
-            }
-        }
-        "clk".to_owned()
+        default_clock_signal_from_tree(self.cached_signal_tree.as_ref())
     }
 
     fn current_clock_signal(&self) -> String {
@@ -3693,6 +3703,38 @@ fn collect_signal_widths(node: &SignalTreeNode, out: &mut HashMap<String, u32>) 
     for child in &node.children {
         collect_signal_widths(child, out);
     }
+}
+
+pub(crate) fn collect_debug_probe_paths(config: &DebugConfig) -> HashSet<String> {
+    config
+        .domains
+        .iter()
+        .flat_map(|domain| domain.signals.iter().map(|sig| sig.path.clone()))
+        .collect()
+}
+
+fn default_clock_signal_from_tree(root: Option<&SignalTreeNode>) -> String {
+    if let Some(root) = root {
+        let candidates = collect_clock_candidates(root);
+        if let Some(clk) = candidates.iter().find(|c| c.likely_clock) {
+            return clk.full_path.clone();
+        }
+        if let Some(first) = candidates.first() {
+            return first.full_path.clone();
+        }
+    }
+    "clk".to_owned()
+}
+
+pub(crate) fn default_clock_signal_for_project(
+    hierarchy: &DesignHierarchy,
+    documents: &crate::services::document::DocumentStore,
+) -> String {
+    let tree = hierarchy
+        .root
+        .as_ref()
+        .and_then(|root| build_signal_tree(root, "", 0, documents, hierarchy));
+    default_clock_signal_from_tree(tree.as_ref())
 }
 
 fn collect_clock_candidates(node: &SignalTreeNode) -> Vec<ClockCandidate> {
