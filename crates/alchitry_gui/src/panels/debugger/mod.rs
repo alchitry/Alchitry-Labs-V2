@@ -1669,19 +1669,6 @@ impl HardwareDebuggerPanel {
                     .horizontal_scrollbar(self.setup_toolbar_scroll.scroll_handle()),
             );
 
-        let disabled_banner = (!self.config.enabled && project_info.is_some()).then(|| {
-            div()
-                .flex_none()
-                .px_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(theme.border)
-                .bg(theme.muted.alpha(0.3))
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child("Debugger is excluded from builds — probe selections stay saved and add zero FPGA logic.")
-        });
-
         let error_banner = self.config_error.clone().map(|msg| {
             div()
                 .flex_none()
@@ -2247,7 +2234,6 @@ impl HardwareDebuggerPanel {
             .min_h_0()
             .w_full()
             .child(config_bar)
-            .children(disabled_banner)
             .children(error_banner)
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
