@@ -49,6 +49,7 @@ use model::{
 
 pub(crate) const PIN_PLANNER_CONTEXT: &str = "PinPlanner";
 const MAX_UNDO_HISTORY: usize = 100;
+const PERIPHERAL_CHIP_HEIGHT_REMS: f32 = 3.75;
 
 actions!(alchitry_pin_planner, [PinPlannerUndo, PinPlannerRedo]);
 
@@ -604,7 +605,7 @@ impl PinPlannerBoardMapView {
 
         // Peripheral banks (On-Board, USB/SPI, and DDR3 — always shown).
         let peripheral_header_h = (3.0 * r).ceil();
-        let chip_h = (3.15 * r).ceil();
+        let chip_h = (PERIPHERAL_CHIP_HEIGHT_REMS * r).ceil();
         let chip_gap = (0.375 * r).ceil();
         let peripheral_row_h = chip_h + chip_gap;
         let peripheral_last_row_h = chip_h + (0.75 * r).ceil() + 1.0 + section_gap;
@@ -1452,10 +1453,10 @@ impl PinPlannerBoardMapView {
             .id(pin.chip_id.clone())
             .test_support()
             .w(rems(7.2))
-            .h(rems(3.15))
+            .h(rems(PERIPHERAL_CHIP_HEIGHT_REMS))
             .flex_shrink_0()
             .px_2()
-            .py_1p5()
+            .py_1()
             .flex()
             .flex_col()
             .justify_center()
@@ -1481,6 +1482,7 @@ impl PinPlannerBoardMapView {
             }))
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1523,6 +1525,7 @@ impl PinPlannerBoardMapView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .w_full()
                     .overflow_hidden()
                     .whitespace_nowrap()

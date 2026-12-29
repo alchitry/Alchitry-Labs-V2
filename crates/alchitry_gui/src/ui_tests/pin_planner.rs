@@ -621,9 +621,14 @@ fn pin_planner_handles_many_active_pins_with_virtualization_caching_and_readable
             "Show/Hide DDR3 toggle button should be removed"
         );
         let first_ddr_chip = ddr_bank.pins[0].chip_id.clone();
+        let ddr_chip_bounds = window
+            .try_find(first_ddr_chip)
+            .expect("DDR3 pins should always be visible when scrolled into view")
+            .bounds();
+        let rem_px = f32::from(window.rem_size());
         assert!(
-            window.try_find(first_ddr_chip).is_some(),
-            "DDR3 pins should always be visible when scrolled into view"
+            f32::from(ddr_chip_bounds.size.height) >= 3.7 * rem_px - 0.5,
+            "peripheral pin chips must leave enough vertical clearance for both pin label and sub-label without clipping: chip={ddr_chip_bounds:?}, rem={rem_px}"
         );
     })
     .unwrap();
