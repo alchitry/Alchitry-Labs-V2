@@ -574,7 +574,7 @@ impl HardwareDebuggerState {
         self.last_waveform_cycle_mode = cycle_mode;
         self.status_message = format!(
             "Captured {} samples{}",
-            capture.samples.len(),
+            capture.captured_cycle_count(),
             if capture.dropped_cycles > 0 {
                 format!(" ({} dropped)", capture.dropped_cycles)
             } else {

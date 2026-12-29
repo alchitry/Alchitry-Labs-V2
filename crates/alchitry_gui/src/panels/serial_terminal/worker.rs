@@ -9,7 +9,7 @@ use std::{
 
 use alchitry_boards::Board;
 
-use crate::services::board_connections::BoardConnectionsHandle;
+use crate::services::board_connections::{BoardConnectionsHandle, UsbChannel};
 
 #[derive(Debug)]
 pub(crate) enum SerialEvent {
@@ -28,8 +28,8 @@ pub(super) fn serial_worker(
     events: async_channel::Sender<SerialEvent>,
 ) {
     let result = (|| -> Result<(), String> {
-        let session = connections.acquire_exclusive_session();
-        let mut device = connections.open_serial_in_session(&session, board, index)?;
+        let lease = connections.acquire_channel_lease(board, index, UsbChannel::Serial)?;
+        let mut device = connections.open_serial_in_session(&lease)?;
         device
             .set_baudrate(baud)
             .map_err(|error| error.to_string())?;

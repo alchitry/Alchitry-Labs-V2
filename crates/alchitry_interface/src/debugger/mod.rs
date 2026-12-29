@@ -6,9 +6,11 @@ pub mod protocol;
 pub mod transport;
 
 pub use decoder::{
-    DecodedCapture, DecodedSample, balanced_pack_params, compute_compactor_routing,
-    decode_balanced_stream, decode_full_paged_bitstream, decode_full_raw_bitstream,
-    decode_simple_raw, encode_balanced_config, encode_full_config,
+    DEFAULT_MAX_SPARSE_TRANSITIONS, DecodedCapture, DecodedSample, StreamingCaptureDecoder,
+    balanced_pack_params, compute_compactor_routing, decode_balanced_stream,
+    decode_balanced_stream_sparse, decode_full_paged_bitstream, decode_full_paged_bitstream_sparse,
+    decode_full_raw_bitstream, decode_full_raw_bitstream_sparse, decode_simple_raw,
+    decode_simple_raw_sparse, encode_balanced_config, encode_full_config,
 };
 pub use protocol::{
     CAP_ADV_TRIGGER, CAP_BIT_EXACT, CAP_BITSTREAM_RLE, CAP_COMPACTOR, CAP_POW2_PACK,
@@ -785,5 +787,219 @@ mod tests {
             "Full drain_capture requested {} frames instead of stopping at 18 gearbox words",
             client.transport().frames_requested
         );
+    }
+
+    #[test]
+    fn streaming_balanced_handles_ten_seconds_of_unchanging_rle_in_o1_memory() {
+        // 16-bit Balanced core with 2 active bits (bits 0 and 1): k_pow2 = 2, samples_per_word = 8.
+        let info = CoreInfo {
+            protocol_version: 1,
+            schema_hash: 0,
+            profile: DebugProfile::Balanced,
+            probe_width: 16,
+            capture_width: 16,
+            ram_width: 24,
+            ram_depth: 256,
+            page_words: 0,
+            capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_WORD_RLE | CAP_STREAMING,
+        };
+        let mut mask = vec![false; 16];
+        mask[0] = true;
+        mask[1] = true;
+
+        let mut dec =
+            StreamingCaptureDecoder::new(&info, &mask, true, DEFAULT_MAX_SPARSE_TRANSITIONS)
+                .unwrap();
+
+        // Word 0: all 8 lanes have both bits stuck at 1 (0xFFFF).
+        // Followed by 10 seconds @ 100 MHz = 1,000,000,000 cycles = 125,000,000 packed words total
+        // (1 initial word + 124,999,999 repeated words via heartbeat RLE_LONG packets).
+        dec.push_words(&[0x0000_FFFF]);
+        let heartbeat_words: u32 = 8_192; // 65,536 cycles per heartbeat
+        let full_heartbeats = 124_999_999u32 / heartbeat_words;
+        let rem_words = 124_999_999u32 % heartbeat_words;
+        let mut packets = vec![0x8000_0000 | heartbeat_words; full_heartbeats as usize];
+        if rem_words > 0 {
+            packets.push(0x8000_0000 | rem_words);
+        }
+        // Push in irregular chunks to verify incremental state across polls.
+        for chunk in packets.chunks(137) {
+            dec.push_words(chunk);
+        }
+
+        let status = CoreStatus {
+            state: CaptureState::Streaming,
+            wrapped: true,
+            overflow_seen: false,
+            fifo_avail_words: 0,
+            write_ptr: 17,
+            last_fill: 0,
+            sample_count: 1_000_000_000,
+            trigger_pos: 0,
+            dropped_cycles: 0,
+        };
+        let snap = dec.snapshot(&status);
+        assert_eq!(snap.samples.len(), 2);
+        assert_eq!(snap.samples[0].cycle, 0);
+        assert_eq!(snap.samples[0].slice_u64(0, 2), 0b11);
+        assert_eq!(snap.samples[1].cycle, 999_999_999);
+        assert_eq!(snap.samples[1].slice_u64(0, 2), 0b11);
+        assert_eq!(snap.captured_cycle_count(), 1_000_000_000);
+
+        // Also verify multi-word Balanced packets (probe_width = 32 > 24) split across chunks.
+        let info32 = CoreInfo {
+            probe_width: 32,
+            capture_width: 32,
+            ram_width: 40,
+            ..info
+        };
+        let mut mask32 = vec![false; 32];
+        mask32[0] = true;
+        mask32[31] = true;
+        // 2 active bits -> k_pow2 = 2, samples_per_word = 16.
+        let mut dec32 =
+            StreamingCaptureDecoder::new(&info32, &mask32, true, DEFAULT_MAX_SPARSE_TRANSITIONS)
+                .unwrap();
+        // Header word alone in poll 1, payload word in poll 2, then RLE_LONG of 100 words in poll 3.
+        dec32.push_words(&[0x0000_0000]);
+        assert!(!dec32.has_samples());
+        dec32.push_words(&[0xFFFF_FFFF]);
+        dec32.push_words(&[0x8000_0000 | 100]);
+        let snap32 = dec32.snapshot(&status);
+        assert_eq!(snap32.samples.len(), 2);
+        assert_eq!(snap32.captured_cycle_count(), 101 * 16);
+        assert!(snap32.samples[0].bit(0));
+        assert!(snap32.samples[0].bit(31));
+        assert!(!snap32.samples[0].bit(15));
+    }
+
+    #[test]
+    fn streaming_full_paged_ignores_write_ptr_and_peeks_partial_pages() {
+        struct BitWriter {
+            words: Vec<u32>,
+            bit_pos: usize,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    words: Vec::new(),
+                    bit_pos: 0,
+                }
+            }
+            fn push_bits(&mut self, val: u64, count: usize) {
+                for i in 0..count {
+                    let limb = self.bit_pos / 32;
+                    let off = self.bit_pos % 32;
+                    if limb >= self.words.len() {
+                        self.words.push(0);
+                    }
+                    if ((val >> i) & 1) != 0 {
+                        self.words[limb] |= 1u32 << off;
+                    }
+                    self.bit_pos += 1;
+                }
+            }
+        }
+
+        let info = CoreInfo {
+            protocol_version: 1,
+            schema_hash: 0,
+            profile: DebugProfile::Full,
+            probe_width: 8,
+            capture_width: 8,
+            ram_width: 36,
+            ram_depth: 64,
+            page_words: 4, // 144 bits per page
+            capabilities: CAP_COMPACTOR | CAP_BIT_EXACT | CAP_BITSTREAM_RLE | CAP_STREAMING,
+        };
+        let mut mask = vec![false; 8];
+        mask[2] = true;
+        mask[5] = true;
+
+        let page_bits = 4 * 36; // 144 bits
+        let mut pw = BitWriter::new();
+        // Build 5 pages of 2 bits stuck at 1 (1 keyframe + 8 long-RLE tokens of 4096 cycles each per page).
+        // Each page = 22b keyframe + 8 * 15b long RLE = 142 bits + 2 bits of 1-padding = 144 bits.
+        // Cycles per page = 1 + 8 * 4096 = 32,769 cycles.
+        for page_seq in 0u64..5 {
+            let page_start = pw.bit_pos;
+            pw.push_bits(0b00111, 5); // Keyframe 11100
+            pw.push_bits(page_seq, 15);
+            pw.push_bits(0b11, 2); // Both active bits = 1
+            for _ in 0..8 {
+                pw.push_bits(0b011, 3); // Long RLE 110
+                pw.push_bits(4095, 12); // 4096 repeats
+            }
+            while pw.bit_pos < page_start + page_bits {
+                pw.push_bits(1, 1);
+            }
+        }
+
+        let mut dec =
+            StreamingCaptureDecoder::new(&info, &mask, true, DEFAULT_MAX_SPARSE_TRANSITIONS)
+                .unwrap();
+
+        // Simulate circular BRAM FIFO status where write_ptr wrapped back to 1.
+        let wrapped_status = CoreStatus {
+            state: CaptureState::Streaming,
+            wrapped: true,
+            overflow_seen: false,
+            fifo_avail_words: 0,
+            write_ptr: 1,
+            last_fill: 0,
+            sample_count: 5 * 32_769,
+            trigger_pos: 0,
+            dropped_cycles: 0,
+        };
+
+        // Feed only the first 2 words (64 bits < 144-bit page) -> partial page peek must already decode!
+        dec.push_words(&pw.words[..2]);
+        let partial_snap = dec.snapshot(&wrapped_status);
+        assert_eq!(partial_snap.samples.len(), 2);
+        assert!(partial_snap.samples[0].bit(2));
+        assert!(partial_snap.samples[0].bit(5));
+        assert_eq!(partial_snap.captured_cycle_count(), 1 + 2 * 4096);
+
+        // Feed the rest one word at a time -> all 5 pages decode with zero truncation or double counting!
+        for w in &pw.words[2..] {
+            dec.push_words(&[*w]);
+        }
+        let full_snap = dec.snapshot(&wrapped_status);
+        assert_eq!(full_snap.samples.len(), 2);
+        assert_eq!(full_snap.samples[0].cycle, 0);
+        assert_eq!(full_snap.samples[1].cycle, 5 * 32_769 - 1);
+        assert_eq!(full_snap.captured_cycle_count(), 5 * 32_769);
+    }
+
+    #[test]
+    fn sparse_simple_and_balanced_decoders_preserve_trigger_and_bound_alternating_rle() {
+        // 1. Simple sparse preserves exact trigger index even on constant value.
+        let status = CoreStatus {
+            state: CaptureState::Done,
+            wrapped: false,
+            overflow_seen: false,
+            fifo_avail_words: 0,
+            write_ptr: 6,
+            last_fill: 0,
+            sample_count: 106,
+            trigger_pos: 103,
+            dropped_cycles: 0,
+        };
+        let raw = vec![0x5, 0x5, 0x5, 0x5, 0x5, 0x5];
+        let simple = decode_simple_raw_sparse(8, &raw, &status).unwrap();
+        assert_eq!(simple.captured_cycle_count(), 6);
+        let trig_idx = simple.trigger_index.expect("trigger sample preserved");
+        assert_eq!(simple.samples[trig_idx].cycle, 103);
+        assert_eq!(simple.samples[trig_idx].words, vec![0x5]);
+
+        // 2. Balanced sparse caps huge repeating non-uniform multi-lane RLE runs cleanly.
+        let mask = vec![true, true, false, false, false, false, false, false];
+        // 8-bit Balanced with 2 active bits -> 4 lanes/word.
+        // 0x66 = lanes [10, 01, 10, 01] (alternating every cycle!).
+        // Repeating 100,000,000 times must finish immediately and stay bounded by DEFAULT_MAX_SPARSE_TRANSITIONS.
+        let stream = vec![0x0000_0066, 0x8000_0000 | 100_000_000];
+        let bal = decode_balanced_stream_sparse(8, &mask, &stream, &status).unwrap();
+        assert!(bal.samples.len() <= DEFAULT_MAX_SPARSE_TRANSITIONS + 1);
+        assert_eq!(bal.samples.last().unwrap().cycle, (100_000_001u64 * 4) - 1);
     }
 }

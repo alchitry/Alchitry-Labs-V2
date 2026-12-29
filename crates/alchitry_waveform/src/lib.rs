@@ -833,9 +833,11 @@ impl LoadedWaveform {
             });
         }
 
-        let rising_edges = (0..=cycle_span.min(65_535))
-            .map(|c| c.saturating_mul(period))
-            .collect();
+        let rising_edges = if cycle_span <= 65_535 {
+            (0..=cycle_span).map(|c| c.saturating_mul(period)).collect()
+        } else {
+            Vec::new()
+        };
 
         let trigger_marker = trigger_cycle
             .filter(|&tc| tc >= first_cycle && tc <= last_cycle)

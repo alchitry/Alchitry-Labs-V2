@@ -170,7 +170,7 @@ pub(crate) struct HardwareDebuggerPanel {
     /// the action button flips immediately to Cancel / Stop before the next status poll.
     pending_capture_mode: Option<bool>,
     last_error: Option<String>,
-    last_capture_samples: Option<usize>,
+    last_capture_samples: Option<u64>,
     last_capture_dropped: u32,
     show_more_options: bool,
     holdoff_input: Entity<InputState>,
@@ -722,11 +722,13 @@ impl HardwareDebuggerPanel {
         let mode = self.transport_mode_for_board(board);
 
         let stop = Arc::new(AtomicBool::new(false));
+        let streaming_frame_pending = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (evt_tx, evt_rx) = async_channel::unbounded();
 
         let connections = self.board_connections.read(cx).handle();
         let worker_stop = stop.clone();
+        let worker_frame_pending = streaming_frame_pending.clone();
         thread::Builder::new()
             .name("alchitry-hw-debugger".to_owned())
             .spawn(move || {
@@ -736,6 +738,7 @@ impl HardwareDebuggerPanel {
                     device_index,
                     mode,
                     worker_stop,
+                    worker_frame_pending,
                     cmd_rx,
                     evt_tx,
                 );
@@ -754,14 +757,43 @@ impl HardwareDebuggerPanel {
 
         let panel = cx.entity().downgrade();
         cx.spawn_in(window, async move |_, cx| {
-            while let Ok(event) = evt_rx.recv().await {
+            while let Ok(first) = evt_rx.recv().await {
+                let mut batch = vec![first];
+                while let Ok(next) = evt_rx.try_recv() {
+                    match (batch.last(), &next) {
+                        (
+                            Some(DebuggerEvent::CaptureComplete {
+                                streaming_update: true,
+                                ..
+                            }),
+                            DebuggerEvent::CaptureComplete {
+                                streaming_update: true,
+                                ..
+                            },
+                        )
+                        | (Some(DebuggerEvent::Status(_)), DebuggerEvent::Status(_)) => {
+                            if let Some(last) = batch.last_mut() {
+                                *last = next;
+                            }
+                        }
+                        _ => batch.push(next),
+                    }
+                }
+                let had_capture_event = batch
+                    .iter()
+                    .any(|ev| matches!(ev, DebuggerEvent::CaptureComplete { .. }));
                 let keep_going = panel.update_in(cx, |panel, window, cx| {
                     if task_stop.load(Ordering::Relaxed) {
                         return false;
                     }
-                    panel.handle_worker_event(event, window, cx);
+                    for event in batch {
+                        panel.handle_worker_event(event, window, cx);
+                    }
                     true
                 });
+                if had_capture_event {
+                    streaming_frame_pending.store(false, Ordering::Release);
+                }
                 if !matches!(keep_going, Ok(true)) {
                     break;
                 }
@@ -894,6 +926,9 @@ impl HardwareDebuggerPanel {
             return;
         };
         let mut vp = self.waveform_viewport.borrow_mut();
+        let prev_duration = vp.duration_ps.max(1) as f64;
+        let was_showing_full_span =
+            vp.view_start_ps <= prev_duration * 0.02 && vp.view_end_ps >= prev_duration * 0.95;
         let new_duration = wave.duration_ps.max(1);
         vp.duration_ps = new_duration;
         if !streaming_update || !had_waveform || vp.view_end_ps <= vp.view_start_ps {
@@ -901,6 +936,10 @@ impl HardwareDebuggerPanel {
             vp.ref_cursor_ps = None;
             vp.hover_ps = None;
             vp.cursor_ps = wave.trigger_marker.as_ref().map(|m| m.time_ps).or(Some(0));
+        } else if was_showing_full_span {
+            // Live streaming auto-follows the growing trace while the user is
+            // viewing the full timeline, and stops auto-fitting once they zoom in.
+            vp.fit_to_duration();
         } else {
             let max_end = new_duration as f64 * 1.08;
             if vp.view_end_ps > max_end {
@@ -943,11 +982,11 @@ impl HardwareDebuggerPanel {
                 streaming_update,
             } => {
                 self.last_error = None;
-                if !streaming_update {
+                if !streaming_update || status.state != CaptureState::Streaming {
                     self.pending_capture_mode = None;
                 }
                 self.live_status = Some(status);
-                self.last_capture_samples = Some(capture.samples.len());
+                self.last_capture_samples = Some(capture.captured_cycle_count());
                 self.last_capture_dropped = capture.dropped_cycles;
                 let had_waveform = self.state.last_waveform.is_some();
                 self.state.apply_decoded_capture(&capture);

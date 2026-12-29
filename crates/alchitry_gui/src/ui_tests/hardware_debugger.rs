@@ -272,7 +272,37 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             // First streaming update (no prior waveform) must fit duration and initialize cursor.
             panel.sync_viewport_for_capture(true, had_waveform);
             assert!(panel.waveform_viewport.borrow().cursor_ps.is_some());
-            // Subsequent streaming updates preserve user zoom/pan.
+            // While fitted to the full span, subsequent streaming updates auto-expand to show growing duration.
+            let grown_capture = DecodedCapture {
+                probe_width: 16,
+                samples: vec![
+                    DecodedSample {
+                        cycle: 0,
+                        words: vec![0x0003],
+                    },
+                    DecodedSample {
+                        cycle: 999_999_999,
+                        words: vec![0x0003],
+                    },
+                ],
+                trigger_index: None,
+                wrapped: false,
+                total_samples: 1_000_000_000,
+                dropped_cycles: 0,
+            };
+            panel.state.apply_decoded_capture(&grown_capture);
+            panel.sync_viewport_for_capture(true, true);
+            assert_eq!(
+                panel.waveform_viewport.borrow().duration_ps,
+                10_000_000_000_000
+            );
+            assert!(
+                panel.waveform_viewport.borrow().view_end_ps >= 10_000_000_000_000.0,
+                "fitted streaming viewport must auto-follow growing 10s duration"
+            );
+            // Restore original capture, zoom in, and verify subsequent streaming updates preserve user zoom/pan.
+            panel.state.apply_decoded_capture(&capture);
+            panel.sync_viewport_for_capture(false, true);
             panel.waveform_viewport.borrow_mut().zoom_around(0.5, 0.5);
             let zoomed_start = panel.waveform_viewport.borrow().view_start_ps;
             let zoomed_end = panel.waveform_viewport.borrow().view_end_ps;
