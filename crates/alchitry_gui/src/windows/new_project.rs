@@ -15,9 +15,9 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 
 use crate::ui::{
-    LabsButtonExt, LabsCheckbox as Checkbox, MultiSlider, MultiSliderOption, PathField,
-    SmoothScrollExt, SmoothScrollHandle, ValidatedInput, dialog_footer, primary_button,
-    secondary_button, selectable_card, smooth_vertical_scroll_region,
+    LabsButtonExt, LabsCheckbox as Checkbox, PathField, SmoothScrollExt, SmoothScrollHandle,
+    ValidatedInput, dialog_footer, primary_button, secondary_button, selectable_card,
+    smooth_vertical_scroll_region, toggle_button,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -287,41 +287,25 @@ impl NewProjectDialog {
 }
 
 impl Render for NewProjectDialog {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let narrow = window.viewport_size().width < window.rem_size() * 24.0;
-        let per_row = if narrow { 2 } else { 4 };
-        let mut board_rows = div().flex().flex_col().items_start().gap_2();
-        for (row_index, row_boards) in BOARD_DISPLAY_ORDER.chunks(per_row).enumerate() {
-            let options = row_boards
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(column_index, board)| {
-                    let index = row_index * per_row + column_index;
-                    let label = board
-                        .name()
-                        .strip_prefix("Alchitry ")
-                        .unwrap_or(board.name());
-                    MultiSliderOption::new(board, label, format!("new-project-board-{index}"))
-                        .tooltip(board.name())
-                })
-                .collect();
-            let row_selected = row_boards
-                .contains(&self.selected_board)
-                .then_some(self.selected_board);
-            let dialog = cx.weak_entity();
-            let mut slider = MultiSlider::new_optional(
-                ("new-project-board-row", row_index),
-                options,
-                row_selected,
-                move |board, window, cx| {
-                    let _ = dialog.update(cx, |this, cx| this.select_board(board, window, cx));
-                },
-            );
-            if narrow {
-                slider = slider.compact();
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut board_rows = div().flex().flex_col().gap_2();
+        for (row_index, row_boards) in BOARD_DISPLAY_ORDER.chunks(4).enumerate() {
+            // Rows wrap so narrow windows stack the board buttons instead of clipping them.
+            let mut row = div().flex().flex_wrap().gap_2();
+            for (column_index, board) in row_boards.iter().copied().enumerate() {
+                let index = row_index * 4 + column_index;
+                let button = toggle_button(
+                    format!("new-project-board-{index}"),
+                    board.name(),
+                    board == self.selected_board,
+                    cx,
+                );
+                row =
+                    row.child(button.on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_board(board, window, cx)
+                    })));
             }
-            board_rows = board_rows.child(slider.render(window, cx));
+            board_rows = board_rows.child(row);
         }
 
         let mut template_list = div()
