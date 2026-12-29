@@ -38,7 +38,7 @@ Run **Actions -> Release** (`.github/workflows/release.yml`) with:
 
 1. Create a public GitHub repository `alchitry/Alchitry-Labs-V2-Nightly` and enable GitHub Pages from the `gh-pages` branch (created automatically on the first `copied-site` run).
 2. Ensure `CONVEYOR_GITHUB_TOKEN` has write access to `alchitry/Alchitry-Labs-V2-Nightly` (releases + `gh-pages`).
-3. Create a `nightly` GitHub Environment on `alchitry/Alchitry-Labs-V2` (optional if all signing secrets are at the repo level) and add only your code-signing / notarization secrets (`MAC_CERTIFICATE`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, `WINDOWS_CERTIFICATE`, or `CONVEYOR_LOCAL_CONF` without any `app.windows.store` block). Do not add Microsoft Store or AUR secrets to `nightly`.
+3. Create a `nightly` GitHub Environment on `alchitry/Alchitry-Labs-V2` (optional if all signing secrets are at the repo level) and add only your code-signing / notarization secrets (`MAC_CERTIFICATE`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD`, Azure Artifact Signing secrets or `WINDOWS_CERTIFICATE`, or `CONVEYOR_LOCAL_CONF` without any `app.windows.store` block). Do not add Microsoft Store or AUR secrets to `nightly`.
 
 ### GitHub Secrets (Repository or `stable` / `beta` / `nightly` Environments)
 
@@ -49,7 +49,9 @@ Run **Actions -> Release** (`.github/workflows/release.yml`) with:
 | `CONVEYOR_GITHUB_TOKEN` | Required for `beta` and `nightly` (optional for `stable`) | GitHub PAT with `repo` scope to publish releases and `gh-pages` (falls back to `GITHUB_TOKEN` for `stable`). |
 | `CONVEYOR_LOCAL_CONF` | Optional | Raw contents of your existing `conveyor-local.conf` (`stable`), `conveyor-local-beta.conf` (`beta`), or `conveyor-local-nightly.conf` (`nightly`). For `nightly`, omit `app.windows.store`. |
 | `MAC_CERTIFICATE`, `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_SPECIFIC_PASSWORD` | Optional | Apple Developer ID certificate and notarization credentials (alternative to setting them in `CONVEYOR_LOCAL_CONF`). |
-| `WINDOWS_CERTIFICATE` | Optional | Windows code-signing certificate (alternative to `CONVEYOR_LOCAL_CONF`). |
+| `AZURE_SIGNING_ENDPOINT`, `AZURE_SIGNING_ACCOUNT`, `AZURE_SIGNING_PROFILE`, `AZURE_TENANT_ID`, `AZURE_CLIENT_ID` | Optional | Azure Artifact Signing (Conveyor `azure-trusted-signing`) endpoint hostname (e.g. `eus.codesigning.azure.net`), account name, certificate profile name, and Entra App Registration tenant/client IDs (may be set as GitHub Secrets or Variables). The App Registration must be assigned the `Artifact Signing Certificate Profile Signer` role on the Artifact Signing account. Uses OIDC federated credentials automatically when `AZURE_CLIENT_SECRET` is unset (configure federated credentials for `repo:alchitry/Alchitry-Labs-V2:environment:<channel>` for `nightly`, `beta`, and/or `stable`), and takes precedence over `WINDOWS_CERTIFICATE`. |
+| `AZURE_CLIENT_SECRET` | Optional | Entra App Registration client secret for Azure Artifact Signing. Omit when using GitHub OIDC federated credentials (recommended). |
+| `WINDOWS_CERTIFICATE` | Optional | Windows code-signing certificate (used only when Azure Artifact Signing is not configured). |
 | `MS_STORE_IDENTITY_NAME`, `MS_STORE_PUBLISHER`, `MS_STORE_PUBLISHER_DISPLAY_NAME`, `MS_STORE_STORE_ID`, `MS_STORE_CLIENT_ID`, `MS_STORE_CLIENT_SECRET`, `MS_STORE_TENANT_ID` | Optional (`stable`/`beta` only) | Microsoft Store publishing credentials (alternative to `CONVEYOR_LOCAL_CONF`; ignored for `nightly`). |
 | `AUR_SSH_PRIVATE_KEY` | Optional (`stable`/`beta` only) | SSH key for pushing `alchitry-labs-bin` / `alchitry-labs-beta-bin` to AUR when `action=publish` (never used for `nightly`). |
 | `ALCHITRY_APTABASE_KEY` | Optional | Aptabase app key (`A-US-...`, `A-EU-...`, etc.) embedded at compile time for opt-in usage analytics. |
