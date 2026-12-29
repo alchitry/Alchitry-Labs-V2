@@ -23,14 +23,14 @@ Run **Actions -> Release** (`.github/workflows/release.yml`) with:
   - `copied-site`: Build all 4 platforms and run `conveyor make copied-site` (creates GitHub Release and updates `gh-pages`).
   - `publish`: Runs `copied-site`, `ms-store-release` (if MS Store config is present), and `update-aur` (if `AUR_SSH_PRIVATE_KEY` is set). Disallowed for `nightly`.
 - `version`: Optional override (defaults to `Cargo.toml`; also embedded via `ALCHITRY_APP_VERSION` into the app UI and telemetry).
-- `build_date`: Optional UTC build date (`YYYY-MM-DD`, embedded via `ALCHITRY_BUILD_DATE` for nightly toolbar/badge display; auto-populated with today's UTC date when building with `ALCHITRY_RELEASE_CHANNEL=nightly`).
+- `build_date`: Optional build date (`YYYY-MM-DD`, embedded via `ALCHITRY_BUILD_DATE` for nightly toolbar/badge display; set to the `America/Denver` date by `nightly.yml`, or auto-populated with today's UTC date for local `ALCHITRY_RELEASE_CHANNEL=nightly` builds).
 
 ## Automated Nightly Builds
 
-**Actions -> Nightly** (`.github/workflows/nightly.yml`) runs at `08:00 UTC` daily or on demand via `workflow_dispatch`:
+**Actions -> Nightly** (`.github/workflows/nightly.yml`) runs at `04:17 UTC` daily (`9:17 PM MST` / `10:17 PM MDT`, `America/Denver`) or on demand via `workflow_dispatch`:
 
 1. Checks the latest release on `alchitry/Alchitry-Labs-V2-Nightly` and skips the build if `HEAD` matches the last nightly's `Source-Commit:` (unless `force: true` or `action: site`).
-2. Computes the next monotonically increasing MSIX-compatible version (`<base>.<rev>`) via `packaging/nightly-version.py` and captures a single shared UTC `build_date`.
+2. Computes the next monotonically increasing MSIX-compatible version (`<base>.<rev>`) via `packaging/nightly-version.py` and captures a single shared `America/Denver` `build_date`.
 3. Invokes `.github/workflows/release.yml` with `channel: nightly`, `action: copied-site` (or `site` for a dry run), `version`, and `build_date`, never touching Microsoft Store or AUR.
 4. Annotates the GitHub Release in `alchitry/Alchitry-Labs-V2-Nightly` with the source commit link and `Source-Commit:` marker.
 

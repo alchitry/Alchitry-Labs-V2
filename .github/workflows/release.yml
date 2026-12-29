@@ -25,7 +25,7 @@ on:
         required: false
         default: ""
       build_date:
-        description: Optional UTC build date (YYYY-MM-DD) embedded in nightly builds
+        description: Optional build date (YYYY-MM-DD) embedded in nightly builds
         type: string
         required: false
         default: ""
