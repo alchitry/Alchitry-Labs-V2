@@ -203,7 +203,7 @@ impl WorkspaceShell {
         let theme = cx.theme();
         let multi_clock = timing.has_multiple_clocks();
         let clock_count = timing.clocks.len();
-        let (icon, accent, label, tooltip_text) = match timing.status {
+        let (accent, is_failed, label, tooltip_text) = match timing.status {
             alchitry_build::TimingStatus::Failed => {
                 let failing = timing.total_failing_endpoints();
                 let wns = timing.wns_ns.map(|w| format!("{w:+.2} ns"));
@@ -220,7 +220,7 @@ impl WorkspaceShell {
                         "Timing failed ({}) · Click to open Timing Analyzer",
                         details.join(", ")
                     );
-                    (IconName::CircleX, theme.danger, label, tip)
+                    (theme.danger, true, label, tip)
                 } else {
                     let wns_str = wns.unwrap_or_else(|| "Failed".to_owned());
                     let label = if failing > 0 {
@@ -229,7 +229,7 @@ impl WorkspaceShell {
                         format!("Timing Failed · {wns_str}")
                     };
                     let tip = format!("{label} · Click to open Timing Analyzer");
-                    (IconName::CircleX, theme.danger, label, tip)
+                    (theme.danger, true, label, tip)
                 }
             }
             alchitry_build::TimingStatus::MetWithWarning => {
@@ -252,7 +252,7 @@ impl WorkspaceShell {
                         "Marginal timing · Click to open Timing Analyzer".to_owned()
                     }
                 });
-                (IconName::TriangleAlert, theme.warning, label, tip)
+                (theme.warning, false, label, tip)
             }
             _ if timing.is_failed() => {
                 if multi_clock {
@@ -265,21 +265,21 @@ impl WorkspaceShell {
                             "Timing failed ({clock_count} clock domains) · Click to open Timing Analyzer"
                         ),
                     };
-                    (IconName::CircleX, theme.danger, label, tip)
+                    (theme.danger, true, label, tip)
                 } else {
                     let label = timing
                         .wns_ns
                         .map(|w| format!("WNS {w:+.2} ns"))
                         .unwrap_or_else(|| "Timing Failed".to_owned());
                     let tip = format!("{label} · Click to open Timing Analyzer");
-                    (IconName::CircleX, theme.danger, label, tip)
+                    (theme.danger, true, label, tip)
                 }
             }
             alchitry_build::TimingStatus::Unknown if !timing.constraints_met => {
                 let label = "Unconstrained".to_owned();
                 let tip = "No clock timing constraints reported · Click to open Timing Analyzer"
                     .to_owned();
-                (IconName::Info, theme.muted_foreground, label, tip)
+                (theme.muted_foreground, false, label, tip)
             }
             _ => {
                 if multi_clock {
@@ -292,7 +292,7 @@ impl WorkspaceShell {
                             "Timing passed across {clock_count} clock domains · Click to open Timing Analyzer"
                         ),
                     };
-                    (IconName::CircleCheck, theme.success, label, tip)
+                    (theme.success, false, label, tip)
                 } else {
                     let label = match (timing.estimated_fmax_mhz(), timing.wns_ns) {
                         (Some(fmax), Some(wns)) => format!("{fmax:.1} MHz ({wns:+.2} ns)"),
@@ -301,7 +301,7 @@ impl WorkspaceShell {
                         (None, None) => "Timing Passed".to_owned(),
                     };
                     let tip = format!("Timing passed: {label} · Click to open Timing Analyzer");
-                    (IconName::CircleCheck, theme.success, label, tip)
+                    (theme.success, false, label, tip)
                 }
             }
         };
@@ -318,13 +318,17 @@ impl WorkspaceShell {
                 .flex_none()
                 .flex()
                 .items_center()
-                .gap_1()
+                .gap_1p5()
                 .h(rems(1.75))
-                .px_2()
+                .px_2p5()
                 .rounded_sm()
                 .bg(theme.button_secondary)
                 .shadow(pill_shadows)
-                .text_color(accent)
+                .text_color(if is_failed {
+                    theme.danger
+                } else {
+                    theme.foreground
+                })
                 .cursor_pointer()
                 .hover(move |pill| pill.bg(hover_bg))
                 .active(move |pill| pill.shadow(pressed))
@@ -340,7 +344,7 @@ impl WorkspaceShell {
                     this.open_timing_panel(window, cx);
                     cx.notify();
                 }))
-                .child(Icon::new(icon).size(rems(0.85)).text_color(accent))
+                .child(div().size(px(7.)).rounded_full().bg(accent).flex_none())
                 .child(div().whitespace_nowrap().child(label)),
         )
     }
