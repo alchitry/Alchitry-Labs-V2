@@ -4,7 +4,7 @@ use alchitry_build::BuildTimingStrategy;
 use alchitry_project::default_board_bitstream_xdc;
 use gpui_kit::{
     base::{StyledExt, TestSupportExt, input::RopeExt as _},
-    component::{ActiveTheme, Sizable, checkbox::Checkbox, input::Editor, slider::Slider},
+    component::{ActiveTheme, Sizable, input::Editor},
     prelude::FluentBuilder,
     *,
 };
@@ -20,8 +20,9 @@ use crate::{
         MAX_UI_SCALE, MIN_EDITOR_FONT_SIZE, MIN_UI_SCALE,
     },
     ui::{
-        EditorChrome, LabsButtonExt, MultiSlider, MultiSliderOption, SmoothScrollEditor,
-        form_error, multi_slider, number_input, secondary_button, section_description,
+        EditorChrome, LabsButtonExt, LabsCheckbox as Checkbox, LabsSlider as Slider, MultiSlider,
+        MultiSliderOption, SmoothScrollEditor, form_error, multi_slider, number_input,
+        secondary_button, section_description,
     },
 };
 

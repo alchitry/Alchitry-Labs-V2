@@ -8,7 +8,9 @@ use gpui_kit::{
 
 use crate::{services::toolchain::ToolchainManager, ui::popup_shadow, workspace::WorkspaceShell};
 
-use super::{board_picker::board_option_hover_colors, fallback_anchor_bounds};
+use super::{
+    board_picker::board_option_hover_colors, fallback_anchor_bounds, status_bar_pill_shadows,
+};
 
 fn family_label(family: FpgaFamily) -> &'static str {
     match family {
@@ -127,7 +129,17 @@ impl WorkspaceShell {
         };
         let aria = format!("Build backend: {label}");
         let theme = cx.theme();
-        let hover_bg = theme.muted;
+        let is_dark = theme.is_dark();
+        let hover_bg = if self.backend_picker_open {
+            theme.button_secondary_active
+        } else {
+            theme.button_secondary_hover
+        };
+        let (pill_shadows, pressed) = status_bar_pill_shadows(
+            is_dark,
+            self.backend_picker_open,
+            self.backend_picker_open.then_some(theme.primary),
+        );
         let bounds_cell = self.backend_pill_bounds.clone();
 
         Some(
@@ -143,20 +155,16 @@ impl WorkspaceShell {
                 .h(rems(1.75))
                 .px_2p5()
                 .rounded_sm()
-                .border_1()
-                .border_color(if self.backend_picker_open {
-                    theme.primary
-                } else {
-                    theme.border
-                })
                 .bg(if self.backend_picker_open {
-                    theme.muted
+                    theme.button_secondary_active
                 } else {
-                    theme.background
+                    theme.button_secondary
                 })
+                .shadow(pill_shadows)
                 .text_color(theme.foreground)
                 .cursor_pointer()
                 .hover(move |pill| pill.bg(hover_bg))
+                .active(move |pill| pill.shadow(pressed))
                 .tooltip(|window, cx| {
                     Tooltip::new("Build backend · Click to switch").build(window, cx)
                 })

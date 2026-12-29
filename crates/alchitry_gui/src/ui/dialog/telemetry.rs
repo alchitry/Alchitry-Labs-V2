@@ -1,13 +1,9 @@
 use std::{cell::RefCell, rc::Rc};
 
-use gpui_kit::{
-    base::TestSupportExt,
-    component::{ActiveTheme, checkbox::Checkbox},
-    *,
-};
+use gpui_kit::{base::TestSupportExt, component::ActiveTheme, *};
 
 use super::dialog_footer;
-use crate::ui::{primary_button, secondary_button};
+use crate::ui::{LabsCheckbox as Checkbox, primary_button, secondary_button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TelemetryConsentChoice {

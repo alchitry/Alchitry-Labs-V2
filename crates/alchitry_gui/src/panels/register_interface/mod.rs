@@ -18,11 +18,10 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use gpui_base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack, motion::spring};
 use gpui_kit::{
     base::{Disableable as _, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Colorize, Icon, Sizable as _, Size,
+        ActiveTheme, Icon, Sizable as _, Size,
         button::{Button, ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{InputEvent, InputState},
@@ -41,10 +40,11 @@ use crate::{
     ui::{
         ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
         DragSessionListener, LabsButtonExt, LabsDropdownMenu, MultiSliderOption,
-        ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, VisibilityTransition,
-        animated_visibility, dropdown_button, fading_tab_close_button, icon_button, multi_slider,
-        popup_shadow, secondary_button, secondary_icon_button, tab_close_button, text_input,
-        toggle_button, toggle_icon_button, waveform_graph::DragPanInteraction,
+        ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, SwitchChangeHandler,
+        VisibilityTransition, animated_visibility, dropdown_button, fading_tab_close_button,
+        icon_button, labs_switch, multi_slider, popup_shadow, secondary_button,
+        secondary_icon_button, tab_close_button, text_input, toggle_button, toggle_icon_button,
+        waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -65,7 +65,7 @@ pub(crate) fn test_switch_colors(
     disabled: bool,
     theme: &gpui_kit::component::Theme,
 ) -> (Hsla, Hsla) {
-    switch_colors(progress, disabled, theme)
+    crate::ui::switch::switch_surface_colors(progress, disabled, theme)
 }
 
 const DEFAULT_BAUD_RATE: u32 = 1_000_000;
@@ -1703,22 +1703,6 @@ impl Drop for RegisterInterfacePanel {
     }
 }
 
-fn switch_colors(
-    progress: f32,
-    disabled: bool,
-    theme: &gpui_kit::component::Theme,
-) -> (Hsla, Hsla) {
-    let t = progress.clamp(0.0, 1.0);
-    let mut track = theme.switch.mix(theme.primary, t);
-    if disabled {
-        track = track.alpha(0.5);
-    }
-    let thumb = theme.switch_thumb.mix(theme.primary_foreground, t);
-    (track, thumb)
-}
-
-type SwitchChangeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
-
 fn signed_switch(
     id: impl Into<ElementId>,
     checked: bool,
@@ -1728,58 +1712,15 @@ fn signed_switch(
     cx: &mut App,
     on_change: Option<SwitchChangeHandler>,
 ) -> AnyElement {
-    let id: ElementId = id.into();
-    let progress = spring(
-        (id.clone(), "thumb"),
-        if checked { 1.0_f32 } else { 0.0_f32 },
-        cx.theme()
-            .motion_tokens()
-            .spring_move
-            .with_travel(!disabled),
+    labs_switch(
+        id,
+        checked,
+        disabled,
+        accessibility_label,
         window,
         cx,
+        on_change,
     )
-    .clamp(0.0, 1.0);
-
-    let theme = cx.theme();
-    let (track_bg, thumb_bg) = switch_colors(progress, disabled, theme);
-    let bg_width = px(36.);
-    let bg_height = px(20.);
-    let thumb_size = px(16.);
-    let inset = px(2.);
-    let travel = bg_width - thumb_size - inset * 2.0;
-    let thumb_x = travel * progress;
-
-    BaseSwitch::new(id.clone())
-        .checked(checked)
-        .disabled(disabled)
-        .accessibility_label(accessibility_label)
-        .when(!disabled, |this| this.cursor_pointer())
-        .when(disabled, |this| this.cursor_not_allowed())
-        .when_some(on_change, |this, on_change| {
-            this.on_change(move |next, _, window, cx| on_change(next, window, cx))
-        })
-        .child(
-            SwitchTrack::new((id, "track"))
-                .checked(checked)
-                .disabled(disabled)
-                .w(bg_width)
-                .h(bg_height)
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .rounded(bg_height)
-                .p(inset)
-                .bg(track_bg)
-                .child(
-                    SwitchThumb::new(checked)
-                        .rounded(bg_height)
-                        .size(thumb_size)
-                        .ml(thumb_x)
-                        .bg(thumb_bg),
-                ),
-        )
-        .into_any_element()
 }
 
 fn register_wide_toggle_button(

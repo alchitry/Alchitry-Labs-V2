@@ -6,7 +6,6 @@ use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
         ActiveTheme,
-        checkbox::Checkbox,
         input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
@@ -16,9 +15,9 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 
 use crate::ui::{
-    LabsButtonExt, MultiSlider, MultiSliderOption, PathField, SmoothScrollExt, SmoothScrollHandle,
-    ValidatedInput, dialog_footer, primary_button, secondary_button, selectable_card,
-    smooth_vertical_scroll_region,
+    LabsButtonExt, LabsCheckbox as Checkbox, MultiSlider, MultiSliderOption, PathField,
+    SmoothScrollExt, SmoothScrollHandle, ValidatedInput, dialog_footer, primary_button,
+    secondary_button, selectable_card, smooth_vertical_scroll_region,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -329,7 +328,10 @@ impl Render for NewProjectDialog {
             .id("new-project-templates")
             .flex()
             .flex_col()
-            .gap_1()
+            .gap_1p5()
+            .px_1p5()
+            .pt_1()
+            .pb_2()
             .absolute()
             .top_0()
             .right_0()

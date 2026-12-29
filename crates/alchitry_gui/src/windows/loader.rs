@@ -1595,12 +1595,16 @@ impl LoaderWindow {
         };
 
         let progress_bar = {
+            let is_dark = theme.is_dark();
             let track = div()
                 .flex_none()
                 .w_full()
-                .h(px(6.))
+                .h(px(7.))
                 .rounded_full()
-                .bg(theme.muted)
+                .bg(crate::ui::input_well_background(
+                    is_dark, false, false, false,
+                ))
+                .shadow(crate::ui::recessed_container_shadow(is_dark))
                 .overflow_hidden()
                 .relative();
             match &self.load_status {

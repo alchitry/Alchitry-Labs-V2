@@ -2,12 +2,12 @@ use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
     base::TestSupportExt,
-    component::{ActiveTheme, Icon, IconName, checkbox::Checkbox},
+    component::{ActiveTheme, Icon, IconName},
     *,
 };
 
 use super::dialog_footer;
-use crate::ui::{ghost_button, primary_button, secondary_button};
+use crate::ui::{LabsCheckbox as Checkbox, ghost_button, primary_button, secondary_button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailedTimingChoice {

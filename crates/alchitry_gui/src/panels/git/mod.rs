@@ -13,7 +13,6 @@ use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Sizable, VirtualListScrollHandle,
-        checkbox::Checkbox,
         diff::{Diff, DiffChangeIndicator, DiffFile, DiffHoverHighlight, DiffMode, DiffState},
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         input::{InputEvent, InputState},
@@ -29,9 +28,9 @@ use crate::{
     services::git::{self, GitFileEntry, GitRepoSnapshot, GitStatusKind},
     theme::SyntaxPalette,
     ui::{
-        LabsButtonExt, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, dropdown_button,
-        ghost_button, multi_slider_compact, primary_button, secondary_button, subtle_danger_button,
-        text_input, toggle_button,
+        LabsButtonExt, LabsCheckbox as Checkbox, MultiSliderOption, SmoothScrollExt,
+        SmoothScrollHandle, dropdown_button, ghost_button, multi_slider_compact, primary_button,
+        secondary_button, subtle_danger_button, text_input, toggle_button,
     },
     windows::SettingsSection,
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -815,6 +814,11 @@ impl GitPanel {
                     .child(
                         Checkbox::new(("git-file-stage", index))
                             .checked(is_staged)
+                            .accessibility_label(format!(
+                                "{} {}",
+                                if is_staged { "Unstage" } else { "Stage" },
+                                path_for_stage
+                            ))
                             .tooltip(if is_staged {
                                 "Staged · Click to unstage"
                             } else {

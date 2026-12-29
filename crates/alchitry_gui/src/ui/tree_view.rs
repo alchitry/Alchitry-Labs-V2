@@ -14,7 +14,7 @@ use gpui_kit::{
     px, radians,
 };
 
-use super::expand_shrink::ExpandShrink;
+use super::{checkbox::checkbox_indicator_appearance, expand_shrink::ExpandShrink};
 
 const TREE_ROW_GAP: f32 = 2.0;
 
@@ -572,30 +572,29 @@ impl<V: 'static> TreeView<V> {
             };
             let check_callback = self.on_check_change.clone();
             let check_key_id = item.key.clone();
+            let theme = cx.theme();
+            let filled = check_state != CheckState::Unchecked;
+            let (bg, hover_bg, shadows) =
+                checkbox_indicator_appearance(theme.is_dark(), filled, item.check_locked, theme);
             let mut checkbox = div()
                 .id((self.id.clone(), format!("tree-check-{check_key_id}")))
                 .flex()
                 .items_center()
                 .justify_center()
-                .size_3()
+                .size_3p5()
                 .rounded_xs()
-                .border_1()
-                .border_color(cx.theme().muted_foreground)
-                .when(check_state != CheckState::Unchecked, |this| {
-                    this.bg(cx.theme().primary).border_color(cx.theme().primary)
-                })
-                .when(item.check_locked, |this| {
-                    this.bg(cx.theme().muted_foreground)
-                        .border_color(cx.theme().muted_foreground)
+                .bg(bg)
+                .when(!shadows.is_empty(), |this| this.shadow(shadows))
+                .when(!item.check_locked, |this| {
+                    this.cursor_pointer().hover(move |style| style.bg(hover_bg))
                 })
                 .when_some(check_icon, |this, icon| {
-                    this.child(Icon::new(icon).small().text_color(if item.check_locked {
-                        cx.theme().background
+                    this.child(Icon::new(icon).xsmall().text_color(if item.check_locked {
+                        theme.primary_foreground.opacity(0.6)
                     } else {
-                        cx.theme().primary_foreground
+                        theme.primary_foreground
                     }))
                 })
-                .when(item.check_locked, |this| this.opacity(0.7))
                 .test_support();
             if !item.check_locked {
                 checkbox = checkbox.on_click(cx.listener(move |view, _, _, cx| {

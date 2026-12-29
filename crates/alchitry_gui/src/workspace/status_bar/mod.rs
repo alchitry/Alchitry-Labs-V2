@@ -9,10 +9,34 @@ use gpui_kit::{
     *,
 };
 
-use crate::workspace::WorkspaceShell;
+use crate::{
+    ui::{pressed_button_shadow, raised_button_shadow},
+    workspace::WorkspaceShell,
+};
 
 /// A dull red that flags the frame time indicator when a frame was dropped.
 const DROPPED_FRAME_COLOR: Hsla = hsla(0.0, 0.45, 0.45, 1.0);
+
+pub(super) fn status_bar_pill_shadows(
+    is_dark: bool,
+    open: bool,
+    accent: Option<Hsla>,
+) -> (Vec<BoxShadow>, Vec<BoxShadow>) {
+    let mut base = if open {
+        pressed_button_shadow(is_dark)
+    } else {
+        raised_button_shadow(is_dark)
+    };
+    let mut active = pressed_button_shadow(is_dark);
+    if let Some(accent) = accent {
+        let bar = BoxShadow::new(px(0.), px(-2.), accent)
+            .blur_radius(px(0.))
+            .inset();
+        base.push(bar.clone());
+        active.push(bar);
+    }
+    (base, active)
+}
 
 pub(super) fn fallback_anchor_bounds(window: &Window, right_offset: Pixels) -> Bounds<Pixels> {
     let viewport = window.viewport_size();
@@ -77,7 +101,8 @@ impl WorkspaceShell {
             (errors, warnings)
         };
         let theme = cx.theme();
-        let hover_bg = theme.muted;
+        let is_dark = theme.is_dark();
+        let hover_bg = theme.button_secondary_hover;
         let error_color = if errors > 0 {
             theme.danger
         } else {
@@ -88,13 +113,14 @@ impl WorkspaceShell {
         } else {
             theme.muted_foreground
         };
-        let border_color = if errors > 0 {
-            theme.danger.alpha(0.55)
+        let accent = if errors > 0 {
+            Some(theme.danger)
         } else if warnings > 0 {
-            theme.warning.alpha(0.55)
+            Some(theme.warning)
         } else {
-            theme.border
+            None
         };
+        let (pill_shadows, pressed) = status_bar_pill_shadows(is_dark, false, accent);
         let aria = format!(
             "Diagnostics: {errors} {}, {warnings} {}",
             if errors == 1 { "error" } else { "errors" },
@@ -118,11 +144,11 @@ impl WorkspaceShell {
                 .h(rems(1.75))
                 .px_2()
                 .rounded_sm()
-                .border_1()
-                .border_color(border_color)
-                .bg(theme.background)
+                .bg(theme.button_secondary)
+                .shadow(pill_shadows)
                 .cursor_pointer()
                 .hover(move |pill| pill.bg(hover_bg))
+                .active(move |pill| pill.shadow(pressed))
                 .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(load) = this.load_status.as_mut() {
@@ -173,7 +199,6 @@ impl WorkspaceShell {
             _ => None,
         }?;
         let theme = cx.theme();
-        let hover_bg = theme.muted;
         let multi_clock = timing.has_multiple_clocks();
         let clock_count = timing.clocks.len();
         let (icon, accent, label, tooltip_text) = match timing.status {
@@ -279,6 +304,10 @@ impl WorkspaceShell {
             }
         };
 
+        let is_dark = theme.is_dark();
+        let hover_bg = theme.button_secondary_hover;
+        let (pill_shadows, pressed) = status_bar_pill_shadows(is_dark, false, Some(accent));
+
         Some(
             div()
                 .id("status-bar-timing-pill")
@@ -291,12 +320,12 @@ impl WorkspaceShell {
                 .h(rems(1.75))
                 .px_2()
                 .rounded_sm()
-                .border_1()
-                .border_color(accent.alpha(0.55))
-                .bg(theme.background)
+                .bg(theme.button_secondary)
+                .shadow(pill_shadows)
                 .text_color(accent)
                 .cursor_pointer()
                 .hover(move |pill| pill.bg(hover_bg))
+                .active(move |pill| pill.shadow(pressed))
                 .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(load) = this.load_status.as_mut() {

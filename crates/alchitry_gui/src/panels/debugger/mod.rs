@@ -32,7 +32,6 @@ use gpui_kit::{
     base::{StyledExt as _, TestSupportExt as _},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        checkbox::Checkbox,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{InputEvent, InputState},
         scroll::ScrollableElement,
@@ -50,10 +49,10 @@ use worker::{
 use crate::ui::spawn_board_scan;
 use crate::{
     ui::{
-        BoardConnectionControls, BoardConnectionState, LabsButtonExt, MultiSlider,
-        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, fading_tab_close_button,
-        ghost_button, icon_button, multi_slider_compact, primary_button, secondary_button,
-        tab_close_button, text_input, toggle_button,
+        BoardConnectionControls, BoardConnectionState, LabsButtonExt, LabsCheckbox as Checkbox,
+        MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle,
+        fading_tab_close_button, ghost_button, icon_button, multi_slider_compact, primary_button,
+        secondary_button, tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -1982,6 +1981,7 @@ impl HardwareDebuggerPanel {
                                 .child(
                                     Checkbox::new(("dbg-signal-check", idx))
                                         .checked(checked)
+                                        .accessibility_label(format!("Probe signal {check_path}"))
                                         .on_click(cx.listener(
                                             move |this, next_checked: &bool, _, cx| {
                                                 cx.stop_propagation();

@@ -7,7 +7,10 @@ use gpui_kit::{
 
 use crate::{
     services::jobs::{LoadFailureKind, LoadTarget},
-    ui::{ghost_button, icon_button, popup_shadow, primary_button},
+    ui::{
+        ghost_button, icon_button, input_well_background, popup_shadow, primary_button,
+        recessed_container_shadow,
+    },
     workspace::{
         WorkspaceShell,
         load_status::{
@@ -16,7 +19,7 @@ use crate::{
     },
 };
 
-use super::fallback_anchor_bounds;
+use super::{fallback_anchor_bounds, status_bar_pill_shadows};
 
 fn state_color(outcome: &LoadOutcome, has_warnings: bool, cx: &App) -> Hsla {
     let theme = cx.theme();
@@ -36,19 +39,27 @@ impl WorkspaceShell {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         let theme = cx.theme();
+        let is_dark = theme.is_dark();
         let accent = state_color(&load.outcome, !load.warnings.is_empty(), cx);
         let label = load.pill_label();
         let bounds_cell = self.load_pill_bounds.clone();
-        let hover_bg = theme.muted;
+        let hover_bg = if load.popover_open {
+            theme.button_secondary_active
+        } else {
+            theme.button_secondary_hover
+        };
+        let (pill_shadows, pressed) =
+            status_bar_pill_shadows(is_dark, load.popover_open, Some(accent));
 
         let micro_progress = load.is_running().then(|| {
             let active = load.active_stage();
             let progress = active.and_then(|(_, stage)| stage.progress);
             let bar = div()
                 .w(px(44.))
-                .h(px(4.))
+                .h(px(5.))
                 .rounded_full()
-                .bg(theme.border)
+                .bg(input_well_background(is_dark, false, false, false))
+                .shadow(recessed_container_shadow(is_dark))
                 .overflow_hidden()
                 .relative()
                 .child(if let Some((current, total)) = progress {
@@ -100,13 +111,12 @@ impl WorkspaceShell {
             .h(rems(1.75))
             .px_2p5()
             .rounded_sm()
-            .border_1()
-            .border_color(accent.alpha(if load.popover_open { 0.95 } else { 0.6 }))
             .bg(if load.popover_open {
-                theme.muted
+                theme.button_secondary_active
             } else {
-                theme.background
+                theme.button_secondary
             })
+            .shadow(pill_shadows)
             .text_color(if matches!(load.outcome, LoadOutcome::Failed { .. }) {
                 theme.danger
             } else {
@@ -114,6 +124,7 @@ impl WorkspaceShell {
             })
             .cursor_pointer()
             .hover(move |pill| pill.bg(hover_bg))
+            .active(move |pill| pill.shadow(pressed))
             .tooltip(|window, cx| {
                 Tooltip::new("Click to inspect board loader progress").build(window, cx)
             })
@@ -321,9 +332,10 @@ impl WorkspaceShell {
                             .child(
                                 div()
                                     .w_full()
-                                    .h(px(6.))
+                                    .h(px(7.))
                                     .rounded_full()
-                                    .bg(theme.muted)
+                                    .bg(input_well_background(theme.is_dark(), false, false, false))
+                                    .shadow(recessed_container_shadow(theme.is_dark()))
                                     .overflow_hidden()
                                     .relative()
                                     .child(if let Some((current, total)) = progress {
@@ -386,9 +398,10 @@ impl WorkspaceShell {
                         .child(
                             div()
                                 .w_full()
-                                .h(px(6.))
+                                .h(px(7.))
                                 .rounded_full()
-                                .bg(theme.muted)
+                                .bg(input_well_background(theme.is_dark(), false, false, false))
+                                .shadow(recessed_container_shadow(theme.is_dark()))
                                 .overflow_hidden()
                                 .child(div().h_full().w_full().bg(accent).rounded_full()),
                         )

@@ -754,7 +754,8 @@ fn register_row_controls_align_and_size_toggle_buttons(cx: &mut TestAppContext) 
         });
         window.render_frame(cx);
 
-        // Dark theme switch thumb uses muted_foreground when off and foreground when enabled.
+        // Dark theme keeps switch_thumb reconciled, while tactile labs_switch renders a
+        // recessed-well off track -> primary gold on track with a raised bright thumb.
         let theme = cx.theme();
         assert_eq!(
             theme.switch_thumb, theme.muted_foreground,
@@ -769,10 +770,15 @@ fn register_row_controls_align_and_size_toggle_buttons(cx: &mut TestAppContext) 
             crate::panels::register_interface::test_switch_colors(0.0, false, theme);
         let (on_track, on_thumb) =
             crate::panels::register_interface::test_switch_colors(1.0, false, theme);
-        assert_eq!(off_track, theme.switch);
-        assert_eq!(off_thumb, theme.muted_foreground);
+        assert_eq!(
+            off_track,
+            crate::ui::input_well_background(theme.is_dark(), false, false, false)
+        );
         assert_eq!(on_track, theme.primary);
-        assert_eq!(on_thumb, theme.foreground);
+        assert!(
+            off_thumb.l > off_track.l && on_thumb.l >= off_thumb.l,
+            "expected raised switch thumb ({off_thumb:?} -> {on_thumb:?}) to stand out against recessed track ({off_track:?})"
+        );
 
         // Address label is vertically centered within the row controls bar.
         let controls_bounds = window.find(("register-row-controls", 0usize)).bounds();

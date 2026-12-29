@@ -8,7 +8,7 @@ use gpui_kit::{
 
 use crate::{ui::popup_shadow, workspace::WorkspaceShell};
 
-use super::fallback_anchor_bounds;
+use super::{fallback_anchor_bounds, status_bar_pill_shadows};
 
 fn family_label(family: FpgaFamily) -> &'static str {
     match family {
@@ -29,7 +29,17 @@ impl WorkspaceShell {
             session.info.board
         };
         let theme = cx.theme();
-        let hover_bg = theme.muted;
+        let is_dark = theme.is_dark();
+        let hover_bg = if self.board_picker_open {
+            theme.button_secondary_active
+        } else {
+            theme.button_secondary_hover
+        };
+        let (pill_shadows, pressed) = status_bar_pill_shadows(
+            is_dark,
+            self.board_picker_open,
+            self.board_picker_open.then_some(theme.primary),
+        );
         let bounds_cell = self.board_pill_bounds.clone();
         let label = current_board
             .map(|board| board.name().to_owned())
@@ -52,17 +62,12 @@ impl WorkspaceShell {
                 .h(rems(1.75))
                 .px_2p5()
                 .rounded_sm()
-                .border_1()
-                .border_color(if self.board_picker_open {
-                    theme.primary
-                } else {
-                    theme.border
-                })
                 .bg(if self.board_picker_open {
-                    theme.muted
+                    theme.button_secondary_active
                 } else {
-                    theme.background
+                    theme.button_secondary
                 })
+                .shadow(pill_shadows)
                 .text_color(if current_board.is_some() {
                     theme.foreground
                 } else {
@@ -70,6 +75,7 @@ impl WorkspaceShell {
                 })
                 .cursor_pointer()
                 .hover(move |pill| pill.bg(hover_bg))
+                .active(move |pill| pill.shadow(pressed))
                 .tooltip(|window, cx| {
                     Tooltip::new("Target board · Click to switch").build(window, cx)
                 })
