@@ -38,6 +38,10 @@ pub struct HardwareDebuggerState {
     pub streaming_mode: bool,
     pub status_message: String,
     pub last_waveform: Option<Arc<LoadedWaveform>>,
+    /// Whether `last_waveform` was built in cycle mode (unknown clock frequency)
+    /// rather than picosecond wall-clock time. Stored alongside `last_waveform` so
+    /// subsequent manifest reloads never reinterpret a captured waveform's x-axis units.
+    pub last_waveform_cycle_mode: bool,
 }
 
 impl Default for HardwareDebuggerState {
@@ -56,6 +60,7 @@ impl Default for HardwareDebuggerState {
             status_message: "Not connected — load a debug-instrumented bitstream and connect."
                 .to_owned(),
             last_waveform: None,
+            last_waveform_cycle_mode: false,
         }
     }
 }
@@ -414,16 +419,31 @@ impl HardwareDebuggerState {
         Some(val.format(radix, signed))
     }
 
+    /// Returns the known capture clock frequency in Hz from the build manifest, if any.
+    pub fn clock_freq_hz(&self) -> Option<u64> {
+        self.manifest
+            .as_ref()
+            .and_then(|m| m.clock_freq_hz)
+            .filter(|&hz| hz > 0)
+    }
+
+    /// Returns `true` when no valid clock frequency is known and waveforms fall back to
+    /// displaying sample cycles instead of wall-clock time.
+    pub fn is_cycle_mode(&self) -> bool {
+        self.clock_freq_hz().is_none()
+    }
+
     /// Converts a decoded hardware capture into a [`LoadedWaveform`] and caches it.
     pub fn apply_decoded_capture(&mut self, capture: &DecodedCapture) -> Arc<LoadedWaveform> {
-        let freq_hz = self
-            .manifest
-            .as_ref()
-            .map_or(100_000_000, |m| m.clock_freq_hz.max(1));
-        let period_ps = ((1_000_000_000_000u128 * (u128::from(self.decim_div) + 1))
-            / u128::from(freq_hz))
-        .max(1)
-        .min(u128::from(u64::MAX)) as u64;
+        let cycle_mode = self.is_cycle_mode();
+        let period_ps = if let Some(freq_hz) = self.clock_freq_hz() {
+            ((1_000_000_000_000u128 * (u128::from(self.decim_div) + 1)) / u128::from(freq_hz))
+                .max(1)
+                .min(u128::from(u64::MAX)) as u64
+        } else {
+            // Unknown clock frequency: represent waveform x-axis directly in clock cycles.
+            u64::from(self.decim_div).saturating_add(1)
+        };
 
         let specs: Vec<HardwareSignalSpec> = self
             .rows
@@ -482,6 +502,7 @@ impl HardwareDebuggerState {
             overflow_gaps,
         ));
         self.last_waveform = Some(wave.clone());
+        self.last_waveform_cycle_mode = cycle_mode;
         self.status_message = format!(
             "Captured {} samples{}",
             capture.samples.len(),
@@ -649,12 +670,10 @@ mod tests {
             dropped_cycles: 0,
         };
         let wave = st.apply_decoded_capture(&cap);
+        assert!(st.is_cycle_mode());
         assert_eq!(wave.groups.len(), 1);
         assert_eq!(wave.groups[0].signals.len(), 8);
-        assert_eq!(
-            wave.trigger_marker.as_ref().map(|m| m.time_ps),
-            Some(10_000)
-        );
+        assert_eq!(wave.trigger_marker.as_ref().map(|m| m.time_ps), Some(1));
     }
 
     #[test]
@@ -687,7 +706,7 @@ mod tests {
             page_words: 16,
             jtag_chain: 4,
             clock_signal: "clk".to_owned(),
-            clock_freq_hz: 12_000_000,
+            clock_freq_hz: Some(12_000_000),
             signals: vec![
                 ManifestSignal {
                     lucid_path: "delta".to_owned(),

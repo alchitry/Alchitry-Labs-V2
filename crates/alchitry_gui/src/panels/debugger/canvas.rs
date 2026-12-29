@@ -15,7 +15,9 @@ use crate::{
         },
         state::WaveformViewport,
     },
-    ui::waveform_graph::{DragPanInteraction, paint_vertical_marker},
+    ui::waveform_graph::{
+        DragPanInteraction, paint_time_ruler, paint_vertical_marker, pick_nice_step,
+    },
 };
 
 pub(crate) const DEBUGGER_RULER_HEIGHT_PX: f32 = RULER_HEIGHT_PX;
@@ -39,6 +41,7 @@ pub(crate) struct DebuggerWaveformCanvas {
     pub(crate) id: ElementId,
     pub(crate) viewport: Rc<RefCell<WaveformViewport>>,
     pub(crate) wave: Option<Arc<LoadedWaveform>>,
+    pub(crate) cycle_mode: bool,
     pub(crate) rows: Arc<Vec<DebuggerCanvasRow>>,
     pub(crate) scroll_y: f32,
     pub(crate) interaction: Rc<RefCell<DragPanInteraction>>,
@@ -132,22 +135,43 @@ impl Element for DebuggerWaveformCanvas {
             theme.border,
         ));
 
-        // Time ruler (only tick-labeled when a capture is loaded)
+        // Time/cycle ruler (only tick-labeled when a capture is loaded)
         if self.wave.is_some() {
             window.with_content_mask(
                 Some(ContentMask {
                     bounds: ruler_bounds,
                 }),
                 |window| {
-                    paint_ruler(
-                        ruler_bounds,
-                        &viewport,
-                        &mono_font,
-                        theme.muted_foreground,
-                        theme.border,
-                        window,
-                        cx,
-                    );
+                    if self.cycle_mode {
+                        let step = pick_nice_step(viewport.visible_span_ps(), width_px, 95.0)
+                            .round()
+                            .max(1.0);
+                        let allow_minor = step >= 2.0 && (step as u64).is_multiple_of(2);
+                        paint_time_ruler(
+                            ruler_bounds,
+                            viewport.view_start_ps.max(0.0),
+                            viewport.view_end_ps.max(0.0),
+                            step,
+                            DEBUGGER_RULER_HEIGHT_PX,
+                            allow_minor,
+                            &mono_font,
+                            theme.muted_foreground,
+                            theme.border,
+                            |c| format!("{} cyc", c.round().max(0.0) as u64),
+                            window,
+                            cx,
+                        );
+                    } else {
+                        paint_ruler(
+                            ruler_bounds,
+                            &viewport,
+                            &mono_font,
+                            theme.muted_foreground,
+                            theme.border,
+                            window,
+                            cx,
+                        );
+                    }
                 },
             );
         }
@@ -343,7 +367,11 @@ impl Element for DebuggerWaveformCanvas {
                 if let Some(ref_ps) = viewport.ref_cursor_ps {
                     let x = viewport.time_to_x(ref_ps as f64, width_px);
                     if x >= 0.0 && x <= width_px {
-                        let label = format!("B {}", format_time_ps(ref_ps));
+                        let label = if self.cycle_mode {
+                            format!("B {ref_ps} cyc")
+                        } else {
+                            format!("B {}", format_time_ps(ref_ps))
+                        };
                         paint_vertical_marker(
                             bounds,
                             x,
@@ -360,7 +388,11 @@ impl Element for DebuggerWaveformCanvas {
                 if let Some(cursor_ps) = viewport.cursor_ps {
                     let x = viewport.time_to_x(cursor_ps as f64, width_px);
                     if x >= 0.0 && x <= width_px {
-                        let label = format_time_ps(cursor_ps);
+                        let label = if self.cycle_mode {
+                            format!("{cursor_ps} cyc")
+                        } else {
+                            format_time_ps(cursor_ps)
+                        };
                         paint_vertical_marker(
                             bounds,
                             x,

@@ -135,7 +135,6 @@ pub(crate) struct HardwareDebuggerPanel {
     // Probe Setup (`debug.json`) state
     pub(crate) config: DebugConfig,
     config_error: Option<String>,
-    pub(crate) freq_mhz_input: Entity<InputState>,
     signal_filter_input: Entity<InputState>,
     signal_filter: String,
     cached_hierarchy_rev: u64,
@@ -270,11 +269,6 @@ impl HardwareDebuggerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let freq_mhz_input = cx.new(|cx| {
-            let mut state = InputState::new(window, cx).placeholder("100");
-            state.set_value("100", window, cx);
-            state
-        });
         let signal_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter project signals…"));
         let holdoff_input = cx.new(|cx| {
@@ -297,19 +291,6 @@ impl HardwareDebuggerPanel {
                     this.signal_filter = input.read(cx).value().to_string();
                     cx.notify();
                 }
-            },
-        ));
-        subscriptions.push(cx.subscribe_in(
-            &freq_mhz_input,
-            window,
-            |this, _, event: &InputEvent, _, cx| match event {
-                InputEvent::Change => {
-                    cx.notify();
-                }
-                InputEvent::Blur | InputEvent::PressEnter { .. } => {
-                    this.sync_freq_from_input(cx);
-                }
-                InputEvent::Focus => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -360,7 +341,6 @@ impl HardwareDebuggerPanel {
             active_tab: DebuggerViewTab::ProbeSetup,
             config: DebugConfig::default(),
             config_error: None,
-            freq_mhz_input,
             signal_filter_input,
             signal_filter: String::new(),
             cached_hierarchy_rev: u64::MAX,
@@ -474,17 +454,6 @@ impl HardwareDebuggerPanel {
                 }
             }
 
-            let freq_mhz = self
-                .config
-                .domains
-                .first()
-                .and_then(|d| d.clock_freq_hz)
-                .map(format_freq_mhz)
-                .unwrap_or_else(|| "100".to_owned());
-            self.freq_mhz_input.update(cx, |input, cx| {
-                input.set_value(freq_mhz, window, cx);
-            });
-
             self.reload_manifest_from_build_dir();
             if self.state.manifest.is_some() || self.state.connected_info.is_some() {
                 self.active_tab = DebuggerViewTab::Capture;
@@ -493,9 +462,6 @@ impl HardwareDebuggerPanel {
             }
         } else {
             self.config = DebugConfig::default();
-            self.freq_mhz_input.update(cx, |input, cx| {
-                input.set_value("100", window, cx);
-            });
         }
         self.refresh_project_signal_tree();
         self.notify_toolbar_enabled(cx);
@@ -540,14 +506,13 @@ impl HardwareDebuggerPanel {
             .unwrap_or_else(|| self.default_clock_signal())
     }
 
-    fn ensure_primary_domain(&mut self, cx: &App) -> &mut DebugProbeDomain {
+    fn ensure_primary_domain(&mut self) -> &mut DebugProbeDomain {
         if self.config.domains.is_empty() {
             let clock = self.default_clock_signal();
-            let freq_hz = parse_freq_mhz_to_hz(self.freq_mhz_input.read(cx).value().as_ref()).ok();
             self.config.domains.push(DebugProbeDomain {
                 clock,
                 reset: None,
-                clock_freq_hz: freq_hz,
+                clock_freq_hz: None,
                 signals: Vec::new(),
             });
         }
@@ -555,22 +520,10 @@ impl HardwareDebuggerPanel {
     }
 
     fn set_clock_signal(&mut self, clock: String, cx: &mut Context<Self>) {
-        let domain = self.ensure_primary_domain(cx);
+        let domain = self.ensure_primary_domain();
         if domain.clock != clock {
             domain.clock = clock;
-            self.save_debug_config(cx);
-        }
-    }
-
-    fn sync_freq_from_input(&mut self, cx: &mut Context<Self>) {
-        let Ok(freq_hz) = parse_freq_mhz_to_hz(self.freq_mhz_input.read(cx).value().as_ref())
-        else {
-            cx.notify();
-            return;
-        };
-        let domain = self.ensure_primary_domain(cx);
-        if domain.clock_freq_hz != Some(freq_hz) {
-            domain.clock_freq_hz = Some(freq_hz);
+            domain.clock_freq_hz = None;
             self.save_debug_config(cx);
         }
     }
@@ -581,6 +534,9 @@ impl HardwareDebuggerPanel {
             cx.notify();
             return;
         };
+        for domain in &mut self.config.domains {
+            domain.clock_freq_hz = None;
+        }
         match self.config.save_sidecar(&alp_path) {
             Ok(_) => {
                 self.config_error = None;
@@ -598,7 +554,7 @@ impl HardwareDebuggerPanel {
         if trimmed.is_empty() {
             return;
         }
-        let domain = self.ensure_primary_domain(cx);
+        let domain = self.ensure_primary_domain();
         if domain.signals.iter().any(|s| s.path == trimmed) {
             return;
         }
@@ -1311,12 +1267,10 @@ impl HardwareDebuggerPanel {
             },
         );
 
-        let freq_error = parse_freq_mhz_to_hz(self.freq_mhz_input.read(cx).value().as_ref()).err();
         let build_disabled = project_info.is_none()
             || !self.config.enabled
             || selected_signals.is_empty()
-            || exceeds_cap
-            || freq_error.is_some();
+            || exceeds_cap;
 
         let config_bar = div()
             .flex_none()
@@ -1364,25 +1318,7 @@ impl HardwareDebuggerPanel {
                                     .text_color(theme.muted_foreground)
                                     .child("Clock"),
                             )
-                            .child(clock_picker)
-                            .child(
-                                div().w(px(64.)).child(
-                                    text_input(&self.freq_mhz_input)
-                                        .id("dbg-freq-input")
-                                        .invalid(freq_error.is_some())
-                                        .xsmall(),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(if freq_error.is_some() {
-                                        theme.danger
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .child("MHz"),
-                            ),
+                            .child(clock_picker),
                     )
                     .child(
                         div()
@@ -1417,8 +1353,7 @@ impl HardwareDebuggerPanel {
                     .flex_shrink_0()
                     .disabled_flat(build_disabled)
                     .icon(Icon::default().path("alchitry/icons/build.svg"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.sync_freq_from_input(cx);
+                    .on_click(cx.listener(|_, _, window, cx| {
                         window.dispatch_action(Box::new(BuildProject), cx);
                     })),
             );
@@ -1434,21 +1369,6 @@ impl HardwareDebuggerPanel {
                 .text_xs()
                 .text_color(theme.muted_foreground)
                 .child("Debugger is excluded from builds — probe selections stay saved and add zero FPGA logic.")
-        });
-
-        let freq_error_banner = freq_error.map(|msg| {
-            div()
-                .id("dbg-freq-error")
-                .test_support()
-                .flex_none()
-                .px_3()
-                .py_1p5()
-                .border_b_1()
-                .border_color(theme.danger.alpha(0.35))
-                .bg(theme.danger.alpha(0.12))
-                .text_xs()
-                .text_color(theme.danger)
-                .child(msg)
         });
 
         let error_banner = self.config_error.clone().map(|msg| {
@@ -1941,7 +1861,6 @@ impl HardwareDebuggerPanel {
             .w_full()
             .child(config_bar)
             .children(disabled_banner)
-            .children(freq_error_banner)
             .children(error_banner)
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
@@ -1983,6 +1902,8 @@ impl HardwareDebuggerPanel {
             .as_ref()
             .is_some_and(|i| i.profile == DebugProfile::Full);
         let has_wave = self.state.last_waveform.is_some();
+        let manifest_cycle_mode = self.state.is_cycle_mode();
+        let waveform_cycle_mode = self.state.last_waveform_cycle_mode;
 
         // Board connection controls (NO transport selector — Xilinx uses JTAG, Cu uses SPI)
         let connection_controls = BoardConnectionControls::new(
@@ -2177,6 +2098,31 @@ impl HardwareDebuggerPanel {
                 )
         });
 
+        let clock_freq_warning = ((has_core || self.state.manifest.is_some())
+            && manifest_cycle_mode)
+            .then(|| {
+                let msg = match self.state.manifest.as_ref() {
+                    Some(manifest) => format!(
+                        "Clock frequency for '{}' could not be determined from build constraints — displaying waveform in cycles.",
+                        manifest.clock_signal
+                    ),
+                    None => "No build manifest loaded — displaying waveform in cycles.".to_owned(),
+                };
+                div()
+                    .id("dbg-clock-freq-warning")
+                    .test_support()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_1p5()
+                    .bg(theme.warning.alpha(0.14))
+                    .border_b_1()
+                    .border_color(theme.warning.alpha(0.35))
+                    .child(div().text_xs().text_color(theme.warning).child(msg))
+            });
+
         // Row 2: Capture options & live depth budget | Waveform navigation
         let current_pre_pct = self.state.pre_trigger_percent;
         let panel_for_pre = cx.entity();
@@ -2233,11 +2179,22 @@ impl HardwareDebuggerPanel {
 
         let cursor_readout = self.state.last_waveform.as_ref().map(|wave| {
             let vp = self.waveform_viewport.borrow();
-            let cur = format_time_ps(vp.inspect_time_ps());
-            if let Some(delta) = vp.delta_label(wave.clock_period_ps) {
-                format!("C: {cur}  ·  {delta}")
+            let cur_val = vp.inspect_time_ps();
+            if waveform_cycle_mode {
+                if let Some(ref_val) = vp.ref_cursor_ps {
+                    let delta = cur_val as i128 - ref_val as i128;
+                    let sign = if delta >= 0 { "+" } else { "" };
+                    format!("C: {cur_val} cyc  ·  Δ: {sign}{delta} cyc")
+                } else {
+                    format!("C: {cur_val} cyc")
+                }
             } else {
-                format!("C: {cur}")
+                let cur = format_time_ps(cur_val);
+                if let Some(delta) = vp.delta_label(wave.clock_period_ps) {
+                    format!("C: {cur}  ·  {delta}")
+                } else {
+                    format!("C: {cur}")
+                }
             }
         });
 
@@ -2317,20 +2274,13 @@ impl HardwareDebuggerPanel {
                             .trim()
                             .parse::<u16>()
                             .is_err();
-                        let decim_invalid = self
+                        let decim_invalid = !self
                             .decim_input
                             .read(cx)
                             .value()
                             .trim()
                             .parse::<u32>()
-                            .is_err_and(|_| true)
-                            || self
-                                .decim_input
-                                .read(cx)
-                                .value()
-                                .trim()
-                                .parse::<u32>()
-                                .is_ok_and(|v| v == 0);
+                            .is_ok_and(|v| v >= 1);
                         el.child(
                             div()
                                 .flex()
@@ -2465,6 +2415,7 @@ impl HardwareDebuggerPanel {
                 .w_full()
                 .child(row1)
                 .children(mismatch_banner)
+                .children(clock_freq_warning)
                 .child(row2)
                 .child(
                     div()
@@ -2804,6 +2755,7 @@ impl HardwareDebuggerPanel {
             wave: self.state.last_waveform.clone(),
             rows: Arc::new(canvas_rows),
             scroll_y,
+            cycle_mode: waveform_cycle_mode,
             interaction: self.canvas_interaction.clone(),
             on_change,
             on_select_row,
@@ -2879,6 +2831,7 @@ impl HardwareDebuggerPanel {
             .w_full()
             .child(row1)
             .children(mismatch_banner)
+            .children(clock_freq_warning)
             .child(row2)
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
@@ -2924,44 +2877,6 @@ impl Render for HardwareDebuggerPanel {
             .child(toolbar)
             .child(body)
     }
-}
-
-fn parse_freq_mhz_to_hz(raw: &str) -> Result<u64, &'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Clock frequency is required (enter a positive number in MHz).");
-    }
-    if !trimmed.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        || trimmed.bytes().filter(|&b| b == b'.').count() > 1
-        || trimmed == "."
-    {
-        return Err("Invalid clock frequency — enter a positive number in MHz (e.g. 100 or 12.5).");
-    }
-    let mhz = trimmed.parse::<f64>().map_err(
-        |_| "Invalid clock frequency — enter a positive number in MHz (e.g. 100 or 12.5).",
-    )?;
-    if !mhz.is_finite() || mhz <= 0.0 || mhz > 10_000.0 {
-        return Err("Clock frequency must be between 0 and 10,000 MHz.");
-    }
-    let hz = (mhz * 1_000_000.0).round() as u64;
-    if hz == 0 {
-        return Err("Clock frequency must be greater than 0 MHz.");
-    }
-    Ok(hz)
-}
-
-fn format_freq_mhz(hz: u64) -> String {
-    if hz == 0 {
-        return "100".to_owned();
-    }
-    if hz.is_multiple_of(1_000_000) {
-        return (hz / 1_000_000).to_string();
-    }
-    let formatted = format!("{:.6}", hz as f64 / 1_000_000.0);
-    formatted
-        .trim_end_matches('0')
-        .trim_end_matches('.')
-        .to_owned()
 }
 
 fn profile_max_probe_bits(profile: ResolvedDebugProfile) -> u32 {
@@ -3393,23 +3308,8 @@ mod tests {
 
     use super::{
         SignalTreeLeaf, collect_module_signal_leaves, extract_lucid_module_signals,
-        format_freq_mhz, parse_freq_mhz_to_hz, parse_width_hint_bits,
+        parse_width_hint_bits,
     };
-
-    #[test]
-    fn validates_and_formats_clock_frequency_mhz() {
-        assert_eq!(parse_freq_mhz_to_hz("100"), Ok(100_000_000));
-        assert_eq!(parse_freq_mhz_to_hz(" 12.5 "), Ok(12_500_000));
-        assert!(parse_freq_mhz_to_hz("100d").is_err());
-        assert!(parse_freq_mhz_to_hz("").is_err());
-        assert!(parse_freq_mhz_to_hz("0").is_err());
-        assert!(parse_freq_mhz_to_hz("-50").is_err());
-        assert!(parse_freq_mhz_to_hz("1e2").is_err());
-        assert!(parse_freq_mhz_to_hz("inf").is_err());
-        assert!(parse_freq_mhz_to_hz("12.3.4").is_err());
-        assert_eq!(format_freq_mhz(100_000_000), "100");
-        assert_eq!(format_freq_mhz(12_500_000), "12.5");
-    }
 
     #[test]
     fn parses_scalar_and_multidimensional_width_hints() {

@@ -62,11 +62,12 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(window.try_find("dbg-force-trigger").is_none());
             assert!(window.try_find("dbg-tr-slider").is_none());
 
-            // Probe Setup has split panes, design-signal clock picker, single-select RAM depth
-            // dropdown, and Profile MultiSlider.
+            // Probe Setup has split panes, design-signal clock picker (with no manual frequency
+            // text box), single-select RAM depth dropdown, and Profile MultiSlider.
             assert!(window.try_find("dbg-setup-signals-pane").is_some());
             assert!(window.try_find("dbg-setup-selected-pane").is_some());
             assert!(window.try_find("dbg-clock-picker").is_some());
+            assert!(window.try_find("dbg-freq-input").is_none());
             assert!(window.try_find("dbg-ram-depth-picker").is_some());
             assert!(window.try_find("dbg-include-in-build").is_some());
 
@@ -139,26 +140,8 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             let rechecked_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert_eq!(rechecked_cfg.domains[0].signals.len(), 1);
 
-            // Invalid clock frequency (e.g. "100d") shows an error immediately and blocks saving bad freq.
-            assert!(window.try_find("dbg-freq-error").is_none());
-            let panel = shell.read(cx).hardware_debuggers[0].clone();
-            panel.update(cx, |panel, cx| {
-                panel.freq_mhz_input.update(cx, |input, cx| {
-                    input.set_value("100d", window, cx);
-                });
-            });
-            window.render_frame(cx);
-            assert!(window.try_find("dbg-freq-error").is_some());
-
-            panel.update(cx, |panel, cx| {
-                panel.freq_mhz_input.update(cx, |input, cx| {
-                    input.set_value("100", window, cx);
-                });
-            });
-            window.render_frame(cx);
-            assert!(window.try_find("dbg-freq-error").is_none());
-
             // Verify Full profile >128b warning and >256b error notices in Selected Probes header.
+            let panel = shell.read(cx).hardware_debuggers[0].clone();
             panel.update(cx, |panel, cx| {
                 panel.config.profile = DebugProfileChoice::Full;
                 panel.config.domains[0].signals = vec![DebugProbeSignal {
@@ -223,7 +206,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                 page_words: 0,
                 jtag_chain: 4,
                 clock_signal: "clk".into(),
-                clock_freq_hz: 100_000_000,
+                clock_freq_hz: Some(100_000_000),
                 signals: sigs,
             };
             let info = CoreInfo {
@@ -291,6 +274,57 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
         assert!(shell.read(cx).simulation_panels.is_empty());
         assert!(window.try_find("dbg-capture-waveform-pane").is_some());
         assert!(window.try_find("dbg-waveform-empty-overlay").is_none());
+        assert!(window.try_find("dbg-clock-freq-warning").is_none());
+
+        // When clock frequency could not be determined by the build, Capture shows a warning
+        // banner and keeps the previously captured 100 MHz waveform in wall-clock units until
+        // a new capture runs in cycle mode.
+        panel.update(cx, |panel, cx| {
+            if let Some(manifest) = panel.state.manifest.as_mut() {
+                manifest.clock_freq_hz = None;
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(panel.read(cx).state.is_cycle_mode());
+        assert!(!panel.read(cx).state.last_waveform_cycle_mode);
+        assert!(window.try_find("dbg-clock-freq-warning").is_some());
+
+        // A capture taken with unknown frequency switches the rendered waveform to cycle mode.
+        panel.update(cx, |panel, cx| {
+            let capture = DecodedCapture {
+                probe_width: 16,
+                samples: vec![
+                    DecodedSample {
+                        cycle: 0,
+                        words: vec![0x0155],
+                    },
+                    DecodedSample {
+                        cycle: 1,
+                        words: vec![0x00AA],
+                    },
+                ],
+                trigger_index: Some(1),
+                wrapped: false,
+                total_samples: 2,
+                dropped_cycles: 0,
+            };
+            panel.state.apply_decoded_capture(&capture);
+            panel.sync_viewport_for_capture(false, true);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(panel.read(cx).state.last_waveform_cycle_mode);
+        assert_eq!(
+            panel
+                .read(cx)
+                .state
+                .last_waveform
+                .as_ref()
+                .and_then(|w| w.trigger_marker.as_ref())
+                .map(|m| m.time_ps),
+            Some(1)
+        );
 
         // Radix dropdown lives in Capture for multi-bit signals.
         assert!(window.try_find(("dbg-radix", 1usize)).is_some());
