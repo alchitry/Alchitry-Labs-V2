@@ -15,17 +15,21 @@ use alchitry_interface::{
     debugger::{
         CAP_BIT_EXACT, CAP_BITSTREAM_RLE, CAP_COMPACTOR, CAP_POW2_PACK, CAP_WORD_RLE, CaptureState,
         CoreInfo, CoreStatus, DEFAULT_MAX_SPARSE_TRANSITIONS, DebugClient, DebugProfile,
-        DebugTransport, DecodedCapture, JtagDebugTransport, StreamingCaptureDecoder, TriggerRule,
-        UartDebugTransport, decode_balanced_stream_sparse, decode_full_paged_bitstream_sparse,
-        decode_full_raw_bitstream_sparse, decode_simple_raw_sparse,
+        DebugTransport, DecodedCapture, JtagDebugTransport, SLOTS_PER_FRAME,
+        StreamingCaptureDecoder, TriggerRule, UartDebugTransport, decode_balanced_stream_sparse,
+        decode_full_paged_bitstream_sparse, decode_full_raw_bitstream_sparse,
+        decode_simple_raw_sparse,
     },
 };
 
 use crate::services::board_connections::{BoardConnectionsHandle, UsbChannel, UsbChannelLease};
 
-const STREAM_POLL_FRAMES: usize = 64;
-const STREAM_UI_UPDATE_INTERVAL: Duration = Duration::from_millis(150);
-const STREAM_IDLE_POLL_SLEEP: Duration = Duration::from_millis(5);
+/// 63 micro-frames = 4,033 bytes (1 cmd + 4,032 payload), fitting inside a
+/// single 4,080-byte FT2232H MPSSE burst (~2.3 ms at 15 MHz TCK, up to 945
+/// 32-bit stream words per poll).
+const STREAM_POLL_FRAMES: usize = 63;
+const STREAM_UI_UPDATE_INTERVAL: Duration = Duration::from_millis(120);
+const STREAM_IDLE_POLL_SLEEP: Duration = Duration::from_millis(2);
 const TRIGGER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +164,7 @@ struct ActiveCapture {
     last_emit: Instant,
     emitted_any: bool,
     dirty: bool,
+    overflow_seen: bool,
 }
 
 pub(crate) fn run_client_loop<T: DebugTransport>(
@@ -216,6 +221,7 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                             last_emit: Instant::now(),
                             emitted_any: false,
                             dirty: false,
+                            overflow_seen: false,
                         });
                     }
                 }
@@ -282,10 +288,14 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
         if let Some(cap) = active.as_mut() {
             if cap.req.stream_mode {
                 match client.poll_stream(STREAM_POLL_FRAMES) {
-                    Ok((words, _flags)) => {
-                        let got_words = !words.is_empty();
+                    Ok((words, flags)) => {
+                        let word_count = words.len();
+                        let live_state = CaptureState::from(flags & 0x07);
+                        let frame_overflow = ((flags >> 3) & 1) != 0;
+                        cap.overflow_seen |= frame_overflow;
+
                         if let Some(decoder) = cap.stream_decoder.as_mut() {
-                            if got_words {
+                            if word_count > 0 {
                                 decoder.push_words(&words);
                                 cap.dirty = true;
                             }
@@ -296,17 +306,24 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                                 && interval_ready
                                 && !streaming_frame_pending.load(Ordering::Acquire)
                             {
-                                let status = client.read_status().unwrap_or(CoreStatus {
-                                    state: CaptureState::Streaming,
+                                // Derive live status directly from the micro-frame flags instead
+                                // of issuing 6 blocking `read_reg` JTAG round-trips mid-stream.
+                                let status = CoreStatus {
+                                    state: match live_state {
+                                        CaptureState::Idle | CaptureState::Unknown(_) => {
+                                            CaptureState::Streaming
+                                        }
+                                        other => other,
+                                    },
                                     wrapped: false,
-                                    overflow_seen: false,
+                                    overflow_seen: cap.overflow_seen,
                                     fifo_avail_words: 0,
                                     write_ptr: 0,
                                     last_fill: 0,
                                     sample_count: decoder.committed_cycles(),
                                     trigger_pos: 0,
                                     dropped_cycles: 0,
-                                });
+                                };
                                 let decoded = decoder.snapshot(&status);
                                 if !decoded.samples.is_empty() {
                                     let is_continuation = cap.emitted_any;
@@ -328,7 +345,9 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                                 }
                             }
                         }
-                        if !got_words {
+                        // Only yield briefly when the FPGA FIFO returned fewer than one
+                        // full micro-frame of words; keep draining back-to-back while busy.
+                        if word_count < SLOTS_PER_FRAME {
                             thread::sleep(STREAM_IDLE_POLL_SLEEP);
                         }
                     }
@@ -529,6 +548,8 @@ mod tests {
         running: bool,
         stream_words: VecDeque<u32>,
         total_cycles: u64,
+        frame_flags: u8,
+        reg_reads_while_streaming: usize,
     }
 
     impl MockStreamingTransport {
@@ -537,6 +558,8 @@ mod tests {
                 running: false,
                 stream_words: words.into(),
                 total_cycles,
+                frame_flags: 4, // CaptureState::Streaming, overflow=0
+                reg_reads_while_streaming: 0,
             }
         }
     }
@@ -549,6 +572,9 @@ mod tests {
             Ok(())
         }
         fn read_reg(&mut self, addr: u8) -> alchitry_interface::Result<u32> {
+            if self.running {
+                self.reg_reads_while_streaming += 1;
+            }
             let caps = CAP_COMPACTOR | CAP_POW2_PACK | CAP_WORD_RLE | CAP_STREAMING;
             let val = match addr {
                 REG_MAGIC_VER => MAGIC_VER,
@@ -599,7 +625,7 @@ mod tests {
                     frames.push(MicroFrame {
                         words,
                         valid_mask: mask,
-                        flags: 0,
+                        flags: self.frame_flags,
                         seq: (seq as u8) & 0x0F,
                     });
                 }
@@ -613,7 +639,9 @@ mod tests {
         // 1 initial word + 124,999,999 repeated packed words (8 lanes/word = 1,000,000,000 cycles = 10s @ 100 MHz).
         let mut words = vec![0x0000_FFFF];
         words.push(0x8000_0000 | 124_999_999);
-        let transport = MockStreamingTransport::new(words, 1_000_000_000);
+        let mut transport = MockStreamingTransport::new(words, 1_000_000_000);
+        // Bit 3 = overflow_seen, bits 2:0 = 4 (Streaming).
+        transport.frame_flags = 0x08 | 0x04;
         let mut client = DebugClient::new(transport);
 
         let stop = Arc::new(AtomicBool::new(false));
@@ -625,6 +653,7 @@ mod tests {
         let worker_pending = frame_pending.clone();
         let handle = thread::spawn(move || {
             run_client_loop(&mut client, &worker_stop, &worker_pending, &cmd_rx, &evt_tx).unwrap();
+            client.into_inner().reg_reads_while_streaming
         });
 
         // Wait for Connected event.
@@ -651,10 +680,15 @@ mod tests {
         // Receive initial CaptureComplete event spanning the full 10 seconds in 2 sparse samples.
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut got_capture = None;
+        let mut got_overflow = false;
         while Instant::now() < deadline {
             if let Ok(ev) = evt_rx.try_recv() {
-                if let DebuggerEvent::CaptureComplete { capture, .. } = ev {
+                if let DebuggerEvent::CaptureComplete {
+                    status, capture, ..
+                } = ev
+                {
                     frame_pending.store(false, Ordering::Release);
+                    got_overflow = status.overflow_seen;
                     got_capture = Some(capture);
                     break;
                 }
@@ -663,6 +697,10 @@ mod tests {
             }
         }
         let capture = got_capture.expect("expected streaming CaptureComplete");
+        assert!(
+            got_overflow,
+            "overflow flag must propagate from micro-frame flags"
+        );
         assert_eq!(capture.samples.len(), 2);
         assert_eq!(capture.captured_cycle_count(), 1_000_000_000);
         assert_eq!(capture.samples[0].slice_u64(0, 2), 0b11);
@@ -670,7 +708,13 @@ mod tests {
 
         cmd_tx.send_blocking(DebuggerCommand::Stop).unwrap();
         stop.store(true, Ordering::Relaxed);
-        handle.join().unwrap();
+        let reg_reads = handle.join().unwrap();
+        // Only the initial arm status read (6 regs) and optional pre-stop read (6 regs) should run;
+        // live streaming snapshots must NOT stall JTAG with periodic read_status() polls!
+        assert!(
+            reg_reads <= 12,
+            "live streaming should not issue periodic read_status() polls (got {reg_reads} reg reads)"
+        );
     }
 
     #[test]

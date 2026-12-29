@@ -1452,6 +1452,7 @@ enum StreamingDecoderState {
         active_indices: Vec<usize>,
         k: usize,
         active_bytes: usize,
+        ram_width: usize,
         page_bits: usize,
         bits: BitQueue,
         cycle: u64,
@@ -1502,6 +1503,7 @@ impl StreamingCaptureDecoder {
                     active_indices,
                     k,
                     active_bytes: k.div_ceil(8),
+                    ram_width: ram_w,
                     page_bits: page_w * ram_w,
                     bits: BitQueue::default(),
                     cycle: 0,
@@ -1608,6 +1610,7 @@ impl StreamingCaptureDecoder {
                 active_indices,
                 k,
                 active_bytes,
+                ram_width,
                 page_bits,
                 bits,
                 cycle,
@@ -1616,6 +1619,14 @@ impl StreamingCaptureDecoder {
             } => {
                 bits.push_words(words);
                 while bits.available_bits() >= *page_bits {
+                    // Self-healing page alignment: every intact Full paged-mode page
+                    // begins with a `11100` Keyframe token. If a hardware FIFO overflow
+                    // dropped BRAM words mid-page, advance one `ram_width` BRAM entry at
+                    // a time until we re-lock onto the next page Keyframe.
+                    if !Self::full_paged_has_peekable_partial(bits, *k) {
+                        bits.consume_bits(*ram_width);
+                        continue;
+                    }
                     let mut reader = bits.reader(*page_bits);
                     decode_full_page_sparse(
                         *probe_width,

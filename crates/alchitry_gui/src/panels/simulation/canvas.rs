@@ -726,13 +726,12 @@ fn paint_single_bit_trace(
     let mut i = 0usize;
     while i < slice.len() {
         let (x0, mut x1) = segment_x_span(slice, i, viewport, width_px);
-        if x1 <= x0 {
-            i += 1;
-            continue;
-        }
+        let seg_w = x1 - x0;
 
-        // Collapse ultra-dense toggles (< 2px per transition) into a clean activity band.
-        if x1 - x0 < 2.0 && i + 1 < slice.len() {
+        // Collapse ultra-dense or sub-pixel transitions (< 2px per segment,
+        // including short UART/pin pulses in multi-second captures) into a
+        // guaranteed-visible activity marker/band so pin changes never vanish.
+        if seg_w < 2.0 && (i + 1 < slice.len() || (i > 0 && seg_w > 0.0)) {
             let band_start = x0;
             let mut band_end = x1;
             let mut j = i + 1;
@@ -741,20 +740,32 @@ fn paint_single_bit_trace(
                 if nx1 - nx0 >= 2.5 {
                     break;
                 }
-                band_end = nx1;
+                band_end = band_end.max(nx1);
                 j += 1;
             }
-            if band_end > band_start {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(px(origin_x + band_start), px(y_hi)),
-                        size(px(band_end - band_start), px(y_lo - y_hi)),
-                    ),
-                    color.alpha(if is_clock { 0.16 } else { 0.28 }),
-                ));
-                prev_y = None;
-            }
+            let raw_w = (band_end - band_start).max(0.0);
+            let draw_w = raw_w.max(2.0).min(width_px);
+            let draw_x = band_start.min((width_px - draw_w).max(0.0));
+            let alpha = if is_clock {
+                0.16
+            } else if raw_w < 3.0 {
+                0.65
+            } else {
+                0.30
+            };
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(px(origin_x + draw_x), px(y_hi)),
+                    size(px(draw_w), px(y_lo - y_hi)),
+                ),
+                color.alpha(alpha),
+            ));
+            prev_y = None;
             i = j;
+            continue;
+        }
+        if x1 <= x0 {
+            i += 1;
             continue;
         }
 
@@ -864,13 +875,10 @@ fn paint_bus_trace(
     while i < slice.len() {
         let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
         let seg_w = x1 - x0;
-        if seg_w <= 0.1 {
-            i += 1;
-            continue;
-        }
 
-        // Coalesce ultra-dense bus transitions (< 4.5 px) into a crisp shaded band.
-        if seg_w < 4.5 && i + 1 < slice.len() {
+        // Coalesce ultra-dense or sub-pixel bus transitions (< 4.5 px, including
+        // zero-pixel bursts in multi-second traces) into a visible activity band.
+        if seg_w < 4.5 && (i + 1 < slice.len() || (i > 0 && seg_w > 0.0)) {
             let band_start = x0;
             let mut band_end = x1;
             let mut any_x = slice[i].value.has_x();
@@ -881,18 +889,26 @@ fn paint_bus_trace(
                     break;
                 }
                 any_x |= slice[j].value.has_x();
-                band_end = nx1;
+                band_end = band_end.max(nx1);
                 j += 1;
             }
+            let raw_w = (band_end - band_start).max(0.0);
+            let draw_w = raw_w.max(2.0).min(width_px);
+            let draw_x = band_start.min((width_px - draw_w).max(0.0));
             let band_color = if any_x { theme.danger } else { color };
+            let alpha = if raw_w < 3.0 { 0.65 } else { 0.28 };
             window.paint_quad(fill(
                 Bounds::new(
-                    point(px(origin_x + band_start), px(y_top)),
-                    size(px((band_end - band_start).max(1.5)), px(y_bot - y_top)),
+                    point(px(origin_x + draw_x), px(y_top)),
+                    size(px(draw_w), px(y_bot - y_top)),
                 ),
-                band_color.alpha(0.28),
+                band_color.alpha(alpha),
             ));
             i = j;
+            continue;
+        }
+        if seg_w <= 0.1 {
+            i += 1;
             continue;
         }
 

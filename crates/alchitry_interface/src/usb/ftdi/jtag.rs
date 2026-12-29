@@ -117,14 +117,12 @@ impl Jtag {
             )));
         }
 
-        if let Some(ref tdo_buf) = tdo {
-            let mut buff = [0u8; 4096];
-            while self.mpsse.ftdi.read_data(&mut buff)? == buff.len() {}
-            if tdo_buf.len() != tdi.len() {
-                return Err(InterfaceError::Mpsse(
-                    "tdo length do not match tdi length".into(),
-                ));
-            }
+        if let Some(ref tdo_buf) = tdo
+            && tdo_buf.len() != tdi.len()
+        {
+            return Err(InterfaceError::Mpsse(
+                "tdo length do not match tdi length".into(),
+            ));
         }
 
         let mut tdo_bytes = 0usize;
@@ -138,11 +136,18 @@ impl Jtag {
                 ])?;
             }
             let last_bit = (tdi[0] >> ((bit_count - 1) % 8)) & 0x01;
-            self.mpsse.ftdi.write_data(&[
-                if tdo.is_some() { 0x6E } else { 0x4B },
-                0x00,
-                0x03 | (last_bit << 7),
-            ])?;
+            if tdo.is_some() {
+                self.mpsse.ftdi.write_data(&[
+                    0x6E,
+                    0x00,
+                    0x03 | (last_bit << 7),
+                    MpsseCommand::Flush.command(),
+                ])?;
+            } else {
+                self.mpsse
+                    .ftdi
+                    .write_data(&[0x4B, 0x00, 0x03 | (last_bit << 7)])?;
+            }
             if let Some(tdo_buf) = tdo.as_deref_mut() {
                 let len = if bit_count > 1 { 2 } else { 1 };
                 let mut input_buffer = [0u8; 2];
@@ -163,14 +168,22 @@ impl Jtag {
             let mut offset = 0usize;
             let mut write_buffer = Vec::new();
             let mut read_buffer = Vec::new();
+            // When reading TDO, cap chunks to 4080 bytes (8 x 510 USB HS FTDI
+            // payloads) so command + payload + Flush (0x87) stays inside the
+            // FT2232H's 4 KB hardware buffer with zero latency-timer stalls.
+            let max_chunk = if tdo.is_some() { 4080 } else { 4096 };
 
             while rem_bytes > 0 {
-                let bct = rem_bytes.min(4096);
-                write_buffer.resize(bct + 3, 0);
+                let bct = rem_bytes.min(max_chunk);
+                let with_flush = usize::from(tdo.is_some());
+                write_buffer.resize(bct + 3 + with_flush, 0);
                 write_buffer[0] = if tdo.is_some() { 0x39 } else { 0x19 };
                 write_buffer[1] = ((bct - 1) & 0xFF) as u8;
                 write_buffer[2] = (((bct - 1) >> 8) & 0xFF) as u8;
-                write_buffer[3..].copy_from_slice(&tdi[offset..offset + bct]);
+                write_buffer[3..3 + bct].copy_from_slice(&tdi[offset..offset + bct]);
+                if tdo.is_some() {
+                    write_buffer[3 + bct] = MpsseCommand::Flush.command();
+                }
 
                 if self.mpsse.ftdi.write_data(&write_buffer)? != write_buffer.len() {
                     return Err(InterfaceError::Mpsse(
@@ -204,11 +217,18 @@ impl Jtag {
                 ])?;
             }
             let last_bit = (tdi[req_bytes - 1] >> ((bit_count - 1) % 8)) & 0x01;
-            self.mpsse.ftdi.write_data(&[
-                if tdo.is_some() { 0x6E } else { 0x4B },
-                0x00,
-                0x03 | (last_bit << 7),
-            ])?;
+            if tdo.is_some() {
+                self.mpsse.ftdi.write_data(&[
+                    0x6E,
+                    0x00,
+                    0x03 | (last_bit << 7),
+                    MpsseCommand::Flush.command(),
+                ])?;
+            } else {
+                self.mpsse
+                    .ftdi
+                    .write_data(&[0x4B, 0x00, 0x03 | (last_bit << 7)])?;
+            }
             if let Some(tdo_buf) = tdo {
                 let bytes_to_read = if full_bytes * 8 + 1 != bit_count {
                     2
@@ -663,5 +683,49 @@ mod tests {
             .shift_data_with_check(6, &[0x14], Some(&[0x31]), Some(&[0x31]))
             .unwrap_err();
         assert!(matches!(err, InterfaceError::Mpsse(ref m) if m.contains("TDO didn't match")));
+    }
+
+    #[test]
+    fn shift_data_with_tdo_appends_mpsse_flush_and_caps_chunks_at_4080() {
+        let (ftdi, state) = DummyFtdi::new(|written, st| match written[0] {
+            0x6E => st.reads.push_back(0x80),
+            0x3B => st.reads.push_back(0x00),
+            0x39 => {
+                let len = (usize::from(written[1]) | (usize::from(written[2]) << 8)) + 1;
+                st.reads.extend(std::iter::repeat_n(0xA5, len));
+            }
+            _ => {}
+        });
+        let mut jtag = Jtag::new(Box::new(ftdi));
+
+        // 4,100 bytes with TDO -> 4,080 + 19 full bytes + 7 partial bits + 1 final bit.
+        jtag.navigate_to_state(JtagState::ShiftDr).unwrap();
+        state.lock().unwrap().writes.clear();
+        let tdi = vec![0x00u8; 4100];
+        let mut tdo = vec![0x00u8; 4100];
+        jtag.shift_data(tdi.len() * 8, &tdi, Some(&mut tdo), |_| {})
+            .unwrap();
+
+        let writes = state.lock().unwrap().writes.clone();
+        let chunk_writes: Vec<&Vec<u8>> = writes.iter().filter(|w| w[0] == 0x39).collect();
+        assert_eq!(chunk_writes.len(), 2);
+        // Chunk 1: 3 hdr + 4080 data + 1 Flush (0x87) = 4084 <= 4096 (FT2232H FIFO size).
+        assert_eq!(chunk_writes[0].len(), 4084);
+        assert_eq!(
+            *chunk_writes[0].last().unwrap(),
+            MpsseCommand::Flush.command()
+        );
+        // Chunk 2: 3 hdr + 19 data + 1 Flush (0x87) = 23.
+        assert_eq!(chunk_writes[1].len(), 23);
+        assert_eq!(
+            *chunk_writes[1].last().unwrap(),
+            MpsseCommand::Flush.command()
+        );
+        // Tail 0x6E also appends Flush (0x87).
+        let tail_write = writes
+            .iter()
+            .find(|w| w[0] == 0x6E)
+            .expect("0x6E tail write");
+        assert_eq!(*tail_write.last().unwrap(), MpsseCommand::Flush.command());
     }
 }

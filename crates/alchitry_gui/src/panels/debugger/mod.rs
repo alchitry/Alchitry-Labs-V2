@@ -2287,7 +2287,13 @@ impl HardwareDebuggerPanel {
                     ("Armed — waiting for trigger".to_owned(), theme.warning)
                 }
                 Some(CaptureState::PostTrigger) => ("Post-Trigger…".to_owned(), theme.primary),
-                Some(CaptureState::Streaming) => ("Streaming live".to_owned(), theme.success),
+                Some(CaptureState::Streaming) => {
+                    if self.live_status.as_ref().is_some_and(|s| s.overflow_seen) {
+                        ("Streaming live (FIFO overflow)".to_owned(), theme.warning)
+                    } else {
+                        ("Streaming live".to_owned(), theme.success)
+                    }
+                }
                 Some(CaptureState::Done) => {
                     if let Some(samples) = self.last_capture_samples {
                         let dropped = if self.last_capture_dropped > 0 {

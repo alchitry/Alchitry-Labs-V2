@@ -972,6 +972,103 @@ mod tests {
     }
 
     #[test]
+    fn streaming_full_paged_resyncs_to_keyframe_after_fifo_overflow_drop() {
+        struct BitWriter {
+            words: Vec<u32>,
+            bit_pos: usize,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    words: Vec::new(),
+                    bit_pos: 0,
+                }
+            }
+            fn push_bits(&mut self, val: u64, count: usize) {
+                for i in 0..count {
+                    let limb = self.bit_pos / 32;
+                    let off = self.bit_pos % 32;
+                    if limb >= self.words.len() {
+                        self.words.push(0);
+                    }
+                    if ((val >> i) & 1) != 0 {
+                        self.words[limb] |= 1u32 << off;
+                    }
+                    self.bit_pos += 1;
+                }
+            }
+        }
+
+        let info = CoreInfo {
+            protocol_version: 1,
+            schema_hash: 0,
+            profile: DebugProfile::Full,
+            probe_width: 8,
+            capture_width: 8,
+            ram_width: 36,
+            ram_depth: 64,
+            page_words: 4, // 144 bits per page
+            capabilities: CAP_COMPACTOR | CAP_BIT_EXACT | CAP_BITSTREAM_RLE | CAP_STREAMING,
+        };
+        let mut mask = vec![false; 8];
+        mask[0] = true;
+        mask[1] = true;
+
+        let page_bits = 4 * 36;
+        let mut pw = BitWriter::new();
+
+        // Page 0: intact, both pins = 0b11.
+        let p0 = pw.bit_pos;
+        pw.push_bits(0b00111, 5); // Keyframe 11100
+        pw.push_bits(0, 15);
+        pw.push_bits(0b11, 2);
+        pw.push_bits(0b011, 3); // Long RLE
+        pw.push_bits(99, 12); // 100 repeats
+        while pw.bit_pos < p0 + page_bits {
+            pw.push_bits(1, 1);
+        }
+
+        // Simulate FIFO overflow: 2 non-keyframe garbage BRAM words (2 * 36 = 72 bits) dropped mid-page!
+        pw.push_bits(0x0000_0000, 36);
+        pw.push_bits(0x0000_0000, 36);
+
+        // Page 2: intact after overflow, pin 0 flips to 0 (0b10), then flips to 0b01.
+        let p2 = pw.bit_pos;
+        pw.push_bits(0b00111, 5); // Keyframe 11100
+        pw.push_bits(2, 15);
+        pw.push_bits(0b10, 2);
+        pw.push_bits(0, 1); // Raw sample 0 + 2b01
+        pw.push_bits(0b01, 2);
+        while pw.bit_pos < p2 + page_bits {
+            pw.push_bits(1, 1);
+        }
+
+        let mut dec =
+            StreamingCaptureDecoder::new(&info, &mask, true, DEFAULT_MAX_SPARSE_TRANSITIONS)
+                .unwrap();
+        dec.push_words(&pw.words);
+
+        let status = CoreStatus {
+            state: CaptureState::Streaming,
+            wrapped: false,
+            overflow_seen: true,
+            fifo_avail_words: 0,
+            write_ptr: 0,
+            last_fill: 0,
+            sample_count: 0,
+            trigger_pos: 0,
+            dropped_cycles: 2,
+        };
+        let snap = dec.snapshot(&status);
+        // Must have decoded Page 0 (0b11), skipped the 2 misaligned words, re-locked onto
+        // Page 2 Keyframe (0b10), and captured the subsequent pin transition (0b01)!
+        assert_eq!(snap.samples.len(), 3);
+        assert_eq!(snap.samples[0].slice_u64(0, 2), 0b11);
+        assert_eq!(snap.samples[1].slice_u64(0, 2), 0b10);
+        assert_eq!(snap.samples[2].slice_u64(0, 2), 0b01);
+    }
+
+    #[test]
     fn sparse_simple_and_balanced_decoders_preserve_trigger_and_bound_alternating_rle() {
         // 1. Simple sparse preserves exact trigger index even on constant value.
         let status = CoreStatus {
