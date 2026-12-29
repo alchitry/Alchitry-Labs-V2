@@ -1,5 +1,6 @@
 mod code_actions;
 mod commenting;
+mod debugger_probe;
 mod diagnostics;
 mod formatting;
 mod git_diff;
@@ -35,6 +36,7 @@ use gpui_kit::{
         ActiveTheme, Icon, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, PanelState, TabGroup},
         input::{Editor, EditorState, InputEvent, InputState, TabSize, default_context_menu},
+        native_menu::NativeMenu,
     },
     prelude::FluentBuilder as _,
     *,
@@ -60,8 +62,9 @@ use crate::{
     workspace::{
         SharedWorkspace, TimingEditorHighlight, WorkspaceShell,
         actions::{
-            CreateModuleTestbench, CreateSystemVerilogTestbench, FindReferencesAt, FormatDocument,
-            PreviewGeneratedSystemVerilog, RenameSymbol, RenameSymbolAt, ShowCodeActions,
+            AddDebuggerProbeSignals, CreateModuleTestbench, CreateSystemVerilogTestbench,
+            FindReferencesAt, FormatDocument, PreviewGeneratedSystemVerilog,
+            RemoveDebuggerProbeSignals, RenameSymbol, RenameSymbolAt, ShowCodeActions,
             SplitEditorRight, ToggleEditorLineWrap, ToggleLineComment,
         },
         navigation::NavigationLocation,
@@ -1395,7 +1398,7 @@ impl Render for EditorTabPanel {
                                 doc.language,
                             )
                         });
-                    let (context_offset, module, can_rename, can_find_references) =
+                    let (context_offset, module, debugger_probe, can_rename, can_find_references) =
                         match menu_editor.upgrade() {
                             Some(editor) => {
                                 let editor = editor.read(cx);
@@ -1410,12 +1413,27 @@ impl Render for EditorTabPanel {
                                         find_module_declaration(&shared_for_context_menu, name)
                                             .is_some()
                                     });
+                                let debugger_probe = (is_lucid && !is_testbench)
+                                    .then(|| {
+                                        let hierarchy = shared_for_context_menu.hierarchy.borrow();
+                                        let documents = shared_for_context_menu.documents.borrow();
+                                        debugger_probe::resolve_debugger_probe_target(
+                                            file, &text, offset, &hierarchy, &documents,
+                                        )
+                                    })
+                                    .flatten();
                                 let touches_symbol = supports_symbol_highlights(doc_language)
                                     && cursor_touches_candidate_symbol(doc_language, &text, offset);
                                 let can_rename = !read_only && touches_symbol;
-                                (Some(offset), module, can_rename, touches_symbol)
+                                (
+                                    Some(offset),
+                                    module,
+                                    debugger_probe,
+                                    can_rename,
+                                    touches_symbol,
+                                )
                             }
-                            None => (None, None, false, false),
+                            None => (None, None, None, false, false),
                         };
                     let menu = match menu_editor.upgrade() {
                         Some(editor) => {
@@ -1432,6 +1450,63 @@ impl Render for EditorTabPanel {
                     let menu = if let Some(offset) = context_offset.filter(|_| can_find_references)
                     {
                         menu.menu("Find All References", Box::new(FindReferencesAt { offset }))
+                    } else {
+                        menu
+                    };
+                    let menu = if let Some(probe) = debugger_probe {
+                        let probed = shared_for_context_menu.debugger_probe_paths.borrow();
+                        if probe.paths.len() == 1 {
+                            let path = &probe.paths[0];
+                            if probed.contains(path) {
+                                menu.menu(
+                                    "Remove from Debugger",
+                                    Box::new(RemoveDebuggerProbeSignals {
+                                        paths: vec![path.clone().into()],
+                                    }),
+                                )
+                            } else {
+                                menu.menu(
+                                    "Add to Debugger",
+                                    Box::new(AddDebuggerProbeSignals {
+                                        paths: vec![path.clone().into()],
+                                    }),
+                                )
+                            }
+                        } else {
+                            let all_probed = probe.paths.iter().all(|path| probed.contains(path));
+                            let all_paths: Vec<SharedString> = probe
+                                .paths
+                                .iter()
+                                .cloned()
+                                .map(SharedString::from)
+                                .collect();
+                            let select_all_action: Box<dyn Action> = if all_probed {
+                                Box::new(RemoveDebuggerProbeSignals { paths: all_paths })
+                            } else {
+                                Box::new(AddDebuggerProbeSignals { paths: all_paths })
+                            };
+                            let mut submenu = NativeMenu::new()
+                                .menu_with_check(
+                                    format!("Select All ({})", probe.paths.len()),
+                                    all_probed,
+                                    select_all_action,
+                                )
+                                .separator();
+                            for path in probe.paths {
+                                let is_probed = probed.contains(&path);
+                                let action: Box<dyn Action> = if is_probed {
+                                    Box::new(RemoveDebuggerProbeSignals {
+                                        paths: vec![path.clone().into()],
+                                    })
+                                } else {
+                                    Box::new(AddDebuggerProbeSignals {
+                                        paths: vec![path.clone().into()],
+                                    })
+                                };
+                                submenu = submenu.menu_with_check(path, is_probed, action);
+                            }
+                            menu.submenu("Add to Debugger", submenu)
+                        }
                     } else {
                         menu
                     };

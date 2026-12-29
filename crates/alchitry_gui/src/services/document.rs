@@ -160,6 +160,35 @@ impl DocumentStore {
         self.documents.values()
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_for_test(
+        &mut self,
+        id: FileId,
+        path: PathBuf,
+        text: String,
+        language: Language,
+        role: FileRole,
+        read_only: bool,
+    ) {
+        self.documents.insert(
+            id,
+            DocumentModel {
+                id,
+                path,
+                language,
+                role,
+                read_only,
+                external_state: ExternalFileState::InSync,
+                saved_text: text.clone(),
+                disk_text: text.clone(),
+                disk_fingerprint: None,
+                text,
+                revision: 0,
+                dirty: false,
+            },
+        );
+    }
+
     pub fn open_read_only(&mut self, path: PathBuf, text: String) -> FileId {
         if let Some(existing) = self.documents.values().find(|doc| doc.path == path) {
             return existing.id;

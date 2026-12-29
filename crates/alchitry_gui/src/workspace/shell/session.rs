@@ -169,9 +169,14 @@ impl WorkspaceShell {
             .hierarchy_revision
             .set(self.shared.hierarchy_revision.get().wrapping_add(1));
         self.shared.generation.set(generation);
-        let dbg_enabled = alchitry_project::DebugConfig::load_sidecar(&session.info.path)
-            .is_some_and(|cfg| cfg.enabled);
+        let loaded_debug_cfg = alchitry_project::DebugConfig::load_sidecar(&session.info.path);
+        let dbg_enabled = loaded_debug_cfg.as_ref().is_some_and(|cfg| cfg.enabled);
+        let dbg_probes = loaded_debug_cfg
+            .as_ref()
+            .map(crate::panels::debugger::collect_debug_probe_paths)
+            .unwrap_or_default();
         self.shared.hardware_debugger_enabled.set(dbg_enabled);
+        *self.shared.debugger_probe_paths.borrow_mut() = dbg_probes;
         let async_build_lookup = match preloaded_build {
             Some(last_build) => {
                 *self.shared.last_build.borrow_mut() = last_build;
@@ -331,5 +336,186 @@ impl WorkspaceShell {
     pub(crate) fn set_hardware_debugger_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.shared.hardware_debugger_enabled.set(enabled);
         cx.notify();
+    }
+
+    fn load_debug_config_for_edit(
+        &self,
+        alp_path: &std::path::Path,
+        cx: &App,
+    ) -> Result<alchitry_project::DebugConfig, String> {
+        if let Some(panel) = self.hardware_debuggers.first() {
+            let panel = panel.read(cx);
+            if panel.config_error().is_none() {
+                return Ok(panel.config.clone());
+            }
+        }
+        alchitry_project::DebugConfig::try_load_sidecar(alp_path).map(|opt| opt.unwrap_or_default())
+    }
+
+    fn persist_and_sync_debug_config(
+        &mut self,
+        alp_path: &std::path::Path,
+        mut config: alchitry_project::DebugConfig,
+        status_message: String,
+        cx: &mut Context<Self>,
+    ) {
+        for domain in &mut config.domains {
+            domain.clock_freq_hz = None;
+        }
+        if let Err(err) = config.save_sidecar(alp_path) {
+            *self.shared.status.borrow_mut() = format!("Failed to save debug.json: {err}");
+            cx.notify();
+            return;
+        }
+        self.shared.hardware_debugger_enabled.set(config.enabled);
+        *self.shared.debugger_probe_paths.borrow_mut() =
+            crate::panels::debugger::collect_debug_probe_paths(&config);
+        for panel in self.hardware_debuggers.clone() {
+            let cfg = config.clone();
+            panel.update(cx, |panel, cx| {
+                panel.sync_external_debug_config(cfg, cx);
+            });
+        }
+        *self.shared.status.borrow_mut() = status_message;
+        cx.notify();
+    }
+
+    pub(crate) fn add_debugger_probe_signals(
+        &mut self,
+        paths: &[SharedString],
+        cx: &mut Context<Self>,
+    ) {
+        if paths.iter().all(|path| path.trim().is_empty()) {
+            return;
+        }
+        let Some(alp_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return;
+        };
+        let mut config = match self.load_debug_config_for_edit(&alp_path, cx) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                *self.shared.status.borrow_mut() = format!("Failed to load debug.json: {err}");
+                cx.notify();
+                return;
+            }
+        };
+        if config.domains.is_empty() {
+            let clock = {
+                let hierarchy = self.shared.hierarchy.borrow();
+                let documents = self.shared.documents.borrow();
+                crate::panels::debugger::default_clock_signal_for_project(&hierarchy, &documents)
+            };
+            config.domains.push(alchitry_project::DebugProbeDomain {
+                clock,
+                reset: None,
+                clock_freq_hz: None,
+                signals: Vec::new(),
+            });
+        } else if config.domains[0].clock.trim().is_empty() {
+            let hierarchy = self.shared.hierarchy.borrow();
+            let documents = self.shared.documents.borrow();
+            config.domains[0].clock =
+                crate::panels::debugger::default_clock_signal_for_project(&hierarchy, &documents);
+        }
+        let mut existing = crate::panels::debugger::collect_debug_probe_paths(&config);
+        let domain = &mut config.domains[0];
+        let mut added_count = 0usize;
+        let mut first_added: Option<String> = None;
+        for raw_path in paths {
+            let trimmed = raw_path.trim();
+            if trimmed.is_empty() || !existing.insert(trimmed.to_owned()) {
+                continue;
+            }
+            domain.signals.push(alchitry_project::DebugProbeSignal {
+                path: trimmed.to_owned(),
+                width: None,
+                radix: None,
+            });
+            if first_added.is_none() {
+                first_added = Some(trimmed.to_owned());
+            }
+            added_count += 1;
+        }
+        if added_count == 0 && config.enabled {
+            *self.shared.debugger_probe_paths.borrow_mut() = existing;
+            *self.shared.status.borrow_mut() = if paths.len() == 1 {
+                format!("{} is already in Hardware Debugger.", paths[0])
+            } else {
+                "All selected signals are already in Hardware Debugger.".to_owned()
+            };
+            cx.notify();
+            return;
+        }
+        config.enabled = true;
+        let status = match (added_count, first_added) {
+            (1, Some(path)) => format!("Added {path} to Hardware Debugger."),
+            (n, _) if n > 1 => format!("Added {n} signals to Hardware Debugger."),
+            _ => "Enabled Hardware Debugger.".to_owned(),
+        };
+        self.persist_and_sync_debug_config(&alp_path, config, status, cx);
+    }
+
+    pub(crate) fn remove_debugger_probe_signals(
+        &mut self,
+        paths: &[SharedString],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(alp_path) = self
+            .shared
+            .session
+            .borrow()
+            .as_ref()
+            .map(|session| session.info.path.clone())
+        else {
+            return;
+        };
+        let mut config = match self.load_debug_config_for_edit(&alp_path, cx) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                *self.shared.status.borrow_mut() = format!("Failed to load debug.json: {err}");
+                cx.notify();
+                return;
+            }
+        };
+        let to_remove: std::collections::HashSet<&str> = paths
+            .iter()
+            .map(|path| path.trim())
+            .filter(|path| !path.is_empty())
+            .collect();
+        if to_remove.is_empty() {
+            return;
+        }
+        let mut removed_count = 0usize;
+        let mut first_removed: Option<String> = None;
+        for domain in &mut config.domains {
+            domain.signals.retain(|sig| {
+                if to_remove.contains(sig.path.as_str()) {
+                    if first_removed.is_none() {
+                        first_removed = Some(sig.path.clone());
+                    }
+                    removed_count += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if removed_count == 0 {
+            *self.shared.debugger_probe_paths.borrow_mut() =
+                crate::panels::debugger::collect_debug_probe_paths(&config);
+            cx.notify();
+            return;
+        }
+        let status = match (removed_count, first_removed) {
+            (1, Some(path)) => format!("Removed {path} from Hardware Debugger."),
+            (n, _) => format!("Removed {n} signals from Hardware Debugger."),
+        };
+        self.persist_and_sync_debug_config(&alp_path, config, status, cx);
     }
 }

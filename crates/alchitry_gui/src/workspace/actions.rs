@@ -90,6 +90,22 @@ pub struct CreateSystemVerilogTestbench {
     pub module: SharedString,
 }
 
+#[derive(
+    Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, Action,
+)]
+#[action(namespace = alchitry_gui)]
+pub struct AddDebuggerProbeSignals {
+    pub paths: Vec<SharedString>,
+}
+
+#[derive(
+    Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize, schemars::JsonSchema, Action,
+)]
+#[action(namespace = alchitry_gui)]
+pub struct RemoveDebuggerProbeSignals {
+    pub paths: Vec<SharedString>,
+}
+
 #[cfg(test)]
 pub(crate) fn is_supported_palette_command(id: &str) -> bool {
     matches!(
@@ -158,6 +174,8 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_import_constraint_files))
             .on_action(cx.listener(Self::on_create_module_testbench))
             .on_action(cx.listener(Self::on_create_system_verilog_testbench))
+            .on_action(cx.listener(Self::on_add_debugger_probe_signals))
+            .on_action(cx.listener(Self::on_remove_debugger_probe_signals))
             .on_action(cx.listener(Self::on_build_project))
             .on_action(cx.listener(Self::on_build_high_effort))
             .on_action(cx.listener(Self::on_load_to_ram))
@@ -413,6 +431,24 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.create_module_sv_testbench(&action.module, window, cx);
+    }
+
+    fn on_add_debugger_probe_signals(
+        &mut self,
+        action: &AddDebuggerProbeSignals,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.add_debugger_probe_signals(&action.paths, cx);
+    }
+
+    fn on_remove_debugger_probe_signals(
+        &mut self,
+        action: &RemoveDebuggerProbeSignals,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.remove_debugger_probe_signals(&action.paths, cx);
     }
 
     fn on_build_project(&mut self, _: &BuildProject, window: &mut Window, cx: &mut Context<Self>) {

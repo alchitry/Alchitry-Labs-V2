@@ -239,6 +239,7 @@ impl WorkspaceShell {
                 settings_store.scrollbar_style(LineWrapTarget::BuildLog),
             )),
             hardware_debugger_enabled: Rc::new(Cell::new(false)),
+            debugger_probe_paths: Rc::new(RefCell::new(std::collections::HashSet::new())),
         };
         let shell_weak = cx.entity().downgrade();
         let shell_for_keystrokes = shell_weak.clone();
