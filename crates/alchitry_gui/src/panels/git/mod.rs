@@ -400,7 +400,7 @@ impl GitPanel {
         }
     }
 
-    fn file_row_height(&self) -> Pixels {
+    pub(crate) fn file_row_height(&self) -> Pixels {
         self.last_rem_size * FILE_ROW_HEIGHT_REMS
     }
 

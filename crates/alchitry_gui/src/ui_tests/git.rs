@@ -541,11 +541,14 @@ fn git_panel_virtualizes_large_modified_file_list(cx: &mut TestAppContext) {
             "expected first visible row {first_path} to be rendered (rendered_rows={rendered_after_input})"
         );
         assert!(window.try_find_by_label(&later_path).is_none());
+        let row_h = f32::from(shell.read(cx).git_panel.read(cx).file_row_height());
+        let row_gap = f32::from(window.rem_size()) * 0.125;
+        let scroll_y = px(-(99.5 * (row_h + row_gap)));
         shell
             .read(cx)
             .git_panel
             .read(cx)
-            .scroll_file_list_to(px(-3000.));
+            .scroll_file_list_to(scroll_y);
         window.render_frame(cx);
         let rendered_after_scroll = shell.read(cx).git_panel.read(cx).last_rendered_file_rows();
         assert!(

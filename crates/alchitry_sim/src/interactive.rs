@@ -1648,12 +1648,12 @@ fn worker_loop_with_spawner<H, F>(
             governor_cycles = 0;
         }
         let mut deadline = scheduled_deadline;
-        if let Some(active) = active_capture.as_ref() {
-            if let Some(rem) = active.remaining_duration(now) {
-                let capture_deadline = now + rem;
-                if capture_deadline < deadline {
-                    deadline = capture_deadline;
-                }
+        if let Some(active) = active_capture.as_ref()
+            && let Some(rem) = active.remaining_duration(now)
+        {
+            let capture_deadline = now + rem;
+            if capture_deadline < deadline {
+                deadline = capture_deadline;
             }
         }
         loop {
