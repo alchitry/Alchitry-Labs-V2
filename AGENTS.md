@@ -9,9 +9,19 @@ Unless the user explicitly asks you to open a PR or push to a normal branch, **d
 Instead:
 
 1. **Base your work** on the latest `origin/master` (or the branch specified in the task).
-2. **Run local verification checks** (see [Local Verification Checks](#local-verification-checks)).
-3. **Run an automatic independent review** using a fresh `pro`-tier reviewer subagent (see [Pre-Publish Independent Review](#pre-publish-independent-review)) and address any blocking findings before publishing.
-4. **Commit your changes cleanly with the expected Git identity and structured trailers:**
+2. **Move your ref to `wip/` while working on it:**
+   - As soon as you begin working on an existing review ref (such as `refs/review/rework/<slug>` or `refs/review/ready/<slug>`), immediately move it into `refs/review/wip/<slug>` so the Agent Review Queue shows it as in progress and other agents do not pick it up:
+     ```bash
+     git push -f origin HEAD:refs/review/wip/<slug> :refs/review/<old-status>/<slug>
+     ```
+     *(e.g., `:refs/review/rework/<slug>` or `:refs/review/ready/<slug>`)*
+   - When starting a new task or checkpointing while still iterating, push to `refs/review/wip/<short-task-slug>`:
+     ```bash
+     git push -f origin HEAD:refs/review/wip/<short-task-slug>
+     ```
+3. **Run local verification checks** (see [Local Verification Checks](#local-verification-checks)).
+4. **Run an automatic independent review** using a fresh `pro`-tier reviewer subagent (see [Pre-Publish Independent Review](#pre-publish-independent-review)) and address any blocking findings before publishing.
+5. **Commit your changes cleanly with the expected Git identity and structured trailers:**
    - **Git identity:** Always author and commit as `Justin Rajewski <Justin@alchitry.com>` so commits are attributed to `@alchitry` on GitHub (never use `noreply@github.com`, which GitHub attributes to `@web-flow`). Configure repo-local Git identity before committing:
      ```bash
      git config user.name "Justin Rajewski"
@@ -29,29 +39,25 @@ Instead:
      Manual-Test: <concise steps for what to verify on desktop>
      Reviewed-By: alchitry-reviewer (pro) - <APPROVE | approved after fix pass>
      ```
-5. **Push to a custom review ref:**
-   - When ready for desktop review:
+6. **Publish to `ready/` when done:**
+   - Move the ref from `wip/` to `ready/` in a single push:
      ```bash
-     git push -f origin HEAD:refs/review/ready/<short-task-slug>
+     git push -f origin HEAD:refs/review/ready/<short-task-slug> :refs/review/wip/<short-task-slug>
      ```
-     (If you previously pushed a `wip/` or `rework/` ref for the same task, remove it in the same push:
-     `git push -f origin HEAD:refs/review/ready/<slug> :refs/review/wip/<slug>`)
-   - While still iterating / checkpointing:
-     ```bash
-     git push -f origin HEAD:refs/review/wip/<short-task-slug>
-     ```
-6. **Handling rework:** When asked to rework `refs/review/rework/<slug>` (or to check for pending rework via `git ls-remote origin 'refs/review/rework/*'`), fetch the ref and read the reviewer's notes before editing:
+     *(If no `wip/` ref exists yet, omit `:refs/review/wip/<short-task-slug>`. If a `rework/` ref still exists for the same task, remove it in the same push.)*
+7. **Handling rework:** When asked to rework `refs/review/rework/<slug>` (or to check for pending rework via `git ls-remote origin 'refs/review/rework/*'`), fetch the ref, read the reviewer's notes, and immediately move the ref to `wip/` before editing:
    ```bash
    git fetch origin refs/review/rework/<slug> && git checkout --detach FETCH_HEAD
    git log -n 5 --stat
+   git push -f origin HEAD:refs/review/wip/<slug> :refs/review/rework/<slug>
    ```
    - The RustRover Agent Review Queue plugin attaches reviewer feedback as one or more empty `Rework requested: <slug>` commits (with a `Rework-Reason:` trailer) on top of the rework ref. Read every consecutive `Rework requested:` commit at the tip before making changes.
    - Before committing your fixes, drop those empty `Rework requested:` note commits (e.g., `git reset --soft HEAD~1` for each empty rework-note commit at the tip) so they do not pollute the final commit history.
-   - Re-run all local verification checks and the automatic independent review, commit with updated `Agent:`, `Checks-Passed:`, `Manual-Test:`, and `Reviewed-By:` trailers, and push back to `ready/` while removing `rework/`:
+   - Re-run all local verification checks and the automatic independent review, commit with updated `Agent:`, `Checks-Passed:`, `Manual-Test:`, and `Reviewed-By:` trailers, and move the ref from `wip/` back to `ready/`:
      ```bash
-     git push -f origin HEAD:refs/review/ready/<slug> :refs/review/rework/<slug>
+     git push -f origin HEAD:refs/review/ready/<slug> :refs/review/wip/<slug>
      ```
-7. **Approved refs (`refs/review/approved/*`):** Refs under `refs/review/approved/` have been signed off by the reviewer and are queued for batch integration. Do not modify or delete `approved/*` refs unless explicitly asked to integrate or clean them up.
+8. **Approved refs (`refs/review/approved/*`):** Refs under `refs/review/approved/` have been signed off by the reviewer and are queued for batch integration. Do not modify or delete `approved/*` refs unless explicitly asked to integrate or clean them up.
 
 ## Local Verification Checks
 
