@@ -162,6 +162,7 @@ pub(crate) struct RegisterInterfacePanel {
     auto_reconnect_on_load: bool,
     paused_for_load: Option<(Board, usize, u32)>,
     status: String,
+    status_is_error: bool,
     toolbar_scroll: SmoothScrollHandle,
     scroll: SmoothScrollHandle,
     drag: Option<ActiveReorderDrag<u32>>,
@@ -329,6 +330,7 @@ impl RegisterInterfacePanel {
             auto_reconnect_on_load: true,
             paused_for_load: None,
             status: "Searching for attached boards…".to_owned(),
+            status_is_error: false,
             toolbar_scroll: SmoothScrollHandle::default(),
             scroll: SmoothScrollHandle::default(),
             drag: None,
@@ -349,7 +351,7 @@ impl RegisterInterfacePanel {
                 }
                 Ok(None) => {}
                 Err(error) => {
-                    panel.status = format!("Failed to load workspace settings: {error}");
+                    panel.set_error_status(format!("Failed to load workspace settings: {error}"));
                 }
             }
         }
@@ -361,9 +363,25 @@ impl RegisterInterfacePanel {
         self.connection.is_some()
     }
 
+    fn set_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+        self.status_is_error = false;
+    }
+
+    fn set_error_status(&mut self, status: impl Into<String>) {
+        self.status = status.into();
+        self.status_is_error = true;
+    }
+
     #[cfg(test)]
     pub(crate) fn status(&self) -> &str {
         &self.status
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn status_is_error(&self) -> bool {
+        self.status_is_error
     }
 
     #[cfg(test)]
@@ -410,13 +428,13 @@ impl RegisterInterfacePanel {
         let count = self.board_connection.apply_snapshot(snapshot);
         if self.connection.is_none() && self.paused_for_load.is_none() {
             if let Some(error) = &snapshot.last_error {
-                self.status = format!("Device scan failed: {error}");
+                self.set_error_status(format!("Device scan failed: {error}"));
             } else if snapshot.scanned || cfg!(test) {
-                self.status = if count == 0 {
+                self.set_status(if count == 0 {
                     "No Alchitry boards found".to_owned()
                 } else {
                     format!("{count} serial device(s) found")
-                };
+                });
             }
         }
         cx.notify();
@@ -425,7 +443,7 @@ impl RegisterInterfacePanel {
 
     fn connect(&mut self, cx: &mut Context<Self>) {
         let Some((board, index)) = self.board_connection.selected() else {
-            self.status = "Select a connected board first".to_owned();
+            self.set_error_status("Select a connected board first");
             cx.notify();
             return;
         };
@@ -437,7 +455,7 @@ impl RegisterInterfacePanel {
             .ok()
             .filter(|n| *n > 0)
         else {
-            self.status = "Enter a valid baud rate".to_owned();
+            self.set_error_status("Enter a valid baud rate");
             cx.notify();
             return;
         };
@@ -486,14 +504,14 @@ impl RegisterInterfacePanel {
                             event_rx,
                         }),
                     });
-                    self.status = connected_status.to_owned();
+                    self.set_status(connected_status);
                 }
                 Err(error) => {
-                    self.status = if connected_status == "Reconnected" {
+                    self.set_error_status(if connected_status == "Reconnected" {
                         format!("Reconnect failed: {error}")
                     } else {
                         format!("Serial connection failed: {error}")
-                    };
+                    });
                 }
             }
             self.notify_tab_group(cx);
@@ -526,7 +544,7 @@ impl RegisterInterfacePanel {
             #[cfg(test)]
             test_harness: None,
         });
-        self.status = connected_status.to_owned();
+        self.set_status(connected_status);
         self.listen_for_events(connection_id, event_rx, cx);
         self.notify_tab_group(cx);
         cx.notify();
@@ -575,7 +593,7 @@ impl RegisterInterfacePanel {
                 event_rx,
             }),
         });
-        self.status = "Connected".to_owned();
+        self.set_status("Connected");
         self.notify_tab_group(cx);
         cx.notify();
     }
@@ -621,7 +639,7 @@ impl RegisterInterfacePanel {
         for row in &mut self.rows {
             row.running = false;
         }
-        self.status = "Disconnected".to_owned();
+        self.set_status("Disconnected");
         self.notify_tab_group(cx);
         cx.notify();
     }
@@ -638,7 +656,7 @@ impl RegisterInterfacePanel {
             row.running = false;
         }
         self.paused_for_load = Some((connection.board, connection.index, connection.baud));
-        self.status = "Paused during FPGA load…".to_owned();
+        self.set_status("Paused during FPGA load…");
         self.notify_tab_group(cx);
         cx.notify();
     }
@@ -658,7 +676,7 @@ impl RegisterInterfacePanel {
 
         #[cfg(not(test))]
         {
-            self.status = "Reconnecting…".to_owned();
+            self.set_status("Reconnecting…");
             self.notify_tab_group(cx);
             cx.notify();
 
@@ -681,7 +699,7 @@ impl RegisterInterfacePanel {
                         return;
                     }
                     if let Some(error) = &snapshot.last_error {
-                        panel.status = format!("Reconnect failed: {error}");
+                        panel.set_error_status(format!("Reconnect failed: {error}"));
                         panel.notify_tab_group(cx);
                         cx.notify();
                         return;
@@ -693,11 +711,11 @@ impl RegisterInterfacePanel {
                         panel.board_connection.select(Some(target));
                         panel.establish_connection(board, index, baud, "Reconnected", cx);
                     } else {
-                        panel.status = format!(
+                        panel.set_error_status(format!(
                             "Reconnect failed: {} · {} is no longer available",
                             board.name(),
                             index + 1
-                        );
+                        ));
                         panel.notify_tab_group(cx);
                         cx.notify();
                     }
@@ -710,7 +728,7 @@ impl RegisterInterfacePanel {
     fn toggle_auto_reconnect(&mut self, cx: &mut Context<Self>) {
         self.auto_reconnect_on_load = !self.auto_reconnect_on_load;
         if !self.auto_reconnect_on_load && self.paused_for_load.take().is_some() {
-            self.status = "Disconnected".to_owned();
+            self.set_status("Disconnected");
         }
         cx.notify();
     }
@@ -724,9 +742,12 @@ impl RegisterInterfacePanel {
                         Ok(value) => {
                             row.value_state = row.value_state.with_new_value(value);
                             row.needs_value_sync = true;
+                            if self.status_is_error && self.connection.is_some() {
+                                self.set_status("Connected");
+                            }
                         }
                         Err(error) => {
-                            self.status = error;
+                            self.set_error_status(error);
                         }
                     }
                 }
@@ -736,8 +757,15 @@ impl RegisterInterfacePanel {
                 if let Some(row) = self.rows.iter_mut().find(|row| row.address == address) {
                     row.running = false;
                 }
-                if let Err(error) = result {
-                    self.status = error;
+                match result {
+                    Ok(()) => {
+                        if self.status_is_error && self.connection.is_some() {
+                            self.set_status("Connected");
+                        }
+                    }
+                    Err(error) => {
+                        self.set_error_status(error);
+                    }
                 }
                 false
             }
@@ -749,6 +777,9 @@ impl RegisterInterfacePanel {
                         row.needs_value_sync = true;
                     }
                 }
+                if self.status_is_error && self.connection.is_some() {
+                    self.set_status("Connected");
+                }
                 false
             }
             RegisterEvent::Error(error) => {
@@ -758,13 +789,13 @@ impl RegisterInterfacePanel {
                 for row in &mut self.rows {
                     row.running = false;
                 }
-                self.status = error;
+                self.set_error_status(error);
                 self.notify_tab_group(cx);
                 true
             }
             RegisterEvent::Closed => {
                 if self.connection.take().is_some() {
-                    self.status = "Disconnected".to_owned();
+                    self.set_status("Disconnected");
                 }
                 for row in &mut self.rows {
                     row.running = false;
@@ -1041,7 +1072,7 @@ impl RegisterInterfacePanel {
         self.collecting_values = false;
         self.sync_watch_state();
         self.auto_save_project_map(cx);
-        self.status = "Cleared all registers".to_owned();
+        self.set_status("Cleared all registers");
         cx.notify();
     }
 
@@ -1344,7 +1375,7 @@ impl RegisterInterfacePanel {
         if let Err(error) = update_project_workspace(&root, |workspace| {
             workspace.register_interface = Some(map);
         }) {
-            self.status = error;
+            self.set_error_status(error);
         }
     }
 
@@ -1399,7 +1430,7 @@ impl RegisterInterfacePanel {
                     self.apply_register_map(RegisterMapFile::default(), false, window, cx);
                 }
                 Err(error) => {
-                    self.status = format!("Failed to load workspace settings: {error}");
+                    self.set_error_status(format!("Failed to load workspace settings: {error}"));
                     cx.notify();
                 }
             }
@@ -1421,10 +1452,10 @@ impl RegisterInterfacePanel {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                self.status = format!("Saved register map to {name}");
+                self.set_status(format!("Saved register map to {name}"));
             }
             Err(error) => {
-                self.status = error.clone();
+                self.set_error_status(error.clone());
             }
         }
         cx.notify();
@@ -1440,7 +1471,7 @@ impl RegisterInterfacePanel {
         let map = match load_register_map_from_path(path) {
             Ok(map) => map,
             Err(error) => {
-                self.status = error.clone();
+                self.set_error_status(error.clone());
                 cx.notify();
                 return Err(error);
             }
@@ -1451,7 +1482,7 @@ impl RegisterInterfacePanel {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        self.status = format!("Loaded {count} register(s) from {name}");
+        self.set_status(format!("Loaded {count} register(s) from {name}"));
         cx.notify();
         Ok(())
     }
@@ -1511,7 +1542,7 @@ impl RegisterInterfacePanel {
     ) -> Result<usize, String> {
         let Some(row) = self.rows.iter().find(|row| row.address == address) else {
             let error = format!("Register at address {address} not found");
-            self.status = error.clone();
+            self.set_error_status(error.clone());
             cx.notify();
             return Err(error);
         };
@@ -1530,10 +1561,10 @@ impl RegisterInterfacePanel {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                self.status = format!("Exported {count} sample(s) to {name}");
+                self.set_status(format!("Exported {count} sample(s) to {name}"));
             }
             Err(error) => {
-                self.status = error.clone();
+                self.set_error_status(error.clone());
             }
         }
         cx.notify();
@@ -1584,10 +1615,10 @@ impl RegisterInterfacePanel {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| path.display().to_string());
-                self.status = format!("Exported {count} sample(s) to {name}");
+                self.set_status(format!("Exported {count} sample(s) to {name}"));
             }
             Err(error) => {
-                self.status = error.clone();
+                self.set_error_status(error.clone());
             }
         }
         cx.notify();
@@ -2771,7 +2802,6 @@ impl Render for RegisterInterfacePanel {
                                     },
                                 )),
                             )
-                            .child(map_menu_btn)
                             .when(any_graph_samples, |this| {
                                 this.child(
                                     secondary_icon_button(
@@ -2790,18 +2820,8 @@ impl Render for RegisterInterfacePanel {
                     )
                     .children(watch_toolbar_controls),
             )
-            .child(
-                div()
-                    .id("register-interface-status")
-                    .test_support()
-                    .flex_1()
-                    .min_w(px(120.))
-                    .whitespace_nowrap()
-                    .text_right()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(self.status.clone()),
-            );
+            .child(div().flex_1().min_w(px(8.)))
+            .child(map_menu_btn);
 
         let toolbar = div()
             .relative()
@@ -3035,6 +3055,51 @@ impl Render for RegisterInterfacePanel {
                 .into_any_element()
         };
 
+        let status_dot_color = if self.status_is_error {
+            theme.danger
+        } else if connected {
+            theme.success
+        } else {
+            theme.muted_foreground
+        };
+        let status_text_color = if self.status_is_error {
+            theme.danger
+        } else {
+            theme.muted_foreground
+        };
+        let status_bar = div()
+            .w_full()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .bg(theme.tab_active)
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                div()
+                    .w_2()
+                    .h_2()
+                    .rounded_full()
+                    .flex_none()
+                    .bg(status_dot_color),
+            )
+            .child(
+                div()
+                    .id("register-interface-status")
+                    .test_support()
+                    .aria_label(self.status.clone())
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(status_text_color)
+                    .child(self.status.clone()),
+            );
+
         div()
             .id("register-interface-panel")
             .test_support()
@@ -3053,5 +3118,6 @@ impl Render for RegisterInterfacePanel {
             .text_color(theme.foreground)
             .child(toolbar)
             .child(body)
+            .child(status_bar)
     }
 }
