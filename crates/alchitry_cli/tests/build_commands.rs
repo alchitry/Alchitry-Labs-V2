@@ -2,6 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -14,6 +15,7 @@ impl Drop for TestDirectory {
 }
 
 fn test_directory() -> TestDirectory {
+    static NEXT_TEST_DIR: AtomicU64 = AtomicU64::new(0);
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -21,7 +23,9 @@ fn test_directory() -> TestDirectory {
         .unwrap()
         .join("target")
         .join(format!(
-            "cli-build-test-{}",
+            "cli-build-test-{}-{}-{}",
+            std::process::id(),
+            NEXT_TEST_DIR.fetch_add(1, Ordering::Relaxed),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()

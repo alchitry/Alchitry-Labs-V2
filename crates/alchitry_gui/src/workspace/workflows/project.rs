@@ -625,6 +625,7 @@ impl WorkspaceShell {
         );
     }
 
+    #[cfg(test)]
     pub(crate) fn create_named_project_file(
         &mut self,
         kind: NewFileKind,

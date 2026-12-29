@@ -870,7 +870,7 @@ pub(crate) fn warns_on_truncation(expression: &ast::Expr) -> bool {
 /// Whether a signal with a value known during checking (a `repeat` variable, `const` or param)
 /// actually fits `target`. Such signals are declared wider than their values (repeat variables
 /// are 32 bits), so their declared width alone would report harmless truncations like `out = i`.
-fn known_value_fits(value: &ExprInfo, target: &Width) -> bool {
+pub(crate) fn known_value_fits(value: &ExprInfo, target: &Width) -> bool {
     let Width::Bits(target_bits) = target else {
         return false;
     };

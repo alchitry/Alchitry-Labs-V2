@@ -260,11 +260,11 @@ impl CheckContext<'_> {
                         "DFF INIT width is incompatible with its data width",
                         Vec::new(),
                     );
-                } else if initializer
-                    .value
-                    .as_ref()
-                    .is_none_or(super::warns_on_truncation)
-                    && dff_width.will_truncate(&actual.width())
+                } else if initializer.value.as_ref().is_none_or(|expression| {
+                    super::warns_on_truncation(expression)
+                        && !(matches!(expression, ast::Expr::Signal(_))
+                            && super::known_value_fits(&actual, &dff_width))
+                }) && dff_width.will_truncate(&actual.width())
                 {
                     self.emit(
                         initializer.range,

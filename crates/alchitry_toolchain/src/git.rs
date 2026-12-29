@@ -669,16 +669,19 @@ mod tests {
         let temp = TestDirectory::new();
         let root = temp.0.join("2.56.1");
         fs::create_dir_all(root.join("etc")).unwrap();
-        fs::write(root.join("etc/gitconfig"), b"[core]\n").unwrap();
-        let mut cmd = std::process::Command::new(root.join("bin/git"));
+        fs::write(root.join("etc").join("gitconfig"), b"[core]\n").unwrap();
+        let mut cmd = std::process::Command::new(root.join("bin").join("git"));
         configure_managed_env(&mut cmd, &root, Some(Platform::LinuxX64));
         let envs: Vec<_> = cmd.get_envs().collect();
+        let expected_exec_path = root.join("libexec").join("git-core");
+        let expected_template_dir = root.join("share").join("git-core").join("templates");
+        assert!(
+            envs.iter().any(|(k, v)| {
+                *k == "GIT_EXEC_PATH" && *v == Some(expected_exec_path.as_os_str())
+            })
+        );
         assert!(envs.iter().any(|(k, v)| {
-            *k == "GIT_EXEC_PATH" && *v == Some(root.join("libexec/git-core").as_os_str())
-        }));
-        assert!(envs.iter().any(|(k, v)| {
-            *k == "GIT_TEMPLATE_DIR"
-                && *v == Some(root.join("share/git-core/templates").as_os_str())
+            *k == "GIT_TEMPLATE_DIR" && *v == Some(expected_template_dir.as_os_str())
         }));
         assert!(
             envs.iter()

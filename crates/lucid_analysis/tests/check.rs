@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use alchitry_diagnostics::FileId;
+use alchitry_diagnostics::{FileId, Severity};
 use lucid_analysis::{
     AnalysisDatabase, ModuleRef, Project, Scope, SourceFile, check_module, default_env,
     project_diagnostics, project_index,
@@ -304,5 +304,50 @@ module m (output o) {
     assert!(
         misplaced_async_reg.iter().any(|d| d.code == "L0305"),
         "{misplaced_async_reg:#?}"
+    );
+}
+
+#[test]
+fn dff_init_truncation_respects_known_constant_value_width() {
+    let diags = diagnostics(
+        "\
+module m #(
+    RAM_WIDTH = 36,
+    PAGE_WORDS = 16
+) (
+    input clk,
+    output o[10],
+    output bad[4]
+) {
+    const PAGE_BITS = PAGE_WORDS * RAM_WIDTH
+    const PAGE_BIT_W = $clog2(PAGE_BITS + 1)
+    const NEG_RAM_WIDTH = 1024 - RAM_WIDTH
+    const TOO_WIDE = 300
+
+    .clk(clk) {
+        dff page_bits_left[PAGE_BIT_W](#INIT(PAGE_BITS))
+        dff tok_m_rw[10](#INIT(NEG_RAM_WIDTH))
+        dff truncated_const[4](#INIT(TOO_WIDE))
+    }
+
+    always {
+        page_bits_left.d = page_bits_left.q
+        tok_m_rw.d = tok_m_rw.q
+        truncated_const.d = truncated_const.q
+        o = page_bits_left.q | tok_m_rw.q
+        bad = truncated_const.q
+    }
+}
+",
+    );
+    let warnings: Vec<_> = diags
+        .iter()
+        .filter(|d| d.severity == Severity::Warning && d.code == "L0205")
+        .collect();
+    assert_eq!(warnings.len(), 1, "{diags:#?}");
+    assert_eq!(warnings[0].message, "DFF INIT value will be truncated");
+    assert!(
+        diags.iter().all(|d| d.severity != Severity::Error),
+        "{diags:#?}"
     );
 }

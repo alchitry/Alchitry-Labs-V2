@@ -27,6 +27,20 @@ fn mod_key(key: &str) -> String {
     }
 }
 
+fn fit_dialog_window(cx: &mut TestAppContext, dialog: AnyWindowHandle) -> Size<Pixels> {
+    cx.update_window(dialog, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+    cx.run_until_parked();
+    // The test platform records `Window::resize` without relaying out the window, so replay the
+    // requested size the way a real platform's resize event would.
+    let fitted_size = cx
+        .update_window(dialog, |_, window, _| window.bounds().size)
+        .unwrap();
+    cx.simulate_window_resize(dialog, fitted_size);
+    cx.run_until_parked();
+    fitted_size
+}
+
 fn open_fitted_new_project_dialog(
     cx: &mut TestAppContext,
 ) -> (
@@ -50,17 +64,7 @@ fn open_fitted_new_project_dialog(
     let project_dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
         .expect("new project dialog should open");
-    cx.update_window(project_dialog, |_, window, cx| {
-        window.render_frame(cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
-    // The test platform records `Window::resize` without relaying out the window, so replay the
-    // requested size the way a real platform's resize event would.
-    let requested_size = cx
-        .update_window(project_dialog, |_, window, _| window.bounds().size)
-        .unwrap();
-    cx.simulate_window_resize(project_dialog, requested_size);
+    let requested_size = fit_dialog_window(cx, project_dialog);
     (window_handle, shell, project_dialog, requested_size)
 }
 
@@ -123,6 +127,8 @@ fn new_file_dialog_creates_file_opens_tab_and_preserves_dirty_buffers(cx: &mut T
     assert!(fitted_dialog_size.width >= px(360.));
     assert!(fitted_dialog_size.height >= px(240.));
     assert!(fitted_dialog_size.height < parent_size.height);
+    cx.simulate_window_resize(file_dialog, fitted_dialog_size);
+    cx.run_until_parked();
 
     cx.update_window(file_dialog, |_, window, cx| {
         window.render_frame(cx);
@@ -226,6 +232,7 @@ fn new_file_dialog_rejects_duplicate_file_name_without_closing(cx: &mut TestAppC
     let duplicate_dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
         .expect("duplicate file dialog should open");
+    fit_dialog_window(cx, duplicate_dialog);
     cx.update_window(duplicate_dialog, |_, window, cx| {
         window.render_frame(cx);
         window.click("new-file-name-input", cx);
@@ -392,6 +399,7 @@ fn new_lucid_file_dialog_supports_module_hls_module_and_hls_pipeline_templates(
         let dialog = cx
             .update(|cx| shell.read(cx).dialog_window)
             .expect("new lucid file dialog should open");
+        fit_dialog_window(cx, dialog);
         cx.update_window(dialog, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("new-lucid-template-selector").is_some());
@@ -426,6 +434,7 @@ fn new_lucid_file_dialog_supports_module_hls_module_and_hls_pipeline_templates(
     let sv_dialog = cx
         .update(|cx| shell.read(cx).dialog_window)
         .expect("new sv file dialog should open");
+    fit_dialog_window(cx, sv_dialog);
     cx.update_window(sv_dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("new-lucid-template-selector").is_none());
@@ -457,15 +466,7 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
         .update(|cx| shell.read(cx).dialog_window)
         .expect("new file dialog should open");
     // Let the dialog fit itself to its content before any error is shown.
-    cx.update_window(dialog, |_, window, cx| window.render_frame(cx))
-        .unwrap();
-    cx.run_until_parked();
-    let fitted_size = cx
-        .update_window(dialog, |_, window, _| window.bounds().size)
-        .unwrap();
-    // The test platform records the fitted size without resizing the viewport, so apply it.
-    cx.simulate_window_resize(dialog, fitted_size);
-    cx.run_until_parked();
+    let fitted_size = fit_dialog_window(cx, dialog);
     // Uppercase and underscore-prefixed names are not valid Lucid module names.
     for name in ["Counter", "_counter"] {
         cx.update_window(dialog, |_, window, cx| {
