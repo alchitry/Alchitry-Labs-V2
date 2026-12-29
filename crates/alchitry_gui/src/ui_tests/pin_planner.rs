@@ -1701,7 +1701,7 @@ fn pin_planner_target_acf_dropdown_selects_target_file_for_assignments(cx: &mut 
     cx.update_window(window_handle.into(), |_, window, cx| {
         assert_eq!(
             window.find("pin-planner-target-acf").label(),
-            Some("Target: constraint/custom.acf")
+            Some("Target: custom.acf")
         );
         window.click("pin-planner-target-acf", cx);
         window.render_frame(cx);
@@ -1709,9 +1709,7 @@ fn pin_planner_target_acf_dropdown_selects_target_file_for_assignments(cx: &mut 
         let _ = window
             .within("popup-menu")
             .find_by_label("alchitry.acf (Read-only)");
-        let second_item = window
-            .within("popup-menu")
-            .find_by_label("constraint/io_pins.acf");
+        let second_item = window.within("popup-menu").find_by_label("io_pins.acf");
         window.click(second_item.path().last().unwrap().clone(), cx);
         window.render_frame(cx);
     })
@@ -1723,7 +1721,7 @@ fn pin_planner_target_acf_dropdown_selects_target_file_for_assignments(cx: &mut 
         window.render_frame(cx);
         assert_eq!(
             window.find("pin-planner-target-acf").label(),
-            Some("Target: constraint/io_pins.acf")
+            Some("Target: io_pins.acf")
         );
         window.click("pin-filter-unassigned", cx);
         window.render_frame(cx);
@@ -1798,7 +1796,7 @@ fn pin_planner_target_acf_dropdown_selects_target_file_for_assignments(cx: &mut 
         window.render_frame(cx);
         assert_eq!(
             window.find("pin-planner-target-acf").label(),
-            Some("Target: constraint/custom.acf"),
+            Some("Target: custom.acf"),
             "switching projects must reset target ACF to the new project's primary writable file"
         );
     })

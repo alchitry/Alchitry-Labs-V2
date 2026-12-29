@@ -2578,23 +2578,32 @@ impl PinPlannerPanel {
                 snap.writable_acf_files
                     .iter()
                     .map(|(id, label)| {
+                        let short = strip_constraint_dir_prefix(label);
                         let path = documents.get(*id).map(|doc| doc.path.clone());
-                        let duplicate_label = snap
+                        let duplicate_short = snap
+                            .writable_acf_files
+                            .iter()
+                            .filter(|(_, other)| strip_constraint_dir_prefix(other) == short)
+                            .count()
+                            > 1;
+                        let duplicate_full = snap
                             .writable_acf_files
                             .iter()
                             .filter(|(_, other)| other == label)
                             .count()
                             > 1;
-                        let display = if duplicate_label
+                        let display = if duplicate_full
                             && let Some(parent) = path
                                 .as_deref()
                                 .and_then(|p| p.parent())
                                 .and_then(|p| p.file_name())
                                 .map(|n| n.to_string_lossy())
                         {
-                            format!("{parent}/{label}")
-                        } else {
+                            format!("{parent}/{short}")
+                        } else if duplicate_short {
                             label.clone()
+                        } else {
+                            short.to_owned()
                         };
                         (*id, display, path)
                     })
@@ -2604,8 +2613,14 @@ impl PinPlannerPanel {
                 .iter()
                 .find(|(id, _, _)| *id == selected_id)
                 .map(|(_, display, _)| format!("Target: {display}"))
-                .unwrap_or_else(|| format!("Target: {selected_label}"));
-            let readonly_files = snap.readonly_acf_files.clone();
+                .unwrap_or_else(|| {
+                    format!("Target: {}", strip_constraint_dir_prefix(selected_label))
+                });
+            let readonly_files: Vec<String> = snap
+                .readonly_acf_files
+                .iter()
+                .map(|(_, label)| strip_constraint_dir_prefix(label).to_owned())
+                .collect();
             let view = view.clone();
             dropdown_button("pin-planner-target-acf", button_label, cx)
                 .tooltip("Select target ACF file for new pin assignments")
@@ -2626,7 +2641,7 @@ impl PinPlannerPanel {
                     }
                     if !readonly_files.is_empty() {
                         menu = menu.separator();
-                        for (_, label) in &readonly_files {
+                        for label in &readonly_files {
                             menu = menu.item(
                                 PopupMenuItem::new(format!("{label} (Read-only)")).disabled(true),
                             );
@@ -2637,7 +2652,7 @@ impl PinPlannerPanel {
                 .into_any_element()
         } else {
             let readonly_label = if let Some((_, lib_label)) = snap.readonly_acf_files.first() {
-                format!("{lib_label} (Read-only)")
+                format!("{} (Read-only)", strip_constraint_dir_prefix(lib_label))
             } else {
                 "No writable ACF file".to_owned()
             };
@@ -4149,4 +4164,11 @@ fn format_pin_tooltip(pin: &PhysicalPinEntry) -> String {
         }
     }
     lines.join("\n")
+}
+
+fn strip_constraint_dir_prefix(label: &str) -> &str {
+    label
+        .strip_prefix("constraint/")
+        .or_else(|| label.strip_prefix("constraints/"))
+        .unwrap_or(label)
 }
