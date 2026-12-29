@@ -271,7 +271,9 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
                             file,
                             Severity::Error,
                             UNKNOWN_TARGET,
-                            format!("unknown target module `{module_name}`"),
+                            format!(
+                                "Unknown target module '{module_name}'. Check the spelling or ensure the module is included in the project."
+                            ),
                             range,
                         ));
                     }
@@ -289,7 +291,7 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
                                     Severity::Error,
                                     UNKNOWN_PARAMETER,
                                     format!(
-                                        "unknown parameter `{parameter}` on target module `{module_name}`"
+                                        "Unknown parameter '{parameter}' on target module '{module_name}'. Check the module's '#(...)' parameter list."
                                     ),
                                     *parameter_range,
                                 ));
@@ -300,7 +302,7 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
                                     Severity::Error,
                                     NON_INTEGER_PARAMETER,
                                     format!(
-                                        "target parameter `{parameter}` must be an integer literal"
+                                        "Target parameter '{parameter}' must be an integer literal (e.g. '{parameter}=8')."
                                     ),
                                     argument.value[0].range,
                                 ));
@@ -328,7 +330,9 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
                             file,
                             Severity::Error,
                             UNKNOWN_SIMULATOR,
-                            format!("unknown simulator `{simulator}`"),
+                            format!(
+                                "Unknown simulator '{simulator}'. Supported simulators are \"iverilog\" (or \"icarus\") and \"verilator\"."
+                            ),
                             *range,
                         ));
                     }
@@ -339,7 +343,7 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
                         file,
                         Severity::Warning,
                         TARGET_WITHOUT_TEST,
-                        "`@alchitry.target` is not paired with `@cocotb.test`",
+                        "'@alchitry.target' has no effect without '@cocotb.test'. Add '@cocotb.test()' to this function.",
                         decorator.range,
                     ));
                 }
@@ -392,7 +396,9 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
                             file,
                             Severity::Error,
                             UNKNOWN_DUT_SIGNAL,
-                            format!("unknown DUT signal `{signal}` on target `{target_name}`"),
+                            format!(
+                                "Unknown DUT signal '{signal}' on target module '{target_name}'. Check the module's ports and internal signal names."
+                            ),
                             *range,
                         ));
                     }
@@ -405,7 +411,7 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
                 file,
                 Severity::Warning,
                 NO_TESTS,
-                "Python testbench contains no `@cocotb.test` tests",
+                "Python testbench contains no '@cocotb.test' functions. Decorate an async test function with '@cocotb.test()'.",
                 TextRange::empty(TextSize::from(0)),
             ));
         }

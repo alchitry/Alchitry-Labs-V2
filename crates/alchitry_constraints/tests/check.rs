@@ -843,7 +843,10 @@ fn native_format_extension_point_emits_an_info_diagnostic() {
     );
     assert_eq!(diagnostic.origin, Origin::Constraint);
     assert_eq!(diagnostic.severity, Severity::Info);
-    assert_eq!(diagnostic.message, "XDC constraints are not checked yet.");
+    assert_eq!(
+        diagnostic.message,
+        "XDC constraints are not validated in the editor; they will be checked during synthesis and place-and-route."
+    );
 }
 
 #[test]

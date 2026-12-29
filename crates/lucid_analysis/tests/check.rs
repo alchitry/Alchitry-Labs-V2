@@ -345,7 +345,12 @@ module m #(
         .filter(|d| d.severity == Severity::Warning && d.code == "L0205")
         .collect();
     assert_eq!(warnings.len(), 1, "{diags:#?}");
-    assert_eq!(warnings[0].message, "DFF INIT value will be truncated");
+    assert!(
+        warnings[0].message.contains("DFF '#INIT' value")
+            && warnings[0].message.contains("will be truncated"),
+        "{}",
+        warnings[0].message
+    );
     assert!(
         diags.iter().all(|d| d.severity != Severity::Error),
         "{diags:#?}"

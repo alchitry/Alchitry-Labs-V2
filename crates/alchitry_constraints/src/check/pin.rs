@@ -55,7 +55,7 @@ impl Checker<'_> {
                     Severity::Warning,
                     UNKNOWN_PORT,
                     format!(
-                        "Unknown port name \"{}\". This constraint will be ignored.",
+                        "Unknown top-level port \"{}\" (this constraint will be ignored). Check the spelling against the top module's ports or remove the constraint.",
                         port.name
                     ),
                     file.file,
@@ -80,7 +80,9 @@ impl Checker<'_> {
                 self.emit(
                     Severity::Error,
                     PORT_SELECTION,
-                    format!("The signal \"{port}\" is wider than a single bit!"),
+                    format!(
+                        "Port \"{port}\" is wider than 1 bit. Index a single bit (e.g. '{port}[0]') for each pin constraint."
+                    ),
                     file.file,
                     port_node.syntax().text_range(),
                 );
@@ -119,13 +121,16 @@ impl Checker<'_> {
                 return;
             };
             let Some(resolved) = converter.pin(&pin_name) else {
+                let side_name = match converter.side {
+                    BoardSide::Top => "top",
+                    BoardSide::Bottom => "bottom",
+                };
                 self.emit(
                     Severity::Error,
                     UNKNOWN_PIN,
                     format!(
-                        "Pin \"{pin_name}\" does not exist in pinout {} on side {:?} of the {}.",
+                        "Pin \"{pin_name}\" does not exist in pinout {} ({side_name} side) of the {}. Check the board pinout or adjust PINOUT/SIDE.",
                         converter.version.as_str(),
-                        converter.side,
                         board.name()
                     ),
                     file.file,
@@ -161,7 +166,9 @@ impl Checker<'_> {
             self.emit(
                 Severity::Error,
                 DUPLICATE_PIN,
-                format!("The pin \"{pin_name}\" has already been connected!"),
+                format!(
+                    "Pin \"{pin_name}\" is already connected to another port. Use a different pin or remove the duplicate constraint."
+                ),
                 file.file,
                 pin.syntax().text_range(),
             );
@@ -174,7 +181,9 @@ impl Checker<'_> {
             self.emit(
                 Severity::Error,
                 DUPLICATE_PORT,
-                format!("The port \"{port}\" has already been connected!"),
+                format!(
+                    "Port \"{port}\" is already constrained to a pin. Remove the duplicate constraint."
+                ),
                 file.file,
                 port_node.syntax().text_range(),
             );
@@ -204,17 +213,35 @@ impl Checker<'_> {
             self.emit(
                 Severity::Error,
                 NATIVE_SUBSTITUTION,
-                "Failed to resolve a pin converter!",
+                "Cannot resolve pin converter because no board is configured for this project.",
                 file,
                 range,
             );
             return None;
         };
         let Some(converter) = current_converter(board, attributes) else {
+            let version = attributes
+                .iter()
+                .find(|attribute| attribute.name == "PINOUT")
+                .map(|attribute| attribute.value.as_str())
+                .unwrap_or_else(|| {
+                    board
+                        .converters()
+                        .first()
+                        .map_or("V1", |converter| converter.version.as_str())
+                });
+            let side = attributes
+                .iter()
+                .find(|attribute| attribute.name == "SIDE")
+                .map(|attribute| attribute.value.as_str())
+                .unwrap_or("TOP");
             self.emit(
                 Severity::Error,
                 NATIVE_SUBSTITUTION,
-                "Failed to resolve a pin converter!",
+                format!(
+                    "No compatible pin converter found for pinout {version} on side {side} of board {}. Check PINOUT and SIDE attributes.",
+                    board.name()
+                ),
                 file,
                 range,
             );
@@ -226,7 +253,7 @@ impl Checker<'_> {
                 self.emit(
                     Severity::Error,
                     NATIVE_SUBSTITUTION,
-                    format!("ACF pin \"{name}\" not found!"),
+                    format!("ACF pin \"{name}\" was not found in the active board pinout. Check the pin name or PINOUT/SIDE attributes."),
                     file,
                     range,
                 );
@@ -281,7 +308,9 @@ impl Checker<'_> {
                 self.emit(
                     Severity::Error,
                     NATIVE_SUBSTITUTION,
-                    format!("The signal \"{text}\" is wider than a single bit!"),
+                    format!(
+                        "Port \"{text}\" is wider than 1 bit. Index a single bit (e.g. '{text}[0]')."
+                    ),
                     file,
                     range,
                 );
@@ -374,7 +403,8 @@ fn select_type(
         (PortType::Bits(width), Selector::Index(index)) => {
             if *index >= *width {
                 return Err(format!(
-                    "Index {index} is out of bounds for port {path} (width {width})."
+                    "Index {index} is out of bounds for port '{path}' (width {width}; valid range is 0..{}).",
+                    width.saturating_sub(1)
                 ));
             }
             if !rest.is_empty() {
@@ -390,7 +420,8 @@ fn select_type(
         (PortType::Array(size, element), Selector::Index(index)) => {
             if index >= size {
                 return Err(format!(
-                    "Index {index} is out of bounds for port {path} (size {size})."
+                    "Index {index} is out of bounds for port '{path}' (size {size}; valid range is 0..{}).",
+                    size.saturating_sub(1)
                 ));
             }
             select_type(element, rest, &format!("{path}[{index}]"))

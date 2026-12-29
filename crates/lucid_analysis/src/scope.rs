@@ -99,7 +99,10 @@ impl EvalScope for Scope {
             {
                 return Some((
                     codes::UNKNOWN_GLOBAL,
-                    format!("Unknown global member '{}.{}'", name, path[1]),
+                    format!(
+                        "Unknown member '{}' in global '{name}'. Check the spelling or declare it inside 'global {name}'.",
+                        path[1]
+                    ),
                 ));
             }
             if name
@@ -109,11 +112,18 @@ impl EvalScope for Scope {
             {
                 return Some((
                     codes::UNKNOWN_GLOBAL,
-                    format!("Unknown global namespace '{name}'"),
+                    format!(
+                        "Unknown global namespace '{name}'. Check the spelling or declare 'global {name}' in a source file."
+                    ),
                 ));
             }
         }
-        Some((codes::UNKNOWN_SIGNAL, format!("Unknown signal '{name}'")))
+        Some((
+            codes::UNKNOWN_SIGNAL,
+            format!(
+                "Unknown signal '{name}'. Check the spelling or declare '{name}' as a port, sig, dff, const, or parameter."
+            ),
+        ))
     }
 
     fn struct_type(&self, id: u32) -> Option<StructType> {
@@ -183,21 +193,21 @@ mod tests {
             scope.unresolved_signal(&["Pins".to_owned(), "MISSING".to_owned()]),
             Some((
                 crate::codes::UNKNOWN_GLOBAL,
-                "Unknown global member 'Pins.MISSING'".to_owned()
+                "Unknown member 'MISSING' in global 'Pins'. Check the spelling or declare it inside 'global Pins'.".to_owned()
             ))
         );
         assert_eq!(
             scope.unresolved_signal(&["Ghost".to_owned(), "VAL".to_owned()]),
             Some((
                 crate::codes::UNKNOWN_GLOBAL,
-                "Unknown global namespace 'Ghost'".to_owned()
+                "Unknown global namespace 'Ghost'. Check the spelling or declare 'global Ghost' in a source file.".to_owned()
             ))
         );
         assert_eq!(
             scope.unresolved_signal(&["missing".to_owned()]),
             Some((
                 crate::codes::UNKNOWN_SIGNAL,
-                "Unknown signal 'missing'".to_owned()
+                "Unknown signal 'missing'. Check the spelling or declare 'missing' as a port, sig, dff, const, or parameter.".to_owned()
             ))
         );
     }

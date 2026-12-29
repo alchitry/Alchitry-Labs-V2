@@ -85,8 +85,8 @@ impl HoverProvider for PanelHoverProvider {
                 text.position_to_offset(&range.start)..text.position_to_offset(&range.end)
             });
 
-            // When hovering a diagnostic on a writable Lucid file, fetch matching quick fixes
-            // so the hover popover can expose one-click fix buttons.
+            // When hovering a diagnostic on a writable Lucid or ACF file, fetch matching quick
+            // fixes so the hover popover can expose one-click fix buttons.
             let quick_fix_receiver = cx.update(|cx| {
                 panel.upgrade().and_then(|panel| {
                     let panel = panel.read(cx);
@@ -94,7 +94,7 @@ impl HoverProvider for PanelHoverProvider {
                         return None;
                     }
                     let doc = panel.shared.documents.borrow().get(panel.file).cloned()?;
-                    if doc.read_only || doc.language != Language::Lucid {
+                    if doc.read_only || !matches!(doc.language, Language::Lucid | Language::Acf) {
                         return None;
                     }
                     let has_diag = panel.shared.diagnostics.borrow().iter().any(|diag| {

@@ -2,5 +2,5 @@
 source: crates/lucid_analysis/tests/check_snapshots.rs
 expression: rendered
 ---
-nonconstant_const.luc:2:11: warning[L0508]: Const 'VALUE' is never used
-nonconstant_const.luc:2:19: error[L0202]: Const value must be constant
+nonconstant_const.luc:2:11: warning[L0508]: Constant 'VALUE' is never used. Reference it in an expression or remove the unused declaration.
+nonconstant_const.luc:2:19: error[L0202]: Value for constant 'VALUE' must be known at compile time (use literals, parameters, or other constants).

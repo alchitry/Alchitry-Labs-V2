@@ -68,7 +68,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             &left,
             &right,
             range,
-            "Addition and subtraction require single-dimensional values",
+            "Addition and subtraction require flat bit vectors, not multi-dimensional arrays or structs.",
         ) {
             return ExprInfo::poison();
         }
@@ -108,7 +108,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             &left,
             &right,
             range,
-            "Multiplication requires single-dimensional values",
+            "Multiplication requires flat bit vectors, not multi-dimensional arrays or structs.",
         ) {
             return ExprInfo::poison();
         }
@@ -152,7 +152,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             &left,
             &right,
             range,
-            "Division requires single-dimensional values",
+            "Division requires flat bit vectors, not multi-dimensional arrays or structs.",
         ) {
             return ExprInfo::poison();
         }
@@ -178,7 +178,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 rhs_range,
                 Severity::Warning,
                 INVALID_CONSTANT,
-                "Division by a value other than a constant power of 2 may be inefficient",
+                "Division by a value other than a constant power of 2 synthesizes into expensive hardware logic. Consider right-shifting ('>>') by a power of 2 or using an HLS module.",
             );
         }
         match (&left.value, &right.value, &width, right_number) {
@@ -219,7 +219,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
             &value,
             &amount,
             range,
-            "Shift operators require single-dimensional values",
+            "Shift operators require flat bit vectors, not multi-dimensional arrays or structs.",
         ) {
             return ExprInfo::poison();
         }
@@ -251,7 +251,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         range,
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "Shift amount must be greater than or equal to zero",
+                        "Shift amount must be greater than or equal to zero. Use the opposite shift operator instead of a negative amount.",
                     );
                     return ExprInfo::poison();
                 }
@@ -260,7 +260,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         range,
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "Shift amount must fit into an integer",
+                        "Shift amount must fit in a 32-bit integer.",
                     );
                     return ExprInfo::poison();
                 }
@@ -279,7 +279,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         range,
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "Shift result width is too large",
+                        format!(
+                            "Shift result width exceeds the maximum supported width ({} bits).",
+                            super::MAX_EVAL_BITS
+                        ),
                     );
                     return ExprInfo::poison();
                 }
@@ -349,7 +352,11 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                "Bitwise operands must have matching dimensions",
+                format!(
+                    "Bitwise operands must have matching dimensions (left is {}, right is {}).",
+                    left.width(),
+                    right.width()
+                ),
             );
             return ExprInfo::poison();
         }
@@ -391,7 +398,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                "Comparison operands have incompatible dimensions",
+                format!(
+                    "Comparison operands have incompatible dimensions (left is {left_width}, right is {right_width})."
+                ),
             );
             return ExprInfo::poison();
         }

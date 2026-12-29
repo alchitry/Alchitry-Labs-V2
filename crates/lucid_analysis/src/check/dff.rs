@@ -75,7 +75,9 @@ impl CheckContext<'_> {
                     range,
                     Severity::Error,
                     super::DUPLICATE_BODY_NAME,
-                    format!("DFF connection '{key}' is assigned more than once"),
+                    format!(
+                        "DFF connection '{key}' is already connected. Remove the duplicate connection."
+                    ),
                     vec![Label {
                         file: self.file.id(self.db),
                         range: previous.range,
@@ -91,7 +93,9 @@ impl CheckContext<'_> {
                     connection.range,
                     Severity::Error,
                     UNKNOWN_DFF_PARAMETER,
-                    format!("Unknown DFF parameter '{parameter}'"),
+                    format!(
+                        "Unknown DFF parameter '#{parameter}'. The only supported DFF parameter is '#INIT'."
+                    ),
                     Vec::new(),
                 );
             }
@@ -102,7 +106,9 @@ impl CheckContext<'_> {
                 name_range(&dff),
                 Severity::Error,
                 MISSING_CLOCK,
-                "DFF requires a clk connection",
+                format!(
+                    "DFF '{name}' requires a '.clk(...)' connection. Add '.clk(clk)' or place the dff inside a '.clk(clk) {{ ... }}' block."
+                ),
                 Vec::new(),
             );
         }
@@ -111,7 +117,9 @@ impl CheckContext<'_> {
                 signal_connections["arst"].range,
                 Severity::Error,
                 DFF_RESET_CONFLICT,
-                "DFF cannot use both rst and arst",
+                format!(
+                    "DFF '{name}' cannot use both synchronous '.rst(...)' and asynchronous '.arst(...)'. Remove one of them."
+                ),
                 vec![Label {
                     file: self.file.id(self.db),
                     range: signal_connections["rst"].range,
@@ -126,7 +134,9 @@ impl CheckContext<'_> {
                     connection.range,
                     Severity::Error,
                     UNKNOWN_DFF_CONNECTION,
-                    format!("Unknown DFF signal '{signal_name}'"),
+                    format!(
+                        "Unknown DFF port '.{signal_name}'. Valid DFF ports are '.clk', '.rst', '.arst', '.d', and '.q'."
+                    ),
                     Vec::new(),
                 );
                 continue;
@@ -143,7 +153,9 @@ impl CheckContext<'_> {
                             connection.range,
                             Severity::Warning,
                             INVALID_DIMENSIONS,
-                            format!("DFF {signal_name} connection will be truncated to one bit"),
+                            format!(
+                                "DFF '.{signal_name}' expects a 1-bit signal, but got {width} bits (upper bits will be truncated). Select a single bit such as '[0]'."
+                            ),
                             Vec::new(),
                         ),
                         width if width.is_unknown() => {}
@@ -151,7 +163,9 @@ impl CheckContext<'_> {
                             connection.range,
                             Severity::Error,
                             INVALID_DIMENSIONS,
-                            format!("DFF {signal_name} connection must be a simple one-bit value"),
+                            format!(
+                                "DFF '.{signal_name}' must be a 1-bit value, not a multi-dimensional array or struct."
+                            ),
                             Vec::new(),
                         ),
                     }
@@ -183,7 +197,7 @@ impl CheckContext<'_> {
                             connection.range,
                             Severity::Error,
                             UNKNOWN_DFF_CONNECTION,
-                            "DFF q must connect directly to a signal",
+                            "DFF '.q(...)' must connect directly to a writable signal name, not an expression.",
                             Vec::new(),
                         );
                         continue;
@@ -214,7 +228,9 @@ impl CheckContext<'_> {
                                 connection.range,
                                 Severity::Error,
                                 WRITE_READ_ONLY,
-                                format!("Cannot connect DFF q to read-only signal '{full_name}'"),
+                                format!(
+                                    "Cannot connect DFF '.q' to read-only signal '{full_name}'. Connect it to an output port, sig, or another dff's '.d' instead."
+                                ),
                                 Vec::new(),
                             );
                         }
@@ -247,17 +263,23 @@ impl CheckContext<'_> {
                         initializer.range,
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "DFF INIT value must be constant",
+                        "DFF '#INIT' value must be a compile-time constant (literal, const, or parameter).",
                         Vec::new(),
                     );
                     return;
                 }
                 if !actual.width().is_unknown() && !dff_width.can_assign(&actual.width()) {
+                    let format_width =
+                        |w: &Width| w.format_with(&|id| self.scope.struct_type(id).map(|s| s.name));
                     self.emit(
                         initializer.range,
                         Severity::Error,
                         INVALID_DIMENSIONS,
-                        "DFF INIT width is incompatible with its data width",
+                        format!(
+                            "DFF '#INIT' width {} is incompatible with DFF data width {}. Match the DFF's dimensions.",
+                            format_width(&actual.width()),
+                            format_width(&dff_width),
+                        ),
                         Vec::new(),
                     );
                 } else if initializer.value.as_ref().is_none_or(|expression| {
@@ -266,11 +288,17 @@ impl CheckContext<'_> {
                             && super::known_value_fits(&actual, &dff_width))
                 }) && dff_width.will_truncate(&actual.width())
                 {
+                    let format_width =
+                        |w: &Width| w.format_with(&|id| self.scope.struct_type(id).map(|s| s.name));
                     self.emit(
                         initializer.range,
                         Severity::Warning,
                         super::WIDTH_TRUNCATION,
-                        "DFF INIT value will be truncated",
+                        format!(
+                            "DFF '#INIT' value ({}) is wider than the DFF ({}) and will be truncated. Narrow the value or widen the DFF.",
+                            format_width(&actual.width()),
+                            format_width(&dff_width),
+                        ),
                         Vec::new(),
                     );
                 }
@@ -291,12 +319,18 @@ impl CheckContext<'_> {
             return self.evaluate(value);
         }
         if connection.has_parens {
-            let kind = if name == "INIT" { "parameter" } else { "port" };
+            let (prefix, kind) = if name == "INIT" {
+                ("#", "parameter")
+            } else {
+                (".", "port")
+            };
             self.emit(
                 connection.range,
                 Severity::Error,
                 crate::codes::MISSING_CONNECTION_VALUE,
-                format!("Missing value for {kind} '{name}'"),
+                format!(
+                    "Missing value for {kind} '{prefix}{name}()'. Provide an expression inside '()' or omit '()' to connect to a signal named '{name}'."
+                ),
                 Vec::new(),
             );
             return crate::value::ExprInfo::poison();
@@ -317,7 +351,9 @@ impl CheckContext<'_> {
             connection.range,
             Severity::Error,
             UNKNOWN_DFF_CONNECTION,
-            format!("DFF connection '{name}' has no signal value"),
+            format!(
+                "Shorthand DFF connection '.{name}' could not find a signal named '{name}' in scope. Pass an explicit signal like '.{name}(my_sig)' or declare '{name}'."
+            ),
             Vec::new(),
         );
         crate::value::ExprInfo::poison()

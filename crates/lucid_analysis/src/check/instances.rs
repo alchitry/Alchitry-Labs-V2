@@ -63,7 +63,9 @@ impl CheckContext<'_> {
                 instance_range,
                 Severity::Error,
                 super::DECLARATION_NAME_CASE,
-                format!("Instance name '{instance_text}' must start with a lowercase letter"),
+                format!(
+                    "Instance name '{instance_text}' must start with a lowercase letter (snake_case)."
+                ),
                 Vec::new(),
             );
         }
@@ -77,7 +79,9 @@ impl CheckContext<'_> {
                 instance_range,
                 Severity::Error,
                 DUPLICATE_BODY_NAME,
-                format!("Duplicate declaration '{instance_text}'"),
+                format!(
+                    "Duplicate declaration '{instance_text}'. Rename or remove one of the declarations."
+                ),
                 vec![Label {
                     file: self.file.id(self.db),
                     range: previous.range,
@@ -94,7 +98,9 @@ impl CheckContext<'_> {
                 module_name_range(&instance),
                 Severity::Error,
                 UNKNOWN_MODULE,
-                format!("Unknown module '{module_name}'"),
+                format!(
+                    "Unknown module '{module_name}'. Check the spelling or add the file/component defining '{module_name}' to the project."
+                ),
                 Vec::new(),
             );
             return;
@@ -149,12 +155,18 @@ impl CheckContext<'_> {
 
         for connection in param_connections.values() {
             if !parameters.iter().any(|param| param.name == connection.name) {
+                let available = if parameters.is_empty() {
+                    format!("Module '{module_name}' has no parameters.")
+                } else {
+                    let names: Vec<_> = parameters.iter().map(|p| format!("#{}", p.name)).collect();
+                    format!("Available parameters: {}.", names.join(", "))
+                };
                 self.emit(
                     connection.range,
                     Severity::Error,
                     UNKNOWN_PARAMETER,
                     format!(
-                        "Unknown parameter '{}' on module '{module_name}'",
+                        "Unknown parameter '{}' on module '{module_name}'. {available}",
                         connection.name
                     ),
                     Vec::new(),
@@ -177,8 +189,8 @@ impl CheckContext<'_> {
                         Severity::Error,
                         MISSING_PARAMETER,
                         format!(
-                            "Missing required parameter '{}' on module '{module_name}'",
-                            parameter.name
+                            "Missing required parameter '{}' on module '{module_name}'. Pass '#{}(...)' on the instance.",
+                            parameter.name, parameter.name
                         ),
                         Vec::new(),
                     );
@@ -190,8 +202,8 @@ impl CheckContext<'_> {
                     Severity::Error,
                     MISSING_PARAMETER,
                     format!(
-                        "Missing required parameter '{}' on module '{module_name}'",
-                        parameter.name
+                        "Missing required parameter '{}' on module '{module_name}'. Pass '#{}(...)' on the instance.",
+                        parameter.name, parameter.name
                     ),
                     Vec::new(),
                 );
@@ -220,7 +232,11 @@ impl CheckContext<'_> {
                     connected.map_or(instance_range, |connection| connection.range),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    format!("Parameter '{}' has an incompatible width", parameter.name),
+                    format!(
+                        "Parameter '{}' on module '{module_name}' has an incompatible width ({}). Match the expected parameter dimensions.",
+                        parameter.name,
+                        value.width()
+                    ),
                     Vec::new(),
                 );
             }
@@ -266,7 +282,7 @@ impl CheckContext<'_> {
                         Severity::Error,
                         PARAMETER_CONSTRAINT,
                         format!(
-                            "Parameter '{}' does not satisfy its constraint",
+                            "Parameter '{}' does not satisfy its constraint '{constraint}'. Pass a value that satisfies '{constraint}'.",
                             parameter.name
                         ),
                         Vec::new(),
@@ -305,7 +321,7 @@ impl CheckContext<'_> {
                         Severity::Error,
                         INVALID_DIMENSIONS,
                         format!(
-                            "Instance array parameter values produce incompatible widths for port '{}'",
+                            "Instance array parameter values produce incompatible widths for port '{}' across elements. Ensure every instance array element produces the same port width.",
                             port.name
                         ),
                         Vec::new(),
@@ -321,12 +337,22 @@ impl CheckContext<'_> {
                 .iter()
                 .any(|port| port.name == connection.name)
             {
+                let available = if interface.ports.is_empty() {
+                    format!("Module '{module_name}' has no ports.")
+                } else {
+                    let names: Vec<_> = interface
+                        .ports
+                        .iter()
+                        .map(|p| format!(".{}", p.name))
+                        .collect();
+                    format!("Available ports: {}.", names.join(", "))
+                };
                 self.emit(
                     connection.range,
                     Severity::Error,
                     UNKNOWN_PORT,
                     format!(
-                        "Unknown port '{}' on module '{module_name}'",
+                        "Unknown port '{}' on module '{module_name}'. {available}",
                         connection.name
                     ),
                     Vec::new(),
@@ -343,7 +369,7 @@ impl CheckContext<'_> {
                         Severity::Warning,
                         codes::INVALID_ATTRIBUTE,
                         format!(
-                            "Unknown port '{port_name}' on module '{module_name}' in '#[allow(unconnected(...))]'"
+                            "Unknown port '{port_name}' on module '{module_name}' in '#[allow(unconnected(...))]'. Remove it or specify one of the module's output ports."
                         ),
                         Vec::new(),
                     );
@@ -354,7 +380,7 @@ impl CheckContext<'_> {
                         Severity::Warning,
                         codes::INVALID_ATTRIBUTE,
                         format!(
-                            "Port '{port_name}' on module '{module_name}' is not an output port"
+                            "Port '{port_name}' on module '{module_name}' is not an output port. '#[allow(unconnected(...))]' only applies to output ports."
                         ),
                         Vec::new(),
                     );
@@ -416,8 +442,8 @@ impl CheckContext<'_> {
                         Severity::Error,
                         MISSING_PORT,
                         format!(
-                            "Missing required port '{}' on module '{module_name}'",
-                            port.name
+                            "Missing required port '{}' on module '{module_name}'. Connect '.{}(...)' on the instance, in a connection block, or assign '{instance_text}.{}' in an always block.",
+                            port.name, port.name, port.name
                         ),
                         Vec::new(),
                     );
@@ -430,7 +456,10 @@ impl CheckContext<'_> {
                     connection.range,
                     Severity::Error,
                     INSTANCE_ARRAY_INOUT,
-                    "Inout ports cannot be connected through a connection block on an instance array",
+                    format!(
+                        "Inout port '.{}' cannot be connected through a connection block on an instance array. Connect it directly on the instance instead.",
+                        port.name
+                    ),
                     Vec::new(),
                 );
             }
@@ -448,7 +477,10 @@ impl CheckContext<'_> {
                     connection.range,
                     Severity::Error,
                     DIRECT_OUTPUT,
-                    "Output ports must connect directly to a signal",
+                    format!(
+                        "Output port '.{}' must connect directly to a writable signal name, not an expression.",
+                        port.name
+                    ),
                     Vec::new(),
                 );
                 continue;
@@ -474,7 +506,10 @@ impl CheckContext<'_> {
                     connection.range,
                     Severity::Error,
                     INOUT_MISMATCH,
-                    "Inout ports must connect to an inout signal",
+                    format!(
+                        "Inout port '.{}' must connect directly to an 'inout' port of this module.",
+                        port.name
+                    ),
                     Vec::new(),
                 );
             }
@@ -486,7 +521,8 @@ impl CheckContext<'_> {
                         Severity::Error,
                         super::WRITE_READ_ONLY,
                         format!(
-                            "Cannot connect output port to read-only signal '{full_signal_name}'"
+                            "Cannot connect output port '.{}' to read-only signal '{full_signal_name}'. Connect it to an output port, sig, or dff '.d' instead.",
+                            port.name
                         ),
                         Vec::new(),
                     );
@@ -536,7 +572,12 @@ impl CheckContext<'_> {
                     connection.range,
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    format!("Port '{}' has an incompatible width", port.name),
+                    format!(
+                        "Port '{}' on instance array '{instance_text}' has an incompatible width ({}). Match the instance array dimensions and port width ({}).",
+                        port.name,
+                        actual.width(),
+                        port.width
+                    ),
                     Vec::new(),
                 );
             }
@@ -637,7 +678,10 @@ impl CheckContext<'_> {
                     entry.range,
                     Severity::Error,
                     DUPLICATE_CONNECTION,
-                    format!("Connection '{}' is assigned more than once", entry.name),
+                    format!(
+                        "Connection '{}' is assigned more than once. Remove the duplicate connection.",
+                        entry.name
+                    ),
                     vec![Label {
                         file: self.file.id(self.db),
                         range: previous.range,
@@ -654,16 +698,19 @@ impl CheckContext<'_> {
             return self.evaluate(expression);
         }
         if connection.has_parens {
-            let kind = if connection.is_param {
-                "parameter"
+            let (prefix, kind) = if connection.is_param {
+                ("#", "parameter")
             } else {
-                "port"
+                (".", "port")
             };
             self.emit(
                 connection.range,
                 Severity::Error,
                 codes::MISSING_CONNECTION_VALUE,
-                format!("Missing value for {kind} '{}'", connection.name),
+                format!(
+                    "Missing value for {kind} '{prefix}{}()'. Provide an expression inside '()' or omit '()' to connect to a signal named '{}'.",
+                    connection.name, connection.name
+                ),
                 Vec::new(),
             );
             return ExprInfo::poison();
@@ -678,7 +725,10 @@ impl CheckContext<'_> {
             connection.range,
             Severity::Error,
             codes::UNKNOWN_SIGNAL,
-            format!("Unknown signal '{}'", connection.name),
+            format!(
+                "Shorthand connection '{}' could not find a signal named '{}' in scope. Pass an explicit value like '.{}(my_sig)' or declare '{}'.",
+                connection.name, connection.name, connection.name, connection.name
+            ),
             Vec::new(),
         );
         ExprInfo::poison()
@@ -715,7 +765,9 @@ impl CheckContext<'_> {
                     range,
                     Severity::Error,
                     codes::INVALID_ATTRIBUTE,
-                    format!("Unknown instance attribute '#[{name}]'"),
+                    format!(
+                        "Unknown instance attribute '#[{name}]'. Supported attributes are '#[allow(unconnected)]', '#[allow(unconnected(port1, ...))]', and '#[async_reg]'."
+                    ),
                     Vec::new(),
                 );
                 continue;
@@ -738,7 +790,7 @@ impl CheckContext<'_> {
                         arg_range,
                         Severity::Error,
                         codes::INVALID_ATTRIBUTE,
-                        "Attribute '#[allow(...)]' does not accept named arguments",
+                        "Attribute '#[allow(...)]' does not accept named arguments. Write '#[allow(unconnected)]' or '#[allow(unconnected(port1, ...))]'.",
                         Vec::new(),
                     );
                     continue;
@@ -756,7 +808,7 @@ impl CheckContext<'_> {
                                 Severity::Error,
                                 codes::INVALID_ATTRIBUTE,
                                 format!(
-                                    "Unknown lint '{lint}' in '#[allow(...)]'; expected 'unconnected'"
+                                    "Unknown lint '{lint}' in '#[allow(...)]'. Expected 'unconnected' or 'unconnected(port1, ...)'."
                                 ),
                                 Vec::new(),
                             );
@@ -770,7 +822,7 @@ impl CheckContext<'_> {
                                 Severity::Error,
                                 codes::INVALID_ATTRIBUTE,
                                 format!(
-                                    "Unknown lint '{lint}' in '#[allow(...)]'; expected 'unconnected'"
+                                    "Unknown lint '{lint}' in '#[allow(...)]'. Expected 'unconnected' or 'unconnected(port1, ...)'."
                                 ),
                                 Vec::new(),
                             );
@@ -782,7 +834,7 @@ impl CheckContext<'_> {
                                 call.syntax().text_range(),
                                 Severity::Error,
                                 codes::INVALID_ATTRIBUTE,
-                                "'unconnected(...)' requires at least one output port name",
+                                "'unconnected(...)' requires at least one output port name, or use bare '#[allow(unconnected)]' to allow all unconnected outputs.",
                                 Vec::new(),
                             );
                             continue;
@@ -805,7 +857,7 @@ impl CheckContext<'_> {
                                         port_arg.syntax().text_range(),
                                         Severity::Error,
                                         codes::INVALID_ATTRIBUTE,
-                                        "Expected an output port name in '#[allow(unconnected(...))]'",
+                                        "Expected an output port name in '#[allow(unconnected(...))]' (e.g. '#[allow(unconnected(out_a, out_b))]').",
                                         Vec::new(),
                                     );
                                 }

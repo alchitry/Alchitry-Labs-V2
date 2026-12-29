@@ -34,12 +34,18 @@ impl Attribute {
             .name()
             .map(|name| name.text())
             .filter(|name| !name.is_empty())
-            .ok_or_else(|| TimingAttributeError::InvalidSyntax("missing attribute name".into()))?;
+            .ok_or_else(|| {
+                TimingAttributeError::InvalidSyntax(
+                    "Missing attribute name inside '#[...]'. Specify an attribute such as '#[async_reg]' or '#[allow(unconnected)]'."
+                        .into(),
+                )
+            })?;
         match name.as_str() {
             "async_reg" => {
                 if self.has_args() {
                     return Err(TimingAttributeError::InvalidSyntax(
-                        "`#[async_reg]` does not take arguments".into(),
+                        "'#[async_reg]' does not take arguments. Write '#[async_reg]' without parentheses."
+                            .into(),
                     ));
                 }
                 Ok(TimingAttribute::AsyncReg)
@@ -47,7 +53,7 @@ impl Attribute {
             "cdc_max_delay" => {
                 let raw = self.args_text().ok_or_else(|| {
                     TimingAttributeError::InvalidSyntax(
-                        "`#[cdc_max_delay(...)]` requires `(src -> dst)` or `(src -> dst, 5ns)`"
+                        "'#[cdc_max_delay(...)]' requires '(src -> dst)' or '(src -> dst, 5ns)'."
                             .into(),
                     )
                 })?;
@@ -60,7 +66,7 @@ impl Attribute {
                     Some(text) if !text.is_empty() => Some(parse_positive_time_ps(text)?),
                     Some(_) => {
                         return Err(TimingAttributeError::InvalidSyntax(
-                            "expected delay duration after `,` (for example `5ns`)".into(),
+                            "Expected a delay duration after ',' (for example '5ns').".into(),
                         ));
                     }
                     None => None,
@@ -70,7 +76,7 @@ impl Attribute {
             "false_path" => {
                 let raw = self.args_text().ok_or_else(|| {
                     TimingAttributeError::InvalidSyntax(
-                        "`#[false_path(...)]` requires `(src -> dst)`".into(),
+                        "'#[false_path(...)]' requires '(src -> dst)'.".into(),
                     )
                 })?;
                 let (from, to) = parse_arrow_endpoints(raw.trim(), "false_path")?;
@@ -87,12 +93,12 @@ fn parse_arrow_endpoints(
 ) -> Result<(AttrEndpoint, AttrEndpoint), TimingAttributeError> {
     let Some((lhs, rhs)) = text.split_once("->") else {
         return Err(TimingAttributeError::InvalidSyntax(format!(
-            "`#[{attr_name}(...)]` expects `src -> dst`"
+            "'#[{attr_name}(...)]' expects 'src -> dst' (with '->' separating source and destination)."
         )));
     };
     if rhs.contains("->") {
         return Err(TimingAttributeError::InvalidSyntax(format!(
-            "`#[{attr_name}(...)]` expects a single `->`"
+            "'#[{attr_name}(...)]' expects only a single '->' between source and destination."
         )));
     }
     let from = parse_endpoint(lhs.trim())?;
@@ -103,7 +109,7 @@ fn parse_arrow_endpoints(
 fn parse_endpoint(text: &str) -> Result<AttrEndpoint, TimingAttributeError> {
     if text.is_empty() {
         return Err(TimingAttributeError::InvalidSyntax(
-            "expected signal, dff, port, or instance name".into(),
+            "Expected a port, 'dff', or module instance name.".into(),
         ));
     }
     let (name_part, mut rest) = match text.find('[') {
@@ -163,15 +169,17 @@ fn parse_positive_time_ps(raw: &str) -> Result<u64, TimingAttributeError> {
         (s.trim(), 1_000_000.0_f64)
     } else {
         return Err(TimingAttributeError::InvalidSyntax(format!(
-            "invalid delay `{raw}`: expected a value with `ps`, `ns`, or `us` unit"
+            "Invalid delay '{raw}': expected a positive duration with a 'ps', 'ns', or 'us' unit (for example '5ns')."
         )));
     };
-    let val: f64 = num_str
-        .parse()
-        .map_err(|_| TimingAttributeError::InvalidSyntax(format!("invalid delay value `{raw}`")))?;
+    let val: f64 = num_str.parse().map_err(|_| {
+        TimingAttributeError::InvalidSyntax(format!(
+            "Invalid delay value '{raw}': expected a number followed by 'ps', 'ns', or 'us'."
+        ))
+    })?;
     if !val.is_finite() || val <= 0.0 {
         return Err(TimingAttributeError::InvalidSyntax(format!(
-            "delay `{raw}` must be a positive duration"
+            "Delay '{raw}' must be a positive duration greater than zero."
         )));
     }
     Ok((val * multiplier).round() as u64)

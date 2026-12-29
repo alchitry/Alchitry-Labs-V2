@@ -32,7 +32,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 call.syntax().text_range(),
                 Severity::Error,
                 "L0003",
-                format!("Test-only function ${name} is unsupported; use a Python testbench"),
+                format!(
+                    "Test-only built-in '${name}()' is not supported; use a Python testbench instead."
+                ),
             );
             return ExprInfo::poison();
         }
@@ -42,7 +44,11 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 call.syntax().text_range(),
                 Severity::Error,
                 "L0204",
-                format!("${name}() received an invalid number of arguments"),
+                format!(
+                    "'${name}()' expected {}, but got {} argument(s).",
+                    expected_arg_count_desc(name),
+                    expressions.len()
+                ),
             );
             return ExprInfo::poison();
         }
@@ -52,7 +58,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     call.syntax().text_range(),
                     Severity::Error,
                     "L0112",
-                    format!("Unknown function '${name}'"),
+                    format!(
+                        "Unknown built-in function '${name}'. Check the spelling (e.g. $clog2, $width, $resize, $flatten, $build, $reverse, $signed, $unsigned, $cdiv, $pow, $fixed_point, $is_sim)."
+                    ),
                 );
             }
             return ExprInfo::poison();
@@ -66,7 +74,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 call.syntax().text_range(),
                 Severity::Error,
                 crate::codes::HLS_INVALID_FLOAT_OP,
-                format!("${name}() is only supported in HLS modules"),
+                format!(
+                    "'${name}()' is only supported inside 'hls module' or 'hls pipeline' blocks."
+                ),
             );
             return ExprInfo::poison();
         }
@@ -121,7 +131,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     expressions[0].syntax().text_range(),
                     Severity::Error,
                     "L0201",
-                    format!("${name}() requires a scalar operand"),
+                    format!("'${name}()' requires a flat bit vector or scalar operand, not an array or struct."),
                 );
                 return false;
             }
@@ -229,7 +239,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 expressions[0].syntax().text_range(),
                 Severity::Error,
                 "L0202",
-                "$clog2() argument must not be negative",
+                "'$clog2()' argument must be greater than or equal to zero.",
             );
             return ExprInfo::poison();
         }
@@ -264,7 +274,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 expressions[1].syntax().text_range(),
                 Severity::Error,
                 "L0202",
-                "$pow() exponent must not be negative",
+                "'$pow()' exponent must be greater than or equal to zero.",
             );
             return ExprInfo::poison();
         }
@@ -313,7 +323,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 "L0204",
-                "$reverse() requires a flat value or array",
+                "'$reverse()' requires a flat bit vector or array, not a struct.",
             );
             return ExprInfo::poison();
         }
@@ -373,7 +383,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     range,
                     Severity::Error,
                     "L0204",
-                    "$build() requires a flat value",
+                    "'$build()' requires a flat bit vector as its first argument. Flatten arrays or structs with '$flatten()' first.",
                 );
                 return ExprInfo::poison();
             }
@@ -432,7 +442,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 "L0204",
-                "$build() dimensions must divide the input width evenly",
+                format!(
+                    "'$build()' dimensions (product {factor}) must evenly divide the input bit width ({}).",
+                    input_width.unwrap_or_default()
+                ),
             );
             return ExprInfo::poison();
         }
@@ -464,7 +477,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 "L0204",
-                "Only single-dimensional values can use $signed() or $unsigned()",
+                "'$signed()' and '$unsigned()' only accept flat bit vectors, not multi-dimensional arrays or structs.",
             );
             return ExprInfo::poison();
         }
@@ -513,7 +526,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 expressions[1].syntax().text_range(),
                 Severity::Error,
                 "L0202",
-                "$cdiv() divisor must not be zero",
+                "'$cdiv()' divisor cannot be zero.",
             );
             return ExprInfo::poison();
         }
@@ -580,7 +593,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 "L0204",
-                "$resize() only accepts a flat value",
+                "'$resize()' only accepts a flat bit vector, not a multi-dimensional array or struct.",
             );
             return ExprInfo::poison();
         }
@@ -633,7 +646,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         expressions[0].syntax().text_range(),
                         Severity::Error,
                         "L0204",
-                        "$width() does not accept struct values",
+                        "'$width()' does not accept struct values. Access a member or use '$width($flatten(...))' for total bit width.",
                     );
                     return ExprInfo::poison();
                 }
@@ -670,7 +683,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         range,
                         Severity::Error,
                         "L0203",
-                        "$width() dimension index is out of range",
+                        format!(
+                            "'$width()' dimension index {index} is out of range for this value (it has fewer dimensions)."
+                        ),
                     );
                     return ExprInfo::poison();
                 }
@@ -688,7 +703,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     range,
                     Severity::Error,
                     "L0204",
-                    "$width() does not accept struct values",
+                    "'$width()' does not accept struct values. Access a member or use '$width($flatten(...))' for total bit width.",
                 );
                 ExprInfo::poison()
             }
@@ -808,7 +823,9 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Warning,
                 "L0202",
-                "This value is bigger than can fit in the specified width. It will be truncated!",
+                format!(
+                    "Fixed-point value is too large to fit in {width} bits and will be truncated. Increase the total width or reduce the value."
+                ),
             );
         }
         ExprInfo::new(
@@ -841,7 +858,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 range,
                 Severity::Error,
                 "L0202",
-                "This function can only be used on constants",
+                "Argument must be a compile-time constant (literal, const, or parameter).",
             );
             return None;
         }
@@ -934,6 +951,19 @@ fn valid_arg_count(name: &str, count: usize) -> bool {
         "assert" => count == 1,
         "print" => true,
         _ => true,
+    }
+}
+
+fn expected_arg_count_desc(name: &str) -> &'static str {
+    match name {
+        "clog2" | "reverse" | "flatten" | "signed" | "unsigned" | "to_float" | "to_float16"
+        | "to_bfloat" | "sqrt" | "assert" => "1 argument",
+        "pow" | "cdiv" | "resize" => "2 arguments",
+        "build" => "at least 2 arguments (value, dim1, ...)",
+        "width" | "to_int" | "to_signed" => "1 or 2 arguments",
+        "fixed_point" | "c_fixed_point" | "f_fixed_point" | "to_fixed" => "3 arguments",
+        "is_sim" | "tick" | "silent_tick" => "0 arguments",
+        _ => "a valid number of arguments",
     }
 }
 

@@ -35,7 +35,10 @@ pub fn source(parser: &mut Parser<'_>) {
             SyntaxKind::NEWLINE => {
                 parser.bump();
             }
-            _ => parser.err_recover("unexpected token at top level", ITEM_RECOVERY),
+            _ => parser.err_recover(
+                "Unexpected token at top level. Expected 'module', 'global', 'hls module', or 'hls pipeline'.",
+                ITEM_RECOVERY,
+            ),
         }
         parser.assert_progress(before);
     }
@@ -208,7 +211,7 @@ pub fn global(parser: &mut Parser<'_>) {
             global_stat(parser);
         } else {
             parser.err_recover(
-                "expected global declaration",
+                "Unexpected token inside 'global' block. Expected 'const', 'enum', or 'struct'.",
                 DECLARATION_START.union(TokenSet::new(&[
                     SyntaxKind::R_BRACE,
                     SyntaxKind::NEWLINE,

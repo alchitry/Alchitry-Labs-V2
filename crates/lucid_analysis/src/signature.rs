@@ -345,7 +345,7 @@ fn build_module_signature(
                     range,
                     codes::GLOBAL_NAME_CASE,
                     format!(
-                        "Parameter '{name_text}' must use uppercase letters, digits, or underscores"
+                        "Parameter '{name_text}' must be SCREAMING_SNAKE_CASE (uppercase letters, digits, and underscores)."
                     ),
                     Vec::new(),
                 );
@@ -358,7 +358,9 @@ fn build_module_signature(
                     file.id(db),
                     range,
                     DUPLICATE_HEADER_NAME,
-                    format!("Duplicate parameter '{name_text}'"),
+                    format!(
+                        "Duplicate parameter '{name_text}'. Rename or remove one of the parameter declarations."
+                    ),
                     vec![Label {
                         file: file.id(db),
                         range: previous_range,
@@ -406,7 +408,8 @@ fn build_module_signature(
                         constraint.syntax().text_range(),
                         DEFAULT_CONSTRAINT,
                         format!(
-                            "Default value for parameter '{name_text}' does not satisfy its constraint"
+                            "Default value for parameter '{name_text}' does not satisfy its constraint '{}'. Update the default value or adjust the constraint.",
+                            constraint.syntax().text()
                         ),
                         Vec::new(),
                     );
@@ -478,7 +481,9 @@ fn build_module_signature(
                     file.id(db),
                     range,
                     codes::MODULE_NAME_CASE,
-                    format!("Port name '{name_text}' must start with a lowercase letter"),
+                    format!(
+                        "Port name '{name_text}' must start with a lowercase letter (snake_case)."
+                    ),
                     Vec::new(),
                 );
             }
@@ -490,7 +495,9 @@ fn build_module_signature(
                     file.id(db),
                     range,
                     DUPLICATE_HEADER_NAME,
-                    format!("Duplicate port '{name_text}'"),
+                    format!(
+                        "Duplicate port '{name_text}'. Rename or remove one of the port declarations."
+                    ),
                     vec![Label {
                         file: file.id(db),
                         range: previous_range,
@@ -547,11 +554,11 @@ fn build_module_signature(
                         codes::HLS_INVALID_MEM_PORT,
                         if has_element_type {
                             format!(
-                                "Memory port '{name_text}' must specify an entry count '[ENTRIES]'"
+                                "Memory port '{name_text}' must specify an entry count '[ENTRIES]' (e.g. 'mem {name_text}[256]')."
                             )
                         } else {
                             format!(
-                                "Memory port '{name_text}' must specify both depth and element width '[ENTRIES][WIDTH]'"
+                                "Memory port '{name_text}' must specify both depth and element width '[ENTRIES][WIDTH]' (e.g. 'mem {name_text}[256][16]')."
                             )
                         },
                         Vec::new(),
@@ -600,7 +607,7 @@ pub(crate) fn parse_module_hls_attributes(
                         file,
                         range,
                         codes::HLS_INVALID_ATTRIBUTE,
-                        "Attribute '#[backpressure]' is only valid on 'hls pipeline' modules"
+                        "Attribute '#[backpressure]' is only valid on 'hls pipeline' modules. Remove it or change this declaration to 'hls pipeline'."
                             .to_owned(),
                         Vec::new(),
                     );
@@ -611,7 +618,8 @@ pub(crate) fn parse_module_hls_attributes(
                         file,
                         range,
                         codes::HLS_INVALID_ATTRIBUTE,
-                        "Attribute '#[backpressure]' does not take arguments".to_owned(),
+                        "Attribute '#[backpressure]' does not take arguments. Write '#[backpressure]' without parentheses."
+                            .to_owned(),
                         Vec::new(),
                     );
                 }
@@ -639,7 +647,7 @@ pub(crate) fn parse_module_hls_attributes(
                                     file,
                                     arg.syntax().text_range(),
                                     codes::HLS_INVALID_ATTRIBUTE,
-                                    "Attribute argument 'ii' must be a positive integer >= 1"
+                                    "Attribute argument 'ii' must be a positive constant integer >= 1 (e.g. 'ii = 1')."
                                         .to_owned(),
                                     Vec::new(),
                                 );
@@ -655,7 +663,7 @@ pub(crate) fn parse_module_hls_attributes(
                                     file,
                                     arg.syntax().text_range(),
                                     codes::HLS_INVALID_ATTRIBUTE,
-                                    "Attribute argument 'depth' must be a positive integer >= 1"
+                                    "Attribute argument 'depth' must be a positive constant integer >= 1 (e.g. 'depth = 4')."
                                         .to_owned(),
                                     Vec::new(),
                                 );
@@ -668,7 +676,7 @@ pub(crate) fn parse_module_hls_attributes(
                                 arg.syntax().text_range(),
                                 codes::HLS_INVALID_ATTRIBUTE,
                                 format!(
-                                    "Unknown '#[pipeline(...)]' argument '{}'",
+                                    "Unknown '#[pipeline(...)]' argument '{}'. Supported arguments are 'ii = <int>' and 'depth = <int>'.",
                                     key.as_deref().unwrap_or("<positional>")
                                 ),
                                 Vec::new(),
@@ -705,7 +713,9 @@ pub(crate) fn parse_module_hls_attributes(
                         file,
                         range,
                         codes::HLS_INVALID_ATTRIBUTE,
-                        format!("Unknown HLS attribute '#[{name}]'"),
+                        format!(
+                            "Unknown HLS attribute '#[{name}]'. Supported attributes are '#[backpressure]', '#[ii(...)]', '#[pipeline(...)]', '#[target_freq(...)]', '#[clock_margin(...)]', and '#[share(...)]'."
+                        ),
                         Vec::new(),
                     );
                 }
@@ -743,7 +753,9 @@ pub(crate) fn parse_positive_int_attr(
                 file,
                 range,
                 codes::HLS_INVALID_ATTRIBUTE,
-                format!("Attribute '#[{name}(...)]' expects a single positive integer argument"),
+                format!(
+                    "Attribute '#[{name}(...)]' expects a single positive integer argument >= 1 (e.g. '#[{name}(1)]')."
+                ),
                 Vec::new(),
             );
         }
@@ -758,7 +770,7 @@ pub(crate) fn parse_positive_int_attr(
             file,
             range,
             codes::HLS_INVALID_ATTRIBUTE,
-            format!("Attribute '#[{name}(...)]' value must be a positive integer >= 1"),
+            format!("Attribute '#[{name}(...)]' value must be a positive constant integer >= 1."),
             Vec::new(),
         );
     }
@@ -801,7 +813,9 @@ fn parse_target_freq_attr(
                 file,
                 range,
                 codes::HLS_INVALID_ATTRIBUTE,
-                format!("Invalid frequency string '{raw}' in '#[target_freq(...)]'"),
+                format!(
+                    "Invalid frequency '{raw}' in '#[target_freq(...)]'. Use a positive number with a unit such as \"100MHz\" or \"50kHz\", or an integer in Hz."
+                ),
                 Vec::new(),
             );
         }
@@ -822,7 +836,8 @@ fn parse_target_freq_attr(
             file,
             range,
             codes::HLS_INVALID_ATTRIBUTE,
-            "Attribute '#[target_freq(...)]' must be a positive frequency".to_owned(),
+            "Attribute '#[target_freq(...)]' must be a positive frequency (e.g. \"100MHz\" or 100_000_000)."
+                .to_owned(),
             Vec::new(),
         );
     }
@@ -884,7 +899,8 @@ fn parse_clock_margin_attr(
             file,
             range,
             codes::HLS_INVALID_ATTRIBUTE,
-            "Attribute '#[clock_margin(...)]' must be strictly between 0.0 and 1.0".to_owned(),
+            "Attribute '#[clock_margin(...)]' must be a decimal fraction strictly between 0.0 and 1.0 (e.g. '#[clock_margin(0.25)]')."
+                .to_owned(),
             Vec::new(),
         );
     }
@@ -1280,7 +1296,10 @@ impl EvalScope for ModuleEvalScope<'_> {
             if self.globals.global_names.contains(first) {
                 return Some((
                     codes::UNKNOWN_GLOBAL,
-                    format!("Unknown global member '{}.{}'", first, path[1]),
+                    format!(
+                        "Unknown member '{}' in global '{first}'. Check the spelling or declare it inside 'global {first}'.",
+                        path[1]
+                    ),
                 ));
             }
             if self.params.iter().any(|(name, _)| name == first) {
@@ -1293,11 +1312,18 @@ impl EvalScope for ModuleEvalScope<'_> {
             {
                 return Some((
                     codes::UNKNOWN_GLOBAL,
-                    format!("Unknown global namespace '{first}'"),
+                    format!(
+                        "Unknown global namespace '{first}'. Check the spelling or declare 'global {first}' in a source file."
+                    ),
                 ));
             }
         }
-        Some((codes::UNKNOWN_SIGNAL, format!("Unknown signal '{first}'")))
+        Some((
+            codes::UNKNOWN_SIGNAL,
+            format!(
+                "Unknown signal '{first}'. Check the spelling or declare '{first}' as a parameter or global constant."
+            ),
+        ))
     }
 }
 

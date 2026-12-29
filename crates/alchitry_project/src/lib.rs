@@ -1,6 +1,8 @@
 mod acf_hover;
 mod alp;
 mod code_actions;
+mod code_actions_acf;
+mod code_actions_lucid;
 mod completion;
 mod debug_config;
 mod diagnostics;

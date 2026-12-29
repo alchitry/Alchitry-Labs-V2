@@ -634,7 +634,9 @@ impl CheckContext<'_> {
                 module_name_node.syntax().text_range(),
                 Severity::Error,
                 codes::UNKNOWN_MODULE,
-                format!("Unknown module '{module_name}'"),
+                format!(
+                    "Unknown module '{module_name}'. Check the spelling or add the file defining '{module_name}' to the project."
+                ),
                 Vec::new(),
             );
             return;
@@ -720,8 +722,8 @@ impl CheckContext<'_> {
                         Severity::Error,
                         codes::MISSING_PARAMETER,
                         format!(
-                            "Missing required parameter '{}' on module '{module_name}'",
-                            param.name
+                            "Missing required parameter '{}' on module '{module_name}'. Pass '#{}(...)' on the instance.",
+                            param.name, param.name
                         ),
                         Vec::new(),
                     );
@@ -771,7 +773,10 @@ impl CheckContext<'_> {
                     range,
                     Severity::Error,
                     codes::PARAMETER_CONSTRAINT,
-                    format!("Parameter '{}' does not satisfy its constraint", param.name),
+                    format!(
+                    "Parameter '{}' does not satisfy its constraint '{constraint}'. Pass a value that satisfies '{constraint}'.",
+                    param.name
+                ),
                     Vec::new(),
                 );
             }
@@ -890,7 +895,9 @@ impl CheckContext<'_> {
                 target_range,
                 Severity::Error,
                 WRITE_READ_ONLY,
-                format!("Cannot write to read-only signal '{full_name}'"),
+                format!(
+                    "Cannot assign to read-only signal '{full_name}'. Only output ports, local 'var's, and memories can be written."
+                ),
                 Vec::new(),
             );
         }
@@ -1058,7 +1065,7 @@ impl CheckContext<'_> {
                     condition.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    "If condition must be a simple value",
+                    "If condition must be a single-dimensional bit value, not a multi-dimensional array or struct.",
                     Vec::new(),
                 );
             }
@@ -1100,7 +1107,7 @@ impl CheckContext<'_> {
                 expression.syntax().text_range(),
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                "Case expression must be a simple value",
+                "Case selector must be a single-dimensional bit value, not a multi-dimensional array or struct.",
                 Vec::new(),
             );
         }
@@ -1113,7 +1120,7 @@ impl CheckContext<'_> {
                         element.syntax().text_range(),
                         Severity::Error,
                         codes::DUPLICATE_CASE_VALUE,
-                        "Duplicate default case",
+                        "Duplicate 'default:' branch in case statement. Remove the extra 'default:' branch.",
                         Vec::new(),
                     );
                 }
@@ -1139,7 +1146,7 @@ impl CheckContext<'_> {
                         value_expr.syntax().text_range(),
                         Severity::Error,
                         INVALID_CONSTANT,
-                        "Case values must be constant",
+                        "Case branch label must be a compile-time constant (literal, const, enum variant, or parameter).",
                         Vec::new(),
                     );
                 }
@@ -1149,7 +1156,7 @@ impl CheckContext<'_> {
                         value_expr.syntax().text_range(),
                         Severity::Error,
                         INVALID_DIMENSIONS,
-                        "Case value must be a simple value",
+                        "Case branch label must be a single-dimensional bit value, not an array or struct.",
                         Vec::new(),
                     );
                 }
@@ -1161,7 +1168,7 @@ impl CheckContext<'_> {
                             value_expr.syntax().text_range(),
                             Severity::Error,
                             codes::DUPLICATE_CASE_VALUE,
-                            "Duplicate case value",
+                            "Duplicate case branch value. Each branch in a case statement must match a unique constant.",
                             Vec::new(),
                         );
                     }
@@ -1173,7 +1180,9 @@ impl CheckContext<'_> {
                             value_expr.syntax().text_range(),
                             Severity::Error,
                             INVALID_DIMENSIONS,
-                            "Case value is wider than the case expression",
+                            format!(
+                                "Case branch value ({value_width} bits) is wider than the case selector ({selector_width} bits) and can never match. Narrow the case value or widen the selector."
+                            ),
                             Vec::new(),
                         );
                     }
@@ -1185,7 +1194,7 @@ impl CheckContext<'_> {
                         case_block.syntax().text_range(),
                         Severity::Error,
                         codes::CASE_JUNK,
-                        "Unexpected content in case block",
+                        "Unexpected content inside case branch. Place only valid statements after ':'.",
                         Vec::new(),
                     );
                 }
@@ -1201,7 +1210,7 @@ impl CheckContext<'_> {
                 repeat.syntax().text_range(),
                 Severity::Error,
                 INVALID_STATEMENT,
-                "Repeat statement requires 1 to 4 arguments",
+                "Repeat statement requires 1 to 4 arguments: 'repeat (count)' or 'repeat (var, count [, start [, step]])'.",
                 Vec::new(),
             );
             if let Some(block) = repeat.block() {
@@ -1255,7 +1264,7 @@ impl CheckContext<'_> {
                 expressions[0].syntax().text_range(),
                 Severity::Error,
                 codes::INVALID_REPEAT_VARIABLE,
-                "Repeat loop variable must be a signal name",
+                "Repeat loop variable must be a simple identifier name (e.g. 'repeat (i, 8)').",
                 Vec::new(),
             );
         }
@@ -1311,7 +1320,7 @@ impl CheckContext<'_> {
                     step_expr.syntax().text_range(),
                     Severity::Error,
                     INVALID_CONSTANT,
-                    "Repeat step must not be zero",
+                    "Repeat step cannot be 0 (would loop infinitely). Use a non-zero constant integer.",
                     Vec::new(),
                 );
             }
@@ -1398,7 +1407,7 @@ impl CheckContext<'_> {
                     condition.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    "While condition must be a simple value",
+                    "While condition must be a single-dimensional bit value, not a multi-dimensional array or struct.",
                     Vec::new(),
                 );
             }
@@ -1475,7 +1484,7 @@ impl CheckContext<'_> {
                 count_expr.syntax().text_range(),
                 Severity::Error,
                 INVALID_DIMENSIONS,
-                "For loop count must be a simple value",
+                "For loop count must be a single-dimensional integer value, not an array or struct.",
                 Vec::new(),
             );
         }
@@ -1529,7 +1538,7 @@ impl CheckContext<'_> {
                     start_expr.syntax().text_range(),
                     Severity::Error,
                     INVALID_DIMENSIONS,
-                    "For loop start must be a simple value",
+                    "For loop start must be a single-dimensional integer value, not an array or struct.",
                     Vec::new(),
                 );
             }
@@ -1559,7 +1568,7 @@ impl CheckContext<'_> {
                     step_expr.syntax().text_range(),
                     Severity::Error,
                     codes::HLS_INVALID_FOR_LOOP,
-                    "For loop step must not be zero",
+                    "For loop step cannot be 0 (would loop infinitely). Use a non-zero value.",
                     Vec::new(),
                 );
             }

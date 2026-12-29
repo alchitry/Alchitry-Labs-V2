@@ -77,7 +77,7 @@ pub fn project_index<'db>(db: &'db dyn Db, project: Project) -> ProjectIndex<'db
                             range,
                             GLOBAL_NAME_CASE,
                             format!(
-                                "Global name '{name_text}' must start uppercase and contain a lowercase letter"
+                                "Global name '{name_text}' must be PascalCase (start with an uppercase letter and contain at least one lowercase letter, e.g. 'MyGlobal')."
                             ),
                         );
                     }
@@ -87,7 +87,9 @@ pub fn project_index<'db>(db: &'db dyn Db, project: Project) -> ProjectIndex<'db
                             file.id(db),
                             range,
                             DUPLICATE_GLOBAL,
-                            format!("Duplicate global '{name_text}'"),
+                            format!(
+                                "Duplicate global '{name_text}'. Rename or remove one of the declarations."
+                            ),
                             previous.clone(),
                         );
                         continue;
@@ -120,7 +122,7 @@ pub fn project_index<'db>(db: &'db dyn Db, project: Project) -> ProjectIndex<'db
                 file,
                 range,
                 DUPLICATE_MODULE,
-                format!("Duplicate module '{name}'"),
+                format!("Duplicate module '{name}'. Rename or remove one of the definitions."),
                 previous.clone(),
             );
             continue;
@@ -160,7 +162,9 @@ fn index_module_decl<'db>(
             file.id(db),
             range,
             MODULE_NAME_CASE,
-            format!("Module name '{name_text}' must start with a lowercase letter"),
+            format!(
+                "Module name '{name_text}' must start with a lowercase letter (snake_case, e.g. 'my_module')."
+            ),
         );
     }
     if let Some(previous) = previous_modules.get(&name_text) {
@@ -186,7 +190,7 @@ fn index_module_decl<'db>(
             file.id(db),
             range,
             DUPLICATE_MODULE,
-            format!("Duplicate module '{name_text}'"),
+            format!("Duplicate module '{name_text}'. Rename or remove one of the definitions."),
             previous.clone(),
         );
         return;
