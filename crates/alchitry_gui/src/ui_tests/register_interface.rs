@@ -592,6 +592,93 @@ fn register_address_input_defaults_empty_without_error_state(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn register_row_value_defaults_empty_without_error_and_disables_write(cx: &mut TestAppContext) {
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
+    let (mock_device, _mock_state) = MockRegisterSerial::new([(0, 0)], Some(0));
+
+    let value_input = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            panel.update(cx, |panel, cx| {
+                panel.connect_with_device(Box::new(mock_device), cx);
+                panel.add_register(0, window, cx);
+            });
+            window.render_frame(cx);
+
+            let row = &panel.read(cx).rows[0];
+            assert_eq!(row.value_input.read(cx).value().as_ref(), "");
+            assert!(!row.value_state.valid);
+            assert!(!row.value_state.is_invalid_non_empty());
+            assert_eq!(
+                window.find(("register-write", 0usize)).disabled(),
+                Some(true)
+            );
+            assert_ne!(
+                window.find(("register-read", 0usize)).disabled(),
+                Some(true)
+            );
+            row.value_input.clone()
+        })
+        .unwrap();
+
+    // Typing an invalid value flags an error and keeps Write disabled.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        value_input.update(cx, |input, cx| {
+            input.set_value("xyz", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(panel.read(cx).rows[0].value_state.is_invalid_non_empty());
+        assert_eq!(
+            window.find(("register-write", 0usize)).disabled(),
+            Some(true)
+        );
+
+        // Typing a valid value clears the error and enables Write.
+        value_input.update(cx, |input, cx| {
+            input.set_value("42", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(panel.read(cx).rows[0].value_state.valid);
+        assert!(!panel.read(cx).rows[0].value_state.is_invalid_non_empty());
+        assert_ne!(
+            window.find(("register-write", 0usize)).disabled(),
+            Some(true)
+        );
+
+        // Clearing back to empty clears the error state and disables Write again.
+        value_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            cx.emit(gpui_kit::component::input::InputEvent::Change);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(value_input.read(cx).value().as_ref(), "");
+        assert!(!panel.read(cx).rows[0].value_state.valid);
+        assert!(!panel.read(cx).rows[0].value_state.is_invalid_non_empty());
+        assert_eq!(
+            window.find(("register-write", 0usize)).disabled(),
+            Some(true)
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn register_value_and_address_inputs_use_embedded_radix_dropdowns(cx: &mut TestAppContext) {
     let (window_handle, _shell, panel) = open_register_interface_panel(cx);
 

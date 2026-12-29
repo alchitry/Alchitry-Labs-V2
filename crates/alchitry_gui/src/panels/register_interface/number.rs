@@ -52,6 +52,7 @@ pub(crate) struct NumberFieldState {
 }
 
 impl NumberFieldState {
+    #[cfg(test)]
     pub(crate) fn new(value: i32, fractional_bits: u32, signed: bool, radix: Radix) -> Self {
         let fractional_bits = fractional_bits.min(MAX_FRACTIONAL_BITS);
         let text = format_value(value, fractional_bits, signed, radix, false);

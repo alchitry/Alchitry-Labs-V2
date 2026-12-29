@@ -113,6 +113,7 @@ struct RowRenderSnapshot {
     signed: bool,
     frac_bits: u32,
     valid: bool,
+    invalid: bool,
     frac_valid: bool,
     running: bool,
     watching: bool,
@@ -921,11 +922,8 @@ impl RegisterInterfacePanel {
         }
 
         let frac_bits = entry.frac_bits.min(MAX_FRACTIONAL_BITS);
-        let value_state = NumberFieldState::new(0, frac_bits, entry.signed, entry.radix);
+        let value_state = NumberFieldState::empty(frac_bits, entry.signed, entry.radix);
         let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("Value"));
-        value_input.update(cx, |input, cx| {
-            input.set_value(value_state.text.clone(), window, cx);
-        });
         let frac_bits_input = cx.new(|cx| InputState::new(window, cx).placeholder("0"));
         frac_bits_input.update(cx, |input, cx| {
             input.set_value(frac_bits.to_string(), window, cx);
@@ -1846,6 +1844,7 @@ impl RegisterInterfacePanel {
             signed: row_signed,
             frac_bits: row_frac_bits,
             valid: row_valid,
+            invalid: row_invalid,
             frac_valid,
             running,
             watching,
@@ -1876,7 +1875,7 @@ impl RegisterInterfacePanel {
             "Value radix: {} · Click to switch",
             row_radix.name()
         ))
-        .invalid(!row_valid)
+        .invalid(row_invalid)
         .disabled(running || is_overlay)
         .render(cx);
 
@@ -2459,7 +2458,7 @@ impl RegisterInterfacePanel {
                             .child(div().flex_none().pl_3().child(labeled_field(
                                 "Value",
                                 px(190.),
-                                !row_valid,
+                                row_invalid,
                                 value_input_view,
                                 cx,
                             )))
@@ -2799,6 +2798,7 @@ impl Render for RegisterInterfacePanel {
                 signed: row.value_state.signed,
                 frac_bits: row.value_state.fractional_bits,
                 valid: row.value_state.valid,
+                invalid: row.value_state.is_invalid_non_empty(),
                 frac_valid: row.frac_bits_valid,
                 running: row.running,
                 watching: row.watching,
