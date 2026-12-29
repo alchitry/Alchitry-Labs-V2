@@ -1,6 +1,8 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use acf_syntax::{
@@ -14,10 +16,25 @@ use alchitry_project::{
     Language,
     constraints::{PortDirection, PortType, TopPorts},
 };
+use gpui_kit::SharedString;
 use text_size::TextRange;
 
 use super::layout::{ConnectorRow, PinPillStyle, build_board_connector_layout};
 use crate::services::document::DocumentStore;
+
+static NEXT_SNAPSHOT_VERSION: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn sanitize_id(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
 
 /// One `.acf` source file loaded into the pin planner.
 #[derive(Clone, Debug)]
@@ -32,13 +49,14 @@ pub(crate) struct AcfSourceFile {
 /// One parsed `pin <signal> <pin>` constraint with resolved attributes and source location.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PinAssignment {
-    pub signal: String,
+    pub signal: SharedString,
     pub port_name: String,
-    pub pin_name: String,
-    pub fpga_pin: Option<String>,
+    pub pin_name: SharedString,
+    pub fpga_pin: Option<SharedString>,
     pub fpga_bank: Option<u16>,
     pub file: FileId,
-    pub file_label: String,
+    pub file_label: SharedString,
+    pub source_loc: SharedString,
     pub read_only: bool,
     pub range: TextRange,
     pub pin_name_range: Option<TextRange>,
@@ -56,46 +74,51 @@ pub(crate) struct PinAssignment {
     pub pinout: ConverterVersion,
     pub valid_pin: bool,
     pub known_port: bool,
+    attribute_badges: Vec<SharedString>,
 }
 
 impl PinAssignment {
     /// Concise attribute tags (e.g. `LVCMOS33`, `PULLDOWN`, `100MHz`, `UNTIMED`) for UI chips and tooltips.
-    pub(crate) fn attribute_badges(&self) -> Vec<String> {
-        let mut badges = Vec::new();
-        if let Some(standard) = &self.standard {
-            badges.push(standard.clone());
-        }
-        if let Some(pull) = &self.pull {
-            badges.push(match pull.as_str() {
-                "UP" => "PULLUP".to_owned(),
-                "DOWN" => "PULLDOWN".to_owned(),
-                "KEEP" => "PULLKEEP".to_owned(),
-                other => format!("PULL({other})"),
-            });
-        }
-        if let Some(freq) = &self.frequency {
-            badges.push(freq.clone());
-        }
-        if self.untimed {
-            badges.push("UNTIMED".to_owned());
-        }
-        if let Some(delay) = &self.input_delay {
-            badges.push(format!("IN_DELAY({delay})"));
-        }
-        if let Some(delay) = &self.output_delay {
-            badges.push(format!("OUT_DELAY({delay})"));
-        }
-        if let Some(drive) = &self.drive {
-            badges.push(format!("DRIVE({drive})"));
-        }
-        if let Some(slew) = &self.slew {
-            badges.push(format!("SLEW({slew})"));
-        }
-        if let Some(diff) = &self.diff_term {
-            badges.push(format!("DIFF_TERM({diff})"));
-        }
-        badges
+    pub(crate) fn attribute_badges(&self) -> &[SharedString] {
+        &self.attribute_badges
     }
+}
+
+fn build_attribute_badges(attrs: &InheritedAttrs) -> Vec<SharedString> {
+    let mut badges = Vec::new();
+    if let Some(standard) = &attrs.standard {
+        badges.push(SharedString::from(standard.clone()));
+    }
+    if let Some(pull) = &attrs.pull {
+        badges.push(match pull.as_str() {
+            "UP" => SharedString::new_static("PULLUP"),
+            "DOWN" => SharedString::new_static("PULLDOWN"),
+            "KEEP" => SharedString::new_static("PULLKEEP"),
+            other => SharedString::from(format!("PULL({other})")),
+        });
+    }
+    if let Some(freq) = &attrs.frequency {
+        badges.push(SharedString::from(freq.clone()));
+    }
+    if attrs.untimed {
+        badges.push(SharedString::new_static("UNTIMED"));
+    }
+    if let Some(delay) = &attrs.input_delay {
+        badges.push(SharedString::from(format!("IN_DELAY({delay})")));
+    }
+    if let Some(delay) = &attrs.output_delay {
+        badges.push(SharedString::from(format!("OUT_DELAY({delay})")));
+    }
+    if let Some(drive) = &attrs.drive {
+        badges.push(SharedString::from(format!("DRIVE({drive})")));
+    }
+    if let Some(slew) = &attrs.slew {
+        badges.push(SharedString::from(format!("SLEW({slew})")));
+    }
+    if let Some(diff) = &attrs.diff_term {
+        badges.push(SharedString::from(format!("DIFF_TERM({diff})")));
+    }
+    badges
 }
 
 /// Assignment state of a single physical pin on the board.
@@ -109,11 +132,14 @@ pub(crate) enum PinStatus {
 /// One physical board pin inside a connector/peripheral bank group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PhysicalPinEntry {
-    pub name: String,
-    pub fpga_pin: String,
+    pub name: SharedString,
+    pub fpga_pin: SharedString,
+    pub chip_id: SharedString,
     pub fpga_bank: u16,
     pub vcco: Vec<&'static str>,
+    pub vcco_label: SharedString,
     pub status: PinStatus,
+    pub conflict_label: Option<SharedString>,
     pub capability_label: Option<&'static str>,
     pub capability_style: Option<PinPillStyle>,
     pub capability_description: Option<&'static str>,
@@ -176,17 +202,17 @@ pub(crate) struct BoardBankGroup {
     pub kind: PinBankKind,
     pub title: &'static str,
     pub short_title: &'static str,
+    pub bank_id: SharedString,
+    pub subtitle: SharedString,
+    pub used_label: SharedString,
+    pub conflict_badge: Option<SharedString>,
     pub pin_count: Option<u16>,
     pub connector_rows: Option<Vec<ConnectorRow>>,
+    /// Parallel to `connector_rows`: pre-resolved indices into `self.pins` for O(1) rendering.
+    pub connector_row_pin_indices: Vec<(Option<usize>, Option<usize>)>,
     pub pins: Vec<PhysicalPinEntry>,
     pub assigned_count: usize,
     pub conflict_count: usize,
-}
-
-impl BoardBankGroup {
-    pub(crate) fn find_pin(&self, pin_name: &str) -> Option<&PhysicalPinEntry> {
-        self.pins.iter().find(|pin| pin.name == pin_name)
-    }
 }
 
 /// Status of a row in the Port ↔ Pin assignment table.
@@ -199,7 +225,7 @@ pub(crate) enum PortRowStatus {
 }
 
 /// Filter category for the Port ↔ Pin table.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum PinFilter {
     #[default]
     All,
@@ -212,30 +238,44 @@ pub(crate) enum PinFilter {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PortRow {
     pub id: String,
-    pub signal: String,
+    pub row_id: SharedString,
+    pub pick_btn_id: SharedString,
+    pub dropdown_btn_id: SharedString,
+    pub jump_btn_id: SharedString,
+    pub unassign_btn_id: SharedString,
+    pub signal: SharedString,
     pub direction: Option<PortDirection>,
     pub status: PortRowStatus,
     pub assignment: Option<PinAssignment>,
     pub conflict_peers: Vec<String>,
+    pub conflict_peers_label: Option<SharedString>,
     pub read_only: bool,
+    search_text_lower: String,
 }
 
 /// Complete, immutable snapshot of the active project's pin plan.
 #[derive(Clone, Debug)]
 pub(crate) struct PinPlannerSnapshot {
+    pub version: u64,
     pub board: Option<Board>,
     pub is_v2_layout: bool,
     pub legend_styles: Vec<PinPillStyle>,
     pub converter_index: usize,
-    pub converter_label: String,
+    pub converter_label: SharedString,
     pub converter_side: BoardSide,
     pub converter_version: ConverterVersion,
-    pub available_converters: Vec<(usize, String)>,
+    pub available_converters: Vec<(usize, SharedString)>,
     pub banks: Vec<BoardBankGroup>,
+    pin_index: HashMap<SharedString, (usize, usize)>,
     pub port_rows: Vec<PortRow>,
     pub invalid_assignments: Vec<PinAssignment>,
     pub writable_acf_files: Vec<(FileId, String)>,
     pub readonly_acf_files: Vec<(FileId, String)>,
+    pub free_pin_names: Rc<Vec<SharedString>>,
+    pub unassigned_signal_names: Rc<Vec<SharedString>>,
+    pub assigned_row_count: usize,
+    pub unassigned_row_count: usize,
+    pub conflict_row_count: usize,
     pub total_pins: usize,
     pub assigned_pin_count: usize,
     pub free_pin_count: usize,
@@ -247,19 +287,26 @@ pub(crate) struct PinPlannerSnapshot {
 impl PinPlannerSnapshot {
     pub(crate) fn empty() -> Self {
         Self {
+            version: NEXT_SNAPSHOT_VERSION.fetch_add(1, Ordering::Relaxed),
             board: None,
             is_v2_layout: true,
             legend_styles: Vec::new(),
             converter_index: 0,
-            converter_label: String::new(),
+            converter_label: SharedString::default(),
             converter_side: BoardSide::Top,
             converter_version: ConverterVersion::V2,
             available_converters: Vec::new(),
             banks: Vec::new(),
+            pin_index: HashMap::new(),
             port_rows: Vec::new(),
             invalid_assignments: Vec::new(),
             writable_acf_files: Vec::new(),
             readonly_acf_files: Vec::new(),
+            free_pin_names: Rc::new(Vec::new()),
+            unassigned_signal_names: Rc::new(Vec::new()),
+            assigned_row_count: 0,
+            unassigned_row_count: 0,
+            conflict_row_count: 0,
             total_pins: 0,
             assigned_pin_count: 0,
             free_pin_count: 0,
@@ -269,27 +316,20 @@ impl PinPlannerSnapshot {
         }
     }
 
+    pub(crate) fn find_pin_location(&self, pin_name: &str) -> Option<(usize, usize)> {
+        self.pin_index.get(pin_name).copied()
+    }
+
     pub(crate) fn find_pin(&self, pin_name: &str) -> Option<&PhysicalPinEntry> {
-        self.banks
-            .iter()
-            .flat_map(|bank| bank.pins.iter())
-            .find(|pin| pin.name == pin_name)
+        let (bank_idx, pin_idx) = self.find_pin_location(pin_name)?;
+        self.banks.get(bank_idx)?.pins.get(pin_idx)
     }
 
-    pub(crate) fn free_pins(&self) -> Vec<&PhysicalPinEntry> {
-        self.banks
-            .iter()
-            .filter(|bank| bank.kind != PinBankKind::Ddr3)
-            .flat_map(|bank| bank.pins.iter())
-            .filter(|pin| matches!(pin.status, PinStatus::Free))
-            .collect()
-    }
-
+    #[cfg(test)]
     pub(crate) fn unassigned_signals(&self) -> Vec<&str> {
-        self.port_rows
+        self.unassigned_signal_names
             .iter()
-            .filter(|row| row.status == PortRowStatus::Unassigned)
-            .map(|row| row.signal.as_str())
+            .map(SharedString::as_ref)
             .collect()
     }
 
@@ -297,11 +337,13 @@ impl PinPlannerSnapshot {
         self.writable_acf_files.first().map(|(id, _)| *id)
     }
 
-    pub(crate) fn filtered_rows(&self, filter: PinFilter, query: &str) -> Vec<&PortRow> {
+    pub(crate) fn filtered_row_indices(&self, filter: PinFilter, query: &str) -> Vec<usize> {
         let query = query.trim().to_ascii_lowercase();
+        let has_query = !query.is_empty();
         self.port_rows
             .iter()
-            .filter(|row| match filter {
+            .enumerate()
+            .filter(|(_, row)| match filter {
                 PinFilter::All => true,
                 PinFilter::Assigned => row.status == PortRowStatus::Assigned,
                 PinFilter::Unassigned => row.status == PortRowStatus::Unassigned,
@@ -312,29 +354,16 @@ impl PinPlannerSnapshot {
                     )
                 }
             })
-            .filter(|row| {
-                if query.is_empty() {
-                    return true;
-                }
-                if row.signal.to_ascii_lowercase().contains(&query) {
-                    return true;
-                }
-                if let Some(assignment) = &row.assignment
-                    && (assignment.pin_name.to_ascii_lowercase().contains(&query)
-                        || assignment.file_label.to_ascii_lowercase().contains(&query)
-                        || assignment
-                            .fpga_pin
-                            .as_deref()
-                            .is_some_and(|fpga| fpga.to_ascii_lowercase().contains(&query))
-                        || assignment
-                            .standard
-                            .as_deref()
-                            .is_some_and(|std_name| std_name.to_ascii_lowercase().contains(&query)))
-                {
-                    return true;
-                }
-                false
-            })
+            .filter(|(_, row)| !has_query || row.search_text_lower.contains(&query))
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filtered_rows(&self, filter: PinFilter, query: &str) -> Vec<&PortRow> {
+        self.filtered_row_indices(filter, query)
+            .into_iter()
+            .filter_map(|idx| self.port_rows.get(idx))
             .collect()
     }
 }
@@ -387,6 +416,46 @@ fn format_acf_label(path: &Path, project_root: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+type ConverterPinLookup =
+    HashMap<(BoardSide, ConverterVersion), HashMap<&'static str, &'static BoardPin>>;
+
+fn build_converter_pin_lookup(board: Option<Board>) -> ConverterPinLookup {
+    let Some(board) = board else {
+        return HashMap::new();
+    };
+    let mut lookup = HashMap::new();
+    for &converter in board.converters() {
+        let map = converter
+            .pins
+            .iter()
+            .map(|pin| (pin.name, pin))
+            .collect::<HashMap<_, _>>();
+        lookup
+            .entry((converter.side, converter.version))
+            .or_insert(map);
+    }
+    lookup
+}
+
+fn build_port_row_search_text(signal: &str, assignment: Option<&PinAssignment>) -> String {
+    let mut out = signal.to_ascii_lowercase();
+    if let Some(a) = assignment {
+        out.push('\0');
+        out.push_str(&a.pin_name.to_ascii_lowercase());
+        out.push('\0');
+        out.push_str(&a.file_label.to_ascii_lowercase());
+        if let Some(fpga) = &a.fpga_pin {
+            out.push('\0');
+            out.push_str(&fpga.to_ascii_lowercase());
+        }
+        if let Some(std_name) = &a.standard {
+            out.push('\0');
+            out.push_str(&std_name.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 /// Builds a complete [`PinPlannerSnapshot`] from the project board, top-level ports, and `.acf` files.
 pub(crate) fn build_pin_planner_snapshot(
     board: Option<Board>,
@@ -417,10 +486,10 @@ pub(crate) fn build_pin_planner_snapshot(
     let available_converters = converters
         .iter()
         .enumerate()
-        .map(|(index, converter)| (index, format_converter_label(converter)))
+        .map(|(index, converter)| (index, SharedString::from(format_converter_label(converter))))
         .collect::<Vec<_>>();
     let converter_label = active_converter
-        .map(format_converter_label)
+        .map(|converter| SharedString::from(format_converter_label(converter)))
         .unwrap_or_default();
     let converter_side = active_converter
         .map(|converter| converter.side)
@@ -429,8 +498,11 @@ pub(crate) fn build_pin_planner_snapshot(
         .map(|converter| converter.version)
         .unwrap_or(ConverterVersion::V2);
 
+    // Build O(1) pin lookup maps for all converters on this board.
+    let converter_pin_lookup = build_converter_pin_lookup(board);
+
     // Flatten top-level ports into single-bit leaf signals.
-    let mut leaf_ports: Vec<(String, PortDirection)> = Vec::new();
+    let mut leaf_ports: Vec<(SharedString, PortDirection)> = Vec::new();
     let mut top_port_directions: HashMap<String, PortDirection> = HashMap::new();
     let mut known_leaf_signals: HashSet<String> = HashSet::new();
     if let Some(top) = top_ports {
@@ -442,11 +514,11 @@ pub(crate) fn build_pin_planner_snapshot(
             if let Some(paths) = expand_leaf_paths(&port.name, &port.width, 4096) {
                 for path in paths {
                     known_leaf_signals.insert(path.clone());
-                    leaf_ports.push((path, port.direction));
+                    leaf_ports.push((SharedString::from(path), port.direction));
                 }
             } else {
                 known_leaf_signals.insert(port.name.clone());
-                leaf_ports.push((port.name.clone(), port.direction));
+                leaf_ports.push((SharedString::from(port.name.clone()), port.direction));
             }
         }
     }
@@ -457,6 +529,7 @@ pub(crate) fn build_pin_planner_snapshot(
         parse_acf_assignments(
             file,
             board,
+            &converter_pin_lookup,
             &known_leaf_signals,
             &top_port_directions,
             &mut all_assignments,
@@ -465,7 +538,7 @@ pub(crate) fn build_pin_planner_snapshot(
 
     // Group valid assignments by physical FPGA pin (for accurate conflict detection even across
     // different pinout aliases) and track invalid pins separately.
-    let mut by_fpga_pin: HashMap<String, Vec<PinAssignment>> = HashMap::new();
+    let mut by_fpga_pin: HashMap<SharedString, Vec<PinAssignment>> = HashMap::new();
     let mut invalid_assignments: Vec<PinAssignment> = Vec::new();
     for assignment in &all_assignments {
         if assignment.valid_pin {
@@ -494,8 +567,10 @@ pub(crate) fn build_pin_planner_snapshot(
         is_v2_layout = connector_layout.is_v2;
         legend_styles = connector_layout.legend_styles;
 
-        let mut claimed_pins: HashSet<String> = HashSet::new();
-        let make_entry = |pin: &BoardPin,
+        let active_pin_map = converter_pin_lookup.get(&(converter.side, converter.version));
+        let mut claimed_pins: HashSet<&'static str> = HashSet::with_capacity(converter.pins.len());
+
+        let make_entry = |pin: &'static BoardPin,
                           cap_label: Option<&'static str>,
                           cap_style: Option<PinPillStyle>,
                           cap_desc: Option<&'static str>| {
@@ -504,16 +579,37 @@ pub(crate) fn build_pin_planner_snapshot(
                 Some(list) if list.len() == 1 => PinStatus::Assigned(Box::new(list[0].clone())),
                 Some(list) => PinStatus::Conflict(list.clone()),
             };
+            let conflict_label = match &status {
+                PinStatus::Conflict(items) => {
+                    let first = items
+                        .first()
+                        .map(|a| a.signal.as_ref())
+                        .unwrap_or("conflict");
+                    Some(SharedString::from(format!(
+                        "! {first} (+{})",
+                        items.len().saturating_sub(1)
+                    )))
+                }
+                _ => None,
+            };
             let vcco = converter
                 .bank_voltages(pin.bank)
                 .map(|voltages| voltages.to_vec())
                 .unwrap_or_default();
+            let vcco_label = if vcco.is_empty() {
+                SharedString::new_static("—")
+            } else {
+                SharedString::from(format!("{} V", vcco.join(" / ")))
+            };
             PhysicalPinEntry {
-                name: pin.name.to_owned(),
-                fpga_pin: pin.fpga_pin.to_owned(),
+                name: SharedString::new_static(pin.name),
+                fpga_pin: SharedString::new_static(pin.fpga_pin),
+                chip_id: SharedString::from(format!("pin-chip-{}", sanitize_id(pin.name))),
                 fpga_bank: pin.bank,
                 vcco,
+                vcco_label,
                 status,
+                conflict_label,
                 capability_label: cap_label,
                 capability_style: cap_style,
                 capability_description: cap_desc,
@@ -522,18 +618,17 @@ pub(crate) fn build_pin_planner_snapshot(
 
         for connector in connector_layout.connectors {
             let mut pins = Vec::new();
+            let mut connector_row_pin_indices = Vec::with_capacity(connector.rows.len());
             let mut bank_assigned = 0usize;
             let mut bank_conflicts = 0usize;
 
             for row in &connector.rows {
-                for slot in [&row.left, &row.right] {
-                    let Some(pin_name) = slot.board_pin.as_deref() else {
-                        continue;
-                    };
-                    let Some(board_pin) = converter.pin(pin_name) else {
-                        continue;
-                    };
-                    claimed_pins.insert(board_pin.name.to_owned());
+                let mut resolve_slot = |slot: &super::layout::PhysicalPinSlot| -> Option<usize> {
+                    let pin_name = slot.board_pin.as_deref()?;
+                    let board_pin = active_pin_map
+                        .and_then(|map| map.get(pin_name).copied())
+                        .or_else(|| converter.pin(pin_name))?;
+                    claimed_pins.insert(board_pin.name);
                     let entry = make_entry(
                         board_pin,
                         Some(slot.label),
@@ -552,16 +647,47 @@ pub(crate) fn build_pin_planner_snapshot(
                             bank_conflicts += 1;
                         }
                     }
+                    let idx = pins.len();
                     pins.push(entry);
-                }
+                    Some(idx)
+                };
+                let left_idx = resolve_slot(&row.left);
+                let right_idx = resolve_slot(&row.right);
+                connector_row_pin_indices.push((left_idx, right_idx));
             }
+
+            let used = bank_assigned + bank_conflicts;
+            let subtitle = SharedString::from(format!(
+                "{}-pin · {used}/{} IO used",
+                connector.pin_count,
+                pins.len()
+            ));
+            let used_label = SharedString::from(format!("{used}/{} used", pins.len()));
+            let conflict_badge = (bank_conflicts > 0).then(|| {
+                SharedString::from(format!(
+                    "{bank_conflicts} {}",
+                    if bank_conflicts == 1 {
+                        "conflict"
+                    } else {
+                        "conflicts"
+                    }
+                ))
+            });
 
             banks.push(BoardBankGroup {
                 kind: connector.kind,
                 title: connector.title,
                 short_title: connector.short_title,
+                bank_id: SharedString::from(format!(
+                    "pin-bank-{}",
+                    sanitize_id(connector.short_title)
+                )),
+                subtitle,
+                used_label,
+                conflict_badge,
                 pin_count: Some(connector.pin_count),
                 connector_rows: Some(connector.rows),
+                connector_row_pin_indices,
                 pins,
                 assigned_count: bank_assigned,
                 conflict_count: bank_conflicts,
@@ -602,12 +728,32 @@ pub(crate) fn build_pin_planner_snapshot(
                     }
                 }
             }
+            let used = bank_assigned + bank_conflicts;
+            let used_label = SharedString::from(format!("{used}/{} used", pins.len()));
+            let conflict_badge = (bank_conflicts > 0).then(|| {
+                SharedString::from(format!(
+                    "{bank_conflicts} {}",
+                    if bank_conflicts == 1 {
+                        "conflict"
+                    } else {
+                        "conflicts"
+                    }
+                ))
+            });
             banks.push(BoardBankGroup {
                 kind,
                 title: kind.title(),
                 short_title: kind.short_title(),
+                bank_id: SharedString::from(format!(
+                    "pin-bank-{}",
+                    sanitize_id(kind.short_title())
+                )),
+                subtitle: used_label.clone(),
+                used_label,
+                conflict_badge,
                 pin_count: None,
                 connector_rows: None,
+                connector_row_pin_indices: Vec::new(),
                 pins,
                 assigned_count: bank_assigned,
                 conflict_count: bank_conflicts,
@@ -615,8 +761,21 @@ pub(crate) fn build_pin_planner_snapshot(
         }
     }
 
+    // Build global O(1) pin lookup index and precompute free pin names (excluding DDR3).
+    let mut global_pin_index = HashMap::with_capacity(total_pins);
+    let mut free_pin_names = Vec::with_capacity(free_pin_count);
+    for (bank_idx, bank) in banks.iter().enumerate() {
+        let include_in_free = bank.kind != PinBankKind::Ddr3;
+        for (pin_idx, pin) in bank.pins.iter().enumerate() {
+            global_pin_index.insert(pin.name.clone(), (bank_idx, pin_idx));
+            if include_in_free && matches!(pin.status, PinStatus::Free) {
+                free_pin_names.push(pin.name.clone());
+            }
+        }
+    }
+
     // Map signal -> assignments for building port rows cleanly.
-    let mut assignments_by_signal: HashMap<String, Vec<PinAssignment>> = HashMap::new();
+    let mut assignments_by_signal: HashMap<SharedString, Vec<PinAssignment>> = HashMap::new();
     for assignment in &all_assignments {
         assignments_by_signal
             .entry(assignment.signal.clone())
@@ -631,7 +790,7 @@ pub(crate) fn build_pin_planner_snapshot(
         let key = assignment
             .fpga_pin
             .as_deref()
-            .unwrap_or(assignment.pin_name.as_str());
+            .unwrap_or(assignment.pin_name.as_ref());
         let Some(list) = by_fpga_pin.get(key) else {
             return Vec::new();
         };
@@ -644,13 +803,70 @@ pub(crate) fn build_pin_planner_snapshot(
                     && other.range == assignment.range
                     && other.signal == assignment.signal)
             })
-            .map(|other| other.signal.clone())
+            .map(|other| other.signal.to_string())
             .collect()
     };
 
-    let mut port_rows = Vec::new();
-    let mut consumed_signals: HashSet<String> = HashSet::new();
+    let mut port_rows = Vec::with_capacity(leaf_ports.len());
+    let mut consumed_signals: HashSet<SharedString> = HashSet::with_capacity(leaf_ports.len());
+    let mut seen_btn_keys: HashMap<String, usize> = HashMap::new();
     let mut unassigned_port_count = 0usize;
+    let mut unassigned_signal_names = Vec::new();
+    let mut assigned_row_count = 0usize;
+    let mut unassigned_row_count = 0usize;
+    let mut conflict_row_count = 0usize;
+
+    let mut make_port_row = |id: String,
+                             signal: SharedString,
+                             direction: Option<PortDirection>,
+                             status: PortRowStatus,
+                             assignment: Option<PinAssignment>,
+                             conflict_peers: Vec<String>,
+                             read_only: bool| {
+        match status {
+            PortRowStatus::Assigned => assigned_row_count += 1,
+            PortRowStatus::Unassigned => unassigned_row_count += 1,
+            PortRowStatus::Conflict | PortRowStatus::InvalidPin => conflict_row_count += 1,
+        }
+        let base_key = sanitize_id(&signal);
+        let occurrence = seen_btn_keys.entry(base_key.clone()).or_insert(0);
+        let btn_key = if *occurrence == 0 {
+            base_key
+        } else {
+            format!("{base_key}_dup_{}", *occurrence)
+        };
+        *occurrence += 1;
+
+        let conflict_peers_label = (status == PortRowStatus::Conflict).then(|| {
+            if conflict_peers.is_empty() {
+                SharedString::new_static("Duplicate mapping")
+            } else {
+                SharedString::from(format!("Conflict with {}", conflict_peers.join(", ")))
+            }
+        });
+        let search_text_lower = build_port_row_search_text(&signal, assignment.as_ref());
+        let row_id = SharedString::from(format!("pin-row-{}", sanitize_id(&id)));
+        let pick_btn_id = SharedString::from(format!("pin-pick-map-{btn_key}"));
+        let dropdown_btn_id = SharedString::from(format!("pin-dropdown-{btn_key}"));
+        let jump_btn_id = SharedString::from(format!("pin-jump-acf-{btn_key}"));
+        let unassign_btn_id = SharedString::from(format!("pin-unassign-{btn_key}"));
+        PortRow {
+            id,
+            row_id,
+            pick_btn_id,
+            dropdown_btn_id,
+            jump_btn_id,
+            unassign_btn_id,
+            signal,
+            direction,
+            status,
+            assignment,
+            conflict_peers,
+            conflict_peers_label,
+            read_only,
+            search_text_lower,
+        }
+    };
 
     for (signal, direction) in &leaf_ports {
         consumed_signals.insert(signal.clone());
@@ -669,27 +885,28 @@ pub(crate) fn build_pin_planner_snapshot(
                 } else {
                     format!("port:{signal}:dup:{index}")
                 };
-                port_rows.push(PortRow {
+                port_rows.push(make_port_row(
                     id,
-                    signal: signal.clone(),
-                    direction: Some(*direction),
+                    signal.clone(),
+                    Some(*direction),
                     status,
-                    read_only: assignment.read_only,
-                    assignment: Some(assignment.clone()),
-                    conflict_peers: peers,
-                });
+                    Some(assignment.clone()),
+                    peers,
+                    assignment.read_only,
+                ));
             }
         } else {
             unassigned_port_count += 1;
-            port_rows.push(PortRow {
-                id: format!("port:{signal}"),
-                signal: signal.clone(),
-                direction: Some(*direction),
-                status: PortRowStatus::Unassigned,
-                assignment: None,
-                conflict_peers: Vec::new(),
-                read_only: false,
-            });
+            unassigned_signal_names.push(signal.clone());
+            port_rows.push(make_port_row(
+                format!("port:{signal}"),
+                signal.clone(),
+                Some(*direction),
+                PortRowStatus::Unassigned,
+                None,
+                Vec::new(),
+                false,
+            ));
         }
     }
 
@@ -711,20 +928,21 @@ pub(crate) fn build_pin_planner_snapshot(
             PortRowStatus::Assigned
         };
         let direction = top_port_directions.get(&assignment.port_name).copied();
-        port_rows.push(PortRow {
-            id: format!("acf:{}:{idx}", assignment.signal),
-            signal: assignment.signal.clone(),
+        port_rows.push(make_port_row(
+            format!("acf:{}:{idx}", assignment.signal),
+            assignment.signal.clone(),
             direction,
             status,
-            read_only: assignment.read_only,
-            assignment: Some(assignment.clone()),
-            conflict_peers: peers,
-        });
+            Some(assignment.clone()),
+            peers,
+            assignment.read_only,
+        ));
     }
 
     let invalid_pin_count = invalid_assignments.len();
 
     PinPlannerSnapshot {
+        version: NEXT_SNAPSHOT_VERSION.fetch_add(1, Ordering::Relaxed),
         board,
         is_v2_layout,
         legend_styles,
@@ -734,10 +952,16 @@ pub(crate) fn build_pin_planner_snapshot(
         converter_version,
         available_converters,
         banks,
+        pin_index: global_pin_index,
         port_rows,
         invalid_assignments,
         writable_acf_files,
         readonly_acf_files,
+        free_pin_names: Rc::new(free_pin_names),
+        unassigned_signal_names: Rc::new(unassigned_signal_names),
+        assigned_row_count,
+        unassigned_row_count,
+        conflict_row_count,
         total_pins,
         assigned_pin_count,
         free_pin_count,
@@ -815,7 +1039,7 @@ fn sort_bank_pins(kind: PinBankKind, pins: &mut [PhysicalPinEntry]) {
             (num, pin.name.clone())
         });
     } else if kind == PinBankKind::OnBoard {
-        pins.sort_by_key(|pin| match pin.name.as_str() {
+        pins.sort_by_key(|pin| match pin.name.as_ref() {
             "CLOCK" => (0u8, 0u32, pin.name.clone()),
             "RESET" => (1, 0, pin.name.clone()),
             name if name.starts_with("LED") => {
@@ -923,31 +1147,66 @@ impl InheritedAttrs {
     }
 }
 
+struct LineIndex {
+    newline_offsets: Vec<usize>,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let newline_offsets = text
+            .as_bytes()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &b)| (b == b'\n').then_some(idx))
+            .collect();
+        Self { newline_offsets }
+    }
+
+    fn line_at(&self, byte_offset: usize) -> u32 {
+        (self.newline_offsets.partition_point(|&nl| nl < byte_offset) + 1) as u32
+    }
+}
+
 fn parse_acf_assignments(
     file: &AcfSourceFile,
     board: Option<Board>,
+    converter_pin_lookup: &ConverterPinLookup,
     known_leaf_signals: &HashSet<String>,
     top_port_directions: &HashMap<String, PortDirection>,
     output: &mut Vec<PinAssignment>,
 ) {
     let parsed = parse(&file.text);
     let root = parsed.tree().syntax().clone();
+    let line_index = LineIndex::new(&file.text);
+    let file_label = SharedString::from(file.label.clone());
+    let default_version = board
+        .and_then(|b| b.converters().first().map(|c| c.version))
+        .unwrap_or(ConverterVersion::V2);
     walk_acf_node(
         file,
+        &file_label,
+        &line_index,
         &root,
         &InheritedAttrs::default(),
         board,
+        default_version,
+        converter_pin_lookup,
         known_leaf_signals,
         top_port_directions,
         output,
     );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_acf_node(
     file: &AcfSourceFile,
+    file_label: &SharedString,
+    line_index: &LineIndex,
     node: &SyntaxNode,
     inherited: &InheritedAttrs,
     board: Option<Board>,
+    default_version: ConverterVersion,
+    converter_pin_lookup: &ConverterPinLookup,
     known_leaf_signals: &HashSet<String>,
     top_port_directions: &HashMap<String, PortDirection>,
     output: &mut Vec<PinAssignment>,
@@ -961,9 +1220,13 @@ fn walk_acf_node(
                 }
                 walk_acf_node(
                     file,
+                    file_label,
+                    line_index,
                     &child,
                     &effective,
                     board,
+                    default_version,
+                    converter_pin_lookup,
                     known_leaf_signals,
                     top_port_directions,
                     output,
@@ -987,33 +1250,31 @@ fn walk_acf_node(
                     effective.apply(&attr);
                 }
 
-                let default_version = board
-                    .and_then(|b| b.converters().first().map(|c| c.version))
-                    .unwrap_or(ConverterVersion::V2);
                 let side = effective.side.unwrap_or(BoardSide::Top);
                 let pinout = effective.pinout.unwrap_or(default_version);
 
-                let resolved: Option<&BoardPin> = board.and_then(|b| {
-                    b.converters()
-                        .iter()
-                        .copied()
-                        .find(|converter| converter.side == side && converter.version == pinout)
-                        .and_then(|converter| converter.pin(&pin_name))
+                let resolved: Option<&'static BoardPin> = board.and_then(|_| {
+                    converter_pin_lookup
+                        .get(&(side, pinout))
+                        .and_then(|pins| pins.get(pin_name.as_str()).copied())
                 });
                 let valid_pin = board.is_none() || resolved.is_some();
                 let range = pin_node.syntax().text_range();
-                let line = line_number_at(&file.text, usize::from(range.start()));
+                let line = line_index.line_at(usize::from(range.start()));
                 let known_port = known_leaf_signals.contains(&signal)
                     || top_port_directions.contains_key(&port_name);
+                let attribute_badges = build_attribute_badges(&effective);
+                let source_loc = SharedString::from(format!("{file_label}:{line}"));
 
                 output.push(PinAssignment {
-                    signal,
+                    signal: SharedString::from(signal),
                     port_name,
-                    pin_name,
-                    fpga_pin: resolved.map(|p| p.fpga_pin.to_owned()),
+                    pin_name: SharedString::from(pin_name),
+                    fpga_pin: resolved.map(|p| SharedString::new_static(p.fpga_pin)),
                     fpga_bank: resolved.map(|p| p.bank),
                     file: file.file,
-                    file_label: file.label.clone(),
+                    file_label: file_label.clone(),
+                    source_loc,
                     read_only: file.read_only,
                     range,
                     pin_name_range: pin_node.pin_range(),
@@ -1031,6 +1292,7 @@ fn walk_acf_node(
                     pinout,
                     valid_pin,
                     known_port,
+                    attribute_badges,
                 });
             }
             _ => {}
@@ -1055,6 +1317,7 @@ fn format_port_name(port: &PortName) -> Option<(String, String)> {
     Some((first.name.clone(), formatted))
 }
 
+#[cfg(test)]
 pub(crate) fn line_number_at(text: &str, byte_offset: usize) -> u32 {
     let mut offset = byte_offset.min(text.len());
     while offset > 0 && !text.is_char_boundary(offset) {
@@ -1513,6 +1776,56 @@ mod tests {
                         converter.name
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_rows_and_precomputed_indices_handle_large_pin_sets() {
+        let board = Board::AuV2T35;
+        let converter = board.converters()[0];
+        let mut acf = String::from("STANDARD(LVCMOS33) {\n");
+        let mut ports = Vec::new();
+        for (idx, pin) in converter.pins.iter().take(120).enumerate() {
+            let sig = format!("bus[{idx}]");
+            acf.push_str(&format!("    pin {sig} {};\n", pin.name));
+        }
+        acf.push_str("    pin bus[0] A3;\n"); // deliberate duplicate signal
+        acf.push_str("}\n");
+
+        ports.push(top_port("bus", PortDirection::Output, PortType::Bits(128)));
+        let top = TopPorts { ports };
+        let file = acf_file(1, "constraint/big.acf", &acf, false);
+        let snap = build_pin_planner_snapshot(Some(board), Some(&top), &[file], false, 0);
+
+        assert_eq!(snap.unassigned_row_count, 8);
+        assert!(snap.conflict_row_count >= 2);
+        assert_eq!(snap.filtered_rows(PinFilter::Unassigned, "").len(), 8);
+        assert_eq!(snap.filtered_rows(PinFilter::All, "bus[119]").len(), 1);
+        let fpga_matches = snap.filtered_rows(PinFilter::All, converter.pins[50].fpga_pin);
+        assert!(
+            fpga_matches
+                .iter()
+                .any(|row| row.signal.as_ref() == "bus[50]"),
+            "searching by FPGA pin should match bus[50]"
+        );
+
+        // Verify duplicate signal rows receive distinct button IDs while preserving the base ID
+        // on the first occurrence.
+        let bus0_rows: Vec<&PortRow> = snap
+            .port_rows
+            .iter()
+            .filter(|r| r.signal.as_ref() == "bus[0]")
+            .collect();
+        assert_eq!(bus0_rows.len(), 2);
+        assert_eq!(bus0_rows[0].pick_btn_id.as_ref(), "pin-pick-map-bus_0_");
+        assert_ne!(bus0_rows[0].pick_btn_id, bus0_rows[1].pick_btn_id);
+
+        // Verify LineIndex matches line_number_at for every assignment.
+        for row in &snap.port_rows {
+            if let Some(a) = &row.assignment {
+                assert_eq!(a.line, line_number_at(&acf, usize::from(a.range.start())));
+                assert!(snap.find_pin(&a.pin_name).is_some());
             }
         }
     }

@@ -407,6 +407,19 @@ impl WorkspaceShell {
                                 ),
                             )
                             .child(component_library_button)
+                            .child(
+                                toolbar_action_button(
+                                    cx,
+                                    "pin-planner",
+                                    Icon::default().path("alchitry/icons/pin_planner.svg"),
+                                    "Pin Planner",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        this.open_pin_planner(window, cx);
+                                    },
+                                )),
+                            )
                             .child(toolbar_divider(divider_color))
                             .child(
                                 toolbar_action_button(

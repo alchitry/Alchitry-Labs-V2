@@ -126,15 +126,23 @@ impl WorkspaceShell {
         )
         .ok()?;
         let previous_build = self.shared.last_build.borrow().clone();
-        self.refresh_project_preserving_overlays(window, cx, None);
+        self.refresh_project_preserving_overlays(window, cx, Some(created_path.clone()));
         if previous_build.is_some() && self.shared.last_build.borrow().is_none() {
             *self.shared.last_build.borrow_mut() = previous_build;
         }
+        let created_canonical = created_path.canonicalize().ok();
         self.shared
             .documents
             .borrow()
             .iter()
-            .find(|doc| doc.path == created_path && !doc.read_only)
+            .find(|doc| {
+                !doc.read_only
+                    && (doc.path == created_path
+                        || created_canonical
+                            .as_ref()
+                            .zip(doc.path.canonicalize().ok().as_ref())
+                            .is_some_and(|(a, b)| a == b))
+            })
             .map(|doc| doc.id)
     }
 
