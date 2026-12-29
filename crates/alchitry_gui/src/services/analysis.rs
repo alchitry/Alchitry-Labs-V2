@@ -27,6 +27,7 @@ pub(crate) struct AnalysisController {
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
     hierarchy: Arc<Mutex<DesignHierarchy>>,
     top_ports: Arc<Mutex<Option<TopPorts>>>,
+    top_ports_revision: Arc<AtomicU64>,
     generation: u64,
     sequence: Arc<AtomicU64>,
     pending_worker: Option<WorkerState>,
@@ -40,6 +41,7 @@ struct WorkerState {
     diagnostics: Arc<Mutex<Vec<Diagnostic>>>,
     hierarchy: Arc<Mutex<DesignHierarchy>>,
     top_ports: Arc<Mutex<Option<TopPorts>>>,
+    top_ports_revision: Arc<AtomicU64>,
     generation: u64,
 }
 
@@ -223,6 +225,8 @@ impl AnalysisController {
         let worker_hierarchy = hierarchy.clone();
         let top_ports = Arc::new(Mutex::new(initial_top_ports));
         let worker_top_ports = top_ports.clone();
+        let top_ports_revision = Arc::new(AtomicU64::new(0));
+        let worker_top_ports_revision = top_ports_revision.clone();
         let sequence = Arc::new(AtomicU64::new(0));
         let revisions = files.into_iter().map(|file| (file, 0)).collect();
         let pending_worker = Some(WorkerState {
@@ -233,6 +237,7 @@ impl AnalysisController {
             diagnostics: worker_diagnostics,
             hierarchy: worker_hierarchy,
             top_ports: worker_top_ports,
+            top_ports_revision: worker_top_ports_revision,
             generation,
         });
         Self {
@@ -241,6 +246,7 @@ impl AnalysisController {
             diagnostics,
             hierarchy,
             top_ports,
+            top_ports_revision,
             generation,
             sequence,
             pending_worker,
@@ -331,6 +337,10 @@ impl AnalysisController {
             .lock()
             .ok()
             .and_then(|top_ports| top_ports.clone())
+    }
+
+    pub fn top_ports_revision(&self) -> u64 {
+        self.top_ports_revision.load(Ordering::Acquire)
     }
 
     pub fn refresh_diagnostics(&self) -> Result<u64, String> {
@@ -585,6 +595,15 @@ impl WorkerState {
         }
     }
 
+    fn set_top_ports(&self, latest_top_ports: Option<TopPorts>) {
+        if let Ok(mut current) = self.top_ports.lock()
+            && *current != latest_top_ports
+        {
+            *current = latest_top_ports;
+            self.top_ports_revision.fetch_add(1, Ordering::Release);
+        }
+    }
+
     fn handle_request(&mut self, request: AnalysisRequest) {
         match request {
             AnalysisRequest::Refresh {
@@ -599,9 +618,7 @@ impl WorkerState {
                 if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
                 }
-                if let Ok(mut current) = self.top_ports.lock() {
-                    *current = latest_top_ports;
-                }
+                self.set_top_ports(latest_top_ports);
                 let _ = self.events.try_send(AnalysisEvent {
                     generation: self.generation,
                     sequence: request_sequence,
@@ -623,9 +640,7 @@ impl WorkerState {
                 if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
                 }
-                if let Ok(mut current) = self.top_ports.lock() {
-                    *current = latest_top_ports;
-                }
+                self.set_top_ports(latest_top_ports);
                 let _ = self.events.try_send(AnalysisEvent {
                     generation: self.generation,
                     sequence: request_sequence,
@@ -689,9 +704,7 @@ impl WorkerState {
                 if let Ok(mut current) = self.hierarchy.lock() {
                     *current = latest_hierarchy.clone();
                 }
-                if let Ok(mut current) = self.top_ports.lock() {
-                    *current = latest_top_ports;
-                }
+                self.set_top_ports(latest_top_ports);
                 let _ = self.events.try_send(AnalysisEvent {
                     generation: self.generation,
                     sequence: request_sequence,
@@ -710,9 +723,7 @@ impl WorkerState {
                 let latest_diagnostics = self.workspace.diagnostics();
                 let latest_hierarchy = self.workspace.design_hierarchy_with_resolved_widths();
                 let latest_top_ports = self.workspace.top_ports();
-                if let Ok(mut current) = self.top_ports.lock() {
-                    *current = latest_top_ports;
-                }
+                self.set_top_ports(latest_top_ports);
                 if let Ok(mut current) = self.diagnostics.lock() {
                     *current = latest_diagnostics.clone();
                 }
@@ -1484,5 +1495,60 @@ module first_mod (input x, output y) {
             .unwrap()
             .unwrap();
         assert!(empty.is_none());
+    }
+
+    #[test]
+    fn worker_top_ports_revision_tracks_only_port_changes() {
+        let initial_top = "module alchitry_top (input clk, output led) {\n    always {\n        led = clk\n    }\n}\n";
+        let mut workspace = Workspace::new_empty();
+        let top_file = workspace
+            .upsert_file("source/alchitry_top.luc", initial_top, FileRole::Source)
+            .unwrap();
+        workspace.set_top(Some("alchitry_top".to_owned()));
+        let initial_ports = workspace.top_ports();
+        assert!(
+            initial_ports.is_some(),
+            "test workspace must resolve top-level ports"
+        );
+        let mut controller =
+            AnalysisController::new(workspace, [top_file], Vec::new(), initial_ports);
+        let events = controller.take_events().unwrap();
+
+        let rev0 = controller.top_ports_revision();
+
+        // Body-only edit that preserves top-level ports must not bump top_ports_revision.
+        let body_edit = "module alchitry_top (input clk, output led) {\n    always {\n        led = ~clk\n    }\n}\n";
+        controller
+            .update_document(
+                top_file,
+                PathBuf::from("source/alchitry_top.luc"),
+                body_edit.to_owned(),
+                FileRole::Source,
+                1,
+            )
+            .unwrap();
+        let _ = events.recv_blocking().unwrap();
+        assert_eq!(
+            controller.top_ports_revision(),
+            rev0,
+            "non-port edit must not bump top_ports_revision"
+        );
+
+        // Adding a top-level port must bump top_ports_revision.
+        let port_edit = "module alchitry_top (input clk, output led, output extra) {\n    always {\n        led = ~clk\n        extra = 1b0\n    }\n}\n";
+        controller
+            .update_document(
+                top_file,
+                PathBuf::from("source/alchitry_top.luc"),
+                port_edit.to_owned(),
+                FileRole::Source,
+                2,
+            )
+            .unwrap();
+        let _ = events.recv_blocking().unwrap();
+        assert!(
+            controller.top_ports_revision() > rev0,
+            "changing top-level ports must bump top_ports_revision"
+        );
     }
 }

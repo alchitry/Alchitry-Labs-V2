@@ -9,8 +9,12 @@ use std::{
 use gpui_kit::{App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, OperatingSystem};
 
 use crate::{
-    panels::simulation::{
-        SIMULATION_PANEL_CONTEXT, SimFitWaveform, SimNextEdge, SimPrevEdge, SimZoomIn, SimZoomOut,
+    panels::{
+        pin_planner::{PIN_PLANNER_CONTEXT, PinPlannerRedo, PinPlannerUndo},
+        simulation::{
+            SIMULATION_PANEL_CONTEXT, SimFitWaveform, SimNextEdge, SimPrevEdge, SimZoomIn,
+            SimZoomOut,
+        },
     },
     services::settings::KeymapPreset,
     workspace::actions::{WORKSPACE_CONTEXT, register_menus},
@@ -340,6 +344,52 @@ pub(crate) fn apply_keybindings(
         KeyBinding::new("left", SimPrevEdge, Some(SIMULATION_PANEL_CONTEXT)),
         KeyBinding::new("right", SimNextEdge, Some(SIMULATION_PANEL_CONTEXT)),
     ]);
+
+    let pin_planner_predicate = KeyBindingContextPredicate::parse(PIN_PLANNER_CONTEXT)
+        .ok()
+        .map(Rc::new);
+    let undo_keys = shortcut_by_id("editor.undo")
+        .map(|undo_spec| effective_bindings(undo_spec, preset, overrides, os))
+        .unwrap_or_default();
+    for keystroke in &undo_keys {
+        if let Ok(binding) = KeyBinding::load(
+            keystroke,
+            Box::new(PinPlannerUndo),
+            pin_planner_predicate.clone(),
+            false,
+            None,
+            cx,
+        ) {
+            bindings.push(binding);
+        }
+    }
+    if let Some(redo_spec) = shortcut_by_id("editor.redo") {
+        let mut redo_keys = effective_bindings(redo_spec, preset, overrides, os);
+        let ctrl_y_taken = undo_keys.iter().any(|k| k.eq_ignore_ascii_case("ctrl-y"))
+            || redo_keys.iter().any(|k| k.eq_ignore_ascii_case("ctrl-y"))
+            || overrides
+                .values()
+                .any(|keys| keys.iter().any(|k| k.eq_ignore_ascii_case("ctrl-y")));
+        if os != OperatingSystem::Mac
+            && preset != KeymapPreset::Emacs
+            && !overrides.contains_key("editor.redo")
+            && !ctrl_y_taken
+        {
+            redo_keys.push("ctrl-y".to_owned());
+        }
+        for keystroke in redo_keys {
+            if let Ok(binding) = KeyBinding::load(
+                &keystroke,
+                Box::new(PinPlannerRedo),
+                pin_planner_predicate.clone(),
+                false,
+                None,
+                cx,
+            ) {
+                bindings.push(binding);
+            }
+        }
+    }
 
     cx.clear_key_bindings();
     cx.bind_keys(bindings);
@@ -758,6 +808,77 @@ mod tests {
                     .any(|b| b.keystrokes()[0].unparse(os) == default_build)
             );
             assert_eq!(keymap.borrow().bindings_for_action(&EraseFlash).count(), 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn pin_planner_undo_redo_keybindings_follow_presets_and_avoid_ctrl_y_conflicts(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::panels::pin_planner::{PinPlannerRedo, PinPlannerUndo};
+
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let os = cx.platform_info().os;
+            let default_undo = if os == OperatingSystem::Mac {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            };
+            let default_redo = if os == OperatingSystem::Mac {
+                "cmd-shift-z"
+            } else {
+                "ctrl-shift-z"
+            };
+
+            apply_keybindings(KeymapPreset::JetBrains, &BTreeMap::new(), cx);
+            let keymap = cx.key_bindings();
+            let undo_keys: Vec<String> = keymap
+                .borrow()
+                .bindings_for_action(&PinPlannerUndo)
+                .map(|b| b.keystrokes()[0].unparse(os))
+                .collect();
+            let redo_keys: Vec<String> = keymap
+                .borrow()
+                .bindings_for_action(&PinPlannerRedo)
+                .map(|b| b.keystrokes()[0].unparse(os))
+                .collect();
+            assert!(undo_keys.iter().any(|k| k == default_undo));
+            assert!(redo_keys.iter().any(|k| k == default_redo));
+            if os != OperatingSystem::Mac {
+                assert!(redo_keys.iter().any(|k| k == "ctrl-y"));
+            }
+
+            // Remapping editor.undo to ctrl-y must NOT be shadowed by a ctrl-y Redo fallback.
+            let mut overrides = BTreeMap::new();
+            overrides.insert("editor.undo".to_owned(), Some("ctrl-y".to_owned()));
+            apply_keybindings(KeymapPreset::JetBrains, &overrides, cx);
+            let keymap = cx.key_bindings();
+            let undo_keys: Vec<String> = keymap
+                .borrow()
+                .bindings_for_action(&PinPlannerUndo)
+                .map(|b| b.keystrokes()[0].unparse(os))
+                .collect();
+            let redo_keys: Vec<String> = keymap
+                .borrow()
+                .bindings_for_action(&PinPlannerRedo)
+                .map(|b| b.keystrokes()[0].unparse(os))
+                .collect();
+            assert_eq!(undo_keys, vec!["ctrl-y".to_owned()]);
+            assert!(
+                !redo_keys.iter().any(|k| k == "ctrl-y"),
+                "PinPlannerRedo fallback must not conflict with editor.undo override: {redo_keys:?}"
+            );
+
+            // Emacs preset does not add ctrl-y fallback for Redo.
+            apply_keybindings(KeymapPreset::Emacs, &BTreeMap::new(), cx);
+            let keymap = cx.key_bindings();
+            let emacs_redo_keys: Vec<String> = keymap
+                .borrow()
+                .bindings_for_action(&PinPlannerRedo)
+                .map(|b| b.keystrokes()[0].unparse(os))
+                .collect();
+            assert!(!emacs_redo_keys.iter().any(|k| k == "ctrl-y"));
         });
     }
 }

@@ -9,7 +9,10 @@ use gpui_kit::{
 };
 
 use crate::{
-    panels::pin_planner::model::{PinFilter, PinStatus, PortRowStatus, line_number_at},
+    panels::pin_planner::{
+        PinPlannerRedo, PinPlannerUndo,
+        model::{PinBankKind, PinFilter, PinStatus, PortRowStatus, line_number_at},
+    },
     services::project::ProjectSession,
     theme::LabsTheme,
 };
@@ -125,9 +128,20 @@ fn pin_planner_opens_shows_conflicts_assigns_on_map_and_clears_conflict(cx: &mut
             let _ = window.find("pin-planner-board-preview");
             let bank_a = window.find("pin-bank-Bank_A").bounds();
             let bank_b = window.find("pin-bank-Bank_B").bounds();
-            let _ = window.find("pin-bank-Control");
-            let _ = window.find("pin-bank-On-Board");
             let _ = window.find("pin-metric-conflicts");
+
+            // Control and On-Board live further down in the virtualized board map.
+            assert!(planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::Control, cx)));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let _ = window.find("pin-bank-Control");
+            assert!(planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::OnBoard, cx)));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let _ = window.find("pin-bank-On-Board");
+            assert!(planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::HeaderA, cx)));
+            window.render_frame(cx);
+            window.render_frame(cx);
 
             // Verify physical dual-row layout: odd/even pins pair horizontally across center
             // pin numbers, consecutive signal rows align vertically, and GND rows separate pairs.
@@ -372,6 +386,850 @@ fn pin_planner_jumps_to_acf_line_and_unassigns_writable_pin(cx: &mut TestAppCont
 
         // Also exercise light theme rendering to verify full dark & light theme compatibility.
         LabsTheme::light().apply(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pin_planner_handles_many_active_pins_with_virtualization_caching_and_readable_sizing(
+    cx: &mut TestAppContext,
+) {
+    let directory = TestDirectory::new();
+    let template = list_templates()
+        .unwrap()
+        .into_iter()
+        .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
+        .unwrap();
+    let session = ProjectSession::create(
+        &template,
+        "Heavy Pin Planner Project",
+        Board::AuV2T35,
+        directory.0.join("project"),
+    )
+    .unwrap();
+    let project_path = session.info.path.clone();
+    let project_root = project_path.parent().unwrap();
+
+    // Build a top module and writable ACF activating 140+ pins across Bank A, Bank B,
+    // Control, and DDR3 to exercise the heavy active-pin path.
+    let converter = Board::AuV2T35.converters()[0];
+    let mut target_pins: Vec<&str> = converter
+        .pins
+        .iter()
+        .map(|p| p.name)
+        .filter(|name| {
+            !name.starts_with("DDR_")
+                && !matches!(
+                    *name,
+                    "CLOCK"
+                        | "RESET"
+                        | "USB_RX"
+                        | "USB_TX"
+                        | "LED0"
+                        | "LED1"
+                        | "LED2"
+                        | "LED3"
+                        | "LED4"
+                        | "LED5"
+                        | "LED6"
+                        | "LED7"
+                )
+        })
+        .take(136)
+        .collect();
+    // Explicitly include DDR3 pins so we exercise 140+ total active pins and verify that
+    // DDR3 is always shown in the virtualized board map without a Show/Hide toggle.
+    target_pins.extend(
+        converter
+            .pins
+            .iter()
+            .map(|p| p.name)
+            .filter(|name| name.starts_with("DDR_"))
+            .take(20),
+    );
+    let bus_width = target_pins.len() + 10;
+
+    let top_path = project_root.join("source/alchitry_top.luc");
+    fs::write(
+        &top_path,
+        format!(
+            "module alchitry_top (\n\
+                 input clk,\n\
+                 input rst_n,\n\
+                 output led[8],\n\
+                 input usb_rx,\n\
+                 output usb_tx,\n\
+                 output wide_bus[{bus_width}]\n\
+             ) {{\n\
+                 always {{\n\
+                     led = 8h00;\n\
+                     usb_tx = usb_rx;\n\
+                     wide_bus = {bus_width}b0;\n\
+                 }}\n\
+             }}\n"
+        ),
+    )
+    .unwrap();
+
+    let mut acf_content = String::from("// Heavy pin map\nSTANDARD(LVCMOS33) {\n");
+    for (idx, pin_name) in target_pins.iter().enumerate() {
+        acf_content.push_str(&format!("    pin wide_bus[{idx}] {pin_name};\n"));
+    }
+    acf_content.push_str("}\n");
+    create_project_file(
+        &project_path,
+        "constraint/heavy.acf",
+        NewFileKind::Acf,
+        &acf_content,
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let planner = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let planner = shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                shell.open_pin_planner(window, cx)
+            });
+            window.render_frame(cx);
+
+            let snap1 = planner.read(cx).snapshot();
+            let snap2 = planner.read(cx).snapshot();
+            assert_eq!(
+                snap1.version, snap2.version,
+                "repeated snapshot() calls without state changes must hit the cache"
+            );
+            assert!(
+                snap1.assigned_pin_count >= 140,
+                "expected at least 140 active pins, got {}",
+                snap1.assigned_pin_count
+            );
+
+            // Verify upgraded readable pill dimensions (no tiny 21px pills) and rem-based scaling.
+            let a3 = window.find("pin-chip-A3").bounds();
+            assert!(
+                f32::from(a3.size.height) >= 24.0 && f32::from(a3.size.width) >= 105.0,
+                "connector pin pills should be comfortably sized for >= text_xs typography: a3={a3:?}"
+            );
+
+            // Verify right-pane port table is virtualized: with 160+ port rows, only visible rows
+            // should be mounted in the rendered tree.
+            let rendered_row_count = snap1
+                .port_rows
+                .iter()
+                .filter(|row| window.try_find(row.row_id.clone()).is_some())
+                .count();
+            assert!(
+                rendered_row_count > 0 && rendered_row_count < 40,
+                "port table should virtualize {} rows instead of mounting all of them (mounted={rendered_row_count})",
+                snap1.port_rows.len()
+            );
+
+            // Verify left-pane board map is also virtualized: out of all assignable pins across
+            // Bank A, Bank B, Control, On-Board, USB, and DDR3, only the visible slice is mounted.
+            let total_pin_chips: usize = snap1.banks.iter().map(|b| b.pins.len()).sum();
+            let rendered_pin_chips: usize = snap1
+                .banks
+                .iter()
+                .flat_map(|b| b.pins.iter())
+                .filter(|pin| window.try_find(pin.chip_id.clone()).is_some())
+                .count();
+            assert!(
+                rendered_pin_chips > 0 && rendered_pin_chips < total_pin_chips / 2,
+                "board map should virtualize {total_pin_chips} pin chips instead of mounting all of them (mounted={rendered_pin_chips})"
+            );
+
+            // Exercise filter switching and pin selection across banks without losing snapshot cache.
+            for filter in [
+                PinFilter::Assigned,
+                PinFilter::Unassigned,
+                PinFilter::All,
+            ] {
+                planner.update(cx, |panel, cx| panel.set_filter(filter, cx));
+                window.render_frame(cx);
+            }
+            assert!(planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::HeaderA, cx)));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            for pin_name in ["A3", "A4", "B3"] {
+                window.click(format!("pin-chip-{pin_name}"), cx);
+                window.render_frame(cx);
+                assert_eq!(planner.read(cx).selected_pin.as_deref(), Some(pin_name));
+            }
+            assert_eq!(
+                planner.read(cx).snapshot().version,
+                snap1.version,
+                "filtering and pin selection must reuse cached snapshot"
+            );
+
+            // Non-port analysis events bump hierarchy_revision without changing top_ports_revision;
+            // the pin planner snapshot cache must remain valid across those updates.
+            let hierarchy_rev = shell.read(cx).shared.hierarchy_revision.get();
+            shell
+                .read(cx)
+                .shared
+                .hierarchy_revision
+                .set(hierarchy_rev.wrapping_add(1));
+            assert_eq!(
+                planner.read(cx).snapshot().version,
+                snap1.version,
+                "unrelated hierarchy_revision bumps must reuse cached snapshot"
+            );
+
+            // Verify rem-based connector pill sizing grows cleanly when UI scale increases.
+            let mut scaled_theme = LabsTheme::dark();
+            scaled_theme.ui_scale = 1.25;
+            scaled_theme.apply(cx);
+            window.render_frame(cx);
+            assert!(planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::HeaderA, cx)));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let a3_scaled = window.find("pin-chip-A3").bounds();
+            assert!(
+                a3_scaled.size.height > a3.size.height && a3_scaled.size.width > a3.size.width,
+                "pin pills should scale proportionally with UI scale: base={a3:?}, scaled={a3_scaled:?}"
+            );
+            LabsTheme::dark().apply(cx);
+            window.render_frame(cx);
+
+            planner
+        })
+        .unwrap();
+
+    // Verify DDR3 is always shown (no Show/Hide DDR3 toggle button) and reachable by scrolling.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let snap = planner.read(cx).snapshot();
+        let ddr_bank = snap
+            .banks
+            .iter()
+            .find(|b| b.kind == PinBankKind::Ddr3)
+            .expect("AuV2T35 should include a DDR3 bank");
+        assert!(
+            ddr_bank.assigned_count > 0,
+            "test setup must assign DDR3 pins so DDR3 content is exercised"
+        );
+        assert!(
+            planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::Ddr3, cx)),
+            "should be able to scroll virtualized board map to DDR3 bank"
+        );
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let _ = window.find("pin-bank-ddr3");
+        assert!(
+            window.try_find("pin-planner-toggle-ddr").is_none(),
+            "Show/Hide DDR3 toggle button should be removed"
+        );
+        let first_ddr_chip = ddr_bank.pins[0].chip_id.clone();
+        assert!(
+            window.try_find(first_ddr_chip).is_some(),
+            "DDR3 pins should always be visible when scrolled into view"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pin_planner_control_moves_inline_when_wide_and_undo_redo_works(cx: &mut TestAppContext) {
+    let (_directory, project_path, custom_acf_path) = pin_planner_test_project();
+    // Open wide enough that the flexible left pane has space for Bank A, Bank B,
+    // and Control inline side-by-side (3 columns).
+    let (window_handle, shell) = super::support::workspace_at_width(cx, 1800.0);
+
+    let (planner, custom_acf_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let planner = shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                shell.open_pin_planner(window, cx)
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let bank_a = window.find("pin-bank-Bank_A").bounds();
+            let bank_b = window.find("pin-bank-Bank_B").bounds();
+            let control = window.find("pin-bank-Control").bounds();
+            assert!(
+                bank_a.origin.x < bank_b.origin.x && bank_b.origin.x < control.origin.x,
+                "Control bank should move inline to the right of Bank A and Bank B when wide: a={bank_a:?}, b={bank_b:?}, control={control:?}"
+            );
+            assert!(
+                (f32::from(bank_a.origin.y) - f32::from(control.origin.y)).abs() < 2.0,
+                "Control bank should align on the same row as Bank A and Bank B when wide: a={bank_a:?}, control={control:?}"
+            );
+
+            let custom_acf_id = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.path == custom_acf_path)
+                .expect("custom.acf should be loaded")
+                .id;
+            (planner, custom_acf_id)
+        })
+        .unwrap();
+
+    // Open custom.acf in an editor tab too, then focus back to Pin Planner so we verify
+    // Undo/Redo keeps both Pin Planner and open ACF editor tabs synchronized.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.open_file_at_offset(custom_acf_id, 0, window, cx);
+            let _ = shell.open_pin_planner(window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Initially nothing to undo or redo.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert!(!planner.read(cx).can_undo());
+        assert!(!planner.read(cx).can_redo());
+        // Assign extra_sig -> A3 via Pick + board map click.
+        window.click("pin-filter-unassigned", cx);
+        window.render_frame(cx);
+        window.click("pin-pick-map-extra_sig", cx);
+        window.render_frame(cx);
+        assert!(planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::HeaderA, cx)));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.click("pin-chip-A3", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let snap = planner.read(cx).snapshot();
+        assert!(matches!(
+            snap.find_pin("A3").unwrap().status,
+            PinStatus::Assigned(ref a) if a.signal == "extra_sig"
+        ));
+        assert!(planner.read(cx).can_undo());
+        assert!(!planner.read(cx).can_redo());
+
+        // Trigger Undo via the PinPlannerUndo action (dispatched on the focused PinPlannerPanel).
+        window.dispatch_action(Box::new(PinPlannerUndo), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let snap = planner.read(cx).snapshot();
+        assert!(
+            matches!(snap.find_pin("A3").unwrap().status, PinStatus::Free),
+            "Undo should revert extra_sig assignment on A3"
+        );
+        assert!(!planner.read(cx).can_undo());
+        assert!(planner.read(cx).can_redo());
+
+        let acf_text = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .get(custom_acf_id)
+            .unwrap()
+            .text
+            .clone();
+        assert!(
+            !acf_text.contains("pin extra_sig A3"),
+            "Undo should revert custom.acf text:\n{acf_text}"
+        );
+
+        // Trigger Redo via header Redo button.
+        window.click("pin-planner-redo", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let snap = planner.read(cx).snapshot();
+        assert!(
+            matches!(
+                snap.find_pin("A3").unwrap().status,
+                PinStatus::Assigned(ref a) if a.signal == "extra_sig"
+            ),
+            "Redo should reapply extra_sig assignment on A3"
+        );
+        assert!(planner.read(cx).can_undo());
+        assert!(!planner.read(cx).can_redo());
+
+        // Now unassign conflict_sig, undo it, and redo it via keyboard actions.
+        window.click("pin-filter-conflicts", cx);
+        window.render_frame(cx);
+        window.click("pin-unassign-conflict_sig", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let snap = planner.read(cx).snapshot();
+        assert_eq!(snap.conflict_pin_count, 0);
+
+        window.dispatch_action(Box::new(PinPlannerUndo), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let snap = planner.read(cx).snapshot();
+        assert_eq!(
+            snap.conflict_pin_count, 1,
+            "Undo should restore unassigned conflict_sig mapping"
+        );
+
+        window.dispatch_action(Box::new(PinPlannerRedo), cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, _window, cx| {
+        let snap = planner.read(cx).snapshot();
+        assert_eq!(
+            snap.conflict_pin_count, 0,
+            "Redo should re-apply unassigning conflict_sig"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pin_planner_undo_respects_search_focus_external_edits_and_narrow_preview_bounds(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, project_path, custom_acf_path) = pin_planner_test_project();
+    // Narrow window (~1100px total with 260px sidebar + 480px right pane -> ~360px left pane)
+    // forces BoardPreview into stacked layout and connectors into 1-column layout.
+    let (window_handle, shell) = super::support::workspace_at_width(cx, 1100.0);
+
+    let (planner, custom_acf_id) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let planner = shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                shell.open_pin_planner(window, cx)
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            // BoardPreview content (down through the bottom status legend row) must fit inside
+            // its virtualized card bounds with zero vertical clipping even at narrow width.
+            let preview_bounds = window.find("pin-planner-board-preview").bounds();
+            let status_bounds = window.find("pin-planner-board-preview-status").bounds();
+            assert!(
+                status_bounds.bottom() <= preview_bounds.bottom() + gpui_kit::px(1.0),
+                "stacked BoardPreview must not clip its bottom status legend: preview={preview_bounds:?}, status={status_bounds:?}"
+            );
+
+            // Also verify 1.25x UI scale does not clip the stacked BoardPreview card.
+            let mut scaled_theme = LabsTheme::dark();
+            scaled_theme.ui_scale = 1.25;
+            scaled_theme.apply(cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let preview_scaled = window.find("pin-planner-board-preview").bounds();
+            let status_scaled = window.find("pin-planner-board-preview-status").bounds();
+            assert!(
+                status_scaled.bottom() <= preview_scaled.bottom() + gpui_kit::px(1.0),
+                "scaled stacked BoardPreview must not clip its bottom status legend: preview={preview_scaled:?}, status={status_scaled:?}"
+            );
+            LabsTheme::dark().apply(cx);
+            window.render_frame(cx);
+
+            let custom_acf_id = shell
+                .read(cx)
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .find(|doc| doc.path == custom_acf_path)
+                .expect("custom.acf should be loaded")
+                .id;
+            (planner, custom_acf_id)
+        })
+        .unwrap();
+
+    // Unassign conflict_sig so the Pin Planner undo stack has a recorded entry.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.click("pin-filter-conflicts", cx);
+        window.render_frame(cx);
+        window.click("pin-unassign-conflict_sig", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Focus the search box and dispatch InputUndo + PinPlannerUndo: neither may steal focus
+    // from search_input or undo the Pin Planner ACF mutation.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert_eq!(planner.read(cx).snapshot().conflict_pin_count, 0);
+        assert!(planner.read(cx).can_undo());
+
+        window
+            .within("pin-planner-right-pane")
+            .click("input-state", cx);
+        window.render_frame(cx);
+        assert!(
+            planner.read(cx).is_search_focused(window, cx),
+            "clicking search input should focus search_input"
+        );
+        window.dispatch_action(Box::new(gpui_kit::base::input::Undo), cx);
+        window.dispatch_action(Box::new(PinPlannerUndo), cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            planner.read(cx).is_search_focused(window, cx),
+            "Undo while search box is focused must not steal focus from search_input"
+        );
+        assert_eq!(
+            planner.read(cx).snapshot().conflict_pin_count,
+            0,
+            "Undo while search box is focused must not mutate ACF pin assignments"
+        );
+        assert!(
+            planner.read(cx).can_undo(),
+            "Pin Planner undo entry must remain intact when search box handled/blocked undo"
+        );
+    })
+    .unwrap();
+
+    // Simulate a manual external edit to custom.acf and verify Pin Planner undo refuses to
+    // overwrite the external edit.
+    let external_text = "// manual user edit\npin clk CLOCK;\n".to_owned();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            assert!(shell.apply_acf_document_edit(
+                custom_acf_id,
+                external_text.clone(),
+                "External edit".to_owned(),
+                window,
+                cx,
+            ));
+        });
+        window.render_frame(cx);
+
+        // Return focus to Pin Planner and trigger Undo.
+        window.click("pin-planner-board-preview", cx);
+        window.render_frame(cx);
+        assert!(
+            !planner.read(cx).is_search_focused(window, cx),
+            "clicking pin-planner-board-preview should blur search_input"
+        );
+        assert!(
+            gpui_kit::Focusable::focus_handle(&planner, cx).is_focused(window),
+            "clicking pin-planner-board-preview should focus PinPlannerPanel"
+        );
+        window.dispatch_action(Box::new(PinPlannerUndo), cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let acf_text = shell
+            .read(cx)
+            .shared
+            .documents
+            .borrow()
+            .get(custom_acf_id)
+            .unwrap()
+            .text
+            .clone();
+        assert_eq!(
+            acf_text, external_text,
+            "Pin Planner undo must not overwrite manual edits made outside Pin Planner"
+        );
+        assert!(
+            !planner.read(cx).can_undo(),
+            "stale undo entry for externally modified file should be cleared"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pin_planner_initial_width_caps_left_pane_medium_widgets_and_double_click_assign_unassign(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, project_path, _custom_acf_path) = pin_planner_test_project();
+    // Ultra-wide window (2400px -> ~2140px pin-planner-region): left pane must cap at the
+    // 3-bank width (~981px at 1.0x) while the right pane fills all remaining horizontal space.
+    let (window_handle, shell) = super::support::workspace_at_width(cx, 2400.0);
+
+    let planner = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let planner = shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path, window, cx);
+                shell.open_pin_planner(window, cx)
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+            window.render_frame(cx);
+
+            let map_bounds = window.find("pin-planner-map-pane").bounds();
+            let right_bounds = window.find("pin-planner-right-pane").bounds();
+            assert!(
+                f32::from(map_bounds.size.width) <= 1010.0,
+                "left board map pane should cap at the 3-bank width on open: map={map_bounds:?}, right={right_bounds:?}"
+            );
+            assert!(
+                f32::from(right_bounds.size.width) >= 1000.0,
+                "right pane should fill remaining horizontal space on wide windows: map={map_bounds:?}, right={right_bounds:?}"
+            );
+
+            // All 3 V2 banks (Bank A, Bank B, Control) should fit inline inside the capped left pane.
+            let bank_a = window.find("pin-bank-Bank_A").bounds();
+            let bank_b = window.find("pin-bank-Bank_B").bounds();
+            let control = window.find("pin-bank-Control").bounds();
+            assert!(
+                bank_a.origin.x < bank_b.origin.x && bank_b.origin.x < control.origin.x,
+                "Bank A, Bank B, and Control should all sit inline: a={bank_a:?}, b={bank_b:?}, control={control:?}"
+            );
+
+            // Medium widgets: Undo button and filter slider should render at medium height (>= 28px).
+            let undo_bounds = window.find("pin-planner-undo").bounds();
+            let slider_bounds = window.find("pin-filter-slider").bounds();
+            assert!(
+                f32::from(undo_bounds.size.height) >= 28.0,
+                "Undo button should be medium-sized: {undo_bounds:?}"
+            );
+            assert!(
+                f32::from(slider_bounds.size.height) >= 28.0,
+                "Filter slider should use medium multi_slider: {slider_bounds:?}"
+            );
+
+            planner
+        })
+        .unwrap();
+
+    // Scroll Bank A into view and double-click free pin A3 -> assign dropdown opens on the pin.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        assert!(planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::HeaderA, cx)));
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let a3_bounds = window.find("pin-chip-A3").bounds();
+        super::support::double_click(window, "pin-chip-A3", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        let menu_bounds = window.find("pin-planner-pin-assign-menu").bounds();
+        assert!(
+            (f32::from(menu_bounds.origin.x) - f32::from(a3_bounds.center().x)).abs() < 40.0
+                && (f32::from(menu_bounds.origin.y) - f32::from(a3_bounds.center().y)).abs()
+                    < 40.0,
+            "assign dropdown should open directly on the double-clicked pin: pin={a3_bounds:?}, menu={menu_bounds:?}"
+        );
+
+        let item_bounds = window
+            .find_all_by_label("extra_sig")
+            .into_iter()
+            .find(|el| {
+                el.path()
+                    .iter()
+                    .any(|seg| *seg == gpui_kit::ElementId::Name("popup-menu".into()))
+            })
+            .expect("expected popup-menu item for unassigned signal extra_sig")
+            .bounds();
+        gpui_kit::test::TestEventExt::pointer_down(
+            window,
+            item_bounds.center(),
+            gpui_kit::MouseButton::Left,
+            cx,
+        );
+        gpui_kit::test::TestEventExt::pointer_up(
+            window,
+            item_bounds.center(),
+            gpui_kit::MouseButton::Left,
+            cx,
+        );
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Verify A3 is now assigned to extra_sig, menu closed, and no last-action banner exists.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let snap = planner.read(cx).snapshot();
+        assert!(
+            matches!(
+                snap.find_pin("A3").unwrap().status,
+                PinStatus::Assigned(ref a) if a.signal == "extra_sig"
+            ),
+            "selecting extra_sig from pin double-click dropdown should assign A3"
+        );
+        assert!(
+            window.try_find("pin-planner-pin-assign-menu").is_none(),
+            "assign dropdown should dismiss after selecting a signal"
+        );
+        assert!(
+            window.try_find("pin-planner-status-notice").is_none(),
+            "last-action status notice banner should be removed"
+        );
+        assert!(
+            window.try_find("pin-planner-dismiss-notice").is_none(),
+            "dismiss notice button should be removed"
+        );
+
+        // Double-click assigned pin A3 -> should unassign it directly.
+        super::support::double_click(window, "pin-chip-A3", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let snap = planner.read(cx).snapshot();
+        assert!(
+            matches!(snap.find_pin("A3").unwrap().status, PinStatus::Free),
+            "double-clicking an assigned writable pin should unassign it"
+        );
+        assert!(
+            window.try_find("pin-planner-pin-assign-menu").is_none(),
+            "unassigning via double-click should not open the assign menu"
+        );
+        assert!(
+            window.try_find("pin-planner-status-notice").is_none(),
+            "last-action status notice banner must not reappear after unassign"
+        );
+        assert!(
+            planner.read(cx).can_undo(),
+            "double-click unassign should record an undo entry"
+        );
+
+        // Opening the assign menu on A3 and clicking outside dismisses it cleanly.
+        super::support::double_click(window, "pin-chip-A3", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("pin-planner-pin-assign-menu").is_some());
+        window.click("pin-planner-board-badge", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("pin-planner-pin-assign-menu").is_none(),
+            "clicking outside should dismiss the pin assign menu"
+        );
+
+        // Scroll directly to LED0 (Control bank): double-clicking conflict pin LED0 (1 writable
+        // entry + 1 read-only library entry) unassigns the writable entry; double-clicking
+        // read-only LED1 keeps it assigned and reports the read-only reason to workspace status.
+        assert!(planner.update(cx, |p, cx| p.scroll_map_to_pin("LED0", cx)));
+        window.render_frame(cx);
+        window.render_frame(cx);
+        super::support::double_click(window, "pin-chip-LED0", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let snap = planner.read(cx).snapshot();
+        assert_eq!(
+            snap.conflict_pin_count, 0,
+            "double-clicking a conflict pin with a single writable entry should unassign that entry"
+        );
+        assert!(
+            matches!(
+                snap.find_pin("LED0").unwrap().status,
+                PinStatus::Assigned(ref a) if a.read_only
+            ),
+            "read-only library assignment on LED0 must remain intact"
+        );
+
+        // Double-click read-only LED1: must remain assigned and report error in workspace status.
+        super::support::double_click(window, "pin-chip-LED1", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let snap_after = planner.read(cx).snapshot();
+        assert!(
+            matches!(
+                snap_after.find_pin("LED1").unwrap().status,
+                PinStatus::Assigned(ref a) if a.read_only
+            ),
+            "double-clicking a read-only library pin must not unassign it"
+        );
+        assert!(
+            shell
+                .read(cx)
+                .shared
+                .status
+                .borrow()
+                .contains("read-only library"),
+            "double-clicking a read-only library pin should report status in the workspace status bar"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn pin_planner_right_pane_medium_actions_fit_without_clipping_at_1400px_and_scaled(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, project_path, _custom_acf_path) = pin_planner_test_project();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let _planner = shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            shell.open_pin_planner(window, cx)
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // Switch to Conflicts so conflict_sig (which has all 4 medium action buttons:
+        // Pick, Assign, ACF, and Unassign) is visible at row 0.
+        window.click("pin-filter-conflicts", cx);
+        window.render_frame(cx);
+
+        let right_bounds = window.find("pin-planner-right-pane").bounds();
+        let conflicts_tab_bounds = window.find("pin-filter-conflicts").bounds();
+        let unassign_bounds = window.find("pin-unassign-conflict_sig").bounds();
+        assert!(
+            conflicts_tab_bounds.right() <= right_bounds.right() + gpui_kit::px(1.0),
+            "medium filter slider must fit within right pane at 1400px: right={right_bounds:?}, conflicts_tab={conflicts_tab_bounds:?}"
+        );
+        assert!(
+            unassign_bounds.right() <= right_bounds.right() + gpui_kit::px(1.0),
+            "rightmost medium row action button must not clip at 1400px: right={right_bounds:?}, unassign={unassign_bounds:?}"
+        );
+
+        // Activate Pick mode ("Pick…") and verify the row still does not clip.
+        window.click("pin-pick-map-conflict_sig", cx);
+        window.render_frame(cx);
+        let unassign_picking = window.find("pin-unassign-conflict_sig").bounds();
+        assert!(
+            unassign_picking.right() <= right_bounds.right() + gpui_kit::px(1.0),
+            "rightmost medium row action button must not clip while Pick is active: right={right_bounds:?}, unassign={unassign_picking:?}"
+        );
+
+        // Verify 1.25x UI scale also keeps all 4 medium action buttons within the right pane.
+        let mut scaled_theme = LabsTheme::dark();
+        scaled_theme.ui_scale = 1.25;
+        scaled_theme.apply(cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let right_scaled = window.find("pin-planner-right-pane").bounds();
+        let unassign_scaled = window.find("pin-unassign-conflict_sig").bounds();
+        assert!(
+            unassign_scaled.right() <= right_scaled.right() + gpui_kit::px(1.0),
+            "rightmost medium row action button must not clip at 1.25x scale: right={right_scaled:?}, unassign={unassign_scaled:?}"
+        );
+        LabsTheme::dark().apply(cx);
         window.render_frame(cx);
     })
     .unwrap();
