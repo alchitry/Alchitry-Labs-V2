@@ -49,6 +49,9 @@ pub(crate) fn toolbar_action_button(
 
 /// A full-height square toolbar action button highlighted in the Alchitry gold
 /// accent (e.g. when the Hardware Debugger is enabled for project builds).
+///
+/// Uses the same neutral hover and active background fill as
+/// [`toolbar_action_button`] so only the icon foreground is accented.
 pub(crate) fn toolbar_action_button_accent(
     cx: &App,
     id: impl Into<ElementId>,
@@ -57,7 +60,7 @@ pub(crate) fn toolbar_action_button_accent(
 ) -> LabsButton {
     let theme = cx.theme();
     let accent = theme.primary;
-    let (hover, active) = toolbar_button_colors(theme.title_bar, accent);
+    let (hover, active) = toolbar_button_colors(theme.title_bar, theme.foreground);
     toolbar_icon_button_with_colors(cx, id, icon, 0.7, tooltip, hover, active, accent)
 }
 
