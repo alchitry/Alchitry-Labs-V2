@@ -56,11 +56,13 @@ use crate::{
     panels::simulation::state::{ExpandedBitsCache, WaveformViewport},
     services::board_connections::{BoardConnections, BoardSnapshot},
     ui::{
-        BoardConnectionControls, BoardConnectionState, LabsButtonExt, LabsCheckbox as Checkbox,
-        LabsDropdownMenu, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, dropdown_button,
-        fading_tab_close_button, ghost_button, icon_button, labs_switch, multi_slider, multi_slider_compact,
-        primary_button, sash_handle_appearance, secondary_button, tab_close_button, text_input,
-        toggle_button, waveform_graph::DragPanInteraction,
+        BoardConnectionControls, BoardConnectionState, BoundsObserver, LabsButtonExt,
+        LabsCheckbox as Checkbox, LabsDropdownMenu, MultiSlider, MultiSliderOption,
+        SmoothScrollExt, SmoothScrollHandle, danger_button, dropdown_button,
+        fading_tab_close_button, ghost_button, icon_button, labs_switch, multi_slider,
+        multi_slider_compact, popup_shadow, primary_button, sash_handle_appearance,
+        secondary_button, tab_close_button, text_input, toggle_button,
+        waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -72,11 +74,9 @@ const FULL_CAPTURE_WARN_BITS: u32 = 128;
 
 const RADIX_CHOICES: &[(ValueRadix, &str)] = &[
     (ValueRadix::Hex, "Hex"),
-    (ValueRadix::UnsignedDec, "Uint"),
-    (ValueRadix::SignedDec, "Int"),
+    (ValueRadix::UnsignedDec, "Dec"),
     (ValueRadix::Binary, "Bin"),
     (ValueRadix::Ascii, "ASCII"),
-    (ValueRadix::Analog, "Analog"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,6 +141,11 @@ pub(crate) struct HardwareDebuggerPanel {
     // Probe Setup (`debug.json`) state
     pub(crate) config: DebugConfig,
     config_error: Option<String>,
+    clock_picker_open: bool,
+    clock_picker_bounds: Rc<Cell<Bounds<Pixels>>>,
+    clock_search_input: Entity<InputState>,
+    clock_search_query: String,
+    clock_picker_scroll: SmoothScrollHandle,
     signal_filter_input: Entity<InputState>,
     signal_filter: String,
     cached_hierarchy_rev: u64,
@@ -159,7 +164,11 @@ pub(crate) struct HardwareDebuggerPanel {
     auto_reconnect_on_load: bool,
     paused_for_load: Option<PausedForLoad>,
     reconnecting_after_load: bool,
-    live_status: Option<CoreStatus>,
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) live_status: Option<CoreStatus>,
+    /// Tracks an in-flight Arm (`Some(false)`) or Start Stream (`Some(true)`) request so
+    /// the action button flips immediately to Cancel / Stop before the next status poll.
+    pending_capture_mode: Option<bool>,
     last_error: Option<String>,
     last_capture_samples: Option<usize>,
     last_capture_dropped: u32,
@@ -277,6 +286,8 @@ impl HardwareDebuggerPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let clock_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search 1-bit design signals…"));
         let signal_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter project signals…"));
         let holdoff_input = cx.new(|cx| {
@@ -291,6 +302,16 @@ impl HardwareDebuggerPanel {
         });
 
         let mut subscriptions = Vec::new();
+        subscriptions.push(cx.subscribe_in(
+            &clock_search_input,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.clock_search_query = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &signal_filter_input,
             window,
@@ -349,6 +370,11 @@ impl HardwareDebuggerPanel {
             active_tab: DebuggerViewTab::ProbeSetup,
             config: DebugConfig::default(),
             config_error: None,
+            clock_picker_open: false,
+            clock_picker_bounds: Rc::new(Cell::new(Bounds::default())),
+            clock_search_input,
+            clock_search_query: String::new(),
+            clock_picker_scroll: SmoothScrollHandle::default(),
             signal_filter_input,
             signal_filter: String::new(),
             cached_hierarchy_rev: u64::MAX,
@@ -365,6 +391,7 @@ impl HardwareDebuggerPanel {
             paused_for_load: None,
             reconnecting_after_load: false,
             live_status: None,
+            pending_capture_mode: None,
             last_error: None,
             last_capture_samples: None,
             last_capture_dropped: 0,
@@ -426,6 +453,12 @@ impl HardwareDebuggerPanel {
         self.paused_for_load = None;
         self.reconnecting_after_load = false;
         self.live_status = None;
+        self.pending_capture_mode = None;
+        self.clock_picker_open = false;
+        self.clock_search_query.clear();
+        self.clock_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
         self.state = HardwareDebuggerState::default();
         self.cached_hierarchy_rev = u64::MAX;
         self.cached_signal_tree = None;
@@ -744,6 +777,7 @@ impl HardwareDebuggerPanel {
         }
         self.reconnecting_after_load = false;
         self.live_status = None;
+        self.pending_capture_mode = None;
         self.state.disconnect(reason);
         self.notify_tab_group(cx);
         cx.notify();
@@ -760,6 +794,7 @@ impl HardwareDebuggerPanel {
                 device_index: conn.device_index,
             });
             self.live_status = None;
+            self.pending_capture_mode = None;
             self.state
                 .disconnect(Some("Paused while loading bitstream…"));
             self.notify_tab_group(cx);
@@ -894,6 +929,12 @@ impl HardwareDebuggerPanel {
                 self.notify_tab_group(cx);
             }
             DebuggerEvent::Status(status) => {
+                if !matches!(
+                    status.state,
+                    CaptureState::Armed | CaptureState::PostTrigger | CaptureState::Streaming
+                ) {
+                    self.pending_capture_mode = None;
+                }
                 self.live_status = Some(status);
             }
             DebuggerEvent::CaptureComplete {
@@ -902,6 +943,9 @@ impl HardwareDebuggerPanel {
                 streaming_update,
             } => {
                 self.last_error = None;
+                if !streaming_update {
+                    self.pending_capture_mode = None;
+                }
                 self.live_status = Some(status);
                 self.last_capture_samples = Some(capture.samples.len());
                 self.last_capture_dropped = capture.dropped_cycles;
@@ -910,12 +954,14 @@ impl HardwareDebuggerPanel {
                 self.sync_viewport_for_capture(streaming_update, had_waveform);
             }
             DebuggerEvent::Error(err) => {
+                self.pending_capture_mode = None;
                 self.last_error = Some(err.clone());
                 self.state.status_message = format!("Error: {err}");
             }
             DebuggerEvent::Closed => {
                 self.connection = None;
                 self.live_status = None;
+                self.pending_capture_mode = None;
                 if self.state.connected_info.is_some() {
                     self.state.disconnect(Some("Board connection closed."));
                 }
@@ -941,6 +987,7 @@ impl HardwareDebuggerPanel {
             stream_mode: self.state.streaming_mode,
         };
         let _ = conn.commands.try_send(DebuggerCommand::ArmCapture(req));
+        self.pending_capture_mode = Some(self.state.streaming_mode);
         self.state.status_message = if self.state.streaming_mode {
             "Streaming".to_owned()
         } else {
@@ -958,6 +1005,7 @@ impl HardwareDebuggerPanel {
     }
 
     fn stop_capture(&mut self, cx: &mut Context<Self>) {
+        self.pending_capture_mode = None;
         if let Some(conn) = &self.connection {
             let _ = conn.commands.try_send(DebuggerCommand::Stop);
             self.state.status_message = "Stopped".to_owned();
@@ -1024,45 +1072,207 @@ impl HardwareDebuggerPanel {
         cx.notify();
     }
 
-    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
+    /// Medium-sized Probe Setup / Capture segmented toggle embedded on the left of
+    /// each page's unified main toolbar.
+    fn render_tab_slider(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let panel_for_tabs = cx.weak_entity();
-        let tab_slider = multi_slider(
+        MultiSlider::new(
             "dbg-tab-slider",
             vec![
                 MultiSliderOption::new(DebuggerViewTab::ProbeSetup, "Probe Setup", "dbg-tab-setup"),
                 MultiSliderOption::new(DebuggerViewTab::Capture, "Capture", "dbg-tab-capture"),
             ],
             self.active_tab,
-            window,
-            cx,
             move |target, _window, cx| {
                 let _ = panel_for_tabs.update(cx, |this, cx| {
                     if this.active_tab != target {
                         this.active_tab = target;
+                        this.clock_picker_open = false;
                         cx.notify();
                     }
                 });
             },
-        );
+        )
+        .render(window, cx)
+    }
 
-        div()
-            .id("hardware-debugger-toolbar")
+    fn render_clock_picker_popover(
+        &self,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !self.clock_picker_open || self.active_tab != DebuggerViewTab::ProbeSetup {
+            return None;
+        }
+        let theme = cx.theme().clone();
+        let trigger = self.clock_picker_bounds.get();
+        let current_clock = self.current_clock_signal();
+        let query = self.clock_search_query.trim().to_ascii_lowercase();
+        let clock_candidates = self
+            .cached_signal_tree
+            .as_ref()
+            .map(collect_clock_candidates)
+            .unwrap_or_default();
+        let filtered: Vec<&ClockCandidate> = clock_candidates
+            .iter()
+            .filter(|c| query.is_empty() || c.full_path.to_ascii_lowercase().contains(&query))
+            .collect();
+        let detected: Vec<&ClockCandidate> = filtered
+            .iter()
+            .copied()
+            .filter(|c| c.likely_clock)
+            .collect();
+        let others: Vec<&ClockCandidate> = filtered
+            .iter()
+            .copied()
+            .filter(|c| !c.likely_clock)
+            .collect();
+
+        let hover_bg = theme.muted.alpha(0.45);
+        let mut list = div().flex().flex_col().gap_0p5().p_1().w_full();
+        let mut opt_idx = 0usize;
+
+        for (title, items) in [
+            ("Detected Clocks", &detected),
+            ("Other 1-bit Design Signals", &others),
+        ] {
+            if items.is_empty() {
+                continue;
+            }
+            list = list.child(
+                div()
+                    .px_2()
+                    .pt_1p5()
+                    .pb_0p5()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(theme.muted_foreground)
+                    .child(title),
+            );
+            for cand in items {
+                let idx = opt_idx;
+                opt_idx += 1;
+                let active = cand.full_path == current_clock;
+                let path = cand.full_path.clone();
+                let kind_label = cand.kind_label;
+                list = list.child(
+                    div()
+                        .id(("dbg-clock-option", idx))
+                        .test_support()
+                        .w_full()
+                        .px_2()
+                        .py_1()
+                        .rounded_sm()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .when(active, |el| {
+                            el.bg(theme.primary.alpha(0.16))
+                                .text_color(theme.primary)
+                                .font_semibold()
+                        })
+                        .when(!active, |el| {
+                            el.text_color(theme.popover_foreground)
+                                .hover(move |row| row.bg(hover_bg))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_clock_signal(path.clone(), cx);
+                            this.clock_picker_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .font_family(theme.mono_font_family.clone())
+                                .text_xs()
+                                .min_w_0()
+                                .truncate()
+                                .child(cand.full_path.clone()),
+                        )
+                        .child(
+                            div()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded_sm()
+                                .bg(theme.background)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .flex_shrink_0()
+                                .child(kind_label),
+                        ),
+                );
+            }
+        }
+
+        if opt_idx == 0 {
+            list = list.child(
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("No matching 1-bit signals"),
+            );
+        }
+
+        let card = div()
+            .id("dbg-clock-popover")
             .test_support()
-            .w_full()
-            .flex_none()
+            .w(px(288.))
+            .occlude()
             .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .px_2p5()
-            .py_1p5()
-            .bg(theme.title_bar)
-            .border_b_1()
+            .flex_col()
+            .bg(theme.popover)
+            .text_color(theme.popover_foreground)
+            .border_1()
             .border_color(theme.border)
-            .font_family(theme.font_family)
-            .child(tab_slider)
-            .into_any_element()
+            .rounded(theme.radius)
+            .shadow(popup_shadow(theme.is_dark()))
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if !trigger.contains(&event.position) {
+                    this.clock_picker_open = false;
+                    cx.notify();
+                }
+            }))
+            .child(
+                div().p_2().border_b_1().border_color(theme.border).child(
+                    text_input(&self.clock_search_input)
+                        .id("dbg-clock-search")
+                        .xsmall(),
+                ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .max_h(px(240.))
+                    .w_full()
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("dbg-clock-options-scroll")
+                            .max_h(px(240.))
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(list)
+                            .smooth_scroll(&self.clock_picker_scroll),
+                    )
+                    .vertical_scrollbar(self.clock_picker_scroll.scroll_handle()),
+            );
+
+        Some(
+            deferred(
+                anchored()
+                    .attach(trigger, Anchor::BottomLeft)
+                    .anchor(Anchor::TopLeft)
+                    .child(div().pt_1().child(card)),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
     }
 
     fn render_probe_setup_view(
@@ -1152,68 +1362,77 @@ impl HardwareDebuggerPanel {
             })),
         );
 
-        // 2. Clock dropdown populated solely from 1-bit design signals
+        // 2. Rich searchable Clock picker button (popover anchored below)
         let current_clock = self.current_clock_signal();
-        let clock_candidates = self
-            .cached_signal_tree
-            .as_ref()
-            .map(collect_clock_candidates)
-            .unwrap_or_default();
-        let panel_for_clock = cx.entity();
         let clock_label = if current_clock.is_empty() {
             "Select clock…".to_owned()
         } else {
-            current_clock.clone()
+            current_clock
         };
-        let clock_picker = dropdown_button("dbg-clock-picker", clock_label, cx)
-            .xsmall()
-            .disabled_flat(project_info.is_none())
-            .tooltip("Select capture clock from 1-bit signals in the design")
-            .dropdown_menu(move |mut menu, _, _| {
-                if clock_candidates.is_empty() {
-                    return menu.item(
-                        PopupMenuItem::new("No 1-bit signals found in design").disabled(true),
-                    );
-                }
-                let detected: Vec<&ClockCandidate> =
-                    clock_candidates.iter().filter(|c| c.likely_clock).collect();
-                let others: Vec<&ClockCandidate> = clock_candidates
-                    .iter()
-                    .filter(|c| !c.likely_clock)
-                    .collect();
-                for cand in &detected {
-                    let path = cand.full_path.clone();
-                    let label = format!("{} ({})", cand.full_path, cand.kind_label);
-                    let panel = panel_for_clock.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(cand.full_path == current_clock)
-                            .on_click(move |_, _, cx| {
-                                panel.update(cx, |this, cx| {
-                                    this.set_clock_signal(path.clone(), cx);
-                                });
-                            }),
-                    );
-                }
-                if !detected.is_empty() && !others.is_empty() {
-                    menu = menu.separator();
-                }
-                for cand in &others {
-                    let path = cand.full_path.clone();
-                    let label = format!("{} ({})", cand.full_path, cand.kind_label);
-                    let panel = panel_for_clock.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(cand.full_path == current_clock)
-                            .on_click(move |_, _, cx| {
-                                panel.update(cx, |this, cx| {
-                                    this.set_clock_signal(path.clone(), cx);
-                                });
-                            }),
-                    );
-                }
-                menu
-            });
+        let clock_disabled = project_info.is_none();
+        let clock_bounds = self.clock_picker_bounds.clone();
+        let clock_open = self.clock_picker_open;
+        let primary_color = theme.primary;
+        let clock_picker = div()
+            .relative()
+            .child(BoundsObserver::new(move |bounds| {
+                clock_bounds.set(bounds);
+            }))
+            .child(
+                div()
+                    .id("dbg-clock-picker")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_0p5()
+                    .h(px(24.))
+                    .rounded_sm()
+                    .border_1()
+                    .border_color(if clock_open {
+                        primary_color
+                    } else {
+                        theme.border
+                    })
+                    .bg(theme.background)
+                    .when(clock_disabled, |el| el.opacity(0.45))
+                    .when(!clock_disabled, |el| {
+                        el.cursor_pointer()
+                            .hover(move |b| b.border_color(primary_color))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.clock_picker_open = !this.clock_picker_open;
+                                if this.clock_picker_open {
+                                    this.clock_search_query.clear();
+                                    this.clock_search_input.update(cx, |input, cx| {
+                                        input.set_value("", window, cx);
+                                    });
+                                    let handle = this.clock_search_input.read(cx).focus_handle(cx);
+                                    window.focus(&handle, cx);
+                                }
+                                cx.notify();
+                            }))
+                    })
+                    .tooltip(|window, cx| {
+                        crate::ui::labs_tooltip(
+                            "Select capture clock from 1-bit signals in the design",
+                            window,
+                            cx,
+                        )
+                    })
+                    .child(
+                        div()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.foreground)
+                            .child(clock_label),
+                    )
+                    .child(
+                        Icon::new(IconName::ChevronDown)
+                            .size(px(12.))
+                            .text_color(theme.muted_foreground),
+                    ),
+            );
 
         // 3. RAM Depth single-select dropdown (NOT a multi-slider)
         let current_ram_depth = self.config.ram_depth;
@@ -1293,26 +1512,33 @@ impl HardwareDebuggerPanel {
             || selected_signals.is_empty()
             || exceeds_cap;
 
+        let tab_slider = self.render_tab_slider(window, cx);
         let config_bar = div()
+            .id("hardware-debugger-toolbar")
+            .test_support()
+            .w_full()
             .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
-            .gap_x_4()
+            .gap_x_3()
             .gap_y_2()
-            .px_3()
-            .py_2()
+            .px_2p5()
+            .py_1p5()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.secondary.alpha(0.28))
+            .bg(theme.title_bar)
+            .font_family(theme.font_family.clone())
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap_x_4()
+                    .gap_x_3()
                     .gap_y_2()
+                    .child(tab_slider)
+                    .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
                     .child(
                         div()
                             .flex()
@@ -1908,12 +2134,15 @@ impl HardwareDebuggerPanel {
         let theme = cx.theme().clone();
         let connected = self.connection.is_some();
         let has_core = self.state.connected_info.is_some();
-        let is_running = self.live_status.as_ref().is_some_and(|s| {
-            matches!(
-                s.state,
-                CaptureState::Armed | CaptureState::PostTrigger | CaptureState::Streaming
-            )
-        });
+        let is_streaming_active = matches!(
+            self.live_status.as_ref().map(|s| s.state),
+            Some(CaptureState::Streaming)
+        ) || self.pending_capture_mode == Some(true);
+        let is_trigger_armed = matches!(
+            self.live_status.as_ref().map(|s| s.state),
+            Some(CaptureState::Armed | CaptureState::PostTrigger)
+        ) || self.pending_capture_mode == Some(false);
+        let is_running = is_streaming_active || is_trigger_armed;
         let masking_enabled = self.state.supports_signal_masking();
         let supports_rle = self.state.supports_rle();
         let supports_stream = self.state.supports_streaming();
@@ -1947,7 +2176,7 @@ impl HardwareDebuggerPanel {
 
         let capture_mode_slider = supports_stream.then(|| {
             let panel = cx.weak_entity();
-            multi_slider_compact(
+            MultiSlider::new(
                 "dbg-capture-mode-slider",
                 vec![
                     MultiSliderOption::new(false, "Trigger", "dbg-mode-trigger")
@@ -1956,8 +2185,6 @@ impl HardwareDebuggerPanel {
                         .tooltip("Continuously stream live captures"),
                 ],
                 self.state.streaming_mode,
-                window,
-                cx,
                 move |streaming, _window, cx| {
                     let _ = panel.update(cx, |this, cx| {
                         if this.state.streaming_mode != streaming {
@@ -1967,35 +2194,50 @@ impl HardwareDebuggerPanel {
                     });
                 },
             )
+            .compact()
+            .disabled(is_running)
+            .render(window, cx)
         });
 
-        let arm_btn = primary_button(
-            "dbg-arm-capture",
-            if self.state.streaming_mode {
-                "Start Stream"
-            } else {
-                "Arm"
-            },
-            cx,
-        )
-        .small()
-        .flex_shrink_0()
-        .disabled_flat(!has_core)
-        .icon(Icon::default().path("alchitry/icons/play.svg"))
-        .on_click(cx.listener(|this, _, _, cx| this.arm_capture(cx)));
+        let arm_or_stop_btn: AnyElement = if is_streaming_active {
+            danger_button("dbg-arm-capture", "Stop", cx)
+                .small()
+                .flex_shrink_0()
+                .disabled_flat(!has_core)
+                .icon(Icon::default().path("alchitry/icons/pause.svg"))
+                .on_click(cx.listener(|this, _, _, cx| this.stop_capture(cx)))
+                .into_any_element()
+        } else if is_trigger_armed {
+            danger_button("dbg-arm-capture", "Cancel", cx)
+                .small()
+                .flex_shrink_0()
+                .disabled_flat(!has_core)
+                .icon(Icon::default().path("alchitry/icons/close.svg"))
+                .on_click(cx.listener(|this, _, _, cx| this.stop_capture(cx)))
+                .into_any_element()
+        } else {
+            primary_button(
+                "dbg-arm-capture",
+                if self.state.streaming_mode {
+                    "Start Stream"
+                } else {
+                    "Arm"
+                },
+                cx,
+            )
+            .small()
+            .flex_shrink_0()
+            .disabled_flat(!has_core)
+            .icon(Icon::default().path("alchitry/icons/play.svg"))
+            .on_click(cx.listener(|this, _, _, cx| this.arm_capture(cx)))
+            .into_any_element()
+        };
 
         let force_btn = secondary_button("dbg-force-trigger", "Force Trigger", cx)
             .small()
             .flex_shrink_0()
-            .disabled_flat(!has_core || self.state.streaming_mode)
+            .disabled_flat(!has_core || self.state.streaming_mode || is_streaming_active)
             .on_click(cx.listener(|this, _, _, cx| this.force_trigger(cx)));
-
-        let stop_btn = secondary_button("dbg-stop-capture", "Stop", cx)
-            .small()
-            .flex_shrink_0()
-            .disabled_flat(!has_core || !is_running)
-            .icon(Icon::default().path("alchitry/icons/pause.svg"))
-            .on_click(cx.listener(|this, _, _, cx| this.stop_capture(cx)));
 
         // Single authoritative status pill (no redundant FSM badge + status sentence)
         let (status_text, status_color) = if let Some(err) = &self.last_error {
@@ -2047,30 +2289,36 @@ impl HardwareDebuggerPanel {
             }
         };
 
+        let tab_slider = self.render_tab_slider(window, cx);
         let row1 = div()
+            .id("hardware-debugger-toolbar")
+            .test_support()
+            .w_full()
             .flex_none()
             .flex()
             .flex_wrap()
             .items_center()
             .justify_between()
             .gap_2()
-            .px_3()
+            .px_2p5()
             .py_1p5()
             .border_b_1()
             .border_color(theme.border)
-            .bg(theme.secondary.alpha(0.3))
+            .bg(theme.title_bar)
+            .font_family(theme.font_family.clone())
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_2()
+                    .child(tab_slider)
+                    .child(div().w(px(1.)).h(px(20.)).bg(theme.border))
                     .child(connection_controls)
                     .child(div().w(px(1.)).h(px(18.)).bg(theme.border))
                     .children(capture_mode_slider)
-                    .child(arm_btn)
-                    .child(force_btn)
-                    .child(stop_btn),
+                    .child(arm_or_stop_btn)
+                    .child(force_btn),
             )
             .child(
                 div()
@@ -2515,19 +2763,20 @@ impl HardwareDebuggerPanel {
             let row_enabled = !masking_enabled || row.enabled;
             let parent_key = CaptureRowKey::Signal(row.lucid_path.clone());
             let is_selected = self.selected_capture_row.as_ref() == Some(&parent_key);
-            let trig_active = row.trigger_rule != TriggerRule::DontCare;
-            let trig_label = trigger_rule_badge(row.trigger_rule);
+            let trig_active = row.has_active_trigger();
+            let value_radix = row.effective_value_radix();
+            let canvas_radix = row.effective_canvas_radix();
             let radix_label = radix_badge(row.radix);
             let can_expand = row.width > 1 && row.width <= MAX_EXPANDABLE_BIT_CHILDREN;
             let is_expanded = can_expand && self.expanded_capture_signals.contains(&row.lucid_path);
             let raw_wave_sig = self.state.wave_signal(&row.lucid_path).cloned();
             let mut wave_sig = raw_wave_sig.clone();
             if let Some(sig) = wave_sig.as_mut() {
-                sig.signed = row.radix == ValueRadix::SignedDec;
+                sig.signed = row.signed;
             }
             let value_text = if has_wave && row_enabled {
                 self.state
-                    .formatted_value_at(&row.lucid_path, inspect_ps, row.radix)
+                    .formatted_value_at(&row.lucid_path, inspect_ps, value_radix, row.signed)
                     .unwrap_or_else(|| "—".to_owned())
             } else {
                 "—".to_owned()
@@ -2537,7 +2786,7 @@ impl HardwareDebuggerPanel {
             visual_row_keys.push(parent_key.clone());
             canvas_rows.push(DebuggerCanvasRow {
                 signal: wave_sig,
-                radix: row.radix,
+                radix: canvas_radix,
                 enabled: row_enabled,
                 selected: is_selected,
                 has_trigger: trig_active,
@@ -2545,32 +2794,86 @@ impl HardwareDebuggerPanel {
 
             let panel_for_radix = cx.entity();
             let current_radix = row.radix;
+            let row_signed = row.signed;
+            let row_analog = row.analog;
             let radix_cell: AnyElement = if row.width > 1 {
-                dropdown_button(("dbg-radix", idx), radix_label, cx)
-                    .xsmall()
-                    .tooltip("Display radix")
-                    .dropdown_menu(move |mut menu, _, _| {
-                        for &(r, lbl) in RADIX_CHOICES {
-                            let panel = panel_for_radix.clone();
-                            menu = menu.item(
-                                PopupMenuItem::new(lbl)
-                                    .checked(r == current_radix)
-                                    .on_click(move |_, _, cx| {
-                                        panel.update(cx, |this, cx| {
-                                            this.state.set_signal_radix(idx, r);
-                                            cx.notify();
-                                        });
-                                    }),
-                            );
-                        }
-                        menu
-                    })
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_0p5()
+                    .child(
+                        dropdown_button(("dbg-radix", idx), radix_label, cx)
+                            .xsmall()
+                            .tooltip("Value display radix")
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for &(r, lbl) in RADIX_CHOICES {
+                                    let panel = panel_for_radix.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(lbl)
+                                            .checked(r == current_radix)
+                                            .on_click(move |_, _, cx| {
+                                                panel.update(cx, |this, cx| {
+                                                    this.state.set_signal_radix(idx, r);
+                                                    cx.notify();
+                                                });
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
+                    .child(
+                        toggle_button(("dbg-signed", idx), "±", row_signed, cx)
+                            .xsmall()
+                            .tooltip("Interpret as signed (two's complement)")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.toggle_signal_signed(idx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        toggle_button(("dbg-analog", idx), "∿", row_analog, cx)
+                            .xsmall()
+                            .tooltip("Display as analog waveform")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.toggle_signal_analog(idx);
+                                cx.notify();
+                            })),
+                    )
                     .into_any_element()
             } else {
                 div()
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child("1b")
+                    .into_any_element()
+            };
+
+            let trig_cell: AnyElement = if row.width <= 1 {
+                let trig_label = trigger_rule_badge(row.bit_trigger(0));
+                toggle_button(("dbg-trig", idx), trig_label, trig_active, cx)
+                    .xsmall()
+                    .tooltip("Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.state.cycle_trigger_rule(idx);
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            } else {
+                let (summary_label, summary_tip) = multibit_trigger_summary(row);
+                let expand_for_trig = row.lucid_path.clone();
+                toggle_button(("dbg-trig", idx), summary_label, trig_active, cx)
+                    .xsmall()
+                    .tooltip(summary_tip)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.expanded_capture_signals
+                            .insert(expand_for_trig.clone());
+                        cx.notify();
+                    }))
                     .into_any_element()
             };
 
@@ -2703,24 +3006,15 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         div()
-                            .w(px(58.))
+                            .w(px(62.))
                             .flex()
                             .justify_center()
                             .flex_shrink_0()
-                            .child(
-                                toggle_button(("dbg-trig", idx), trig_label, trig_active, cx)
-                                    .xsmall()
-                                    .tooltip("Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.state.cycle_trigger_rule(idx);
-                                        cx.notify();
-                                    })),
-                            ),
+                            .child(trig_cell),
                     )
                     .child(
                         div()
-                            .w(px(64.))
+                            .w(px(118.))
                             .flex()
                             .justify_center()
                             .flex_shrink_0()
@@ -2775,6 +3069,9 @@ impl HardwareDebuggerPanel {
                         "—".to_owned()
                     };
 
+                    let bit_rule = row.bit_trigger(bit as usize);
+                    let bit_trig_active = bit_rule != TriggerRule::DontCare;
+                    let bit_trig_label = trigger_rule_badge(bit_rule);
                     let bit_visual_idx = visual_row_keys.len();
                     visual_row_keys.push(bit_key.clone());
                     canvas_rows.push(DebuggerCanvasRow {
@@ -2782,7 +3079,7 @@ impl HardwareDebuggerPanel {
                         radix: ValueRadix::Binary,
                         enabled: row_enabled,
                         selected: bit_selected,
-                        has_trigger: false,
+                        has_trigger: bit_trig_active,
                     });
 
                     let bit_row_bg = if bit_selected {
@@ -2837,10 +3134,34 @@ impl HardwareDebuggerPanel {
                                             .child(format!("{}[{bit}]", row.lucid_path)),
                                     ),
                             )
-                            .child(div().w(px(58.)).flex_shrink_0())
                             .child(
                                 div()
-                                    .w(px(64.))
+                                    .w(px(62.))
+                                    .flex()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        toggle_button(
+                                            ("dbg-bit-trig", bit_elem_id),
+                                            bit_trig_label,
+                                            bit_trig_active,
+                                            cx,
+                                        )
+                                        .xsmall()
+                                        .tooltip("Cycle per-bit trigger rule (—, 0, 1, ↑, ↓, ↕)")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.state
+                                                    .cycle_bit_trigger_rule(idx, bit as usize);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(118.))
                                     .flex()
                                     .justify_center()
                                     .flex_shrink_0()
@@ -2909,7 +3230,7 @@ impl HardwareDebuggerPanel {
                     .child(div().flex_1().min_w_0().child("Signal"))
                     .child(
                         div()
-                            .w(px(58.))
+                            .w(px(62.))
                             .flex()
                             .items_center()
                             .justify_center()
@@ -2927,7 +3248,7 @@ impl HardwareDebuggerPanel {
                                 )
                             }),
                     )
-                    .child(div().w(px(64.)).flex().justify_center().child("Radix"))
+                    .child(div().w(px(118.)).flex().justify_center().child("Format"))
                     .child(div().w(px(76.)).flex().justify_end().child("Value")),
             )
             .child(
@@ -2983,10 +3304,15 @@ impl HardwareDebuggerPanel {
                     "Connect to a Board",
                     "Connect to an instrumented Alchitry board above to capture waveforms. You can set triggers and radices on the left.",
                 )
+            } else if is_streaming_active {
+                (
+                    "Streaming Live…",
+                    "Waiting for streamed samples from the FPGA, or click Stop above.",
+                )
             } else if is_running {
                 (
                     "Armed — Waiting for Trigger",
-                    "Waiting for the trigger condition on the FPGA, or click Force Trigger above to capture immediately.",
+                    "Waiting for the trigger condition on the FPGA, or click Force Trigger or Cancel above.",
                 )
             } else {
                 (
@@ -3055,8 +3381,8 @@ impl HardwareDebuggerPanel {
                         .with_handle_appearance(sash_handle_appearance())
                         .child(
                             resizable_panel()
-                                .size(px(410.0))
-                                .size_range(px(280.0)..px(760.0))
+                                .size(px(470.0))
+                                .size_range(px(340.0)..px(820.0))
                                 .child(signal_list_pane),
                         )
                         .child(
@@ -3073,11 +3399,11 @@ impl HardwareDebuggerPanel {
 impl Render for HardwareDebuggerPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let toolbar = self.render_toolbar(window, cx);
         let body = match self.active_tab {
             DebuggerViewTab::ProbeSetup => self.render_probe_setup_view(window, cx),
             DebuggerViewTab::Capture => self.render_capture_view(window, cx),
         };
+        let clock_popover = self.render_clock_picker_popover(window, cx);
 
         div()
             .id("hardware-debugger-panel")
@@ -3089,8 +3415,8 @@ impl Render for HardwareDebuggerPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .font_family(theme.font_family)
-            .child(toolbar)
             .child(body)
+            .children(clock_popover)
     }
 }
 
@@ -3113,14 +3439,60 @@ fn trigger_rule_badge(rule: TriggerRule) -> &'static str {
     }
 }
 
+fn multibit_trigger_summary(row: &state::SignalRowState) -> (String, String) {
+    let active_count = row.active_trigger_count();
+    if active_count == 0 {
+        return (
+            "—".to_owned(),
+            "Expand bits to set per-bit hardware triggers".to_owned(),
+        );
+    }
+
+    let mut details: Vec<String> = Vec::new();
+    for (bit, &rule) in row.bit_triggers.iter().enumerate() {
+        if rule != TriggerRule::DontCare {
+            if details.len() < 6 {
+                details.push(format!(
+                    "{}[{bit}]={}",
+                    row.lucid_path,
+                    trigger_rule_badge(rule)
+                ));
+            } else {
+                details.push("…".to_owned());
+                break;
+            }
+        }
+    }
+    let tooltip = format!("{} — click to edit per-bit triggers", details.join(", "));
+
+    // If every bit of a <=16-bit signal has a concrete 0/1 level match, display `=0x...`.
+    if row.width <= 16
+        && row.bit_triggers.len() == row.width as usize
+        && row
+            .bit_triggers
+            .iter()
+            .all(|&r| matches!(r, TriggerRule::Low | TriggerRule::High))
+    {
+        let mut val = 0u32;
+        for (bit, &rule) in row.bit_triggers.iter().enumerate() {
+            if rule == TriggerRule::High {
+                val |= 1u32 << bit;
+            }
+        }
+        let hex_digits = (row.width as usize).div_ceil(4);
+        return (format!("=0x{val:0hex_digits$X}"), tooltip);
+    }
+
+    (format!("{active_count}b"), tooltip)
+}
+
 fn radix_badge(radix: ValueRadix) -> &'static str {
     match radix {
         ValueRadix::Hex => "Hex",
-        ValueRadix::UnsignedDec => "Uint",
-        ValueRadix::SignedDec => "Int",
+        ValueRadix::UnsignedDec | ValueRadix::SignedDec => "Dec",
         ValueRadix::Binary => "Bin",
         ValueRadix::Ascii => "ASCII",
-        ValueRadix::Analog => "Analog",
+        ValueRadix::Analog => "Dec",
         ValueRadix::Enum => "Enum",
     }
 }

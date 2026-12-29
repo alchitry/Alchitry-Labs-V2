@@ -1,6 +1,6 @@
 use alchitry_interface::debugger::{
-    CAP_COMPACTOR, CAP_POW2_PACK, CAP_PRETRIGGER, CoreInfo, DebugProfile, DecodedCapture,
-    DecodedSample,
+    CAP_COMPACTOR, CAP_POW2_PACK, CAP_PRETRIGGER, CaptureState, CoreInfo, CoreStatus, DebugProfile,
+    DecodedCapture, DecodedSample, TriggerRule,
 };
 use alchitry_project::{
     DebugConfig, DebugManifest, DebugProbeSignal, DebugProfileChoice, ResolvedDebugProfile,
@@ -78,16 +78,15 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             window.click(ram_item.path().last().unwrap().clone(), cx);
             window.render_frame(cx);
 
-            // Clock picker lists real 1-bit design signals (e.g. `clk (in)`).
+            // Rich searchable Clock picker popover lists detected clocks and 1-bit design signals.
             window.click("dbg-clock-picker", cx);
             window.render_frame(cx);
-            let clk_item = window
-                .within("dropdown-menu:Name(\"dbg-clock-picker\")")
-                .find_by_label("clk (in)");
-            window
-                .within("dropdown-menu:Name(\"dbg-clock-picker\")")
-                .click(clk_item.path().last().unwrap().clone(), cx);
+            assert!(window.try_find("dbg-clock-popover").is_some());
+            assert!(window.try_find("dbg-clock-search").is_some());
+            assert!(window.try_find(("dbg-clock-option", 0usize)).is_some());
+            window.click(("dbg-clock-option", 0usize), cx);
             window.render_frame(cx);
+            assert!(window.try_find("dbg-clock-popover").is_none());
 
             // Select Balanced profile via the MultiSlider.
             window.click("dbg-prof-balanced", cx);
@@ -167,12 +166,30 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(window.try_find("dbg-probe-limit-error").is_some());
             assert!(window.try_find("dbg-probe-limit-warning").is_none());
 
-            // Switch to Capture tab: board connection and trigger controls live here.
+            // Switch to Capture tab: unified toolbar swaps to board connection & trigger controls
+            // with NO separate Stop button (Arm/Start Stream toggles to Cancel/Stop).
             window.click("dbg-tab-capture", cx);
             window.render_frame(cx);
-            assert!(window.try_find("dbg-device-picker").is_some());
-            assert!(window.try_find("dbg-arm-capture").is_some());
-            assert!(window.try_find("dbg-force-trigger").is_some());
+            assert!(
+                window
+                    .within("hardware-debugger-toolbar")
+                    .try_find("dbg-device-picker")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("hardware-debugger-toolbar")
+                    .try_find("dbg-arm-capture")
+                    .is_some()
+            );
+            assert!(
+                window
+                    .within("hardware-debugger-toolbar")
+                    .try_find("dbg-force-trigger")
+                    .is_some()
+            );
+            assert!(window.try_find("dbg-stop-capture").is_none());
+            assert!(window.try_find("dbg-include-in-build").is_none());
             layout
         })
         .unwrap();
@@ -326,25 +343,91 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             Some(1)
         );
 
-        // Radix dropdown lives in Capture for multi-bit signals.
+        // Arm/Start Stream toggles to Cancel (armed) and Stop (streaming) without a separate Stop button.
+        panel.update(cx, |panel, cx| {
+            panel.live_status = Some(CoreStatus {
+                state: CaptureState::Armed,
+                wrapped: false,
+                overflow_seen: false,
+                fifo_avail_words: 0,
+                write_ptr: 0,
+                last_fill: 0,
+                sample_count: 0,
+                trigger_pos: 0,
+                dropped_cycles: 0,
+            });
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Cancel").is_some());
+        assert!(window.try_find("dbg-stop-capture").is_none());
+
+        panel.update(cx, |panel, cx| {
+            if let Some(status) = panel.live_status.as_mut() {
+                status.state = CaptureState::Streaming;
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Stop").is_some());
+        assert!(window.try_find("dbg-stop-capture").is_none());
+
+        panel.update(cx, |panel, cx| {
+            panel.live_status = None;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // Radix dropdown uses "Dec" (not "Uint"/"Int"), with independent Signed (±) and Analog (∿) toggles.
         assert!(window.try_find(("dbg-radix", 1usize)).is_some());
         window.click(("dbg-radix", 1usize), cx);
         window.render_frame(cx);
-        let uint_item = window.find_by_label("Uint");
-        window.click(uint_item.path().last().unwrap().clone(), cx);
+        let dec_item = window.find_by_label("Dec");
+        window.click(dec_item.path().last().unwrap().clone(), cx);
         window.render_frame(cx);
         assert_eq!(panel.read(cx).state.rows[1].radix, ValueRadix::UnsignedDec);
+        assert!(!panel.read(cx).state.rows[1].signed);
+        assert!(!panel.read(cx).state.rows[1].analog);
 
-        // Expanding a multi-bit signal in Capture shows its individual 1-bit rows (`bus[0]`..`bus[7]`).
-        assert!(window.try_find(("dbg-row-expand", 0usize)).is_none()); // 1-bit `flag`
+        window.click(("dbg-signed", 1usize), cx);
+        window.render_frame(cx);
+        assert!(panel.read(cx).state.rows[1].signed);
+        assert_eq!(
+            panel.read(cx).state.rows[1].effective_value_radix(),
+            ValueRadix::SignedDec
+        );
+
+        window.click(("dbg-analog", 1usize), cx);
+        window.render_frame(cx);
+        assert!(panel.read(cx).state.rows[1].analog);
+        assert_eq!(
+            panel.read(cx).state.rows[1].effective_value_radix(),
+            ValueRadix::SignedDec
+        );
+        assert_eq!(
+            panel.read(cx).state.rows[1].effective_canvas_radix(),
+            ValueRadix::Analog
+        );
+
+        // Clicking a multi-bit row's Trig summary expands individual bits so per-bit triggers can be set.
+        assert!(window.try_find(("dbg-row-expand", 0usize)).is_none()); // 1-bit `a`
         assert!(window.try_find(("dbg-row-expand", 1usize)).is_some()); // 8-bit `bus`
         let bit0_id = 1u64 << 16;
         let bit7_id = (1u64 << 16) | 7;
         assert!(window.try_find(("dbg-bit-row", bit0_id)).is_none());
-        window.click(("dbg-row-expand", 1usize), cx);
+        window.click(("dbg-trig", 1usize), cx);
         window.render_frame(cx);
         assert!(window.try_find(("dbg-bit-row", bit0_id)).is_some());
         assert!(window.try_find(("dbg-bit-row", bit7_id)).is_some());
+
+        // Set per-bit trigger on `bus[0]` (DontCare -> Low -> High -> Rising) and verify hardware rules.
+        window.click(("dbg-bit-trig", bit0_id), cx);
+        window.click(("dbg-bit-trig", bit0_id), cx);
+        window.click(("dbg-bit-trig", bit0_id), cx);
+        window.render_frame(cx);
+        let rules = panel.read(cx).state.build_trigger_rules();
+        assert_eq!(rules[1], TriggerRule::Rising); // bus.lsb == 1, bit 0 => hardware bit 1
+        assert_eq!(rules[2], TriggerRule::DontCare);
 
         // Clicking an individual bit row selects that bit for edge navigation.
         window.click(("dbg-bit-row", bit0_id), cx);
