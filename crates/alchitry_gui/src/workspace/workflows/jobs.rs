@@ -252,6 +252,9 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.focus_existing_board_simulation_panel(window, cx) {
+            return;
+        }
         self.with_unsaved_confirmation(
             "launch the interactive simulator".to_owned(),
             false,

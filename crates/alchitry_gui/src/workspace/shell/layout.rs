@@ -1147,6 +1147,25 @@ impl WorkspaceShell {
         Some(panel)
     }
 
+    pub(in crate::workspace) fn focus_existing_board_simulation_panel(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.prune_closed_editor_panels(cx);
+        let Some(panel) = self.board_simulations.first().cloned() else {
+            return false;
+        };
+        let departure = self.snapshot_current_editor_departure(window, cx);
+        self.dock_area.update(cx, |area, cx| {
+            area.select_panel(PanelId::from(panel.entity_id()), window, cx);
+        });
+        panel.read(cx).focus_handle(cx).focus(window, cx);
+        self.record_non_editor_panel_visit(departure, panel.entity_id());
+        cx.notify();
+        true
+    }
+
     pub(crate) fn open_board_simulation_panel(
         &mut self,
         project_path: PathBuf,
@@ -1156,19 +1175,8 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<BoardSimulationPanel> {
-        self.prune_closed_editor_panels(cx);
-        if let Some(panel) = self.board_simulations.first().cloned() {
-            let departure = self.snapshot_current_editor_departure(window, cx);
-            self.dock_area.update(cx, |area, cx| {
-                area.select_panel(PanelId::from(panel.entity_id()), window, cx);
-            });
-            panel.update(cx, |panel, cx| {
-                panel.reload_project(project_path, board, component_library, window, cx);
-            });
-            panel.read(cx).focus_handle(cx).focus(window, cx);
-            self.record_non_editor_panel_visit(departure, panel.entity_id());
-            cx.notify();
-            return panel;
+        if self.focus_existing_board_simulation_panel(window, cx) {
+            return self.board_simulations[0].clone();
         }
 
         let shell = cx.entity().downgrade();

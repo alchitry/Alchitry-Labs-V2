@@ -44,10 +44,10 @@ use crate::{
     },
     services::project::load_saved_workspace_with_library,
     ui::{
-        LabsButtonExt, LabsDropdownMenu, PanelToolbar, danger_button, dropdown_button,
-        fading_tab_close_button, icon_button, primary_button, sash_handle_appearance,
-        secondary_button, secondary_icon_button, svg_image::ScalableSvgLayer, tab_close_button,
-        text_input, toggle_button,
+        LabsButtonExt, LabsDropdownMenu, PanelToolbar, SmoothEditorScroll, SmoothScrollEditor,
+        danger_button, dropdown_button, fading_tab_close_button, icon_button, primary_button,
+        sash_handle_appearance, secondary_button, secondary_icon_button,
+        svg_image::ScalableSvgLayer, tab_close_button, text_input, toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -76,6 +76,7 @@ struct BoardSimInputs {
     capture_seconds_input: Entity<InputState>,
     capture_seconds_subscription: Subscription,
     uart_editor: Entity<EditorState>,
+    uart_smooth_scroll: SmoothEditorScroll,
     uart_keystroke_interceptor: Subscription,
     uart_cpb_input: Entity<InputState>,
     uart_cpb_subscription: Subscription,
@@ -114,6 +115,7 @@ pub(crate) struct BoardSimulationPanel {
     uart_open: bool,
     uart_resizable: Entity<ResizableState>,
     uart_editor: Entity<EditorState>,
+    uart_smooth_scroll: SmoothEditorScroll,
     _uart_keystroke_interceptor: Subscription,
     uart_buffer: TerminalBuffer,
     uart_pending_utf8: Vec<u8>,
@@ -332,6 +334,7 @@ impl BoardSimulationPanel {
             editor.set_readonly(true, cx);
             editor
         });
+        let uart_smooth_scroll = SmoothEditorScroll::new(&uart_editor);
         let panel_window_id = window.window_handle().window_id();
         let panel_for_uart_keys = cx.entity().downgrade();
         let uart_keystroke_interceptor = cx.intercept_keystrokes(move |event, event_window, cx| {
@@ -385,6 +388,7 @@ impl BoardSimulationPanel {
             capture_seconds_input,
             capture_seconds_subscription,
             uart_editor,
+            uart_smooth_scroll,
             uart_keystroke_interceptor,
             uart_cpb_input,
             uart_cpb_subscription,
@@ -424,6 +428,7 @@ impl BoardSimulationPanel {
             uart_open: false,
             uart_resizable,
             uart_editor: inputs.uart_editor,
+            uart_smooth_scroll: inputs.uart_smooth_scroll,
             _uart_keystroke_interceptor: inputs.uart_keystroke_interceptor,
             uart_buffer: TerminalBuffer::default(),
             uart_pending_utf8: Vec::new(),
@@ -505,6 +510,7 @@ impl BoardSimulationPanel {
             uart_open: false,
             uart_resizable,
             uart_editor: inputs.uart_editor,
+            uart_smooth_scroll: inputs.uart_smooth_scroll,
             _uart_keystroke_interceptor: inputs.uart_keystroke_interceptor,
             uart_buffer,
             uart_pending_utf8,
@@ -539,19 +545,6 @@ impl BoardSimulationPanel {
             _poll_task: None,
             sent_commands: Rc::new(RefCell::new(Vec::new())),
         }
-    }
-
-    pub(crate) fn reload_project(
-        &mut self,
-        project_path: PathBuf,
-        board: Option<Board>,
-        component_library: ComponentLibrary,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.project_path = project_path;
-        self.component_library = component_library;
-        self.start_compile_and_run(board, window, cx);
     }
 
     pub(crate) fn notify_tab_group(&self, cx: &mut App) {
@@ -841,6 +834,7 @@ impl BoardSimulationPanel {
         if current_text != updated_text
             && let Some((range, replacement)) = minimal_text_edit(&current_text, &updated_text)
         {
+            self.uart_smooth_scroll.stop();
             self.uart_editor.update(cx, |state, cx| {
                 let had_selection = state
                     .selections()
@@ -858,6 +852,7 @@ impl BoardSimulationPanel {
                 state.set_scroll_y_f64(-1_000_000_000.0, cx);
             });
         } else {
+            self.uart_smooth_scroll.stop();
             self.uart_editor.update(cx, |state, cx| {
                 let had_selection = state
                     .selections()
@@ -1698,19 +1693,23 @@ impl BoardSimulationPanel {
             None
         };
         let editor_state = self.uart_editor.clone();
-        let editor = Editor::new(&self.uart_editor)
-            .gutter_style(GutterStyle::default())
-            .aria_label("Virtual UART terminal output")
-            .size_full()
-            .bordered(false)
-            .appearance(false)
-            .readonly(true)
-            .context_menu(move |menu, _, cx| {
-                let capabilities = editor_state.read(cx).context_menu_capabilities();
-                default_context_menu(menu, capabilities)
-                    .separator()
-                    .menu("Clear All", Box::new(ClearBoardSimUart))
-            });
+        let editor = SmoothScrollEditor::new(
+            "smooth-scroll-board-sim-uart",
+            &self.uart_smooth_scroll,
+            Editor::new(&self.uart_editor)
+                .gutter_style(GutterStyle::default())
+                .aria_label("Virtual UART terminal output")
+                .size_full()
+                .bordered(false)
+                .appearance(false)
+                .readonly(true)
+                .context_menu(move |menu, _, cx| {
+                    let capabilities = editor_state.read(cx).context_menu_capabilities();
+                    default_context_menu(menu, capabilities)
+                        .separator()
+                        .menu("Clear All", Box::new(ClearBoardSimUart))
+                }),
+        );
 
         Some(
             div()

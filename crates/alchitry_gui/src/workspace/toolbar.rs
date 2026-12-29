@@ -678,7 +678,7 @@ const BOARD_SIM_VIEWBOX: f32 = 24.0;
 const BOARD_SIM_STROKE_WIDTH: f32 = 2.0;
 const BOARD_SIM_DASH_COUNT: usize = 8;
 const BOARD_SIM_DASH_LEN: f32 = 4.6;
-const BOARD_SIM_MARCH_STEP: Duration = Duration::from_millis(900);
+const BOARD_SIM_MARCH_STEP: Duration = Duration::from_millis(1600);
 
 /// Maps arc length `s` clockwise along the 16×16 rounded-rect centerline
 /// (`x, y ∈ [4, 20]`, corner radius `1.0`) matching `board_sim.svg`'s `24×24` viewBox.
