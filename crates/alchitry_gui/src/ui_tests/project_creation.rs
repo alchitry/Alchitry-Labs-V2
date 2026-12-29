@@ -725,7 +725,23 @@ fn new_project_dialog_resizes_template_list_and_wraps_boards_when_narrow(cx: &mu
     })
     .unwrap();
 
-    // At the minimum window width the board buttons wrap instead of being clipped.
+    // At the 500px minimum dialog width, both 4-board rows fit without clipping.
+    let min_dialog_size = size(px(500.), taller_size.height);
+    cx.simulate_window_resize(project_dialog, min_dialog_size);
+    cx.update_window(project_dialog, |_, window, cx| {
+        window.render_frame(cx);
+        let viewport_width = px(0.) + window.viewport_size().width;
+        for index in 0..BOARD_DISPLAY_ORDER.len() {
+            let bounds = window.find(format!("new-project-board-{index}")).bounds();
+            assert!(
+                bounds.left() >= px(0.) && bounds.right() <= viewport_width,
+                "board {index} at {bounds:?} is clipped by a {viewport_width:?} wide window"
+            );
+        }
+    })
+    .unwrap();
+
+    // At narrower widths the board sliders reflow to 2 per row instead of clipping.
     let narrow_size = size(px(360.), taller_size.height);
     cx.simulate_window_resize(project_dialog, narrow_size);
     cx.update_window(project_dialog, |_, window, cx| {

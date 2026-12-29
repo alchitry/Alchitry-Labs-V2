@@ -6,10 +6,9 @@ use std::{
 
 use alchitry_project::NewFileKind;
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt},
+    base::{StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
+        ActiveTheme, Icon, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
         kbd::Kbd,
         scroll::ScrollableElement,
@@ -22,8 +21,10 @@ use crate::{
     services::settings::{KeymapPreset, RecentProject},
     theme::LabsTheme,
     ui::{
-        SmoothScrollExt, SmoothScrollHandle, card,
+        LabsButtonExt, SmoothScrollExt, SmoothScrollHandle, card, ghost_button, primary_button,
+        secondary_button,
         svg_image::{SvgSource, svg_image},
+        tab_close_button,
     },
     workspace::{
         SharedWorkspace, WorkspaceShell,
@@ -157,7 +158,7 @@ impl Render for EmptyEditorPanel {
 
         let header =
             self.render_header(active_project.as_ref(), is_light_theme, dark_title_bar, cx);
-        let actions = self.render_actions(active_project.as_ref(), has_project);
+        let actions = self.render_actions(active_project.as_ref(), has_project, cx);
         let recent_card = self.render_recent_projects(
             &recent_projects,
             active_project
@@ -304,6 +305,7 @@ impl EmptyEditorPanel {
         &self,
         active_project: Option<&ActiveProjectSummary>,
         has_project: bool,
+        cx: &App,
     ) -> impl IntoElement {
         let shell_for_new = self.shell.clone();
         let shell_for_open = self.shell.clone();
@@ -312,9 +314,12 @@ impl EmptyEditorPanel {
         let shell_for_library = self.shell.clone();
 
         let new_project_btn = {
-            let btn = Button::new("welcome-new-project")
-                .icon(Icon::default().path("alchitry/icons/add.svg"))
-                .label("New Project…")
+            let btn = if has_project {
+                secondary_button("welcome-new-project", "New Project…", cx)
+            } else {
+                primary_button("welcome-new-project", "New Project…", cx)
+            };
+            btn.icon(Icon::default().path("alchitry/icons/add.svg"))
                 .on_click(move |_, window, cx| {
                     let shell = shell_for_new.clone();
                     window.defer(cx, move |window, cx| {
@@ -322,18 +327,11 @@ impl EmptyEditorPanel {
                             shell.begin_create_project(window, cx);
                         });
                     });
-                });
-            if has_project {
-                btn.outline()
-            } else {
-                btn.primary()
-            }
+                })
         };
 
-        let open_project_btn = Button::new("welcome-open-project")
-            .outline()
+        let open_project_btn = secondary_button("welcome-open-project", "Open Project…", cx)
             .icon(Icon::default().path("alchitry/icons/open.svg"))
-            .label("Open Project…")
             .on_click(move |_, window, cx| {
                 let shell = shell_for_open.clone();
                 window.defer(cx, move |window, cx| {
@@ -357,10 +355,8 @@ impl EmptyEditorPanel {
                         .items_center()
                         .gap_2()
                         .child(
-                            Button::new("welcome-open-top-module")
-                                .primary()
-                                .label("Open Top Module")
-                                .disabled(!project.has_top_file)
+                            primary_button("welcome-open-top-module", "Open Top Module", cx)
+                                .disabled_flat(!project.has_top_file)
                                 .on_click(move |_, window, cx| {
                                     let shell = shell_for_top.clone();
                                     window.defer(cx, move |window, cx| {
@@ -371,10 +367,8 @@ impl EmptyEditorPanel {
                                 }),
                         )
                         .child(
-                            Button::new("welcome-new-lucid-file")
-                                .outline()
+                            secondary_button("welcome-new-lucid-file", "New Lucid File…", cx)
                                 .icon(Icon::default().path("alchitry/icons/add.svg"))
-                                .label("New Lucid File…")
                                 .on_click(move |_, window, cx| {
                                     let shell = shell_for_lucid.clone();
                                     window.defer(cx, move |window, cx| {
@@ -385,10 +379,8 @@ impl EmptyEditorPanel {
                                 }),
                         )
                         .child(
-                            Button::new("welcome-component-library")
-                                .outline()
+                            secondary_button("welcome-component-library", "Component Library", cx)
                                 .icon(Icon::default().path("alchitry/icons/component.svg"))
-                                .label("Component Library")
                                 .on_click(move |_, window, cx| {
                                     let shell = shell_for_library.clone();
                                     window.defer(cx, move |window, cx| {
@@ -436,10 +428,8 @@ impl EmptyEditorPanel {
             )
             .when(!recent_projects.is_empty(), |row| {
                 row.child(
-                    Button::new("welcome-clear-recent-projects")
-                        .ghost()
+                    ghost_button("welcome-clear-recent-projects", "Clear")
                         .small()
-                        .label("Clear")
                         .on_click(move |_, window, cx| {
                             let shell = shell_for_clear.clone();
                             window.defer(cx, move |_, cx| {
@@ -485,10 +475,8 @@ impl EmptyEditorPanel {
                         .items_center()
                         .gap_1p5()
                         .child(
-                            Button::new("welcome-missing-remove")
-                                .outline()
+                            secondary_button("welcome-missing-remove", "Remove", cx)
                                 .small()
-                                .label("Remove")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.missing_notice = None;
                                     let shell = shell_for_remove.clone();
@@ -502,10 +490,8 @@ impl EmptyEditorPanel {
                                 })),
                         )
                         .child(
-                            Button::new("welcome-missing-dismiss")
-                                .ghost()
+                            ghost_button("welcome-missing-dismiss", "Dismiss")
                                 .small()
-                                .label("Dismiss")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.missing_notice = None;
                                     cx.notify();
@@ -560,10 +546,6 @@ impl EmptyEditorPanel {
         } else {
             theme.muted.alpha(0.55)
         };
-        let remove_hover_bg = theme.foreground.alpha(0.1);
-        let remove_active_bg = theme.foreground.alpha(0.2);
-        let remove_fg = theme.muted_foreground;
-        let remove_hover_fg = theme.foreground;
 
         let open_path = entry.path.clone();
         let remove_path = entry.path.clone();
@@ -571,23 +553,9 @@ impl EmptyEditorPanel {
         let shell_for_remove = self.shell.clone();
         let project_name = entry.name.clone();
 
-        let remove_button = Button::new(format!("welcome-recent-remove-{index}"))
-            .icon(IconName::Close)
-            .small()
-            .custom(
-                ButtonCustomVariant::new(cx)
-                    .foreground(remove_hover_fg)
-                    .hover_foreground(remove_hover_fg)
-                    .hover(remove_hover_bg)
-                    .active(remove_active_bg),
-            )
-            .text_color(remove_fg)
+        let remove_button = tab_close_button(format!("welcome-recent-remove-{index}"), cx)
             .size_6()
-            .p_0()
-            .rounded_full()
-            .tab_stop(false)
             .tooltip("Remove from Recent Projects")
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
                 if this.missing_notice.as_deref() == Some(remove_path.as_path()) {

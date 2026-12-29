@@ -23,13 +23,12 @@ use gpui_kit::{
     base::{StyledExt, TestSupportExt},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{
-            Editor, EditorState, Input, InputEvent, InputState, TextDecoration,
-            TextDecorationCollection, default_context_menu,
+            Editor, EditorState, InputEvent, InputState, TextDecoration, TextDecorationCollection,
+            default_context_menu,
         },
-        menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+        menu::{ContextMenuExt, PopupMenuItem},
         resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
         scroll::ScrollableElement,
         tooltip::Tooltip,
@@ -41,10 +40,13 @@ use gpui_kit::{
 use crate::{
     services::jobs::SimulationJobConfig,
     ui::{
-        BoundsObserver, DragSessionListener, PanelToolbar, ReorderBoundsRegistry,
-        SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle,
+        BoundsObserver, DragSessionListener, LabsDropdownMenu, MultiSliderOption, PanelToolbar,
+        ReorderBoundsRegistry, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt,
+        SmoothScrollHandle, danger_button,
         drag_reorder::{DRAG_ALPHA, pick_drop_slot},
-        fading_tab_close_button, sash_handle_appearance, tab_close_button, toggle_button,
+        dropdown_button, fading_tab_close_button, icon_button, multi_slider_compact,
+        primary_button, sash_handle_appearance, secondary_button, secondary_icon_button,
+        subtle_danger_button, tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -753,7 +755,11 @@ impl SimulationPanel {
         });
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_header(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
         let theme = cx.theme().clone();
         let sim = self.shared.simulation.borrow();
         let running = matches!(sim.run_state, SimulationRunState::Running { .. });
@@ -838,29 +844,54 @@ impl SimulationPanel {
                 .into_any_element()
         };
 
+        let scope_slider = has_waveform.then(|| {
+            let panel = cx.weak_entity();
+            multi_slider_compact(
+                "sim-scope-slider",
+                vec![
+                    MultiSliderOption::new(
+                        SignalScopeFilter::Ports,
+                        SignalScopeFilter::Ports.label(),
+                        "sim-scope-ports",
+                    ),
+                    MultiSliderOption::new(
+                        SignalScopeFilter::WithInternal,
+                        SignalScopeFilter::WithInternal.label(),
+                        "sim-scope-internal",
+                    ),
+                    MultiSliderOption::new(
+                        SignalScopeFilter::All,
+                        SignalScopeFilter::All.label(),
+                        "sim-scope-all",
+                    ),
+                ],
+                scope_filter,
+                window,
+                cx,
+                move |filter, _window, cx| {
+                    let _ = panel.update(cx, |this, cx| {
+                        let mut sim = this.shared.simulation.borrow_mut();
+                        let wave = sim.selected_waveform().cloned();
+                        sim.viewport.set_scope_filter(filter, wave.as_deref());
+                        this.signal_scroll_y = 0.0;
+                        drop(sim);
+                        this.persist_layout();
+                        cx.notify();
+                    });
+                },
+            )
+        });
+
         let chip = |id: &'static str, label: &'static str, active: bool| {
-            toggle_button(id, label, active).small()
+            toggle_button(id, label, active, cx).small()
         };
 
-        let small_btn = |id: &'static str, label: &'static str| {
-            Button::new(id)
-                .custom(
-                    ButtonCustomVariant::new(cx)
-                        .color(theme.muted.alpha(0.45))
-                        .foreground(theme.foreground)
-                        .hover(theme.muted)
-                        .hover_foreground(theme.foreground)
-                        .active(theme.border),
-                )
-                .small()
-                .label(label)
-        };
+        let small_btn =
+            |id: &'static str, label: &'static str| secondary_button(id, label, cx).small();
 
         let run_or_cancel = if running {
-            Button::new("sim-panel-cancel")
-                .danger()
+            danger_button("sim-panel-cancel", "Cancel", cx)
                 .small()
-                .label("Cancel")
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.defer_shell(window, cx, |shell, _, cx| {
                         shell.cancel_job(cx);
@@ -868,10 +899,9 @@ impl SimulationPanel {
                 }))
                 .into_any_element()
         } else {
-            Button::new("sim-panel-run-all")
-                .primary()
+            primary_button("sim-panel-run-all", "Run All", cx)
                 .small()
-                .label("Run All")
+                .icon(Icon::default().path("alchitry/icons/play.svg"))
                 .on_click(cx.listener(|this, _, window, cx| {
                     let simulator = this.shared.simulation.borrow().preferred_simulator;
                     this.defer_shell(window, cx, move |shell, window, cx| {
@@ -910,38 +940,59 @@ impl SimulationPanel {
                             },
                         )))
                     })
-                    .child(small_btn("sim-panel-simulator", sim_label).dropdown_menu({
-                        let view = view.clone();
-                        move |menu, window, _cx| {
-                            menu.item(
-                                PopupMenuItem::new("Auto (Icarus default)")
-                                    .checked(preferred_sim.is_none())
-                                    .on_click(window.listener_for(&view, |this, _, _, cx| {
-                                        this.shared.simulation.borrow_mut().preferred_simulator =
-                                            None;
-                                        cx.notify();
-                                    })),
-                            )
-                            .item(
-                                PopupMenuItem::new("Icarus Verilog")
-                                    .checked(preferred_sim == Some(Simulator::Icarus))
-                                    .on_click(window.listener_for(&view, |this, _, _, cx| {
-                                        this.shared.simulation.borrow_mut().preferred_simulator =
-                                            Some(Simulator::Icarus);
-                                        cx.notify();
-                                    })),
-                            )
-                            .item(
-                                PopupMenuItem::new("Verilator")
-                                    .checked(preferred_sim == Some(Simulator::Verilator))
-                                    .on_click(window.listener_for(&view, |this, _, _, cx| {
-                                        this.shared.simulation.borrow_mut().preferred_simulator =
-                                            Some(Simulator::Verilator);
-                                        cx.notify();
-                                    })),
-                            )
-                        }
-                    }))
+                    .child(
+                        dropdown_button("sim-panel-simulator", sim_label, cx)
+                            .small()
+                            .dropdown_menu({
+                                let view = view.clone();
+                                move |menu, window, _cx| {
+                                    menu.item(
+                                        PopupMenuItem::new("Auto (Icarus default)")
+                                            .checked(preferred_sim.is_none())
+                                            .on_click(window.listener_for(
+                                                &view,
+                                                |this, _, _, cx| {
+                                                    this.shared
+                                                        .simulation
+                                                        .borrow_mut()
+                                                        .preferred_simulator = None;
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Icarus Verilog")
+                                            .checked(preferred_sim == Some(Simulator::Icarus))
+                                            .on_click(window.listener_for(
+                                                &view,
+                                                |this, _, _, cx| {
+                                                    this.shared
+                                                        .simulation
+                                                        .borrow_mut()
+                                                        .preferred_simulator =
+                                                        Some(Simulator::Icarus);
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                    .item(
+                                        PopupMenuItem::new("Verilator")
+                                            .checked(preferred_sim == Some(Simulator::Verilator))
+                                            .on_click(window.listener_for(
+                                                &view,
+                                                |this, _, _, cx| {
+                                                    this.shared
+                                                        .simulation
+                                                        .borrow_mut()
+                                                        .preferred_simulator =
+                                                        Some(Simulator::Verilator);
+                                                    cx.notify();
+                                                },
+                                            )),
+                                    )
+                                }
+                            }),
+                    )
                     .when(test_count > 1, |this| {
                         this.child(
                             chip(
@@ -969,267 +1020,214 @@ impl SimulationPanel {
                     .items_center()
                     .gap_1p5()
                     .when(has_waveform, |this| {
-                        this.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_0p5()
-                                .child(
-                                    chip(
-                                        "sim-scope-ports",
-                                        SignalScopeFilter::Ports.label(),
-                                        scope_filter == SignalScopeFilter::Ports,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            let mut sim = this.shared.simulation.borrow_mut();
-                                            let wave = sim.selected_waveform().cloned();
-                                            sim.viewport.set_scope_filter(
-                                                SignalScopeFilter::Ports,
-                                                wave.as_deref(),
-                                            );
-                                            this.signal_scroll_y = 0.0;
-                                            drop(sim);
-                                            this.persist_layout();
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    chip(
-                                        "sim-scope-internal",
-                                        SignalScopeFilter::WithInternal.label(),
-                                        scope_filter == SignalScopeFilter::WithInternal,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            let mut sim = this.shared.simulation.borrow_mut();
-                                            let wave = sim.selected_waveform().cloned();
-                                            sim.viewport.set_scope_filter(
-                                                SignalScopeFilter::WithInternal,
-                                                wave.as_deref(),
-                                            );
-                                            this.signal_scroll_y = 0.0;
-                                            drop(sim);
-                                            this.persist_layout();
-                                            cx.notify();
-                                        },
-                                    )),
-                                )
-                                .child(
-                                    chip(
-                                        "sim-scope-all",
-                                        SignalScopeFilter::All.label(),
-                                        scope_filter == SignalScopeFilter::All,
-                                    )
-                                    .on_click(cx.listener(
-                                        |this, _, _, cx| {
-                                            let mut sim = this.shared.simulation.borrow_mut();
-                                            let wave = sim.selected_waveform().cloned();
-                                            sim.viewport.set_scope_filter(
-                                                SignalScopeFilter::All,
-                                                wave.as_deref(),
-                                            );
-                                            this.signal_scroll_y = 0.0;
-                                            drop(sim);
-                                            this.persist_layout();
-                                            cx.notify();
-                                        },
-                                    )),
+                        this.children(scope_slider)
+                            .child(
+                                chip("sim-hide-static", "Active only", hide_static).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        let mut sim = this.shared.simulation.borrow_mut();
+                                        sim.viewport.hide_static = !sim.viewport.hide_static;
+                                        this.signal_scroll_y = 0.0;
+                                        drop(sim);
+                                        this.persist_layout();
+                                        cx.notify();
+                                    }),
                                 ),
-                        )
-                        .child(
-                            chip("sim-hide-static", "Active only", hide_static).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    let mut sim = this.shared.simulation.borrow_mut();
-                                    sim.viewport.hide_static = !sim.viewport.hide_static;
-                                    this.signal_scroll_y = 0.0;
-                                    drop(sim);
-                                    this.persist_layout();
-                                    cx.notify();
-                                }),
-                            ),
-                        )
-                        .child(
-                            Button::new("sim-global-radix")
-                                .custom(
-                                    ButtonCustomVariant::new(cx)
-                                        .color(theme.muted.alpha(0.45))
-                                        .foreground(theme.foreground)
-                                        .hover(theme.muted)
-                                        .hover_foreground(theme.foreground)
-                                        .active(theme.border),
-                                )
-                                .small()
-                                .label(radix_label)
-                                .dropdown_menu({
-                                    let view = view.clone();
-                                    move |menu, window, _cx| {
-                                        let mut menu = menu.item(
-                                            PopupMenuItem::new("Auto (by signal)")
-                                                .checked(global_radix.is_none())
-                                                .on_click(window.listener_for(
-                                                    &view,
-                                                    |this, _, _, cx| {
-                                                        this.shared
-                                                            .simulation
-                                                            .borrow_mut()
-                                                            .viewport
-                                                            .global_radix = None;
-                                                        this.persist_layout();
-                                                        cx.notify();
-                                                    },
-                                                )),
-                                        );
-                                        for &radix in ValueRadix::ALL {
-                                            menu = menu.item(
-                                                PopupMenuItem::new(radix.label())
-                                                    .checked(global_radix == Some(radix))
+                            )
+                            .child(
+                                dropdown_button("sim-global-radix", radix_label, cx)
+                                    .small()
+                                    .dropdown_menu({
+                                        let view = view.clone();
+                                        move |menu, window, _cx| {
+                                            let mut menu = menu.item(
+                                                PopupMenuItem::new("Auto (by signal)")
+                                                    .checked(global_radix.is_none())
                                                     .on_click(window.listener_for(
                                                         &view,
-                                                        move |this, _, _, cx| {
+                                                        |this, _, _, cx| {
                                                             this.shared
                                                                 .simulation
                                                                 .borrow_mut()
                                                                 .viewport
-                                                                .global_radix = Some(radix);
+                                                                .global_radix = None;
                                                             this.persist_layout();
                                                             cx.notify();
                                                         },
                                                     )),
                                             );
+                                            for &radix in ValueRadix::ALL {
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(radix.label())
+                                                        .checked(global_radix == Some(radix))
+                                                        .on_click(window.listener_for(
+                                                            &view,
+                                                            move |this, _, _, cx| {
+                                                                this.shared
+                                                                    .simulation
+                                                                    .borrow_mut()
+                                                                    .viewport
+                                                                    .global_radix = Some(radix);
+                                                                this.persist_layout();
+                                                                cx.notify();
+                                                            },
+                                                        )),
+                                                );
+                                            }
+                                            menu
                                         }
-                                        menu
-                                    }
-                                }),
-                        )
-                        .child({
-                            let search_status = self.value_search_status(cx);
-                            div()
-                                .id("sim-value-search-bar")
-                                .test_support()
-                                .flex()
-                                .items_center()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .id("sim-value-search-input")
-                                        .test_support()
-                                        .w(px(116.0))
-                                        .px_1p5()
-                                        .rounded_sm()
-                                        .bg(theme.background)
-                                        .border_1()
-                                        .border_color(theme.border)
-                                        .child(
-                                            Input::new(&self.value_search_input)
-                                                .appearance(false)
-                                                .small()
-                                                .cleanable(true)
-                                                .w_full(),
-                                        ),
-                                )
-                                .when_some(search_status, |this, (total, current)| {
-                                    let (label, color) = if total == 0 {
-                                        ("Not found".to_owned(), theme.danger)
-                                    } else if let Some(curr) = current {
-                                        (format!("{curr}/{total}"), theme.muted_foreground)
-                                    } else {
-                                        (format!("{total}"), theme.muted_foreground)
-                                    };
-                                    this.child(
+                                    }),
+                            )
+                            .child({
+                                let search_status = self.value_search_status(cx);
+                                div()
+                                    .id("sim-value-search-bar")
+                                    .test_support()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
                                         div()
-                                            .id("sim-value-search-status")
+                                            .id("sim-value-search-input")
                                             .test_support()
-                                            .px_1()
-                                            .font_family(theme.mono_font_family.clone())
-                                            .text_xs()
-                                            .text_color(color)
-                                            .child(label),
+                                            .w(px(124.0))
+                                            .child(
+                                                text_input(&self.value_search_input)
+                                                    .small()
+                                                    .cleanable(true)
+                                                    .w_full(),
+                                            ),
                                     )
-                                })
-                                .child(
-                                    small_btn("sim-value-search-prev", "▲")
-                                        .tooltip("Previous matching value")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.jump_value_match(false, cx);
-                                        })),
-                                )
-                                .child(
-                                    small_btn("sim-value-search-next", "▼")
-                                        .tooltip("Next matching value")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.jump_value_match(true, cx);
-                                        })),
-                                )
-                        })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_0p5()
-                                .child(small_btn("sim-zoom-out", "−").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.shared
-                                            .simulation
-                                            .borrow_mut()
-                                            .viewport
-                                            .zoom_around(0.5, 1.45);
-                                        cx.notify();
-                                    },
-                                )))
-                                .child(small_btn("sim-zoom-in", "+").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.shared
-                                            .simulation
-                                            .borrow_mut()
-                                            .viewport
-                                            .zoom_around(0.5, 0.68);
-                                        cx.notify();
-                                    },
-                                )))
-                                .child(small_btn("sim-zoom-fit", "Fit").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.shared
-                                            .simulation
-                                            .borrow_mut()
-                                            .viewport
-                                            .fit_to_duration();
-                                        cx.notify();
-                                    },
-                                )))
-                                .child(small_btn("sim-prev-edge", "◀").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.jump_edge(false, cx);
-                                    },
-                                )))
-                                .child(small_btn("sim-next-edge", "▶").on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.jump_edge(true, cx);
-                                    },
-                                ))),
-                        )
-                        .child(
-                            div()
-                                .id("sim-cursor-readout")
-                                .test_support()
-                                .flex()
-                                .items_center()
-                                .gap_1p5()
-                                .px_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .bg(theme.muted.alpha(0.5))
-                                .font_family(theme.mono_font_family.clone())
-                                .text_sm()
-                                .text_color(theme.foreground)
-                                .child(format!("t {}", format_time_ps(inspect_ps)))
-                                .when_some(delta_label, |this, delta| {
-                                    this.child(
-                                        div().text_color(theme.info).child(format!("· {delta}")),
+                                    .when_some(search_status, |this, (total, current)| {
+                                        let (label, color) = if total == 0 {
+                                            ("Not found".to_owned(), theme.danger)
+                                        } else if let Some(curr) = current {
+                                            (format!("{curr}/{total}"), theme.muted_foreground)
+                                        } else {
+                                            (format!("{total}"), theme.muted_foreground)
+                                        };
+                                        this.child(
+                                            div()
+                                                .id("sim-value-search-status")
+                                                .test_support()
+                                                .px_1()
+                                                .font_family(theme.mono_font_family.clone())
+                                                .text_xs()
+                                                .text_color(color)
+                                                .child(label),
+                                        )
+                                    })
+                                    .child(
+                                        secondary_icon_button(
+                                            "sim-value-search-prev",
+                                            IconName::ChevronUp,
+                                            "Previous matching value",
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.jump_value_match(false, cx);
+                                            }),
+                                        ),
                                     )
-                                }),
-                        )
+                                    .child(
+                                        secondary_icon_button(
+                                            "sim-value-search-next",
+                                            IconName::ChevronDown,
+                                            "Next matching value",
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.jump_value_match(true, cx);
+                                            }),
+                                        ),
+                                    )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(small_btn("sim-zoom-out", "−").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.shared
+                                                .simulation
+                                                .borrow_mut()
+                                                .viewport
+                                                .zoom_around(0.5, 1.45);
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(small_btn("sim-zoom-in", "+").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.shared
+                                                .simulation
+                                                .borrow_mut()
+                                                .viewport
+                                                .zoom_around(0.5, 0.68);
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(small_btn("sim-zoom-fit", "Fit").on_click(cx.listener(
+                                        |this, _, _, cx| {
+                                            this.shared
+                                                .simulation
+                                                .borrow_mut()
+                                                .viewport
+                                                .fit_to_duration();
+                                            cx.notify();
+                                        },
+                                    )))
+                                    .child(
+                                        secondary_icon_button(
+                                            "sim-prev-edge",
+                                            IconName::ChevronLeft,
+                                            "Previous edge",
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.jump_edge(false, cx);
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        secondary_icon_button(
+                                            "sim-next-edge",
+                                            IconName::ChevronRight,
+                                            "Next edge",
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                this.jump_edge(true, cx);
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sim-cursor-readout")
+                                    .test_support()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(theme.muted.alpha(0.5))
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_sm()
+                                    .text_color(theme.foreground)
+                                    .child(format!("t {}", format_time_ps(inspect_ps)))
+                                    .when_some(delta_label, |this, delta| {
+                                        this.child(
+                                            div()
+                                                .text_color(theme.info)
+                                                .child(format!("· {delta}")),
+                                        )
+                                    }),
+                            )
                     }),
             )
     }
@@ -2051,8 +2049,7 @@ impl SimulationPanel {
                     .border_color(theme.border)
                     .bg(theme.muted.alpha(0.35))
                     .child(
-                        Input::new(&self.filter_input)
-                            .appearance(false)
+                        text_input(&self.filter_input)
                             .small()
                             .cleanable(true)
                             .w_full(),
@@ -2264,7 +2261,11 @@ impl SimulationPanel {
         }
     }
 
-    fn render_console_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_console_section(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let sim = self.shared.simulation.borrow();
         let filter = sim.console_filter;
@@ -2284,15 +2285,36 @@ impl SimulationPanel {
             })
             .unwrap_or_else(|| "Console Output".to_owned());
 
-        let filter_chip = |id: &'static str, target: ConsoleFilter| {
-            let active = filter == target;
-            toggle_button(id, target.label(), active)
-                .small()
-                .on_click(cx.listener(move |this, _, _, cx| {
+        let panel = cx.weak_entity();
+        let filter_slider = multi_slider_compact(
+            "sim-console-filter-slider",
+            vec![
+                MultiSliderOption::new(
+                    ConsoleFilter::All,
+                    ConsoleFilter::All.label(),
+                    "sim-console-all",
+                ),
+                MultiSliderOption::new(
+                    ConsoleFilter::Errors,
+                    ConsoleFilter::Errors.label(),
+                    "sim-console-errors",
+                ),
+                MultiSliderOption::new(
+                    ConsoleFilter::Raw,
+                    ConsoleFilter::Raw.label(),
+                    "sim-console-raw",
+                ),
+            ],
+            filter,
+            window,
+            cx,
+            move |target, _window, cx| {
+                let _ = panel.update(cx, |this, cx| {
                     this.shared.simulation.borrow_mut().console_filter = target;
                     cx.notify();
-                }))
-        };
+                });
+            },
+        );
 
         let header = div()
             .h(px(28.0))
@@ -2321,25 +2343,25 @@ impl SimulationPanel {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(filter_chip("sim-console-all", ConsoleFilter::All))
-                    .child(filter_chip("sim-console-errors", ConsoleFilter::Errors))
-                    .child(filter_chip("sim-console-raw", ConsoleFilter::Raw))
+                    .child(filter_slider)
                     .child(
-                        Button::new("sim-console-collapse")
-                            .custom(
-                                ButtonCustomVariant::new(cx)
-                                    .color(transparent_black())
-                                    .foreground(theme.muted_foreground)
-                                    .hover(theme.muted)
-                                    .hover_foreground(theme.foreground)
-                                    .active(theme.border),
-                            )
-                            .small()
-                            .label(if self.console_collapsed { "▲" } else { "▼" })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.console_collapsed = !this.console_collapsed;
-                                cx.notify();
-                            })),
+                        icon_button(
+                            "sim-console-collapse",
+                            if self.console_collapsed {
+                                IconName::ChevronUp
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            if self.console_collapsed {
+                                "Expand Console"
+                            } else {
+                                "Collapse Console"
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.console_collapsed = !this.console_collapsed;
+                            cx.notify();
+                        })),
                     ),
             );
 
@@ -2400,25 +2422,22 @@ impl SimulationPanel {
                             .gap_1p5()
                             .when_some(fail_time, |this, t_ps| {
                                 this.child(
-                                    Button::new("sim-jump-failure-time")
-                                        .custom(
-                                            ButtonCustomVariant::new(cx)
-                                                .color(theme.danger.alpha(0.22))
-                                                .foreground(theme.foreground)
-                                                .hover(theme.danger.alpha(0.35))
-                                                .hover_foreground(theme.foreground)
-                                                .active(theme.danger.alpha(0.45)),
-                                        )
-                                        .small()
-                                        .label(format!("@ {}", format_time_ps(t_ps)))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    subtle_danger_button(
+                                        "sim-jump-failure-time",
+                                        format!("@ {}", format_time_ps(t_ps)),
+                                        cx,
+                                    )
+                                    .small()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             this.shared
                                                 .simulation
                                                 .borrow_mut()
                                                 .viewport
                                                 .jump_to_time(t_ps);
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 )
                             })
                             .when_some(location, |this, (path, line)| {
@@ -2428,25 +2447,22 @@ impl SimulationPanel {
                                     .unwrap_or("test")
                                     .to_owned();
                                 this.child(
-                                    Button::new("sim-jump-failure-loc")
-                                        .custom(
-                                            ButtonCustomVariant::new(cx)
-                                                .color(theme.muted.alpha(0.6))
-                                                .foreground(theme.foreground)
-                                                .hover(theme.muted)
-                                                .hover_foreground(theme.foreground)
-                                                .active(theme.border),
-                                        )
-                                        .small()
-                                        .label(format!("{file_label}:{line}"))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    secondary_button(
+                                        "sim-jump-failure-loc",
+                                        format!("{file_label}:{line}"),
+                                        cx,
+                                    )
+                                    .small()
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             this.open_source_location(
                                                 path.clone(),
                                                 line,
                                                 window,
                                                 cx,
                                             );
-                                        })),
+                                        },
+                                    )),
                                 )
                             }),
                     ),
@@ -2575,7 +2591,7 @@ impl Render for SimulationPanel {
                         .min_h_0()
                         .child(self.render_waveform_section(cx)),
                 )
-                .child(self.render_console_section(cx))
+                .child(self.render_console_section(window, cx))
                 .into_any_element()
         } else {
             div()
@@ -2591,11 +2607,13 @@ impl Render for SimulationPanel {
                             resizable_panel()
                                 .size(px(190.0))
                                 .size_range(px(80.0)..px(500.0))
-                                .child(self.render_console_section(cx)),
+                                .child(self.render_console_section(window, cx)),
                         ),
                 )
                 .into_any_element()
         };
+
+        let header = self.render_header(window, cx);
 
         div()
             .id("simulation-panel")
@@ -2671,7 +2689,7 @@ impl Render for SimulationPanel {
                     this.open_source_location(path, line_num, window, cx);
                 }
             }))
-            .child(self.render_header(cx))
+            .child(header)
             .child(body)
     }
 }

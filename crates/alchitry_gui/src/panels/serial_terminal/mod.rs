@@ -23,7 +23,6 @@ use gpui_kit::{
     },
     component::{
         ActiveTheme, Icon, Sizable,
-        button::Button,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
         input::{Editor, EditorState, GutterStyle, InputState, RopeExt, default_context_menu},
     },
@@ -36,8 +35,9 @@ use crate::ui::spawn_board_scan;
 use crate::{
     panels::editor::minimal_text_edit,
     ui::{
-        BoardConnectionControls, BoardConnectionState, EditorSearchBar, fading_tab_close_button,
-        tab_close_button, toggle_button,
+        BoardConnectionControls, BoardConnectionState, EditorSearchBar, MultiSliderOption,
+        fading_tab_close_button, multi_slider_compact, secondary_button, tab_close_button,
+        toggle_button,
     },
     workspace::WorkspaceShell,
 };
@@ -827,6 +827,7 @@ impl Render for SerialTerminalPanel {
             |panel, _, cx| panel.connect(cx),
             |panel, _, cx| panel.disconnect(cx),
         )
+        .small()
         .baud_input(self.baud_input.clone(), px(116.))
         .disable_connect_when_none(false)
         .primary_when_connected(false)
@@ -894,6 +895,7 @@ impl Render for SerialTerminalPanel {
                             "serial-auto-reconnect-toggle",
                             "Reconnect on load",
                             auto_reconnect_on_load,
+                            cx,
                         )
                         .small()
                         .tooltip(
@@ -922,45 +924,43 @@ impl Render for SerialTerminalPanel {
                     .py_1()
                     .border_b_1()
                     .border_color(border_color)
-                    .child(
-                        toggle_button(
-                            "serial-mode-ascii",
-                            DisplayMode::Ascii.label(),
-                            display_mode == DisplayMode::Ascii,
+                    .child({
+                        let panel = cx.weak_entity();
+                        multi_slider_compact(
+                            "serial-mode-slider",
+                            vec![
+                                MultiSliderOption::new(
+                                    DisplayMode::Ascii,
+                                    DisplayMode::Ascii.label(),
+                                    "serial-mode-ascii",
+                                ),
+                                MultiSliderOption::new(
+                                    DisplayMode::Hex,
+                                    DisplayMode::Hex.label(),
+                                    "serial-mode-hex",
+                                ),
+                                MultiSliderOption::new(
+                                    DisplayMode::HexAscii,
+                                    DisplayMode::HexAscii.label(),
+                                    "serial-mode-hex-ascii",
+                                ),
+                            ],
+                            display_mode,
+                            window,
+                            cx,
+                            move |mode, _window, cx| {
+                                let _ = panel
+                                    .update(cx, |panel, cx| panel.set_display_mode(mode, cx));
+                            },
                         )
-                        .small()
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.set_display_mode(DisplayMode::Ascii, cx);
-                        })),
-                    )
-                    .child(
-                        toggle_button(
-                            "serial-mode-hex",
-                            DisplayMode::Hex.label(),
-                            display_mode == DisplayMode::Hex,
-                        )
-                        .small()
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.set_display_mode(DisplayMode::Hex, cx);
-                        })),
-                    )
-                    .child(
-                        toggle_button(
-                            "serial-mode-hex-ascii",
-                            DisplayMode::HexAscii.label(),
-                            display_mode == DisplayMode::HexAscii,
-                        )
-                        .small()
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.set_display_mode(DisplayMode::HexAscii, cx);
-                        })),
-                    )
+                    })
                     .child(div().w(px(1.)).h(px(16.)).mx_1().bg(border_color))
                     .child(
                         toggle_button(
                             "serial-timestamps-toggle",
                             "Timestamps",
                             show_timestamps,
+                            cx,
                         )
                         .small()
                         .tooltip("Prefix each line/packet with [HH:MM:SS.mmm] in local time")
@@ -971,6 +971,7 @@ impl Render for SerialTerminalPanel {
                             "serial-local-echo-toggle",
                             "Local Echo",
                             local_echo,
+                            cx,
                         )
                         .small()
                         .tooltip("Echo transmitted bytes into the terminal buffer")
@@ -981,6 +982,7 @@ impl Render for SerialTerminalPanel {
                             "serial-autoscroll-toggle",
                             "Auto-Scroll",
                             auto_scroll,
+                            cx,
                         )
                         .small()
                         .tooltip(if auto_scroll {
@@ -992,18 +994,14 @@ impl Render for SerialTerminalPanel {
                     )
                     .child(div().flex_1())
                     .child(
-                        Button::new("serial-clear-button")
+                        secondary_button("serial-clear-button", "Clear", cx)
                             .small()
-                            .outline()
-                            .label("Clear")
                             .tooltip("Clear terminal buffer")
                             .on_click(cx.listener(|panel, _, _, cx| panel.clear_terminal(cx))),
                     )
                     .child(
-                        Button::new("serial-export-button")
+                        secondary_button("serial-export-button", "Export Log…", cx)
                             .small()
-                            .outline()
-                            .label("Export Log…")
                             .tooltip("Save current terminal output to a file")
                             .on_click(
                                 cx.listener(|panel, _, window, cx| panel.export_log(window, cx)),

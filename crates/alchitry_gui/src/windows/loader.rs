@@ -17,10 +17,9 @@ use alchitry_interface::{
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Colorize, Icon, Sizable, TitleBar,
-        button::{Button, ButtonVariants},
-        input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        ActiveTheme, Colorize, Icon, TitleBar,
+        input::{InputEvent, InputState},
+        menu::PopupMenuItem,
         tooltip::Tooltip,
     },
     prelude::FluentBuilder as _,
@@ -37,10 +36,12 @@ use crate::{
     },
     theme::LabsTheme,
     ui::{
-        AlchitryDialogOptions, SmoothScrollHandle, card, modal_backdrop, open_alchitry_dialog,
-        path_input_state, smooth_vertical_scroll_region,
+        AlchitryDialogOptions, LabsButtonExt, LabsDropdownMenu, MultiSlider, MultiSliderOption,
+        SmoothScrollHandle, card, danger_button, dropdown_button, modal_backdrop,
+        multi_slider_compact, open_alchitry_dialog, path_input_state, primary_button,
+        secondary_button, smooth_vertical_scroll_region, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
-        titlebar_close_button, toolbar_action_button, toolbar_icon_button,
+        text_input, titlebar_close_button, toolbar_action_button, toolbar_icon_button,
     },
     windows::SettingsWindow,
     workspace::{
@@ -628,15 +629,17 @@ impl LoaderWindow {
         .detach();
     }
 
-    fn toggle_usb_backend(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.active_job.is_some() {
+    fn set_usb_backend(&mut self, next: UsbBackend, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_job.is_some() || self.usb_backend == next {
             return;
         }
-        let next = match self.usb_backend {
-            UsbBackend::D2xx if has_libusb() => UsbBackend::LibUsb,
-            UsbBackend::LibUsb if has_d2xx() => UsbBackend::D2xx,
-            _ => return,
+        let supported = match next {
+            UsbBackend::D2xx => has_d2xx(),
+            UsbBackend::LibUsb => has_libusb(),
         };
+        if !supported {
+            return;
+        }
         self.usb_backend = next;
         self.status_message = format!("Switched USB backend to {}.", backend_label(next));
         self.scan_boards(window, cx);
@@ -1188,25 +1191,25 @@ impl LoaderWindow {
         let view = cx.entity();
 
         let selector = if boards.is_empty() {
-            Button::new("loader-board-selector")
-                .flex_1()
-                .outline()
-                .label("No boards detected — Click to scan")
-                .tooltip("Scan USB for connected Alchitry boards")
-                .disabled(busy)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.scan_boards(window, cx);
-                }))
-                .into_any_element()
+            secondary_button(
+                "loader-board-selector",
+                "No boards detected — Click to scan",
+                cx,
+            )
+            .flex_1()
+            .tooltip("Scan USB for connected Alchitry boards")
+            .disabled_flat(busy)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.scan_boards(window, cx);
+            }))
+            .into_any_element()
         } else {
             let selector_label = selected
                 .map(|entry| entry.display_label(&counts))
                 .unwrap_or_else(|| "Select a board".to_owned());
-            Button::new("loader-board-selector")
+            dropdown_button("loader-board-selector", selector_label, cx)
                 .flex_1()
-                .outline()
-                .label(selector_label)
-                .disabled(busy)
+                .disabled_flat(busy)
                 .dropdown_menu(move |menu, window, _cx| {
                     let view_for_items = view.clone();
                     let counts_for_items = counts.clone();
@@ -1308,12 +1311,10 @@ impl LoaderWindow {
         let recent_files = self.settings_store.settings().loader_recent_files.clone();
         let current_trimmed = self.bin_input.read(cx).value().trim().to_owned();
 
-        let mut input = Input::new(&self.bin_input)
+        let input = text_input(&self.bin_input)
             .id("loader-bin-input")
+            .invalid(has_error)
             .disabled(busy);
-        if has_error {
-            input = input.focus_bordered(false).border_color(theme.danger);
-        }
 
         let recent_row = if recent_files.is_empty() {
             div()
@@ -1452,10 +1453,8 @@ impl LoaderWindow {
                     .gap_2()
                     .child(div().flex_1().min_w_0().child(input))
                     .child(
-                        Button::new("loader-browse-bin")
-                            .outline()
-                            .label("Browse…")
-                            .disabled(busy || self.browse_pending)
+                        secondary_button("loader-browse-bin", "Browse…", cx)
+                            .disabled_flat(busy || self.browse_pending)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.browse_bin_file(window, cx);
                             })),
@@ -1485,11 +1484,9 @@ impl LoaderWindow {
             .justify_between()
             .gap_2()
             .child(
-                Button::new("loader-erase-flash")
-                    .outline()
+                subtle_danger_button("loader-erase-flash", "Erase Flash", cx)
                     .icon(Icon::default().path("alchitry/icons/erase.svg"))
-                    .label("Erase Flash")
-                    .disabled(!has_board || busy)
+                    .disabled_flat(!has_board || busy)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.start_load(LoadTarget::Erase, window, cx);
                     })),
@@ -1500,11 +1497,9 @@ impl LoaderWindow {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("loader-cancel")
-                            .danger()
+                        danger_button("loader-cancel", "Cancel", cx)
                             .icon(Icon::default().path("alchitry/icons/cancel.svg"))
-                            .label("Cancel")
-                            .disabled(!can_cancel)
+                            .disabled_flat(!can_cancel)
                             .tooltip(if can_cancel {
                                 "Cancel board load"
                             } else {
@@ -1521,11 +1516,9 @@ impl LoaderWindow {
                     .items_center()
                     .gap_2()
                     .child(
-                        Button::new("loader-program-ram")
-                            .outline()
+                        secondary_button("loader-program-ram", "Program RAM", cx)
                             .icon(Icon::default().path("alchitry/icons/load_temp.svg"))
-                            .label("Program RAM")
-                            .disabled(!has_board || !bin_valid || !supports_ram)
+                            .disabled_flat(!has_board || !bin_valid || !supports_ram)
                             .tooltip(if is_ice40 {
                                 "Program RAM is not supported on iCE40 boards (Cu / Cu V2)"
                             } else {
@@ -1536,11 +1529,9 @@ impl LoaderWindow {
                             })),
                     )
                     .child(
-                        Button::new("loader-program-flash")
-                            .primary()
+                        primary_button("loader-program-flash", "Program Flash", cx)
                             .icon(Icon::default().path("alchitry/icons/load.svg"))
-                            .label("Program Flash")
-                            .disabled(!has_board || !bin_valid)
+                            .disabled_flat(!has_board || !bin_valid)
                             .tooltip("Write persistent bitstream to onboard flash")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.start_load(LoadTarget::Flash, window, cx);
@@ -1550,8 +1541,12 @@ impl LoaderWindow {
             })
     }
 
-    fn render_progress_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_progress_panel(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
         let mono_font = theme.mono_font_family.clone();
 
         let (accent, title, meta_text, elapsed_text, has_logs) = match &self.load_status {
@@ -1600,12 +1595,16 @@ impl LoaderWindow {
         };
 
         let progress_bar = {
+            let is_dark = theme.is_dark();
             let track = div()
                 .flex_none()
                 .w_full()
-                .h(px(6.))
+                .h(px(7.))
                 .rounded_full()
-                .bg(theme.muted)
+                .bg(crate::ui::input_well_background(
+                    is_dark, false, false, false,
+                ))
+                .shadow(crate::ui::recessed_container_shadow(is_dark))
                 .overflow_hidden()
                 .relative();
             match &self.load_status {
@@ -1941,16 +1940,29 @@ impl LoaderWindow {
                                 )
                             })
                             .when(has_logs, |row| {
-                                row.child(
-                                    Button::new("loader-toggle-log")
-                                        .ghost()
-                                        .xsmall()
-                                        .label(if self.show_log { "Stages" } else { "Log" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.show_log = !this.show_log;
-                                            cx.notify();
-                                        })),
-                                )
+                                let view = cx.weak_entity();
+                                row.child(multi_slider_compact(
+                                    "loader-view-slider",
+                                    vec![
+                                        MultiSliderOption::new(
+                                            false,
+                                            "Stages",
+                                            "loader-view-stages",
+                                        ),
+                                        MultiSliderOption::new(true, "Log", "loader-view-log"),
+                                    ],
+                                    self.show_log,
+                                    window,
+                                    cx,
+                                    move |show_log, _window, cx| {
+                                        let _ = view.update(cx, |this, cx| {
+                                            if this.show_log != show_log {
+                                                this.show_log = show_log;
+                                                cx.notify();
+                                            }
+                                        });
+                                    },
+                                ))
                             }),
                     ),
             )
@@ -1974,12 +1986,40 @@ impl LoaderWindow {
             )
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
+    fn render_status_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
         let busy = self.active_job.is_some();
         let can_switch_backend = has_d2xx() && has_libusb();
-        let backend_text = format!("USB: {}", backend_label(self.usb_backend));
         let status_text = self.status_message.replace(['\n', '\r'], " ");
+        let view = cx.weak_entity();
+        let backend_slider = MultiSlider::new(
+            "loader-usb-backend",
+            vec![
+                MultiSliderOption::new(UsbBackend::D2xx, "D2XX", "loader-usb-backend-d2xx")
+                    .tooltip(if can_switch_backend {
+                        "Use FTDI D2XX USB backend"
+                    } else {
+                        "Active USB backend"
+                    }),
+                MultiSliderOption::new(UsbBackend::LibUsb, "libusb", "loader-usb-backend-libusb")
+                    .tooltip(if can_switch_backend {
+                        "Use libusb USB backend"
+                    } else {
+                        "Active USB backend"
+                    }),
+            ],
+            self.usb_backend,
+            move |backend, window, cx| {
+                let _ = view.update(cx, |this, cx| this.set_usb_backend(backend, window, cx));
+            },
+        )
+        .compact()
+        .disabled(busy || !can_switch_backend)
+        .render(window, cx);
 
         div()
             .id("loader-status-bar")
@@ -2009,19 +2049,18 @@ impl LoaderWindow {
                     .child(status_text),
             )
             .child(
-                Button::new("loader-usb-backend")
-                    .ghost()
-                    .xsmall()
-                    .label(backend_text)
-                    .disabled(busy || !can_switch_backend)
-                    .tooltip(if can_switch_backend {
-                        "Click to switch between D2XX and libusb"
-                    } else {
-                        "Active USB backend"
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_usb_backend(window, cx);
-                    })),
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child("USB:"),
+                    )
+                    .child(backend_slider),
             )
     }
 }
@@ -2045,6 +2084,8 @@ impl Render for LoaderWindow {
         };
         let radii = gpui_kit::component::window_corner_radii(window, cx);
         let dialog_modal_blocked = self.dialog_modal_blocked();
+        let progress_panel = self.render_progress_panel(window, cx);
+        let status_bar = self.render_status_bar(window, cx);
 
         div()
             .id("alchitry-loader-root")
@@ -2078,13 +2119,13 @@ impl Render for LoaderWindow {
                         .child(self.render_board_card(cx))
                         .child(self.render_bin_card(&validation, cx))
                         .child(self.render_action_row(bin_valid, cx))
-                        .child(self.render_progress_panel(cx)),
+                        .child(progress_panel),
                 )
                 .flex_1()
                 .min_h_0()
                 .w_full(),
             )
-            .child(self.render_status_bar(cx))
+            .child(status_bar)
             .when(dialog_modal_blocked, |this| {
                 this.child(modal_backdrop(
                     radii,

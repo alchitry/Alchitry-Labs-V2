@@ -20,9 +20,8 @@ use gpui_kit::{
     base::{ElementExt, SelectableText, StyledExt, TestSupportExt, TextSelection},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
         tooltip::Tooltip,
     },
@@ -34,7 +33,8 @@ use crate::{
     ui::{
         MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, SmoothUniformListExt,
         SmoothUniformListScrollHandle, fading_tab_close_button, multi_slider, multi_slider_compact,
-        smooth_vertical_scroll_region, tab_close_button, toggle_button,
+        primary_button, secondary_button, smooth_vertical_scroll_region, tab_close_button,
+        text_input, toggle_button,
     },
     workspace::{BuildState, SharedWorkspace, TimingEditorHighlight, WorkspaceShell},
 };
@@ -697,20 +697,10 @@ impl TimingPanel {
             multi_slider_compact(
                 SharedString::from(format!("timing-clock-rel-slider-{i}")),
                 vec![
-                    MultiSliderOption {
-                        value: false,
-                        label: "Timed".into(),
-                        tooltip: Some("Analyze timing paths between these two clocks".into()),
-                        id: ElementId::Name(format!("timing-clock-rel-timed-{i}").into()),
-                    },
-                    MultiSliderOption {
-                        value: true,
-                        label: "Async".into(),
-                        tooltip: Some(
-                            "Mark these clocks asynchronous (`clock_group async` in ACF)".into(),
-                        ),
-                        id: ElementId::Name(format!("timing-clock-rel-async-{i}").into()),
-                    },
+                    MultiSliderOption::new(false, "Timed", format!("timing-clock-rel-timed-{i}"))
+                        .tooltip("Analyze timing paths between these two clocks"),
+                    MultiSliderOption::new(true, "Async", format!("timing-clock-rel-async-{i}"))
+                        .tooltip("Mark these clocks asynchronous (`clock_group async` in ACF)"),
                 ],
                 is_async,
                 window,
@@ -937,6 +927,7 @@ impl TimingPanel {
                                             "timing-clock-rel-show-all",
                                             format!("Show all {total_count} pairs"),
                                             self.show_all_clock_pairs,
+                                            cx,
                                         )
                                         .xsmall()
                                         .tooltip(format!(
@@ -1431,6 +1422,7 @@ impl TimingPanel {
                                 "timing-highlight-toggle",
                                 "Highlight in Editor",
                                 highlight_active,
+                                cx,
                             )
                             .small()
                             .tooltip(
@@ -1443,10 +1435,8 @@ impl TimingPanel {
                     })
                     .when_some(raw_report, |bar, path| {
                         bar.child(
-                            Button::new("timing-open-raw-report")
+                            secondary_button("timing-open-raw-report", "Raw Report", cx)
                                 .small()
-                                .outline()
-                                .label("Raw Report")
                                 .on_click(move |_, window, cx| {
                                     let shell = shell_for_raw.clone();
                                     let path = path.clone();
@@ -1459,10 +1449,8 @@ impl TimingPanel {
                         )
                     })
                     .child(
-                        Button::new("timing-retry-high-effort")
+                        secondary_button("timing-retry-high-effort", "High Effort Build", cx)
                             .small()
-                            .outline()
-                            .label("High Effort Build")
                             .tooltip(
                                 "Rebuild with aggressive timing-closure optimization directives",
                             )
@@ -1478,10 +1466,8 @@ impl TimingPanel {
                     // Backend-specific action slot
                     .when_some(has_vivado_dcp, |bar, dcp| {
                         bar.child(
-                            Button::new("timing-open-in-vivado")
+                            primary_button("timing-open-in-vivado", "Open in Vivado", cx)
                                 .small()
-                                .primary()
-                                .label("Open in Vivado")
                                 .tooltip(
                                     "Open build/routed.dcp directly in Vivado GUI for schematic & timing inspection",
                                 )
@@ -1498,10 +1484,8 @@ impl TimingPanel {
                     })
                     .when(is_nextpnr, |bar| {
                         bar.child(
-                            Button::new("timing-retry-nextpnr-seed")
+                            primary_button("timing-retry-nextpnr-seed", "Retry Seed", cx)
                                 .small()
-                                .primary()
-                                .label("Retry Seed")
                                 .tooltip("Re-run nextpnr place & route with a fresh random seed")
                                 .on_click(move |_, window, cx| {
                                     let shell = shell_for_seed.clone();
@@ -1540,30 +1524,26 @@ impl TimingPanel {
         let panel = cx.weak_entity();
 
         let options = vec![
-            MultiSliderOption {
-                value: TimingTab::Overview,
-                label: "Overview".into(),
-                tooltip: Some("Overview, clocks, and clock relationships".into()),
-                id: ElementId::Name("timing-tab-overview".into()),
-            },
-            MultiSliderOption {
-                value: TimingTab::Paths,
-                label: format!("Paths ({path_count})").into(),
-                tooltip: Some("Inspect failing and critical timing paths".into()),
-                id: ElementId::Name("timing-tab-paths".into()),
-            },
-            MultiSliderOption {
-                value: TimingTab::Hotspots,
-                label: format!("Hotspots ({hotspot_count})").into(),
-                tooltip: Some("Modules contributing the most negative slack".into()),
-                id: ElementId::Name("timing-tab-hotspots".into()),
-            },
-            MultiSliderOption {
-                value: TimingTab::History,
-                label: format!("History ({history_count})").into(),
-                tooltip: Some("Compare timing across recent builds".into()),
-                id: ElementId::Name("timing-tab-history".into()),
-            },
+            MultiSliderOption::new(TimingTab::Overview, "Overview", "timing-tab-overview")
+                .tooltip("Overview, clocks, and clock relationships"),
+            MultiSliderOption::new(
+                TimingTab::Paths,
+                format!("Paths ({path_count})"),
+                "timing-tab-paths",
+            )
+            .tooltip("Inspect failing and critical timing paths"),
+            MultiSliderOption::new(
+                TimingTab::Hotspots,
+                format!("Hotspots ({hotspot_count})"),
+                "timing-tab-hotspots",
+            )
+            .tooltip("Modules contributing the most negative slack"),
+            MultiSliderOption::new(
+                TimingTab::History,
+                format!("History ({history_count})"),
+                "timing-tab-history",
+            )
+            .tooltip("Compare timing across recent builds"),
         ];
 
         let slider = multi_slider(
@@ -2304,30 +2284,18 @@ impl TimingPanel {
         let check_filter_slider = multi_slider_compact(
             "timing-filter-check-slider",
             vec![
-                MultiSliderOption {
-                    value: CheckFilter::All,
-                    label: "All".into(),
-                    tooltip: Some("Show all timing check types".into()),
-                    id: ElementId::Name("timing-filter-all".into()),
-                },
-                MultiSliderOption {
-                    value: CheckFilter::Setup,
-                    label: "Setup".into(),
-                    tooltip: Some("Show setup / max-delay timing paths".into()),
-                    id: ElementId::Name("timing-filter-setup".into()),
-                },
-                MultiSliderOption {
-                    value: CheckFilter::Hold,
-                    label: "Hold".into(),
-                    tooltip: Some("Show hold / min-delay timing paths".into()),
-                    id: ElementId::Name("timing-filter-hold".into()),
-                },
-                MultiSliderOption {
-                    value: CheckFilter::PulseWidth,
-                    label: "Pulse Width".into(),
-                    tooltip: Some("Show minimum pulse width / clock period checks".into()),
-                    id: ElementId::Name("timing-filter-pulse-width".into()),
-                },
+                MultiSliderOption::new(CheckFilter::All, "All", "timing-filter-all")
+                    .tooltip("Show all timing check types"),
+                MultiSliderOption::new(CheckFilter::Setup, "Setup", "timing-filter-setup")
+                    .tooltip("Show setup / max-delay timing paths"),
+                MultiSliderOption::new(CheckFilter::Hold, "Hold", "timing-filter-hold")
+                    .tooltip("Show hold / min-delay timing paths"),
+                MultiSliderOption::new(
+                    CheckFilter::PulseWidth,
+                    "Pulse Width",
+                    "timing-filter-pulse-width",
+                )
+                .tooltip("Show minimum pulse width / clock period checks"),
             ],
             self.check_filter,
             window,
@@ -2349,30 +2317,14 @@ impl TimingPanel {
         let sort_slider = multi_slider_compact(
             "timing-sort-slider",
             vec![
-                MultiSliderOption {
-                    value: PathSort::Slack,
-                    label: "Slack".into(),
-                    tooltip: Some("Sort by worst slack first".into()),
-                    id: ElementId::Name("timing-sort-slack".into()),
-                },
-                MultiSliderOption {
-                    value: PathSort::Delay,
-                    label: "Delay".into(),
-                    tooltip: Some("Sort by largest total path delay first".into()),
-                    id: ElementId::Name("timing-sort-delay".into()),
-                },
-                MultiSliderOption {
-                    value: PathSort::Levels,
-                    label: "Levels".into(),
-                    tooltip: Some("Sort by deepest logic levels first".into()),
-                    id: ElementId::Name("timing-sort-levels".into()),
-                },
-                MultiSliderOption {
-                    value: PathSort::RoutePct,
-                    label: "Route %".into(),
-                    tooltip: Some("Sort by highest routing-delay share first".into()),
-                    id: ElementId::Name("timing-sort-route".into()),
-                },
+                MultiSliderOption::new(PathSort::Slack, "Slack", "timing-sort-slack")
+                    .tooltip("Sort by worst slack first"),
+                MultiSliderOption::new(PathSort::Delay, "Delay", "timing-sort-delay")
+                    .tooltip("Sort by largest total path delay first"),
+                MultiSliderOption::new(PathSort::Levels, "Levels", "timing-sort-levels")
+                    .tooltip("Sort by deepest logic levels first"),
+                MultiSliderOption::new(PathSort::RoutePct, "Route %", "timing-sort-route")
+                    .tooltip("Sort by highest routing-delay share first"),
             ],
             self.sort_by,
             window,
@@ -2413,20 +2365,25 @@ impl TimingPanel {
                             this.ignore_next_panel_focus = true;
                         }),
                     )
-                    .child(Input::new(&self.search_input).small().cleanable(true)),
+                    .child(text_input(&self.search_input).small().cleanable(true)),
             )
             .child(div().flex_none().child(check_filter_slider))
             .child(
                 div().flex_none().child(
-                    toggle_button("timing-filter-failing", "Failing Only", self.failing_only)
-                        .small()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.failing_only = !this.failing_only;
-                            this.paths_list_scroll
-                                .scroll_to_item(0, ScrollStrategy::Top);
-                            this.sync_editor_highlight_current(cx);
-                            cx.notify();
-                        })),
+                    toggle_button(
+                        "timing-filter-failing",
+                        "Failing Only",
+                        self.failing_only,
+                        cx,
+                    )
+                    .small()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.failing_only = !this.failing_only;
+                        this.paths_list_scroll
+                            .scroll_to_item(0, ScrollStrategy::Top);
+                        this.sync_editor_highlight_current(cx);
+                        cx.notify();
+                    })),
                 ),
             )
             .child(
@@ -2900,10 +2857,12 @@ impl TimingPanel {
                                     };
                                     row.child(
                                         div().flex_shrink_0().child(
-                                            Button::new(btn_id)
-                                                .xsmall()
-                                                .outline()
-                                                .label(format!("Mark {clk_a} ↔ {clk_b} Async"))
+                                            secondary_button(
+                                                btn_id,
+                                                format!("Mark {clk_a} ↔ {clk_b} Async"),
+                                                cx,
+                                            )
+                                            .xsmall()
                                                 .tooltip(
                                                     "Add `clock_group async` for these two clocks in your project ACF file",
                                                 )
@@ -2983,10 +2942,12 @@ impl TimingPanel {
                 )
                 .child(
                     div().flex_shrink_0().child(
-                        Button::new("timing-quickfix-mark-untimed")
-                            .xsmall()
-                            .outline()
-                            .label(format!("Mark `{port_name}` Untimed"))
+                        secondary_button(
+                            "timing-quickfix-mark-untimed",
+                            format!("Mark `{port_name}` Untimed"),
+                            cx,
+                        )
+                        .xsmall()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.mark_port_untimed(port_for_click.clone(), direction, window, cx);
                             })),
@@ -3440,17 +3401,17 @@ impl TimingPanel {
                                 .when_some(src_loc, |row, loc| {
                                     row.child(
                                         div().flex_shrink_0().child(
-                                            Button::new("timing-jump-source")
-                                                .xsmall()
-                                                .outline()
-                                                .label("Jump to Source")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.jump_to_lucid_location(
-                                                            &loc, window, cx,
-                                                        );
-                                                    },
-                                                )),
+                                            secondary_button(
+                                                "timing-jump-source",
+                                                "Jump to Source",
+                                                cx,
+                                            )
+                                            .xsmall()
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.jump_to_lucid_location(&loc, window, cx);
+                                                }),
+                                            ),
                                         ),
                                     )
                                 }),
@@ -3475,17 +3436,17 @@ impl TimingPanel {
                                 .when_some(dst_loc, |row, loc| {
                                     row.child(
                                         div().flex_shrink_0().child(
-                                            Button::new("timing-jump-dest")
-                                                .xsmall()
-                                                .outline()
-                                                .label("Jump to Dest")
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        this.jump_to_lucid_location(
-                                                            &loc, window, cx,
-                                                        );
-                                                    },
-                                                )),
+                                            secondary_button(
+                                                "timing-jump-dest",
+                                                "Jump to Dest",
+                                                cx,
+                                            )
+                                            .xsmall()
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.jump_to_lucid_location(&loc, window, cx);
+                                                }),
+                                            ),
                                         ),
                                     )
                                 }),
@@ -3644,11 +3605,14 @@ impl TimingPanel {
                                         )),
                                 )
                                 .child(
-                                    Button::new(("timing-hotspot-filter", i))
-                                        .xsmall()
-                                        .outline()
-                                        .label("Filter Paths")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    secondary_button(
+                                        ("timing-hotspot-filter", i),
+                                        "Filter Paths",
+                                        cx,
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             this.clock_filter = None;
                                             this.check_filter = hotspot_check_filter;
                                             this.failing_only = false;
@@ -3661,17 +3625,22 @@ impl TimingPanel {
                                                 .scroll_to_item(0, ScrollStrategy::Top);
                                             this.sync_editor_highlight_current(cx);
                                             cx.notify();
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .when_some(lucid_file.filter(|f| !f.is_empty()), |row, file| {
                                     row.child(
-                                        Button::new(("timing-hotspot-open", i))
-                                            .xsmall()
-                                            .outline()
-                                            .label("Open File")
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                        secondary_button(
+                                            ("timing-hotspot-open", i),
+                                            "Open File",
+                                            cx,
+                                        )
+                                        .xsmall()
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
                                                 this.jump_to_lucid_file(&file, window, cx);
-                                            })),
+                                            }),
+                                        ),
                                     )
                                 }),
                         )
@@ -4017,10 +3986,8 @@ impl Render for TimingPanel {
                                     .child("Build the project to inspect clocks, critical paths, and module hotspots."),
                             )
                             .child(
-                                Button::new("timing-empty-build")
-                                    .primary()
+                                primary_button("timing-empty-build", "Build Project", cx)
                                     .small()
-                                    .label("Build Project")
                                     .on_click(move |_, window, cx| {
                                         let shell = shell_build.clone();
                                         window.defer(cx, move |window, cx| {

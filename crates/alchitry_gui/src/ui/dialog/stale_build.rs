@@ -1,16 +1,9 @@
 use std::{cell::RefCell, rc::Rc};
 
-use gpui_kit::{
-    base::TestSupportExt,
-    component::{
-        ActiveTheme,
-        button::{Button, ButtonVariants},
-        checkbox::Checkbox,
-    },
-    *,
-};
+use gpui_kit::{base::TestSupportExt, component::ActiveTheme, *};
 
 use super::dialog_footer;
+use crate::ui::{LabsCheckbox as Checkbox, ghost_button, primary_button, secondary_button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum StaleBuildChoice {
@@ -128,25 +121,21 @@ impl Render for StaleBuildDialog {
                 dialog_footer(cx)
                     .flex_shrink_0()
                     .child(
-                        Button::new("stale-build-cancel")
-                            .ghost()
-                            .label(self.cancel_label.clone())
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        ghost_button("stale-build-cancel", self.cancel_label.clone()).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.choose(StaleBuildChoice::Cancel, window, cx)
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::new("stale-build-skip")
-                            .outline()
-                            .label(self.skip_label.clone())
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        secondary_button("stale-build-skip", self.skip_label.clone(), cx).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.choose(StaleBuildChoice::Skip, window, cx)
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::new("stale-build-rebuild")
-                            .primary()
-                            .label(self.rebuild_label.clone())
+                        primary_button("stale-build-rebuild", self.rebuild_label.clone(), cx)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.choose(StaleBuildChoice::Rebuild, window, cx)
                             })),

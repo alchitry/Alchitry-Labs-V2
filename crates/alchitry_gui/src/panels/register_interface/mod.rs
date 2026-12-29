@@ -18,15 +18,14 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use gpui_base::{Switch as BaseSwitch, SwitchThumb, SwitchTrack, motion::spring};
 use gpui_kit::{
-    base::{Disableable, Selectable, StyledExt, TestSupportExt},
+    base::{Disableable as _, StyledExt, TestSupportExt},
     component::{
-        ActiveTheme, Colorize, Icon, Sizable as _,
-        button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants},
+        ActiveTheme, Icon, Sizable as _, Size,
+        button::{Button, ButtonRounded, ButtonVariants},
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        input::{InputEvent, InputState},
+        menu::PopupMenuItem,
         scroll::{ScrollableElement, ScrollbarAxis},
     },
     prelude::FluentBuilder as _,
@@ -40,9 +39,11 @@ use crate::{
     services::settings::{load_project_workspace, update_project_workspace},
     ui::{
         ActiveReorderDrag, BoardConnectionControls, BoardConnectionState, BoundsObserver,
-        DragSessionListener, MultiSliderOption, ReorderBoundsRegistry, SmoothScrollExt,
-        SmoothScrollHandle, VisibilityTransition, animated_visibility, fading_tab_close_button,
-        multi_slider, tab_close_button, toggle_button, toggle_icon_button,
+        DragSessionListener, LabsButtonExt, LabsDropdownMenu, MultiSliderOption,
+        ReorderBoundsRegistry, SmoothScrollExt, SmoothScrollHandle, SwitchChangeHandler,
+        VisibilityTransition, animated_visibility, dropdown_button, fading_tab_close_button,
+        icon_button, labs_switch, multi_slider, popup_shadow, secondary_button,
+        secondary_icon_button, tab_close_button, text_input, toggle_button, toggle_icon_button,
         waveform_graph::DragPanInteraction,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
@@ -64,7 +65,7 @@ pub(crate) fn test_switch_colors(
     disabled: bool,
     theme: &gpui_kit::component::Theme,
 ) -> (Hsla, Hsla) {
-    switch_colors(progress, disabled, theme)
+    crate::ui::switch::switch_surface_colors(progress, disabled, theme)
 }
 
 const DEFAULT_BAUD_RATE: u32 = 1_000_000;
@@ -1702,22 +1703,6 @@ impl Drop for RegisterInterfacePanel {
     }
 }
 
-fn switch_colors(
-    progress: f32,
-    disabled: bool,
-    theme: &gpui_kit::component::Theme,
-) -> (Hsla, Hsla) {
-    let t = progress.clamp(0.0, 1.0);
-    let mut track = theme.switch.mix(theme.primary, t);
-    if disabled {
-        track = track.alpha(0.5);
-    }
-    let thumb = theme.switch_thumb.mix(theme.primary_foreground, t);
-    (track, thumb)
-}
-
-type SwitchChangeHandler = Rc<dyn Fn(bool, &mut Window, &mut App)>;
-
 fn signed_switch(
     id: impl Into<ElementId>,
     checked: bool,
@@ -1727,58 +1712,15 @@ fn signed_switch(
     cx: &mut App,
     on_change: Option<SwitchChangeHandler>,
 ) -> AnyElement {
-    let id: ElementId = id.into();
-    let progress = spring(
-        (id.clone(), "thumb"),
-        if checked { 1.0_f32 } else { 0.0_f32 },
-        cx.theme()
-            .motion_tokens()
-            .spring_move
-            .with_travel(!disabled),
+    labs_switch(
+        id,
+        checked,
+        disabled,
+        accessibility_label,
         window,
         cx,
+        on_change,
     )
-    .clamp(0.0, 1.0);
-
-    let theme = cx.theme();
-    let (track_bg, thumb_bg) = switch_colors(progress, disabled, theme);
-    let bg_width = px(36.);
-    let bg_height = px(20.);
-    let thumb_size = px(16.);
-    let inset = px(2.);
-    let travel = bg_width - thumb_size - inset * 2.0;
-    let thumb_x = travel * progress;
-
-    BaseSwitch::new(id.clone())
-        .checked(checked)
-        .disabled(disabled)
-        .accessibility_label(accessibility_label)
-        .when(!disabled, |this| this.cursor_pointer())
-        .when(disabled, |this| this.cursor_not_allowed())
-        .when_some(on_change, |this, on_change| {
-            this.on_change(move |next, _, window, cx| on_change(next, window, cx))
-        })
-        .child(
-            SwitchTrack::new((id, "track"))
-                .checked(checked)
-                .disabled(disabled)
-                .w(bg_width)
-                .h(bg_height)
-                .flex()
-                .items_center()
-                .flex_shrink_0()
-                .rounded(bg_height)
-                .p(inset)
-                .bg(track_bg)
-                .child(
-                    SwitchThumb::new(checked)
-                        .rounded(bg_height)
-                        .size(thumb_size)
-                        .ml(thumb_x)
-                        .bg(thumb_bg),
-                ),
-        )
-        .into_any_element()
 }
 
 fn register_wide_toggle_button(
@@ -1788,44 +1730,13 @@ fn register_wide_toggle_button(
     active: bool,
     cx: &App,
 ) -> Button {
-    let theme = cx.theme();
     let tooltip = tooltip.into();
-    let (bg, hover_bg, active_bg, fg, hover_fg, border) = if active {
-        (
-            theme.button_primary,
-            theme.button_primary_hover,
-            theme.button_primary_active,
-            theme.button_primary_foreground,
-            theme.button_primary_foreground,
-            theme.button_primary,
-        )
-    } else {
-        (
-            theme.muted,
-            theme.accent,
-            theme.muted.blend(theme.foreground.alpha(0.14)),
-            theme.foreground.alpha(0.85),
-            theme.foreground,
-            theme.border,
-        )
-    };
 
     // Match the old Compose RegisterRow toggle buttons (70dp x 45dp ≈ 1.56:1)
     // at the exact same `h_8()` height as the adjacent Read / Write buttons.
     Button::new(id)
-        .selected(active)
         .toggled(active)
-        .custom(
-            ButtonCustomVariant::new(cx)
-                .color(bg)
-                .foreground(fg)
-                .hover(hover_bg)
-                .hover_foreground(hover_fg)
-                .active(active_bg),
-        )
         .rounded(ButtonRounded::Medium)
-        .border_1()
-        .border_color(border)
         .flex_shrink_0()
         .w(rems(2.0 * 70.0 / 45.0))
         .h_8()
@@ -1833,6 +1744,8 @@ fn register_wide_toggle_button(
         .child(icon.into().size_6())
         .accessibility_label(tooltip.clone())
         .tooltip(tooltip)
+        .when(active, |btn| btn.primary().pressed_in(cx))
+        .when(!active, |btn| btn.secondary().raised(cx))
 }
 
 fn radix_selector(
@@ -1845,11 +1758,13 @@ fn radix_selector(
     let title_color = cx.theme().foreground;
     let options = Radix::ALL
         .into_iter()
-        .map(|radix| MultiSliderOption {
-            value: radix,
-            label: radix.prefix().into(),
-            tooltip: Some(radix.name().into()),
-            id: ElementId::Name(format!("{id_prefix}-radix-{}", radix.prefix()).into()),
+        .map(|radix| {
+            MultiSliderOption::new(
+                radix,
+                radix.prefix(),
+                format!("{id_prefix}-radix-{}", radix.prefix()),
+            )
+            .tooltip(radix.name())
         })
         .collect();
     div()
@@ -1899,12 +1814,7 @@ fn labeled_field(
                 })
                 .child(label),
         )
-        .child(
-            div()
-                .rounded_md()
-                .when(invalid, |this| this.border_1().border_color(theme.danger))
-                .child(child),
-        )
+        .child(child)
 }
 
 impl RegisterInterfacePanel {
@@ -1947,7 +1857,9 @@ impl RegisterInterfacePanel {
             format!("register-row-{address}")
         };
 
-        let mut value_input_view = Input::new(&value_input).disabled(running || is_overlay);
+        let mut value_input_view = text_input(&value_input)
+            .invalid(!row_valid)
+            .disabled(running || is_overlay);
         if row_radix != Radix::Decimal {
             value_input_view = value_input_view.prefix(
                 div()
@@ -1967,7 +1879,7 @@ impl RegisterInterfacePanel {
                         "Label",
                         px(150.),
                         false,
-                        Input::new(&label_input).disabled(true),
+                        text_input(&label_input).disabled(true),
                         cx,
                     ))
                     .into_any_element()
@@ -1984,7 +1896,7 @@ impl RegisterInterfacePanel {
                         "Label",
                         px(150.),
                         false,
-                        Input::new(&label_input),
+                        text_input(&label_input),
                         cx,
                     ))
                 },
@@ -2034,7 +1946,9 @@ impl RegisterInterfacePanel {
                         "Fractional Bits",
                         px(108.),
                         !frac_valid,
-                        Input::new(&frac_bits_input).disabled(true),
+                        text_input(&frac_bits_input)
+                            .invalid(!frac_valid)
+                            .disabled(true),
                         cx,
                     ))
                     .into_any_element()
@@ -2096,7 +2010,7 @@ impl RegisterInterfacePanel {
                             "Fractional Bits",
                             px(108.),
                             !frac_valid,
-                            Input::new(&frac_bits_input),
+                            text_input(&frac_bits_input).invalid(!frac_valid),
                             cx,
                         ))
                 },
@@ -2193,15 +2107,14 @@ impl RegisterInterfacePanel {
                                             .child(graph_title.clone()),
                                     )
                                     .child(
-                                        Button::new((
-                                            "overlay-register-graph-export-csv",
-                                            address as usize,
-                                        ))
+                                        secondary_button(
+                                            ("overlay-register-graph-export-csv", address as usize),
+                                            "Export CSV",
+                                            cx,
+                                        )
                                         .xsmall()
-                                        .outline()
                                         .icon(Icon::default().path("alchitry/icons/download.svg"))
-                                        .label("Export CSV")
-                                        .disabled(true),
+                                        .disabled_flat(true),
                                     ),
                             )
                             .child(
@@ -2235,7 +2148,7 @@ impl RegisterInterfacePanel {
                 VisibilityTransition::expand_vertically(),
                 window,
                 cx,
-                move |_, _| {
+                move |_, cx| {
                     let export_view = export_view.clone();
                     div()
                         .id(("register-graph-container", address as usize))
@@ -2272,24 +2185,26 @@ impl RegisterInterfacePanel {
                                                 .child(graph_title.clone()),
                                         )
                                         .child(
-                                            Button::new((
-                                                "register-graph-export-csv",
-                                                address as usize,
-                                            ))
+                                            secondary_button(
+                                                ("register-graph-export-csv", address as usize),
+                                                "Export CSV",
+                                                cx,
+                                            )
                                             .xsmall()
-                                            .outline()
                                             .icon(
                                                 Icon::default().path("alchitry/icons/download.svg"),
                                             )
-                                            .label("Export CSV")
                                             .tooltip("Export captured graph samples to CSV")
-                                            .disabled(sample_count == 0)
-                                            .on_click(move |_, window, cx| {
-                                                let _ = export_view.update(cx, |panel, cx| {
-                                                    panel
-                                                        .prompt_export_row_csv(address, window, cx);
-                                                });
-                                            }),
+                                            .disabled_flat(sample_count == 0)
+                                            .on_click(
+                                                move |_, window, cx| {
+                                                    let _ = export_view.update(cx, |panel, cx| {
+                                                        panel.prompt_export_row_csv(
+                                                            address, window, cx,
+                                                        );
+                                                    });
+                                                },
+                                            ),
                                         ),
                                 )
                                 .child(div().flex_1().min_h_0().w_full().child(
@@ -2346,34 +2261,38 @@ impl RegisterInterfacePanel {
                     .size_4(),
             );
 
-        let read_btn = Button::new((
-            if is_overlay {
-                "overlay-register-read"
-            } else {
-                "register-read"
-            },
-            address as usize,
-        ))
-        .label("Read")
-        .outline()
-        .disabled(!connected || running || is_overlay)
+        let read_btn = secondary_button(
+            (
+                if is_overlay {
+                    "overlay-register-read"
+                } else {
+                    "register-read"
+                },
+                address as usize,
+            ),
+            "Read",
+            cx,
+        )
+        .disabled_flat(!connected || running || is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.trigger_read(address, cx);
             }))
         });
 
-        let write_btn = Button::new((
-            if is_overlay {
-                "overlay-register-write"
-            } else {
-                "register-write"
-            },
-            address as usize,
-        ))
-        .label("Write")
-        .outline()
-        .disabled(!connected || running || !row_valid || is_overlay)
+        let write_btn = secondary_button(
+            (
+                if is_overlay {
+                    "overlay-register-write"
+                } else {
+                    "register-write"
+                },
+                address as usize,
+            ),
+            "Write",
+            cx,
+        )
+        .disabled_flat(!connected || running || !row_valid || is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.trigger_write(address, cx);
@@ -2394,7 +2313,7 @@ impl RegisterInterfacePanel {
             watching,
             cx,
         )
-        .disabled((running && !watching) || is_overlay)
+        .disabled_flat((running && !watching) || is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.toggle_watch(address, cx);
@@ -2415,7 +2334,7 @@ impl RegisterInterfacePanel {
             show_graph,
             cx,
         )
-        .disabled(is_overlay)
+        .disabled_flat(is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.toggle_graph(address, cx);
@@ -2436,14 +2355,14 @@ impl RegisterInterfacePanel {
             show_bits,
             cx,
         )
-        .disabled(is_overlay)
+        .disabled_flat(is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.toggle_bits(address, cx);
             }))
         });
 
-        let remove_btn = toggle_icon_button(
+        let remove_btn = icon_button(
             (
                 if is_overlay {
                     "overlay-register-remove"
@@ -2454,10 +2373,9 @@ impl RegisterInterfacePanel {
             ),
             Icon::default().path("alchitry/icons/close.svg"),
             "Remove Register",
-            false,
-            cx,
         )
-        .disabled(is_overlay)
+        .with_size(Size::Medium)
+        .disabled_flat(is_overlay)
         .when(!is_overlay, |btn| {
             btn.on_click(cx.listener(move |panel, _, _, cx| {
                 panel.remove_register(address, cx);
@@ -2645,7 +2563,7 @@ impl Render for RegisterInterfacePanel {
         let address_radix = self.address_state.radix;
 
         let address_input_view = {
-            let mut input = Input::new(&self.address_input);
+            let mut input = text_input(&self.address_input).invalid(!self.address_state.valid);
             if address_radix != Radix::Decimal {
                 input = input.prefix(
                     div()
@@ -2658,11 +2576,9 @@ impl Render for RegisterInterfacePanel {
             input
         };
 
-        let mut add_btn = Button::new("register-add-address")
-            .label("Add Address")
-            .outline()
+        let mut add_btn = secondary_button("register-add-address", "Add Address", cx)
             .flex_shrink_0()
-            .disabled(!can_add)
+            .disabled_flat(!can_add)
             .on_click(cx.listener(|panel, _, window, cx| {
                 panel.add_current_address(window, cx);
             }));
@@ -2671,9 +2587,7 @@ impl Render for RegisterInterfacePanel {
         }
 
         let map_menu_entity = panel_entity.clone();
-        let map_menu_btn = Button::new("register-map-menu")
-            .label("Map")
-            .outline()
+        let map_menu_btn = dropdown_button("register-map-menu", "Map", cx)
             .flex_shrink_0()
             .tooltip("Save, load, export, or clear register maps")
             .dropdown_menu(move |menu, window, _cx| {
@@ -2739,19 +2653,20 @@ impl Render for RegisterInterfacePanel {
                             collecting,
                             cx,
                         )
-                        .disabled(!connected)
+                        .with_size(Size::Medium)
+                        .disabled_flat(!connected)
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.toggle_collecting(cx);
                         })),
                     )
                     .child(
-                        toggle_icon_button(
+                        secondary_icon_button(
                             "register-reset-data",
                             Icon::default().path("alchitry/icons/replay.svg"),
                             "Reset",
-                            false,
                             cx,
                         )
+                        .with_size(Size::Medium)
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.reset_all_data(cx);
                         })),
@@ -2786,6 +2701,7 @@ impl Render for RegisterInterfacePanel {
                     "register-auto-reconnect-toggle",
                     "Reconnect on load",
                     auto_reconnect_on_load,
+                    cx,
                 )
                 .flex_shrink_0()
                 .tooltip(
@@ -2822,6 +2738,7 @@ impl Render for RegisterInterfacePanel {
                                     show_labels,
                                     cx,
                                 )
+                                .with_size(Size::Medium)
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
                                         panel.toggle_labels(cx);
@@ -2836,6 +2753,7 @@ impl Render for RegisterInterfacePanel {
                                     show_config,
                                     cx,
                                 )
+                                .with_size(Size::Medium)
                                 .on_click(cx.listener(
                                     |panel, _, _, cx| {
                                         panel.toggle_config(cx);
@@ -2844,13 +2762,13 @@ impl Render for RegisterInterfacePanel {
                             )
                             .when(any_graph_samples, |this| {
                                 this.child(
-                                    toggle_icon_button(
+                                    secondary_icon_button(
                                         "register-export-all-csv",
                                         Icon::default().path("alchitry/icons/download.svg"),
                                         "Export All Graphs CSV",
-                                        false,
                                         cx,
                                     )
+                                    .with_size(Size::Medium)
                                     .on_click(cx.listener(
                                         |panel, _, window, cx| {
                                             panel.prompt_export_all_graphs_csv(window, cx);
@@ -3030,7 +2948,7 @@ impl Render for RegisterInterfacePanel {
                         .left(scroll_x)
                         .w(px(drag.dragged_width))
                         .opacity(overlay_alpha)
-                        .shadow_md()
+                        .shadow(popup_shadow(theme.is_dark()))
                         .border_1()
                         .border_color(theme.border)
                         .child(content),

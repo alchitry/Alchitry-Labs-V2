@@ -13,14 +13,13 @@ use std::{
 use alchitry_diagnostics::FileId;
 use gpui_kit::{
     base::{
-        Disableable, StyledExt, TestSupportExt,
+        StyledExt, TestSupportExt,
         input::{Escape, IndentInline, OutdentInline},
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::Button,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         label::Label,
         scroll::ScrollableElement,
         tooltip::Tooltip,
@@ -34,7 +33,7 @@ use crate::{
         MAX_PROJECT_SEARCH_MATCHES, ProjectSearchOptions, ProjectSearchResults,
         search_documents_snapshot, snapshot_documents,
     },
-    ui::toggle_icon_button,
+    ui::{LabsButtonExt, secondary_button, text_input, toggle_icon_button},
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
@@ -864,14 +863,10 @@ impl Render for ProjectSearchPanel {
             ..Default::default()
         };
 
-        let mut search_field = Input::new(&self.query_input)
+        let search_field = text_input(&self.query_input)
             .id("project-search-query-input")
-            .focus_bordered(false)
-            .w_full()
-            .shadow_none();
-        if has_error {
-            search_field = search_field.border_color(danger);
-        }
+            .invalid(has_error)
+            .w_full();
 
         let controls = div()
             .flex()
@@ -930,11 +925,9 @@ impl Render for ProjectSearchPanel {
                                     .when(self.replace_expanded, |this| {
                                         this.child(
                                             div().h_8().flex().items_center().w_full().child(
-                                                Input::new(&self.replace_input)
+                                                text_input(&self.replace_input)
                                                     .id("project-search-replace-input")
-                                                    .focus_bordered(false)
-                                                    .w_full()
-                                                    .shadow_none(),
+                                                    .w_full(),
                                             ),
                                         )
                                     }),
@@ -1018,16 +1011,16 @@ impl Render for ProjectSearchPanel {
                                     .when(self.replace_expanded, |this| {
                                         this.child(
                                             div().h_8().flex().items_center().gap_1p5().child(
-                                                Button::new("project-search-replace-all")
-                                                    .outline()
-                                                    .small()
-                                                    .label("Replace All")
-                                                    .disabled(!can_replace_all)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.trigger_replace_all(window, cx);
-                                                        },
-                                                    )),
+                                                secondary_button(
+                                                    "project-search-replace-all",
+                                                    "Replace All",
+                                                    cx,
+                                                )
+                                                .small()
+                                                .disabled_flat(!can_replace_all)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.trigger_replace_all(window, cx);
+                                                })),
                                             ),
                                         )
                                     }),

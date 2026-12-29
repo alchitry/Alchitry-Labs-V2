@@ -3,15 +3,8 @@ use std::rc::Rc;
 use alchitry_build::BuildTimingStrategy;
 use alchitry_project::default_board_bitstream_xdc;
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt, input::RopeExt as _},
-    component::{
-        ActiveTheme, Sizable,
-        button::Button,
-        checkbox::Checkbox,
-        input::{Editor, NumberInput},
-        radio::Radio,
-        slider::Slider,
-    },
+    base::{StyledExt, TestSupportExt, input::RopeExt as _},
+    component::{ActiveTheme, Sizable, input::Editor},
     prelude::FluentBuilder,
     *,
 };
@@ -26,13 +19,21 @@ use crate::{
         APP_FONT_SIZE, DEFAULT_EDITOR_FONT_SIZE, DEFAULT_UI_SCALE, MAX_EDITOR_FONT_SIZE,
         MAX_UI_SCALE, MIN_EDITOR_FONT_SIZE, MIN_UI_SCALE,
     },
-    ui::{EditorChrome, SmoothScrollEditor, form_error, section_description, toggle_button},
+    ui::{
+        EditorChrome, LabsButtonExt, LabsCheckbox as Checkbox, LabsSlider as Slider, MultiSlider,
+        MultiSliderOption, SmoothScrollEditor, form_error, multi_slider, number_input,
+        secondary_button, section_description,
+    },
 };
 
 use super::{SettingsSection, SettingsWindow};
 
 impl SettingsWindow {
-    pub(super) fn render_settings_form(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_settings_form(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut form = div()
             .id("settings-form")
             .test_support()
@@ -160,6 +161,50 @@ impl SettingsWindow {
                 form = form.child(self.render_open_source_toolchain(cx));
             }
             SettingsSection::StaleBuild => {
+                let settings = cx.weak_entity();
+                let stale_description = match self.stale_build_behavior {
+                    StaleBuildBehavior::Ask => {
+                        "Ask whether to rebuild the project or load the stale file."
+                    }
+                    StaleBuildBehavior::Rebuild => {
+                        "Automatically rebuild the project before loading."
+                    }
+                    StaleBuildBehavior::Skip => "Load the stale .bin file without rebuilding.",
+                };
+                let stale_slider = multi_slider(
+                    "settings-stale-build-slider",
+                    vec![
+                        MultiSliderOption::new(
+                            StaleBuildBehavior::Ask,
+                            "Ask",
+                            "settings-stale-build-ask",
+                        )
+                        .tooltip("Ask whether to rebuild the project or load the stale file."),
+                        MultiSliderOption::new(
+                            StaleBuildBehavior::Rebuild,
+                            "Rebuild",
+                            "settings-stale-build-rebuild",
+                        )
+                        .tooltip("Automatically rebuild the project before loading."),
+                        MultiSliderOption::new(
+                            StaleBuildBehavior::Skip,
+                            "Skip",
+                            "settings-stale-build-skip",
+                        )
+                        .tooltip("Load the stale .bin file without rebuilding."),
+                    ],
+                    self.stale_build_behavior,
+                    window,
+                    cx,
+                    move |behavior, _window, cx| {
+                        let _ = settings.update(cx, |this, cx| {
+                            if this.stale_build_behavior != behavior {
+                                this.stale_build_behavior = behavior;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
                 form = form
                     .child(section_description(
                         "Choose what to do when loading a project to a board if its built .bin file is older than the project files.",
@@ -169,104 +214,105 @@ impl SettingsWindow {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_3()
+                            .items_start()
+                            .gap_2()
+                            .child(stale_slider)
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Radio::new("settings-stale-build-ask")
-                                            .label("Ask")
-                                            .checked(
-                                                self.stale_build_behavior
-                                                    == StaleBuildBehavior::Ask,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.stale_build_behavior =
-                                                            StaleBuildBehavior::Ask;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                "Ask whether to rebuild the project or load the stale file.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Radio::new("settings-stale-build-rebuild")
-                                            .label("Rebuild")
-                                            .checked(
-                                                self.stale_build_behavior
-                                                    == StaleBuildBehavior::Rebuild,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.stale_build_behavior =
-                                                            StaleBuildBehavior::Rebuild;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                "Automatically rebuild the project before loading.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Radio::new("settings-stale-build-skip")
-                                            .label("Skip")
-                                            .checked(
-                                                self.stale_build_behavior
-                                                    == StaleBuildBehavior::Skip,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.stale_build_behavior =
-                                                            StaleBuildBehavior::Skip;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child("Load the stale .bin file without rebuilding."),
-                                    ),
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(stale_description),
                             ),
                     );
             }
             SettingsSection::Timing => {
+                let settings_for_load = cx.weak_entity();
+                let load_description = match self.failed_timing_load_behavior {
+                    FailedTimingLoadBehavior::Ask => {
+                        "Warn that the bitstream may not run reliably on hardware and ask whether to load anyway or inspect timing."
+                    }
+                    FailedTimingLoadBehavior::Load => {
+                        "Load the bitstream without showing a failed-timing warning dialog."
+                    }
+                    FailedTimingLoadBehavior::Block => {
+                        "Prevent loading bitstreams that failed timing and open the Timing Analyzer instead."
+                    }
+                };
+                let load_slider = multi_slider(
+                    "settings-failed-timing-slider",
+                    vec![
+                        MultiSliderOption::new(
+                            FailedTimingLoadBehavior::Ask,
+                            "Ask (recommended)",
+                            "settings-failed-timing-ask",
+                        )
+                        .tooltip("Warn and ask whether to load anyway or inspect timing."),
+                        MultiSliderOption::new(
+                            FailedTimingLoadBehavior::Load,
+                            "Always Load",
+                            "settings-failed-timing-load",
+                        )
+                        .tooltip(
+                            "Load the bitstream without showing a failed-timing warning dialog.",
+                        ),
+                        MultiSliderOption::new(
+                            FailedTimingLoadBehavior::Block,
+                            "Block & Inspect Timing",
+                            "settings-failed-timing-block",
+                        )
+                        .tooltip("Prevent loading and open the Timing Analyzer instead."),
+                    ],
+                    self.failed_timing_load_behavior,
+                    window,
+                    cx,
+                    move |behavior, _window, cx| {
+                        let _ = settings_for_load.update(cx, |this, cx| {
+                            if this.failed_timing_load_behavior != behavior {
+                                this.failed_timing_load_behavior = behavior;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
+
+                let settings_for_strategy = cx.weak_entity();
+                let strategy_description = match self.build_timing_strategy {
+                    BuildTimingStrategy::Default => {
+                        "Standard build speed. Vivado runs post-place physical optimization on all builds and post-route optimization automatically on failure."
+                    }
+                    BuildTimingStrategy::HighEffort => {
+                        "Uses aggressive synthesis retiming and placement/routing optimization directives to help close tight timing (longer builds)."
+                    }
+                };
+                let strategy_slider = multi_slider(
+                    "settings-timing-strategy-slider",
+                    vec![
+                        MultiSliderOption::new(
+                            BuildTimingStrategy::Default,
+                            "Default",
+                            "settings-timing-strategy-default",
+                        )
+                        .tooltip("Standard build speed with automatic post-route optimization on failure."),
+                        MultiSliderOption::new(
+                            BuildTimingStrategy::HighEffort,
+                            "High Effort",
+                            "settings-timing-strategy-high-effort",
+                        )
+                        .tooltip("Aggressive synthesis retiming and place/route directives (longer builds)."),
+                    ],
+                    self.build_timing_strategy,
+                    window,
+                    cx,
+                    move |strategy, _window, cx| {
+                        let _ = settings_for_strategy.update(cx, |this, cx| {
+                            if this.build_timing_strategy != strategy {
+                                this.build_timing_strategy = strategy;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
+
                 form = form
                     .child(section_description(
                         "Configure how Alchitry Labs handles failed timing when loading a bitstream and the default timing-closure effort used during builds.",
@@ -276,115 +322,28 @@ impl SettingsWindow {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_3()
+                            .items_start()
+                            .gap_2()
                             .child(
                                 div()
                                     .text_sm()
                                     .font_semibold()
                                     .child("When loading a bitstream that failed timing"),
                             )
+                            .child(load_slider)
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Radio::new("settings-failed-timing-ask")
-                                            .label("Ask (recommended)")
-                                            .checked(
-                                                self.failed_timing_load_behavior
-                                                    == FailedTimingLoadBehavior::Ask,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.failed_timing_load_behavior =
-                                                            FailedTimingLoadBehavior::Ask;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                "Warn that the bitstream may not run reliably on hardware and ask whether to load anyway or inspect timing.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Radio::new("settings-failed-timing-load")
-                                            .label("Always Load")
-                                            .checked(
-                                                self.failed_timing_load_behavior
-                                                    == FailedTimingLoadBehavior::Load,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.failed_timing_load_behavior =
-                                                            FailedTimingLoadBehavior::Load;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                "Load the bitstream without showing a failed-timing warning dialog.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Radio::new("settings-failed-timing-block")
-                                            .label("Block & Inspect Timing")
-                                            .checked(
-                                                self.failed_timing_load_behavior
-                                                    == FailedTimingLoadBehavior::Block,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.failed_timing_load_behavior =
-                                                            FailedTimingLoadBehavior::Block;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                "Prevent loading bitstreams that failed timing and open the Timing Analyzer instead.",
-                                            ),
-                                    ),
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(load_description),
                             ),
                     )
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_3()
+                            .items_start()
+                            .gap_2()
                             .pt_3()
                             .border_t_1()
                             .border_color(cx.theme().border)
@@ -394,69 +353,12 @@ impl SettingsWindow {
                                     .font_semibold()
                                     .child("Default build timing effort"),
                             )
+                            .child(strategy_slider)
                             .child(
                                 div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Radio::new("settings-timing-strategy-default")
-                                            .label("Default")
-                                            .checked(
-                                                self.build_timing_strategy
-                                                    == BuildTimingStrategy::Default,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.build_timing_strategy =
-                                                            BuildTimingStrategy::Default;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                "Standard build speed. Vivado runs post-place physical optimization on all builds and post-route optimization automatically on failure.",
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .child(
-                                        Radio::new("settings-timing-strategy-high-effort")
-                                            .label("High Effort")
-                                            .checked(
-                                                self.build_timing_strategy
-                                                    == BuildTimingStrategy::HighEffort,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.build_timing_strategy =
-                                                            BuildTimingStrategy::HighEffort;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        div()
-                                            .pl_6()
-                                            .text_sm()
-                                            .text_color(cx.theme().muted_foreground)
-                                            .child(
-                                                "Uses aggressive synthesis retiming and placement/routing optimization directives to help close tight timing (longer builds).",
-                                            ),
-                                    ),
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(strategy_description),
                             ),
                     );
             }
@@ -525,11 +427,9 @@ impl SettingsWindow {
                         )
                         .child(
                             div().flex().items_center().gap_2().child(
-                                Button::new("settings-bitstream-reset")
-                                    .outline()
+                                secondary_button("settings-bitstream-reset", "Reset to Default", cx)
                                     .small()
-                                    .label("Reset to Default")
-                                    .disabled(is_default)
+                                    .disabled_flat(is_default)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_project_bitstream(window, cx);
                                     })),
@@ -595,6 +495,60 @@ impl SettingsWindow {
                     );
             }
             SettingsSection::Scrollbars => {
+                let settings_for_editor = cx.weak_entity();
+                let editor_scrollbar_slider = multi_slider(
+                    "settings-editor-scrollbar-slider",
+                    vec![
+                        MultiSliderOption::new(
+                            ScrollbarStyle::Minimap,
+                            "Minimap",
+                            "settings-editor-scrollbar-minimap",
+                        ),
+                        MultiSliderOption::new(
+                            ScrollbarStyle::Minimal,
+                            "Minimal",
+                            "settings-editor-scrollbar-minimal",
+                        ),
+                    ],
+                    self.editor_scrollbar,
+                    window,
+                    cx,
+                    move |style, _window, cx| {
+                        let _ = settings_for_editor.update(cx, |this, cx| {
+                            if this.editor_scrollbar != style {
+                                this.editor_scrollbar = style;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
+                let settings_for_log = cx.weak_entity();
+                let log_scrollbar_slider = multi_slider(
+                    "settings-build-log-scrollbar-slider",
+                    vec![
+                        MultiSliderOption::new(
+                            ScrollbarStyle::Minimap,
+                            "Minimap",
+                            "settings-build-log-scrollbar-minimap",
+                        ),
+                        MultiSliderOption::new(
+                            ScrollbarStyle::Minimal,
+                            "Minimal",
+                            "settings-build-log-scrollbar-minimal",
+                        ),
+                    ],
+                    self.build_log_scrollbar,
+                    window,
+                    cx,
+                    move |style, _window, cx| {
+                        let _ = settings_for_log.update(cx, |this, cx| {
+                            if this.build_log_scrollbar != style {
+                                this.build_log_scrollbar = style;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
                 form = form
                     .child(section_description(
                         "Choose the scroll bar style for the editor and build output.",
@@ -604,85 +558,12 @@ impl SettingsWindow {
                         div()
                             .flex()
                             .flex_col()
+                            .items_start()
                             .gap_2()
                             .child(div().text_sm().font_medium().child("Editor"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(
-                                        Radio::new("settings-editor-scrollbar-minimap")
-                                            .label("Minimap")
-                                            .checked(
-                                                self.editor_scrollbar == ScrollbarStyle::Minimap,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.editor_scrollbar =
-                                                            ScrollbarStyle::Minimap;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        Radio::new("settings-editor-scrollbar-minimal")
-                                            .label("Minimal")
-                                            .checked(
-                                                self.editor_scrollbar == ScrollbarStyle::Minimal,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.editor_scrollbar =
-                                                            ScrollbarStyle::Minimal;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    ),
-                            )
-                            .child(div().text_sm().font_medium().child("Build output"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_4()
-                                    .child(
-                                        Radio::new("settings-build-log-scrollbar-minimap")
-                                            .label("Minimap")
-                                            .checked(
-                                                self.build_log_scrollbar == ScrollbarStyle::Minimap,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.build_log_scrollbar =
-                                                            ScrollbarStyle::Minimap;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    )
-                                    .child(
-                                        Radio::new("settings-build-log-scrollbar-minimal")
-                                            .label("Minimal")
-                                            .checked(
-                                                self.build_log_scrollbar == ScrollbarStyle::Minimal,
-                                            )
-                                            .on_change(cx.listener(
-                                                |this, checked: &bool, _, cx| {
-                                                    if *checked {
-                                                        this.build_log_scrollbar =
-                                                            ScrollbarStyle::Minimal;
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            )),
-                                    ),
-                            ),
+                            .child(editor_scrollbar_slider)
+                            .child(div().pt_1().text_sm().font_medium().child("Build output"))
+                            .child(log_scrollbar_slider),
                     );
             }
             SettingsSection::EditorTextSize => {
@@ -690,6 +571,31 @@ impl SettingsWindow {
                 let preview_size = px(self.editor_font_size * self.ui_scale);
                 let mono_font_family = cx.theme().mono_font_family.clone();
                 let presets = [12_u32, 16, 20, 24, 28];
+                let selected_preset = presets
+                    .into_iter()
+                    .find(|&size| (self.editor_font_size - size as f32).abs() < 0.05);
+                let settings_for_presets = cx.weak_entity();
+                let preset_slider = MultiSlider::new_optional(
+                    "settings-editor-font-size-presets-slider",
+                    presets
+                        .into_iter()
+                        .map(|size| {
+                            MultiSliderOption::new(
+                                size,
+                                format!("{size} px"),
+                                ("settings-editor-font-size-preset", size as usize),
+                            )
+                        })
+                        .collect(),
+                    selected_preset,
+                    move |size, window, cx| {
+                        let _ = settings_for_presets.update(cx, |this, cx| {
+                            this.set_editor_font_size(size as f32, true, true, window, cx);
+                        });
+                    },
+                )
+                .compact()
+                .render(window, cx);
                 form = form
                     .child(section_description(
                         "Set the base font size used in the code editor. The effective size also scales with UI Scale.",
@@ -718,17 +624,15 @@ impl SettingsWindow {
                                     .w(rems(9.5))
                                     .flex_none()
                                     .child(
-                                        NumberInput::new(&self.editor_font_size_input)
+                                        number_input(&self.editor_font_size_input)
                                             .suffix("px")
                                             .accessibility_label("Editor text size in pixels"),
                                     ),
                             )
                             .child(
-                                Button::new("settings-editor-font-size-reset")
-                                    .outline()
+                                secondary_button("settings-editor-font-size-reset", "Reset", cx)
                                     .small()
-                                    .label("Reset")
-                                    .disabled(is_default)
+                                    .disabled_flat(is_default)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_editor_font_size(window, cx);
                                     })),
@@ -752,29 +656,7 @@ impl SettingsWindow {
                                         DEFAULT_EDITOR_FONT_SIZE.round() as u32,
                                     )),
                             )
-                            .child(
-                                div().flex().items_center().gap_1().children(
-                                    presets.into_iter().map(|size| {
-                                        let active =
-                                            (self.editor_font_size - size as f32).abs() < 0.05;
-                                        toggle_button(
-                                            ("settings-editor-font-size-preset", size as usize),
-                                            format!("{size} px"),
-                                            active,
-                                        )
-                                        .small()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.set_editor_font_size(
-                                                size as f32,
-                                                true,
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                    }),
-                                ),
-                            ),
+                            .child(preset_slider),
                     )
                     .child(
                         div()
@@ -803,39 +685,31 @@ impl SettingsWindow {
                     );
             }
             SettingsSection::Theme => {
+                let settings = cx.weak_entity();
+                let theme_slider = multi_slider(
+                    "settings-theme-slider",
+                    vec![
+                        MultiSliderOption::new(ThemeMode::Dark, "Dark", "settings-theme-dark"),
+                        MultiSliderOption::new(ThemeMode::Light, "Light", "settings-theme-light"),
+                    ],
+                    self.theme,
+                    window,
+                    cx,
+                    move |mode, _window, cx| {
+                        let _ = settings.update(cx, |this, cx| {
+                            if this.theme != mode {
+                                this.theme = mode;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
                 form = form
                     .child(section_description(
                         "Choose the application color theme.",
                         cx,
                     ))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(
-                                Radio::new("settings-theme-dark")
-                                    .label("Dark")
-                                    .checked(self.theme == ThemeMode::Dark)
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                        if *checked {
-                                            this.theme = ThemeMode::Dark;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .child(
-                                Radio::new("settings-theme-light")
-                                    .label("Light")
-                                    .checked(self.theme == ThemeMode::Light)
-                                    .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                                        if *checked {
-                                            this.theme = ThemeMode::Light;
-                                            cx.notify();
-                                        }
-                                    })),
-                            ),
-                    );
+                    .child(div().flex().items_center().child(theme_slider));
             }
             SettingsSection::UiOptions => {
                 form = form
@@ -875,6 +749,31 @@ impl SettingsWindow {
                 let preview_editor_size = px(self.editor_font_size * self.ui_scale);
                 let mono_font_family = cx.theme().mono_font_family.clone();
                 let presets = [75_u32, 100, 125, 150];
+                let selected_preset = presets
+                    .into_iter()
+                    .find(|&percent| scale_percent == percent);
+                let settings_for_presets = cx.weak_entity();
+                let preset_slider = MultiSlider::new_optional(
+                    "settings-ui-scale-presets-slider",
+                    presets
+                        .into_iter()
+                        .map(|percent| {
+                            MultiSliderOption::new(
+                                percent,
+                                format!("{percent}%"),
+                                ("settings-ui-scale-preset", percent as usize),
+                            )
+                        })
+                        .collect(),
+                    selected_preset,
+                    move |percent, window, cx| {
+                        let _ = settings_for_presets.update(cx, |this, cx| {
+                            this.set_ui_scale_percent(percent as f32, true, true, window, cx);
+                        });
+                    },
+                )
+                .compact()
+                .render(window, cx);
                 form = form
                     .child(section_description(
                         "Scale the entire user interface, including menus, panels, dialogs, and editor text.",
@@ -903,17 +802,15 @@ impl SettingsWindow {
                                     .w(rems(9.5))
                                     .flex_none()
                                     .child(
-                                        NumberInput::new(&self.ui_scale_input)
+                                        number_input(&self.ui_scale_input)
                                             .suffix("%")
                                             .accessibility_label("UI scale percentage"),
                                     ),
                             )
                             .child(
-                                Button::new("settings-ui-scale-reset")
-                                    .outline()
+                                secondary_button("settings-ui-scale-reset", "Reset", cx)
                                     .small()
-                                    .label("Reset")
-                                    .disabled(is_default)
+                                    .disabled_flat(is_default)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.reset_ui_scale(window, cx);
                                     })),
@@ -937,28 +834,7 @@ impl SettingsWindow {
                                         (DEFAULT_UI_SCALE * 100.0).round() as u32,
                                     )),
                             )
-                            .child(
-                                div().flex().items_center().gap_1().children(
-                                    presets.into_iter().map(|percent| {
-                                        let active = scale_percent == percent;
-                                        toggle_button(
-                                            ("settings-ui-scale-preset", percent as usize),
-                                            format!("{percent}%"),
-                                            active,
-                                        )
-                                        .small()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.set_ui_scale_percent(
-                                                percent as f32,
-                                                true,
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                        }))
-                                    }),
-                                ),
-                            ),
+                            .child(preset_slider),
                     )
                     .child(
                         div()
@@ -993,7 +869,7 @@ impl SettingsWindow {
                     );
             }
             SettingsSection::Shortcuts => {
-                form = form.child(self.render_shortcuts_section(cx));
+                form = form.child(self.render_shortcuts_section(window, cx));
             }
             SettingsSection::Telemetry => {
                 form = form

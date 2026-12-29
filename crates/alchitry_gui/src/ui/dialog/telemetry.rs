@@ -1,16 +1,9 @@
 use std::{cell::RefCell, rc::Rc};
 
-use gpui_kit::{
-    base::TestSupportExt,
-    component::{
-        ActiveTheme,
-        button::{Button, ButtonVariants},
-        checkbox::Checkbox,
-    },
-    *,
-};
+use gpui_kit::{base::TestSupportExt, component::ActiveTheme, *};
 
 use super::dialog_footer;
+use crate::ui::{LabsCheckbox as Checkbox, primary_button, secondary_button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TelemetryConsentChoice {
@@ -159,10 +152,8 @@ impl Render for TelemetryConsentDialog {
                 dialog_footer(cx)
                     .flex_shrink_0()
                     .child(
-                        Button::new("telemetry-consent-deny")
-                            .outline()
-                            .label("Deny All")
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        secondary_button("telemetry-consent-deny", "Deny All", cx).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.choose(
                                     Some(TelemetryConsentChoice {
                                         send_analytics: false,
@@ -171,19 +162,19 @@ impl Render for TelemetryConsentDialog {
                                     window,
                                     cx,
                                 )
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::new("telemetry-consent-allow")
-                            .primary()
-                            .label(allow_label)
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        primary_button("telemetry-consent-allow", allow_label, cx).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 let choice = TelemetryConsentChoice {
                                     send_analytics: this.send_analytics,
                                     send_crash_reports: this.send_crash_reports,
                                 };
                                 this.choose(Some(choice), window, cx)
-                            })),
+                            }),
+                        ),
                     ),
             )
     }

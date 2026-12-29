@@ -12,13 +12,12 @@ use alchitry_lsp::lsp_convert::{LineIndex, to_lsp_inlay_hint};
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
 use gpui_kit::{
     base::{
-        Disableable, StyledExt, TestSupportExt,
+        StyledExt, TestSupportExt,
         input::{InlayHintProvider, Rope},
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
-        input::{Editor, EditorState, Input, InputEvent, InputState, TabSize},
+        input::{Editor, EditorState, InputEvent, InputState, TabSize},
         resizable::{ResizableState, h_resizable, resizable_panel},
         scroll::ScrollableElement,
     },
@@ -32,9 +31,10 @@ use crate::{
     language::highlighter_factory,
     panels::{code_editor_style, code_gutter_style},
     ui::{
-        AlchitryDialogOptions, EditorChrome, SmoothEditorScroll, SmoothScrollEditor,
-        SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState, dialog_footer,
-        form_error, sash_handle_appearance, smooth_vertical_scroll_region,
+        AlchitryDialogOptions, EditorChrome, LabsButtonExt, MultiSliderOption, SmoothEditorScroll,
+        SmoothScrollEditor, SmoothScrollExt, SmoothScrollHandle, TreeItem, TreeView, TreeViewState,
+        dialog_footer, form_error, icon_button, multi_slider_compact, primary_button,
+        sash_handle_appearance, secondary_button, smooth_vertical_scroll_region, text_input,
     },
     workspace::WorkspaceShell,
 };
@@ -351,12 +351,12 @@ impl ComponentLibraryWindow {
         cx.notify();
     }
 
-    fn render_details(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_details(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let component = self
             .selected
             .as_deref()
             .and_then(|path| self.catalog.iter().find(|component| component.file == path));
-        let theme = cx.theme();
+        let theme = cx.theme().clone();
 
         let Some(component) = component else {
             return div()
@@ -409,27 +409,20 @@ impl ComponentLibraryWindow {
             component.file.clone()
         };
 
-        let overview_btn = Button::new("component-tab-overview")
-            .small()
-            .icon(IconName::Info)
-            .label("Overview")
-            .on_click(cx.listener(|this, _, _, cx| this.set_active_tab(DetailTab::Overview, cx)));
-        let overview_btn = if self.active_tab == DetailTab::Overview {
-            overview_btn.primary()
-        } else {
-            overview_btn.ghost()
-        };
-
-        let source_btn = Button::new("component-tab-source")
-            .small()
-            .icon(IconName::File)
-            .label("Source")
-            .on_click(cx.listener(|this, _, _, cx| this.set_active_tab(DetailTab::Source, cx)));
-        let source_btn = if self.active_tab == DetailTab::Source {
-            source_btn.primary()
-        } else {
-            source_btn.ghost()
-        };
+        let view = cx.weak_entity();
+        let tab_slider = multi_slider_compact(
+            "component-tab-slider",
+            vec![
+                MultiSliderOption::new(DetailTab::Overview, "Overview", "component-tab-overview"),
+                MultiSliderOption::new(DetailTab::Source, "Source", "component-tab-source"),
+            ],
+            self.active_tab,
+            window,
+            cx,
+            move |tab, _window, cx| {
+                let _ = view.update(cx, |this, cx| this.set_active_tab(tab, cx));
+            },
+        );
 
         let header = div()
             .flex()
@@ -461,14 +454,7 @@ impl ComponentLibraryWindow {
                     .text_color(theme.muted_foreground)
                     .child(path_subtitle),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(overview_btn)
-                    .child(source_btn),
-            );
+            .child(div().flex().items_center().child(tab_slider));
 
         let body = match self.active_tab {
             DetailTab::Overview => {
@@ -1085,9 +1071,9 @@ impl Render for ComponentLibraryWindow {
         let match_count = filtered.len();
         let total_count = self.catalog.len();
 
-        let details = self.render_details(cx);
+        let details = self.render_details(window, cx);
 
-        let mut search_field = Input::new(&self.search_input)
+        let mut search_field = text_input(&self.search_input)
             .id("component-library-search-input")
             .small()
             .w_full()
@@ -1098,12 +1084,13 @@ impl Render for ComponentLibraryWindow {
             );
         if !raw_query.is_empty() {
             search_field = search_field.suffix(
-                Button::new("component-library-search-clear")
-                    .ghost()
-                    .xsmall()
-                    .icon(IconName::Close)
-                    .tooltip("Clear search")
-                    .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
+                icon_button(
+                    "component-library-search-clear",
+                    IconName::Close,
+                    "Clear search",
+                )
+                .xsmall()
+                .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
             );
         }
 
@@ -1156,10 +1143,8 @@ impl Render for ComponentLibraryWindow {
                         .child("Try a different name, category, or keyword."),
                 )
                 .child(
-                    Button::new("component-library-empty-clear")
-                        .outline()
+                    secondary_button("component-library-empty-clear", "Clear Search", cx)
                         .small()
-                        .label("Clear Search")
                         .on_click(cx.listener(|this, _, window, cx| this.clear_search(window, cx))),
                 )
                 .into_any_element()
@@ -1227,10 +1212,8 @@ impl Render for ComponentLibraryWindow {
                         this.child(form_error(error, cx).flex_1())
                     })
                     .child(
-                        Button::new("add-components")
-                            .primary()
-                            .label("Add Components")
-                            .disabled(!can_add)
+                        primary_button("add-components", "Add Components", cx)
+                            .disabled_flat(!can_add)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.add_components(window, cx)),
                             ),

@@ -9,7 +9,7 @@ use gpui_kit::{
     },
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         kbd::Kbd,
         scroll::ScrollableElement,
     },
@@ -19,7 +19,10 @@ use gpui_kit::{
 
 use crate::{
     services::search::{file_display_name, format_project_relative_path},
-    ui::{SmoothScrollExt, SmoothScrollHandle},
+    ui::{
+        MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, overlay_shadow,
+        text_input,
+    },
     workspace::{
         SharedWorkspace, WorkspaceShell,
         actions::WORKSPACE_CONTEXT,
@@ -724,7 +727,7 @@ fn highlighted_text(
 }
 
 impl Render for CommandPalette {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !self.open {
             return Empty.into_any_element();
         }
@@ -748,40 +751,37 @@ impl Render for CommandPalette {
             font_weight: Some(FontWeight::BOLD),
             ..Default::default()
         };
-        let scrim = if theme.is_dark() {
+        let is_dark = theme.is_dark();
+        let scrim = if is_dark {
             hsla(0., 0., 0., 0.45)
         } else {
             hsla(0., 0., 0., 0.22)
         };
         let has_project = self.shared.session.borrow().is_some();
 
-        let mode_pill =
-            |id: &'static str, label: &'static str, target_mode: PaletteMode, active: bool| {
-                div()
-                    .id(id)
-                    .test_support()
-                    .px_2()
-                    .py_0p5()
-                    .rounded_sm()
-                    .text_xs()
-                    .font_medium()
-                    .cursor_pointer()
-                    .when(active, |pill| {
-                        pill.bg(primary.alpha(0.2)).text_color(primary)
-                    })
-                    .when(!active, |pill| {
-                        pill.text_color(muted_fg)
-                            .hover(move |s| s.bg(hover_bg).text_color(fg))
-                    })
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.switch_mode(target_mode, window, cx);
-                        }),
-                    )
-                    .child(label)
-            };
+        let palette = cx.weak_entity();
+        let mode_slider = MultiSlider::new(
+            "command-palette-mode-slider",
+            vec![
+                MultiSliderOption::new(
+                    PaletteMode::QuickOpen,
+                    "Files",
+                    "command-palette-mode-files",
+                ),
+                MultiSliderOption::new(
+                    PaletteMode::Commands,
+                    "Commands",
+                    "command-palette-mode-commands",
+                ),
+            ],
+            mode,
+            move |target_mode, window, cx| {
+                let _ = palette.update(cx, |this, cx| this.switch_mode(target_mode, window, cx));
+            },
+        )
+        .compact()
+        .stop_mouse_down_propagation()
+        .render(window, cx);
 
         let result_list: AnyElement = if items.is_empty() {
             let empty_text = match mode {
@@ -1040,7 +1040,7 @@ impl Render for CommandPalette {
                     .border_1()
                     .border_color(border)
                     .rounded(px(10.))
-                    .shadow_xl()
+                    .shadow(overlay_shadow(is_dark))
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
@@ -1056,32 +1056,12 @@ impl Render for CommandPalette {
                             .border_color(border)
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.query_input)
+                                    text_input(&self.query_input)
                                         .id("command-palette-input")
-                                        .focus_bordered(false)
-                                        .w_full()
-                                        .shadow_none(),
+                                        .w_full(),
                                 ),
                             )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .child(mode_pill(
-                                        "command-palette-mode-files",
-                                        "Files",
-                                        PaletteMode::QuickOpen,
-                                        mode == PaletteMode::QuickOpen,
-                                    ))
-                                    .child(mode_pill(
-                                        "command-palette-mode-commands",
-                                        "Commands",
-                                        PaletteMode::Commands,
-                                        mode == PaletteMode::Commands,
-                                    )),
-                            ),
+                            .child(mode_slider),
                     )
                     .child(result_list)
                     .child(

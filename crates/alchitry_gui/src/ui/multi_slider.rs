@@ -1,7 +1,11 @@
 //! Alchitry `MultiSlider`: a rounded segmented selector with a spring-animated,
 //! skewed parallelogram highlight (ported from Alchitry Labs V2's `MultiSlider.kt`).
 
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 use gpui_base::{Spring, motion::spring};
 use gpui_kit::{
@@ -21,6 +25,7 @@ const COMPACT_CORNER_RADIUS_PX: f32 = 6.0;
 const COMPACT_SKEW_PX: f32 = 6.0;
 const COMPACT_OPTION_PAD_X_PX: f32 = 10.0;
 const COMPACT_OPTION_MIN_W_PX: f32 = 28.0;
+const THUMB_INSET_PX: f32 = 2.0;
 const SLIDE_DURATION: Duration = Duration::from_millis(220);
 
 pub(crate) struct MultiSliderOption<T> {
@@ -28,6 +33,36 @@ pub(crate) struct MultiSliderOption<T> {
     pub(crate) label: SharedString,
     pub(crate) tooltip: Option<SharedString>,
     pub(crate) id: ElementId,
+    pub(crate) aria_label: Option<SharedString>,
+    pub(crate) inactive_color: Option<Hsla>,
+}
+
+impl<T> MultiSliderOption<T> {
+    pub(crate) fn new(value: T, label: impl Into<SharedString>, id: impl Into<ElementId>) -> Self {
+        Self {
+            value,
+            label: label.into(),
+            tooltip: None,
+            id: id.into(),
+            aria_label: None,
+            inactive_color: None,
+        }
+    }
+
+    pub(crate) fn tooltip(mut self, tooltip: impl Into<SharedString>) -> Self {
+        self.tooltip = Some(tooltip.into());
+        self
+    }
+
+    pub(crate) fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.aria_label = Some(label.into());
+        self
+    }
+
+    pub(crate) fn inactive_color(mut self, color: Option<Hsla>) -> Self {
+        self.inactive_color = color;
+        self
+    }
 }
 
 /// Computes the horizontal bounds `(left_x, right_x)` of a rounded rectangle
@@ -163,10 +198,14 @@ struct SkewIndicator {
     /// `prepaint` by the sibling option row's `on_children_prepainted` callback.
     measured_slots: Rc<RefCell<Vec<(f32, f32)>>>,
     animated_index: f32,
+    indicator_opacity: f32,
     left_offset: f32,
     right_offset: f32,
     skew: f32,
     corner_radius: f32,
+    inset_px: f32,
+    is_dark: bool,
+    disabled: bool,
     color: Hsla,
     hovered_index: Option<usize>,
     hover_color: Hsla,
@@ -226,6 +265,14 @@ impl Element for SkewIndicator {
         let origin_x = f32::from(bounds.origin.x);
         let origin_y = f32::from(bounds.origin.y);
 
+        let inset = self.inset_px.min(width * 0.25).min(height * 0.25).max(0.0);
+        let inner_w = (width - 2.0 * inset).max(0.0);
+        let inner_h = (height - 2.0 * inset).max(0.0);
+        let inner_r = (self.corner_radius - inset).max(2.0);
+        if inner_w <= 0.0 || inner_h <= 0.0 {
+            return;
+        }
+
         let local_slots: Vec<(f32, f32)> = {
             let borrowed = self.measured_slots.borrow();
             if borrowed.len() == self.count && self.count > 0 {
@@ -242,29 +289,37 @@ impl Element for SkewIndicator {
             }
         };
 
-        let paint_skew_span = |x0: f32,
-                               x1: f32,
-                               left_offset: f32,
-                               right_offset: f32,
-                               color: Hsla,
-                               window: &mut Window| {
+        let paint_inset_skew = |x0: f32,
+                                x1: f32,
+                                left_offset: f32,
+                                right_offset: f32,
+                                spread: f32,
+                                dy: f32,
+                                color: Hsla,
+                                window: &mut Window| {
+            let tx0 = (x0 - inset).clamp(0.0, inner_w);
+            let tx1 = (x1 - inset).clamp(0.0, inner_w);
+            let shell_h = inner_h + 2.0 * spread;
+            let shell_skew = self.skew * (shell_h / inner_h);
             let pts = compute_skew_indicator_points_for_span(
-                width,
-                height,
-                x0,
-                x1,
+                inner_w + 2.0 * spread,
+                shell_h,
+                tx0,
+                tx1 + 2.0 * spread,
                 left_offset,
                 right_offset,
-                self.skew,
-                self.corner_radius,
+                shell_skew,
+                inner_r + spread,
             );
             if pts.len() < 3 {
                 return;
             }
+            let base_x = origin_x + inset - spread;
+            let base_y = origin_y + inset + dy - spread;
             let mut builder = PathBuilder::fill();
-            builder.move_to(point(px(origin_x + pts[0].0), px(origin_y + pts[0].1)));
+            builder.move_to(point(px(base_x + pts[0].0), px(base_y + pts[0].1)));
             for &(x, y) in &pts[1..] {
-                builder.line_to(point(px(origin_x + x), px(origin_y + y)));
+                builder.line_to(point(px(base_x + x), px(base_y + y)));
             }
             builder.close();
             if let Ok(path) = builder.build() {
@@ -272,7 +327,7 @@ impl Element for SkewIndicator {
             }
         };
 
-        // Paint hovered slot highlight first so the sliding accent indicator glides over it cleanly.
+        // Paint hovered slot highlight first so the raised accent thumb glides over it cleanly.
         if let Some(hovered) = self.hovered_index
             && let Some(&(hx0, hx1)) = local_slots.get(hovered)
         {
@@ -282,26 +337,189 @@ impl Element for SkewIndicator {
             } else {
                 0.0
             };
-            paint_skew_span(
+            paint_inset_skew(
                 hx0,
                 hx1,
                 left_offset,
                 right_offset,
+                0.0,
+                0.0,
                 self.hover_color,
                 window,
             );
         }
 
-        if let Some((x0, x1)) = interpolate_slot_span(&local_slots, self.animated_index) {
-            paint_skew_span(
+        if self.indicator_opacity > 0.01
+            && let Some((x0, x1)) = interpolate_slot_span(&local_slots, self.animated_index)
+        {
+            let opacity = self.indicator_opacity.clamp(0.0, 1.0);
+            if !self.disabled {
+                // Multi-shell outer drop shadow following the exact skewed thumb
+                // silhouette, matching `raised_button_shadow` elevation.
+                const DARK_SHADOW_LAYERS: [(f32, f32, f32); 5] = [
+                    (2.4, 2.0, 0.09),
+                    (1.7, 1.7, 0.14),
+                    (1.1, 1.3, 0.20),
+                    (0.5, 1.0, 0.25),
+                    (0.0, 0.7, 0.28),
+                ];
+                const LIGHT_SHADOW_LAYERS: [(f32, f32, f32); 5] = [
+                    (2.4, 2.0, 0.03),
+                    (1.7, 1.7, 0.05),
+                    (1.1, 1.3, 0.07),
+                    (0.5, 1.0, 0.09),
+                    (0.0, 0.7, 0.11),
+                ];
+                let layers = if self.is_dark {
+                    &DARK_SHADOW_LAYERS
+                } else {
+                    &LIGHT_SHADOW_LAYERS
+                };
+                for &(spread, dy, alpha) in layers {
+                    paint_inset_skew(
+                        x0,
+                        x1,
+                        self.left_offset,
+                        self.right_offset,
+                        spread,
+                        dy,
+                        black().alpha(alpha * opacity),
+                        window,
+                    );
+                }
+            }
+
+            let mut active_color = self.color;
+            active_color.a *= opacity;
+            paint_inset_skew(
                 x0,
                 x1,
                 self.left_offset,
                 self.right_offset,
-                self.color,
+                0.0,
+                0.0,
+                active_color,
                 window,
             );
         }
+    }
+}
+
+struct SelectionTracker {
+    was_selected: Cell<bool>,
+    last_index: Cell<usize>,
+}
+
+/// Configurable builder for the skewed segmented `MultiSlider`.
+pub(crate) struct MultiSlider<T, F> {
+    id: ElementId,
+    options: Vec<MultiSliderOption<T>>,
+    selected: Option<T>,
+    compact: bool,
+    full_width: bool,
+    disabled: bool,
+    stop_mouse_down_propagation: bool,
+    on_change: F,
+}
+
+impl<T: Copy + PartialEq + 'static, F: Fn(T, &mut Window, &mut App) + Clone + 'static>
+    MultiSlider<T, F>
+{
+    pub(crate) fn new(
+        id: impl Into<ElementId>,
+        options: Vec<MultiSliderOption<T>>,
+        selected: T,
+        on_change: F,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            options,
+            selected: Some(selected),
+            compact: false,
+            full_width: false,
+            disabled: false,
+            stop_mouse_down_propagation: false,
+            on_change,
+        }
+    }
+
+    /// Creates a slider whose active selection may be `None` (no highlight shown until
+    /// an option matches, e.g. quick presets alongside a continuous input or multi-row groups).
+    pub(crate) fn new_optional(
+        id: impl Into<ElementId>,
+        options: Vec<MultiSliderOption<T>>,
+        selected: Option<T>,
+        on_change: F,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            options,
+            selected,
+            compact: false,
+            full_width: false,
+            disabled: false,
+            stop_mouse_down_propagation: false,
+            on_change,
+        }
+    }
+
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    pub(crate) fn full_width(mut self) -> Self {
+        self.full_width = true;
+        self
+    }
+
+    pub(crate) fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    pub(crate) fn stop_mouse_down_propagation(mut self) -> Self {
+        self.stop_mouse_down_propagation = true;
+        self
+    }
+
+    pub(crate) fn render(self, window: &mut Window, cx: &mut App) -> AnyElement {
+        let (height_px, corner_radius_px, skew_px, option_pad_x_px, option_min_w_px) =
+            if self.compact {
+                (
+                    COMPACT_SLIDER_HEIGHT_PX,
+                    COMPACT_CORNER_RADIUS_PX,
+                    COMPACT_SKEW_PX,
+                    COMPACT_OPTION_PAD_X_PX,
+                    COMPACT_OPTION_MIN_W_PX,
+                )
+            } else {
+                (
+                    SLIDER_HEIGHT_PX,
+                    CORNER_RADIUS_PX,
+                    SKEW_PX,
+                    OPTION_PAD_X_PX,
+                    OPTION_MIN_W_PX,
+                )
+            };
+
+        multi_slider_inner(
+            self.id,
+            self.options,
+            self.selected,
+            height_px,
+            corner_radius_px,
+            skew_px,
+            option_pad_x_px,
+            option_min_w_px,
+            self.compact,
+            self.full_width,
+            self.disabled,
+            self.stop_mouse_down_propagation,
+            window,
+            cx,
+            self.on_change,
+        )
     }
 }
 
@@ -315,20 +533,7 @@ pub(crate) fn multi_slider<T: Copy + PartialEq + 'static>(
     cx: &mut App,
     on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
-    multi_slider_inner(
-        id.into(),
-        options,
-        selected,
-        SLIDER_HEIGHT_PX,
-        CORNER_RADIUS_PX,
-        SKEW_PX,
-        OPTION_PAD_X_PX,
-        OPTION_MIN_W_PX,
-        false,
-        window,
-        cx,
-        on_change,
-    )
+    MultiSlider::new(id, options, selected, on_change).render(window, cx)
 }
 
 /// Renders a compact (24 px, `text_xs`) segmented slider matching `Button::small()` / `Input::small()`.
@@ -340,93 +545,127 @@ pub(crate) fn multi_slider_compact<T: Copy + PartialEq + 'static>(
     cx: &mut App,
     on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
-    multi_slider_inner(
-        id.into(),
-        options,
-        selected,
-        COMPACT_SLIDER_HEIGHT_PX,
-        COMPACT_CORNER_RADIUS_PX,
-        COMPACT_SKEW_PX,
-        COMPACT_OPTION_PAD_X_PX,
-        COMPACT_OPTION_MIN_W_PX,
-        true,
-        window,
-        cx,
-        on_change,
-    )
+    MultiSlider::new(id, options, selected, on_change)
+        .compact()
+        .render(window, cx)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn multi_slider_inner<T: Copy + PartialEq + 'static>(
     id: ElementId,
     options: Vec<MultiSliderOption<T>>,
-    selected: T,
+    selected: Option<T>,
     height_px: f32,
     corner_radius_px: f32,
     skew_px: f32,
     option_pad_x_px: f32,
     option_min_w_px: f32,
     compact_text: bool,
+    full_width: bool,
+    disabled: bool,
+    stop_mouse_down_propagation: bool,
     window: &mut Window,
     cx: &mut App,
     on_change: impl Fn(T, &mut Window, &mut App) + Clone + 'static,
 ) -> AnyElement {
     let count = options.len().max(1);
-    let selected_index = options
-        .iter()
-        .position(|option| option.value == selected)
-        .unwrap_or(0);
+    let selected_index =
+        selected.and_then(|value| options.iter().position(|option| option.value == value));
+
+    let tracker = window.use_keyed_state((id.clone(), "selection-tracker"), cx, |_, _| {
+        SelectionTracker {
+            was_selected: Cell::new(selected_index.is_some()),
+            last_index: Cell::new(selected_index.unwrap_or(0)),
+        }
+    });
+    let (target_index, snap_position) = {
+        let t = tracker.read(cx);
+        let prev_selected = t.was_selected.get();
+        match selected_index {
+            Some(idx) => {
+                t.was_selected.set(true);
+                t.last_index.set(idx);
+                (idx, !prev_selected)
+            }
+            None => {
+                t.was_selected.set(false);
+                (t.last_index.get().min(count - 1), false)
+            }
+        }
+    };
 
     let motion = Spring::new(SLIDE_DURATION).with_damping(1.0);
+    let pos_motion = motion.with_travel(!snap_position);
     let animated_index = spring(
         (id.clone(), "index"),
-        selected_index as f32,
+        target_index as f32,
+        pos_motion,
+        window,
+        cx,
+    );
+    let indicator_opacity = spring(
+        (id.clone(), "opacity"),
+        if selected_index.is_some() { 1.0 } else { 0.0 },
         motion,
         window,
         cx,
     );
     let left_offset = spring(
         (id.clone(), "left-skew"),
-        if selected_index == 0 {
+        if target_index == 0 {
             -skew_px * 0.5
         } else {
             0.0
         },
-        motion,
+        pos_motion,
         window,
         cx,
     );
     let right_offset = spring(
         (id.clone(), "right-skew"),
-        if selected_index + 1 == count {
+        if target_index + 1 == count {
             skew_px * 0.5
         } else {
             0.0
         },
-        motion,
+        pos_motion,
         window,
         cx,
     );
 
-    let hovered_state = window.use_keyed_state((id.clone(), "hovered"), cx, |_, _| None::<usize>);
-    let hovered_index = (*hovered_state.read(cx)).filter(|&idx| idx < count);
+    let hovered_state =
+        window.use_keyed_state((id.clone(), "hovered"), cx, |_, _| Cell::new(None::<usize>));
+    let hovered_index = if disabled {
+        hovered_state.read(cx).set(None);
+        None
+    } else {
+        hovered_state.read(cx).get().filter(|&idx| idx < count)
+    };
 
     let measured_slots: Rc<RefCell<Vec<(f32, f32)>>> =
         Rc::new(RefCell::new(Vec::with_capacity(count)));
     let slots_for_record = measured_slots.clone();
 
     let theme = cx.theme();
-    let track_bg = theme.muted;
+    let is_dark = theme.is_dark();
+    let track_bg: Hsla = if is_dark {
+        rgb(0x1f1f1f).into()
+    } else {
+        rgb(0xe2e4e9).into()
+    };
     let highlight = theme.button_primary;
     let hover_highlight = theme.foreground.alpha(0.09);
     let active_fg = theme.button_primary_foreground;
     let inactive_fg = theme.muted_foreground;
     let hover_fg = theme.foreground;
+    let container_inset_shadow = crate::ui::recessed_container_shadow(is_dark);
 
     let indicator_id = (id.clone(), "indicator");
-    let indicator_aria = match hovered_index {
-        Some(hovered) => format!("multi-slider:{animated_index:.3}:hover={hovered}"),
-        None => format!("multi-slider:{animated_index:.3}"),
+    let indicator_aria = match (selected_index, hovered_index) {
+        (Some(_), Some(hovered)) => format!("multi-slider:{animated_index:.3}:hover={hovered}"),
+        (Some(_), None) => format!("multi-slider:{animated_index:.3}"),
+        (None, Some(hovered)) => format!("multi-slider:none:hover={hovered}"),
+        (None, None) => "multi-slider:none".to_owned(),
     };
 
     div()
@@ -436,10 +675,13 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
         .flex()
         .flex_row()
         .items_center()
-        .flex_shrink_0()
+        .when(full_width, |this| this.w_full())
+        .when(!full_width, |this| this.flex_shrink_0())
+        .when(disabled, |this| this.opacity(0.5))
         .h(px(height_px))
         .rounded(px(corner_radius_px))
         .bg(track_bg)
+        .shadow(container_inset_shadow)
         .relative()
         .overflow_hidden()
         .child(div().absolute().inset_0().child(SkewIndicator {
@@ -447,10 +689,14 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
             count,
             measured_slots,
             animated_index,
+            indicator_opacity,
             left_offset,
             right_offset,
             skew: skew_px,
             corner_radius: corner_radius_px,
+            inset_px: THUMB_INSET_PX,
+            is_dark,
+            disabled,
             color: highlight,
             hovered_index,
             hover_color: hover_highlight,
@@ -459,6 +705,7 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
             div()
                 .relative()
                 .h_full()
+                .when(full_width, |this| this.w_full())
                 .flex()
                 .flex_row()
                 .items_center()
@@ -472,50 +719,65 @@ fn multi_slider_inner<T: Copy + PartialEq + 'static>(
                     }));
                 })
                 .children(options.into_iter().enumerate().map(|(index, option)| {
-                    let is_selected = index == selected_index;
+                    let is_selected = selected_index == Some(index);
                     let value = option.value;
                     let on_change = on_change.clone();
                     let tooltip = option.tooltip;
+                    let aria_label = option.aria_label;
+                    let base_inactive_fg = option.inactive_color.unwrap_or(inactive_fg);
                     let hovered_state = hovered_state.clone();
                     div()
                         .id(option.id)
                         .test_support()
-                        .flex_shrink_0()
+                        .when_some(aria_label, |this, aria| this.aria_label(aria))
+                        .when(full_width, |this| this.flex_1().min_w_0().overflow_hidden())
+                        .when(!full_width, |this| {
+                            this.flex_shrink_0().min_w(px(option_min_w_px))
+                        })
                         .h_full()
                         .px(px(option_pad_x_px))
-                        .min_w(px(option_min_w_px))
                         .flex()
                         .items_center()
                         .justify_center()
                         .whitespace_nowrap()
-                        .cursor_pointer()
+                        .when(!disabled, |this| this.cursor_pointer())
+                        .when(disabled, |this| this.cursor_not_allowed())
                         .when(compact_text, |this| this.text_xs().font_medium())
                         .when(!compact_text, |this| this.text_sm())
                         .when(is_selected, |this| this.text_color(active_fg))
                         .when(!is_selected, |this| {
-                            this.text_color(inactive_fg)
-                                .hover(move |this| this.text_color(hover_fg))
+                            this.text_color(base_inactive_fg).when(!disabled, |this| {
+                                this.hover(move |this| this.text_color(hover_fg))
+                            })
                         })
-                        .on_hover(move |hovered, window, cx| {
-                            let current = *hovered_state.read(cx);
-                            let next = if *hovered {
-                                Some(index)
-                            } else if current == Some(index) {
-                                None
-                            } else {
-                                current
-                            };
-                            if next != current {
-                                hovered_state.update(cx, |slot, _| *slot = next);
-                                window.refresh();
-                            }
+                        .when(!disabled, |this| {
+                            this.on_hover(move |hovered, window, cx| {
+                                let slot = hovered_state.read(cx);
+                                let current = slot.get();
+                                let next = if *hovered {
+                                    Some(index)
+                                } else if current == Some(index) {
+                                    None
+                                } else {
+                                    current
+                                };
+                                if next != current {
+                                    slot.set(next);
+                                    window.refresh();
+                                }
+                            })
                         })
                         .when_some(tooltip, |this, text| {
                             this.tooltip(move |window, cx| {
                                 Tooltip::new(text.clone()).build(window, cx)
                             })
                         })
-                        .on_click(move |_, window, cx| on_change(value, window, cx))
+                        .when(stop_mouse_down_propagation, |this| {
+                            this.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        })
+                        .when(!disabled, |this| {
+                            this.on_click(move |_, window, cx| on_change(value, window, cx))
+                        })
                         .child(option.label)
                 })),
         )
@@ -605,5 +867,139 @@ mod tests {
         assert!((l - 66.0).abs() < 0.01 && (r - 121.0).abs() < 0.01);
         assert!(((r - l) - 55.0).abs() < 0.01);
         assert_eq!(interpolate_slot_span(&slots, 3.0), Some((146.0, 246.0)));
+    }
+
+    #[gpui_kit::test]
+    fn optional_disabled_and_full_width_multi_slider_behave_as_expected(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use std::rc::Rc;
+
+        use gpui_kit::{
+            AppContext, Context, IntoElement, ParentElement, Render, Styled, Window, div, px,
+            test::TestWindowExt,
+        };
+
+        use super::{MultiSlider, MultiSliderOption};
+
+        struct Harness {
+            optional_val: Option<u8>,
+            disabled_val: u8,
+            disabled_clicks: Rc<std::cell::Cell<usize>>,
+        }
+
+        impl Render for Harness {
+            fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let view = cx.weak_entity();
+                let optional_slider = MultiSlider::new_optional(
+                    "opt-slider",
+                    vec![
+                        MultiSliderOption::new(0u8, "Zero", "opt-0"),
+                        MultiSliderOption::new(1u8, "One", "opt-1"),
+                        MultiSliderOption::new(2u8, "Two", "opt-2"),
+                    ],
+                    self.optional_val,
+                    move |val, _window, cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            this.optional_val = Some(val);
+                            cx.notify();
+                        });
+                    },
+                )
+                .compact()
+                .render(window, cx);
+
+                let clicks = self.disabled_clicks.clone();
+                let view2 = cx.weak_entity();
+                let disabled_slider = MultiSlider::new(
+                    "dis-slider",
+                    vec![
+                        MultiSliderOption::new(0u8, "A", "dis-0"),
+                        MultiSliderOption::new(1u8, "B", "dis-1"),
+                    ],
+                    self.disabled_val,
+                    move |val, _window, cx| {
+                        clicks.set(clicks.get() + 1);
+                        let _ = view2.update(cx, |this, cx| {
+                            this.disabled_val = val;
+                            cx.notify();
+                        });
+                    },
+                )
+                .compact()
+                .disabled(true)
+                .render(window, cx);
+
+                let full_slider = MultiSlider::new(
+                    "full-slider",
+                    vec![
+                        MultiSliderOption::new(0u8, "Left", "full-0"),
+                        MultiSliderOption::new(1u8, "Right", "full-1"),
+                    ],
+                    0u8,
+                    |_, _, _| {},
+                )
+                .compact()
+                .full_width()
+                .render(window, cx);
+
+                div()
+                    .p_4()
+                    .w(px(332.0))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(optional_slider)
+                    .child(disabled_slider)
+                    .child(full_slider)
+            }
+        }
+
+        cx.update(gpui_kit::init);
+        let disabled_clicks = Rc::new(std::cell::Cell::new(0));
+        let clicks_clone = disabled_clicks.clone();
+        let window = cx.add_window(move |_, _| Harness {
+            optional_val: None,
+            disabled_val: 0,
+            disabled_clicks: clicks_clone,
+        });
+
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            // Optional slider starts unselected with "multi-slider:none".
+            assert_eq!(window.find("opt-slider").label(), Some("multi-slider:none"));
+            // Clicking option 2 snaps immediately to index 2 (rather than sliding from 0).
+            window.click("opt-2", cx);
+            window.render_frame(cx);
+            assert!(
+                window
+                    .find("opt-slider")
+                    .label()
+                    .is_some_and(|label| label.starts_with("multi-slider:2.000")),
+                "unexpected opt-slider label: {:?}",
+                window.find("opt-slider").label()
+            );
+
+            // Disabled slider ignores clicks and suppresses hover state.
+            window.click("dis-1", cx);
+            window.render_frame(cx);
+            assert_eq!(disabled_clicks.get(), 0);
+            assert_eq!(
+                window.find("dis-slider").label(),
+                Some("multi-slider:0.000")
+            );
+
+            // Full-width slider spans the 300px container and splits options evenly.
+            let full_bounds = window.find("full-slider").bounds();
+            let left_bounds = window.find("full-0").bounds();
+            let right_bounds = window.find("full-1").bounds();
+            assert!((f32::from(full_bounds.size.width) - 300.0).abs() < 1.0);
+            assert!(
+                (f32::from(left_bounds.size.width) - f32::from(right_bounds.size.width)).abs()
+                    < 1.0
+            );
+        })
+        .unwrap();
     }
 }

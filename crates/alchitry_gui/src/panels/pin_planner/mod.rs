@@ -9,11 +9,10 @@ use alchitry_project::constraints::PortDirection;
 use gpui_kit::{
     base::TestSupportExt,
     component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
+        ActiveTheme, IconName, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        input::{InputEvent, InputState},
+        menu::PopupMenuItem,
         resizable::{ResizableState, h_resizable, resizable_panel},
         scroll::ScrollableElement,
         tooltip::Tooltip,
@@ -27,9 +26,11 @@ use crate::{
     panels::board_simulation::geometry::BoardVisualSpec,
     theme::embedded_asset_bytes,
     ui::{
-        SmoothScrollExt, SmoothScrollHandle, card, fading_tab_close_button, sash_handle_appearance,
+        LabsDropdownMenu, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, card,
+        dropdown_button, fading_tab_close_button, ghost_button, icon_button, multi_slider_compact,
+        primary_button, sash_handle_appearance, secondary_button, subtle_danger_button,
         svg_image::{SvgSource, svg_image},
-        tab_close_button, toggle_button,
+        tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell},
 };
@@ -462,10 +463,8 @@ impl PinPlannerPanel {
                         let current_label = snap.converter_label.clone();
                         let view = view.clone();
                         row.child(
-                            Button::new("pin-planner-converter-select")
-                                .xsmall()
-                                .outline()
-                                .label(current_label)
+                            dropdown_button("pin-planner-converter-select", current_label, cx)
+                                .small()
                                 .dropdown_menu(move |mut menu, window, _| {
                                     for (idx, label) in &converters {
                                         let idx = *idx;
@@ -541,10 +540,8 @@ impl PinPlannerPanel {
                     )
                     .when(!has_writable && snap.board.is_some(), |row| {
                         row.child(
-                            Button::new("pin-planner-create-acf")
-                                .xsmall()
-                                .primary()
-                                .label("Create custom.acf")
+                            primary_button("pin-planner-create-acf", "Create custom.acf", cx)
+                                .small()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.create_writable_acf(window, cx);
                                 })),
@@ -589,10 +586,8 @@ impl PinPlannerPanel {
                         )),
                 )
                 .child(
-                    Button::new("pin-planner-cancel-assign")
-                        .xsmall()
-                        .outline()
-                        .label("Cancel")
+                    secondary_button("pin-planner-cancel-assign", "Cancel", cx)
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pending_assign_signal = None;
                             cx.notify();
@@ -618,10 +613,8 @@ impl PinPlannerPanel {
                 .text_color(theme.foreground)
                 .child(notice.clone())
                 .child(
-                    Button::new("pin-planner-dismiss-notice")
-                        .xsmall()
-                        .ghost()
-                        .label("Dismiss")
+                    ghost_button("pin-planner-dismiss-notice", "Dismiss")
+                        .small()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.status_notice = None;
                             cx.notify();
@@ -1186,14 +1179,17 @@ impl PinPlannerPanel {
                     ),
             )
             .child(
-                Button::new("pin-planner-toggle-ddr")
-                    .xsmall()
-                    .outline()
-                    .label(if expanded { "Hide DDR3" } else { "Show DDR3" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_ddr_pins = !this.show_ddr_pins;
-                        cx.notify();
-                    })),
+                toggle_button(
+                    "pin-planner-toggle-ddr",
+                    if expanded { "Hide DDR3" } else { "Show DDR3" },
+                    expanded,
+                    cx,
+                )
+                .xsmall()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.show_ddr_pins = !this.show_ddr_pins;
+                    cx.notify();
+                })),
             );
 
         let mut container = card(cx).id("pin-bank-ddr3").test_support().child(header);
@@ -1393,9 +1389,14 @@ impl PinPlannerPanel {
         chip.into_any_element()
     }
 
-    fn render_right_pane(&self, snap: &PinPlannerSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn render_right_pane(
+        &self,
+        snap: &PinPlannerSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let inspector = self.render_pin_inspector(snap, cx);
-        let filter_bar = self.render_filter_bar(snap, cx);
+        let filter_bar = self.render_filter_bar(snap, window, cx);
         let query = self.search_input.read(cx).value().to_string();
         let rows = snap.filtered_rows(self.filter, &query);
         let free_pins: Vec<String> = snap
@@ -1423,7 +1424,7 @@ impl PinPlannerPanel {
                 .child(div().flex_1().min_w_0().child("Status / ACF"))
                 .child(
                     div()
-                        .w(px(164.0))
+                        .min_w(rems(11.5))
                         .flex_shrink_0()
                         .text_right()
                         .child("Actions"),
@@ -1528,33 +1529,36 @@ impl PinPlannerPanel {
                             )
                             .when(!unassigned.is_empty(), |row| {
                                 row.child(
-                                    Button::new("pin-inspector-assign-port")
-                                        .xsmall()
-                                        .primary()
-                                        .label("Assign Port…")
-                                        .dropdown_menu(move |mut menu, window, _| {
-                                            for sig in unassigned.iter().take(32) {
-                                                let sig_clone = sig.clone();
-                                                let pin_clone = pin_name.clone();
-                                                let view = view.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(sig.clone()).on_click(
-                                                        window.listener_for(
-                                                            &view,
-                                                            move |this, _, window, cx| {
-                                                                this.assign_signal_to_pin(
-                                                                    &sig_clone,
-                                                                    &pin_clone,
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ),
+                                    primary_button(
+                                        "pin-inspector-assign-port",
+                                        "Assign Port…",
+                                        cx,
+                                    )
+                                    .xsmall()
+                                    .dropdown_caret(true)
+                                    .dropdown_menu(move |mut menu, window, _| {
+                                        for sig in unassigned.iter().take(32) {
+                                            let sig_clone = sig.clone();
+                                            let pin_clone = pin_name.clone();
+                                            let view = view.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(sig.clone()).on_click(
+                                                    window.listener_for(
+                                                        &view,
+                                                        move |this, _, window, cx| {
+                                                            this.assign_signal_to_pin(
+                                                                &sig_clone,
+                                                                &pin_clone,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
                                                     ),
-                                                );
-                                            }
-                                            menu
-                                        }),
+                                                ),
+                                            );
+                                        }
+                                        menu
+                                    }),
                                 )
                             })
                             .into_any_element()
@@ -1721,20 +1725,16 @@ impl PinPlannerPanel {
                     .items_center()
                     .gap_1()
                     .child(
-                        Button::new(("pin-inspector-jump", index))
+                        secondary_button(("pin-inspector-jump", index), "Jump to ACF", cx)
                             .xsmall()
-                            .outline()
-                            .label("Jump to ACF")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.jump_to_acf(file, range, window, cx);
                             })),
                     )
                     .when(!read_only, |row| {
                         row.child(
-                            Button::new(("pin-inspector-unassign", index))
+                            subtle_danger_button(("pin-inspector-unassign", index), "Unassign", cx)
                                 .xsmall()
-                                .danger()
-                                .label("Unassign")
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.unassign_signal(
                                         &signal, file, range, read_only, window, cx,
@@ -1746,7 +1746,12 @@ impl PinPlannerPanel {
             .into_any_element()
     }
 
-    fn render_filter_bar(&self, snap: &PinPlannerSnapshot, cx: &mut Context<Self>) -> AnyElement {
+    fn render_filter_bar(
+        &self,
+        snap: &PinPlannerSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let total = snap.port_rows.len();
         let assigned = snap
             .port_rows
@@ -1770,32 +1775,36 @@ impl PinPlannerPanel {
             .count();
 
         let border_color = cx.theme().border;
-        let chips = vec![
-            self.render_filter_chip(
-                "pin-filter-all",
-                format!("All ({total})"),
-                PinFilter::All,
-                cx,
-            ),
-            self.render_filter_chip(
-                "pin-filter-assigned",
-                format!("Assigned ({assigned})"),
-                PinFilter::Assigned,
-                cx,
-            ),
-            self.render_filter_chip(
-                "pin-filter-unassigned",
-                format!("Unassigned ({unassigned})"),
-                PinFilter::Unassigned,
-                cx,
-            ),
-            self.render_filter_chip(
-                "pin-filter-conflicts",
-                format!("Conflicts ({conflicts})"),
-                PinFilter::Conflicts,
-                cx,
-            ),
-        ];
+        let danger = cx.theme().danger;
+        let panel = cx.weak_entity();
+        let filter_slider = multi_slider_compact(
+            "pin-filter-slider",
+            vec![
+                MultiSliderOption::new(PinFilter::All, format!("All ({total})"), "pin-filter-all"),
+                MultiSliderOption::new(
+                    PinFilter::Assigned,
+                    format!("Assigned ({assigned})"),
+                    "pin-filter-assigned",
+                ),
+                MultiSliderOption::new(
+                    PinFilter::Unassigned,
+                    format!("Unassigned ({unassigned})"),
+                    "pin-filter-unassigned",
+                ),
+                MultiSliderOption::new(
+                    PinFilter::Conflicts,
+                    format!("Conflicts ({conflicts})"),
+                    "pin-filter-conflicts",
+                )
+                .inactive_color((conflicts > 0).then_some(danger)),
+            ],
+            self.filter,
+            window,
+            cx,
+            move |filter, _window, cx| {
+                let _ = panel.update(cx, |this, cx| this.set_filter(filter, cx));
+            },
+        );
 
         div()
             .flex()
@@ -1811,32 +1820,9 @@ impl PinPlannerPanel {
                 div()
                     .w(px(210.0))
                     .flex_shrink_0()
-                    .child(Input::new(&self.search_input).xsmall().cleanable(true)),
+                    .child(text_input(&self.search_input).xsmall().cleanable(true)),
             )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .children(chips),
-            )
-            .into_any_element()
-    }
-
-    fn render_filter_chip(
-        &self,
-        id: &'static str,
-        label: String,
-        target: PinFilter,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let active = self.filter == target;
-        toggle_button(id, label, active)
-            .xsmall()
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_filter(target, cx);
-            }))
+            .child(filter_slider)
             .into_any_element()
     }
 
@@ -2047,7 +2033,7 @@ impl PinPlannerPanel {
         };
 
         let mut actions = div()
-            .w(px(164.0))
+            .min_w(rems(11.5))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -2060,6 +2046,7 @@ impl PinPlannerPanel {
                 format!("pin-pick-map-{signal_key}"),
                 if is_picking { "Click Pin…" } else { "Pick" },
                 is_picking,
+                cx,
             )
             .xsmall()
             .tooltip(if is_picking {
@@ -2077,23 +2064,22 @@ impl PinPlannerPanel {
                 let signal_for_menu = row.signal.clone();
                 let menu_pins = free_pins.to_vec();
                 let view = cx.entity();
-                let dropdown_btn = Button::new(format!("pin-dropdown-{signal_key}"))
-                    .xsmall()
-                    .outline()
-                    .label("Assign")
-                    .dropdown_menu(move |mut menu, window, _| {
-                        for pin_name in menu_pins.iter().take(48) {
-                            let sig = signal_for_menu.clone();
-                            let pin = pin_name.clone();
-                            let view = view.clone();
-                            menu = menu.item(PopupMenuItem::new(pin_name.clone()).on_click(
-                                window.listener_for(&view, move |this, _, window, cx| {
-                                    this.assign_signal_to_pin(&sig, &pin, window, cx);
-                                }),
-                            ));
-                        }
-                        menu
-                    });
+                let dropdown_btn =
+                    dropdown_button(format!("pin-dropdown-{signal_key}"), "Assign", cx)
+                        .xsmall()
+                        .dropdown_menu(move |mut menu, window, _| {
+                            for pin_name in menu_pins.iter().take(48) {
+                                let sig = signal_for_menu.clone();
+                                let pin = pin_name.clone();
+                                let view = view.clone();
+                                menu = menu.item(PopupMenuItem::new(pin_name.clone()).on_click(
+                                    window.listener_for(&view, move |this, _, window, cx| {
+                                        this.assign_signal_to_pin(&sig, &pin, window, cx);
+                                    }),
+                                ));
+                            }
+                            menu
+                        });
                 actions = actions.child(dropdown_btn);
             }
         }
@@ -2101,10 +2087,8 @@ impl PinPlannerPanel {
         if let Some(assignment) = &row.assignment {
             let file = assignment.file;
             let range = assignment.range;
-            let jump_btn = Button::new(format!("pin-jump-acf-{signal_key}"))
+            let jump_btn = ghost_button(format!("pin-jump-acf-{signal_key}"), "ACF")
                 .xsmall()
-                .ghost()
-                .label("ACF")
                 .tooltip(format!(
                     "Jump to {}:{}",
                     assignment.file_label, assignment.line
@@ -2117,15 +2101,16 @@ impl PinPlannerPanel {
 
             if !row.read_only {
                 let sig = row.signal.clone();
-                let unassign_btn = Button::new(format!("pin-unassign-{signal_key}"))
-                    .xsmall()
-                    .ghost()
-                    .label("×")
-                    .tooltip(format!("Unassign {}", row.signal))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.unassign_signal(&sig, file, range, false, window, cx);
-                    }));
+                let unassign_btn = icon_button(
+                    format!("pin-unassign-{signal_key}"),
+                    IconName::Close,
+                    format!("Unassign {}", row.signal),
+                )
+                .xsmall()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.unassign_signal(&sig, file, range, false, window, cx);
+                }));
                 actions = actions.child(unassign_btn);
             }
         }
@@ -2185,7 +2170,7 @@ impl PinPlannerPanel {
 }
 
 impl Render for PinPlannerPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snap = self.snapshot();
 
         if snap.board.is_none() {
@@ -2217,7 +2202,7 @@ impl Render for PinPlannerPanel {
 
         let header = self.render_header(&snap, cx);
         let left_pane = self.render_board_map_pane(&snap, cx);
-        let right_pane = self.render_right_pane(&snap, cx);
+        let right_pane = self.render_right_pane(&snap, window, cx);
         let bg = cx.theme().background;
 
         div()

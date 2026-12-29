@@ -21,7 +21,10 @@ use gpui_kit::{
     rems,
 };
 
-use crate::ui::smooth_scroll::{SmoothScrollExt, SmoothScrollHandle};
+use crate::ui::{
+    popup_shadow,
+    smooth_scroll::{SmoothScrollExt, SmoothScrollHandle},
+};
 
 const DEFAULT_MAX_WIDTH_REMS: f32 = 32.;
 const DEFAULT_MAX_HEIGHT_REMS: f32 = 20.;
@@ -178,7 +181,7 @@ impl MarkdownHoverPopover {
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius)
-            .shadow_md()
+            .shadow(popup_shadow(theme.is_dark()))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_mouse_down_out(dismiss_on_click_out)
             .child(

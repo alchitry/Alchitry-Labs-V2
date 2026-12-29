@@ -1,9 +1,6 @@
 use gpui_kit::{
-    base::{Disableable, StyledExt, TestSupportExt},
-    component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
-    },
+    base::{StyledExt, TestSupportExt},
+    component::{ActiveTheme, Sizable},
     prelude::FluentBuilder,
     *,
 };
@@ -12,7 +9,7 @@ use crate::{
     services::toolchain::{
         DownloadSource, DownloadedVersion, PackageId, PackageSnapshot, ToolchainAction,
     },
-    ui::{card, form_error},
+    ui::{LabsButtonExt, card, form_error, ghost_button, primary_button, secondary_button},
 };
 
 use super::SettingsWindow;
@@ -162,40 +159,37 @@ impl SettingsWindow {
         if download.can_activate {
             let id = download.id.clone();
             row = row.child(
-                Button::new(format!("settings-toolchain-{key}-use-{}", download.id))
-                    .outline()
-                    .small()
-                    .label("Use")
-                    .disabled(self.toolchain_busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.start_toolchain_action(
-                            ToolchainAction::Use {
-                                package,
-                                id: id.clone(),
-                            },
-                            cx,
-                        )
-                    })),
+                secondary_button(
+                    format!("settings-toolchain-{key}-use-{}", download.id),
+                    "Use",
+                    cx,
+                )
+                .small()
+                .disabled_flat(self.toolchain_busy)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.start_toolchain_action(
+                        ToolchainAction::Use {
+                            package,
+                            id: id.clone(),
+                        },
+                        cx,
+                    )
+                })),
             );
         }
         if download.can_remove {
             let id = download.id.clone();
             let version = download.version.clone();
             row = row.child(
-                Button::new(format!("settings-toolchain-{key}-remove-{}", download.id))
-                    .ghost()
-                    .small()
-                    .label("Remove")
-                    .disabled(self.toolchain_busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.confirm_remove_toolchain(
-                            package,
-                            id.clone(),
-                            version.clone(),
-                            window,
-                            cx,
-                        );
-                    })),
+                ghost_button(
+                    format!("settings-toolchain-{key}-remove-{}", download.id),
+                    "Remove",
+                )
+                .small()
+                .disabled_flat(self.toolchain_busy)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.confirm_remove_toolchain(package, id.clone(), version.clone(), window, cx);
+                })),
             );
         }
         row
@@ -262,11 +256,9 @@ impl SettingsWindow {
                     .map_or_else(|| "Download".to_owned(), |ver| format!("Download {ver}"));
                 let package = meta.id;
                 header = header.child(
-                    Button::new(format!("settings-toolchain-{key}-install"))
-                        .primary()
+                    primary_button(format!("settings-toolchain-{key}-install"), label, cx)
                         .small()
-                        .label(label)
-                        .disabled(self.toolchain_busy)
+                        .disabled_flat(self.toolchain_busy)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.start_toolchain_action(ToolchainAction::Install(package), cx)
                         })),
@@ -274,14 +266,16 @@ impl SettingsWindow {
             } else if let Some(update) = &snapshot.update_available {
                 let package = meta.id;
                 header = header.child(
-                    Button::new(format!("settings-toolchain-{key}-update"))
-                        .primary()
-                        .small()
-                        .label(format!("Update to {update}"))
-                        .disabled(self.toolchain_busy)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.start_toolchain_action(ToolchainAction::Update(package), cx)
-                        })),
+                    primary_button(
+                        format!("settings-toolchain-{key}-update"),
+                        format!("Update to {update}"),
+                        cx,
+                    )
+                    .small()
+                    .disabled_flat(self.toolchain_busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.start_toolchain_action(ToolchainAction::Update(package), cx)
+                    })),
                 );
             }
         }
@@ -348,11 +342,9 @@ impl SettingsWindow {
 
     pub(super) fn render_open_source_toolchain(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut toolbar_actions = div().flex().items_center().flex_wrap().gap_2().child(
-            Button::new("settings-toolchain-check-all")
-                .outline()
+            secondary_button("settings-toolchain-check-all", "Check for updates", cx)
                 .small()
-                .label("Check for updates")
-                .disabled(self.toolchain_busy)
+                .disabled_flat(self.toolchain_busy)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.start_toolchain_action(ToolchainAction::CheckAll, cx)
                 })),
@@ -360,11 +352,9 @@ impl SettingsWindow {
 
         if self.toolchain_snapshot.has_missing_supported() {
             toolbar_actions = toolbar_actions.child(
-                Button::new("settings-toolchain-install-all")
-                    .outline()
+                secondary_button("settings-toolchain-install-all", "Download missing", cx)
                     .small()
-                    .label("Download missing")
-                    .disabled(self.toolchain_busy)
+                    .disabled_flat(self.toolchain_busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_toolchain_action(ToolchainAction::InstallMissing, cx)
                     })),
@@ -373,11 +363,9 @@ impl SettingsWindow {
 
         if self.toolchain_snapshot.has_any_update() {
             toolbar_actions = toolbar_actions.child(
-                Button::new("settings-toolchain-update-all")
-                    .primary()
+                primary_button("settings-toolchain-update-all", "Update all", cx)
                     .small()
-                    .label("Update all")
-                    .disabled(self.toolchain_busy)
+                    .disabled_flat(self.toolchain_busy)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.start_toolchain_action(ToolchainAction::UpdateAll, cx)
                     })),
@@ -411,10 +399,8 @@ impl SettingsWindow {
                     .child(div().flex_1().text_sm().child(progress_text))
                     .when(self.toolchain_busy, |row| {
                         row.child(
-                            Button::new("settings-toolchain-cancel")
-                                .outline()
+                            secondary_button("settings-toolchain-cancel", "Cancel", cx)
                                 .small()
-                                .label("Cancel")
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.cancel_toolchain_action(cx)),
                                 ),
@@ -444,10 +430,8 @@ impl SettingsWindow {
                                 .child("Starting toolchain operation…"),
                         )
                         .child(
-                            Button::new("settings-toolchain-cancel")
-                                .outline()
+                            secondary_button("settings-toolchain-cancel", "Cancel", cx)
                                 .small()
-                                .label("Cancel")
                                 .on_click(
                                     cx.listener(|this, _, _, cx| this.cancel_toolchain_action(cx)),
                                 ),

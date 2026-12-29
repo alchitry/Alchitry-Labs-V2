@@ -2,19 +2,13 @@ use std::path::Path;
 
 use gpui_kit::{
     App, AppContext, ClickEvent, Div, ElementId, Entity, InteractiveElement, IntoElement,
-    ParentElement, Pixels, Rems, SharedString, StatefulInteractiveElement, Styled, Window,
-    base::{Disableable, StyledExt, TestSupportExt},
-    component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
-        input::{Input, InputState},
-    },
-    div, px,
+    ParentElement, Rems, SharedString, StatefulInteractiveElement, Styled, Window,
+    base::{StyledExt, TestSupportExt},
+    component::{ActiveTheme, Sizable, input::InputState},
+    div,
 };
 
-/// Matches the width and opacity of the theme's focus ring.
-const ERROR_RING_WIDTH: Pixels = px(3.);
-const ERROR_RING_OPACITY: f32 = 0.5;
+use crate::ui::{LabsButtonExt, ghost_button, secondary_button, text_input};
 
 /// Muted body text used to describe a form section or dialog step.
 pub(crate) fn section_description(description: impl Into<SharedString>, cx: &App) -> Div {
@@ -96,24 +90,7 @@ impl<'a> ValidatedInput<'a> {
 
     pub(crate) fn render(self, cx: &App) -> Div {
         let has_error = self.error.is_some();
-        let mut input = Input::new(self.state).id(self.input_id);
-        if has_error {
-            input = input.focus_bordered(false).border_color(cx.theme().danger);
-        }
-        let mut field = div().relative().child(input);
-        if has_error {
-            field = field.child(
-                div()
-                    .absolute()
-                    .top(-ERROR_RING_WIDTH)
-                    .left(-ERROR_RING_WIDTH)
-                    .right(-ERROR_RING_WIDTH)
-                    .bottom(-ERROR_RING_WIDTH)
-                    .border(ERROR_RING_WIDTH)
-                    .border_color(cx.theme().danger.alpha(ERROR_RING_OPACITY))
-                    .rounded(cx.theme().radius + ERROR_RING_WIDTH),
-            );
-        }
+        let field = text_input(self.state).id(self.input_id).invalid(has_error);
 
         let mut group = div().flex().flex_col();
         group = match self.error_gap {
@@ -225,14 +202,12 @@ impl<'a> PathField<'a> {
             div()
                 .flex_1()
                 .min_w_0()
-                .child(Input::new(self.state).id(self.input_id)),
+                .child(text_input(self.state).id(self.input_id)),
         );
 
         if let Some((browse_id, disabled, on_browse)) = self.browse {
-            let mut button = Button::new(browse_id)
-                .outline()
-                .label("Browse…")
-                .disabled(disabled)
+            let mut button = secondary_button(browse_id, "Browse…", cx)
+                .disabled_flat(disabled)
                 .on_click(on_browse);
             if self.small_buttons {
                 button = button.small();
@@ -241,10 +216,7 @@ impl<'a> PathField<'a> {
         }
 
         if let Some((clear_id, on_clear)) = self.clear {
-            let mut button = Button::new(clear_id)
-                .ghost()
-                .label("Clear")
-                .on_click(on_clear);
+            let mut button = ghost_button(clear_id, "Clear").on_click(on_clear);
             if self.small_buttons {
                 button = button.small();
             }

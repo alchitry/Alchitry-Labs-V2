@@ -4,17 +4,16 @@ use alchitry_diagnostics::FileId;
 use alchitry_project::Language;
 use gpui_kit::{
     base::{StyledExt, TestSupportExt},
-    component::{
-        ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonVariants},
-    },
+    component::{ActiveTheme, Icon, IconName, Sizable},
     prelude::FluentBuilder as _,
     *,
 };
 use text_size::TextSize;
 
 use crate::{
-    panels::EditorTabPanel, services::analysis::SymbolReference, ui::SmoothScrollExt,
+    panels::EditorTabPanel,
+    services::analysis::SymbolReference,
+    ui::{SmoothScrollExt, icon_button, overlay_shadow},
     workspace::WorkspaceShell,
 };
 
@@ -471,7 +470,7 @@ impl WorkspaceShell {
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius)
-            .shadow_lg()
+            .shadow(overlay_shadow(theme.is_dark()))
             .child(
                 div()
                     .flex_none()
@@ -511,15 +510,11 @@ impl WorkspaceShell {
                             ),
                     )
                     .child(
-                        Button::new("references-close")
-                            .ghost()
-                            .size_6()
-                            .p_0()
-                            .icon(IconName::Close)
-                            .tooltip("Close (Esc)")
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        icon_button("references-close", IconName::Close, "Close (Esc)").on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.close_references_overlay(true, window, cx);
-                            })),
+                            }),
+                        ),
                     ),
             )
             .child(

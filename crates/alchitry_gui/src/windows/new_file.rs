@@ -2,17 +2,17 @@ use std::path::Path;
 
 use alchitry_project::NewFileKind;
 use gpui_kit::{
-    base::{Disableable, StyledExt},
+    base::StyledExt,
     component::{
         ActiveTheme,
-        button::{Button, ButtonVariants},
         input::{InputEvent, InputState},
     },
     *,
 };
 
 use crate::ui::{
-    MultiSliderOption, ValidatedInput, dialog_footer, multi_slider, section_description,
+    LabsButtonExt, MultiSliderOption, ValidatedInput, dialog_footer, multi_slider, primary_button,
+    secondary_button, section_description,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -200,26 +200,24 @@ impl Render for NewFileDialog {
             (self.kind == NewFileKind::Lucid && self.contents.is_none()).then(|| {
                 let dialog = cx.weak_entity();
                 let options = vec![
-                    MultiSliderOption {
-                        value: LucidFileTemplate::Module,
-                        label: "Module".into(),
-                        tooltip: Some("Standard RTL Lucid module".into()),
-                        id: ElementId::Name("new-lucid-template-module".into()),
-                    },
-                    MultiSliderOption {
-                        value: LucidFileTemplate::HlsModule,
-                        label: "HLS Module".into(),
-                        tooltip: Some("High-level synthesis module (hls module)".into()),
-                        id: ElementId::Name("new-lucid-template-hls-module".into()),
-                    },
-                    MultiSliderOption {
-                        value: LucidFileTemplate::HlsPipeline,
-                        label: "HLS Pipeline".into(),
-                        tooltip: Some(
-                            "Streaming high-level synthesis pipeline (hls pipeline)".into(),
-                        ),
-                        id: ElementId::Name("new-lucid-template-hls-pipeline".into()),
-                    },
+                    MultiSliderOption::new(
+                        LucidFileTemplate::Module,
+                        "Module",
+                        "new-lucid-template-module",
+                    )
+                    .tooltip("Standard RTL Lucid module"),
+                    MultiSliderOption::new(
+                        LucidFileTemplate::HlsModule,
+                        "HLS Module",
+                        "new-lucid-template-hls-module",
+                    )
+                    .tooltip("High-level synthesis module (hls module)"),
+                    MultiSliderOption::new(
+                        LucidFileTemplate::HlsPipeline,
+                        "HLS Pipeline",
+                        "new-lucid-template-hls-pipeline",
+                    )
+                    .tooltip("Streaming high-level synthesis pipeline (hls pipeline)"),
                 ];
                 let slider = multi_slider(
                     "new-lucid-template-selector",
@@ -276,16 +274,12 @@ impl Render for NewFileDialog {
             .child(
                 dialog_footer(cx)
                     .child(
-                        Button::new("cancel-create-file")
-                            .outline()
-                            .label("Cancel")
+                        secondary_button("cancel-create-file", "Cancel", cx)
                             .on_click(|_, window, _| window.remove_window()),
                     )
                     .child(
-                        Button::new("create-project-file")
-                            .primary()
-                            .label("Create")
-                            .disabled(has_error)
+                        primary_button("create-project-file", "Create", cx)
+                            .disabled_flat(has_error)
                             .on_click(cx.listener(|this, _, window, cx| this.create(window, cx))),
                     ),
             )

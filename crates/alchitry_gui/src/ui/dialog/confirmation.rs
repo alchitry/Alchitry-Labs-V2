@@ -1,16 +1,9 @@
 use std::{cell::RefCell, rc::Rc};
 
-use gpui_kit::{
-    base::TestSupportExt,
-    component::{
-        ActiveTheme,
-        button::{Button, ButtonVariants},
-    },
-    prelude::FluentBuilder as _,
-    *,
-};
+use gpui_kit::{base::TestSupportExt, component::ActiveTheme, prelude::FluentBuilder as _, *};
 
 use super::dialog_footer;
+use crate::ui::{danger_button, ghost_button, primary_button, secondary_button};
 
 type DismissableConfirmationChoice = Box<dyn FnOnce(Option<bool>, &mut App) + 'static>;
 
@@ -130,25 +123,20 @@ impl Render for ConfirmationDialog {
                 dialog_footer(cx)
                     .when_some(self.cancel_label.clone(), |footer, cancel_label| {
                         footer.child(
-                            Button::new("confirmation-cancel")
-                                .outline()
-                                .label(cancel_label)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.choose(false, window, cx)
-                                })),
+                            secondary_button("confirmation-cancel", cancel_label, cx).on_click(
+                                cx.listener(|this, _, window, cx| this.choose(false, window, cx)),
+                            ),
                         )
                     })
                     .child({
-                        let button = Button::new("confirmation-confirm")
-                            .label(self.confirm_label.clone())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.choose(true, window, cx)),
-                            );
-                        if self.destructive {
-                            button.danger()
+                        let button = if self.destructive {
+                            danger_button("confirmation-confirm", self.confirm_label.clone(), cx)
                         } else {
-                            button.primary()
-                        }
+                            primary_button("confirmation-confirm", self.confirm_label.clone(), cx)
+                        };
+                        button.on_click(
+                            cx.listener(|this, _, window, cx| this.choose(true, window, cx)),
+                        )
                     }),
             )
     }
@@ -257,32 +245,28 @@ impl Render for ChoiceDialog {
             .child(
                 dialog_footer(cx)
                     .child(
-                        Button::new("choice-cancel")
-                            .ghost()
-                            .label(self.cancel_label.clone())
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        ghost_button("choice-cancel", self.cancel_label.clone()).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.choose(DialogChoice::Cancel, window, cx)
-                            })),
+                            }),
+                        ),
                     )
                     .child({
-                        let button = Button::new("choice-secondary")
-                            .label(self.secondary_label.clone())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose(DialogChoice::Secondary, window, cx)
-                            }));
-                        if self.secondary_destructive {
-                            button.danger()
+                        let button = if self.secondary_destructive {
+                            danger_button("choice-secondary", self.secondary_label.clone(), cx)
                         } else {
-                            button.outline()
-                        }
+                            secondary_button("choice-secondary", self.secondary_label.clone(), cx)
+                        };
+                        button.on_click(cx.listener(|this, _, window, cx| {
+                            this.choose(DialogChoice::Secondary, window, cx)
+                        }))
                     })
                     .child(
-                        Button::new("choice-primary")
-                            .primary()
-                            .label(self.primary_label.clone())
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        primary_button("choice-primary", self.primary_label.clone(), cx).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.choose(DialogChoice::Primary, window, cx)
-                            })),
+                            }),
+                        ),
                     ),
             )
     }

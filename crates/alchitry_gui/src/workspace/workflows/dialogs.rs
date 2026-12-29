@@ -1,16 +1,10 @@
-use gpui_kit::{
-    base::StyledExt,
-    component::{
-        button::{Button, ButtonVariants},
-        input::Input,
-    },
-    *,
-};
+use gpui_kit::{base::StyledExt, *};
 
 use crate::ui::{
     AlchitryDialogOptions, ChoiceDialog, ChoicePrompt, ConfirmationDialog, ConfirmationPrompt,
     DialogChoice, FailedTimingChoice, FailedTimingDialog, FailedTimingPrompt, SmoothScrollExt,
-    StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt, form_error, section_description,
+    StaleBuildChoice, StaleBuildDialog, StaleBuildPrompt, form_error, primary_button,
+    secondary_button, section_description, text_input,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -278,28 +272,22 @@ impl WorkspaceShell {
                 format!("Current file: {current_name}"),
                 cx,
             ))
-            .child(Input::new(&self.rename_input));
+            .child(text_input(&self.rename_input).invalid(self.rename_error.is_some()));
         if let Some(error) = &self.rename_error {
             form = form.child(form_error(error.clone(), cx));
         }
         form.child(
             div()
                 .flex()
+                .justify_end()
                 .gap_2()
                 .child(
-                    Button::new("submit-rename-file")
-                        .primary()
-                        .label("Rename")
-                        .on_click(
-                            cx.listener(|this, _, window, cx| this.submit_rename_file(window, cx)),
-                        ),
-                )
-                .child(
-                    Button::new("cancel-rename-file")
-                        .outline()
-                        .label("Cancel")
+                    secondary_button("cancel-rename-file", "Cancel", cx)
                         .on_click(cx.listener(|this, _, _, cx| this.cancel_rename_file(cx))),
-                ),
+                )
+                .child(primary_button("submit-rename-file", "Rename", cx).on_click(
+                    cx.listener(|this, _, window, cx| this.submit_rename_file(window, cx)),
+                )),
         )
     }
 }

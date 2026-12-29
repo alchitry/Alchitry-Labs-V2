@@ -13,12 +13,14 @@ use gpui_kit::{
     component::{
         ActiveTheme, Icon, Sizable as _,
         button::{Button, ButtonVariants},
-        input::{Input, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
+        input::InputState,
+        menu::PopupMenuItem,
     },
     prelude::FluentBuilder as _,
     *,
 };
+
+use crate::ui::{LabsButtonExt, LabsDropdownMenu, dropdown_button, text_input};
 
 /// Shared state for tracking detected Alchitry boards and the active selection.
 #[derive(Clone, Debug, Default)]
@@ -252,12 +254,10 @@ impl<V: 'static> BoardConnectionControls<V> {
         let entity_for_menu = self.entity.clone();
         let on_select = self.on_select;
         let on_refresh = self.on_refresh;
-        let device_button = Button::new(self.device_selector_id)
+        let device_button = dropdown_button(self.device_selector_id, device_label, cx)
             .when(self.small, |btn| btn.small())
-            .label(device_label)
-            .outline()
             .flex_shrink_0()
-            .disabled(connected)
+            .disabled_flat(connected)
             .dropdown_menu(move |mut menu, window, _cx| {
                 if devices.is_empty() {
                     menu = menu.item(PopupMenuItem::new("No Alchitry boards found").disabled(true));
@@ -309,7 +309,7 @@ impl<V: 'static> BoardConnectionControls<V> {
         };
 
         let baud_element: Option<AnyElement> = self.baud_input.map(|(input_entity, width)| {
-            let input = Input::new(&input_entity)
+            let input = text_input(&input_entity)
                 .when(self.small, |inp| inp.small())
                 .disabled(connected);
             if self.labeled {
@@ -350,7 +350,6 @@ impl<V: 'static> BoardConnectionControls<V> {
             .when(self.small, |btn| btn.small())
             .flex_shrink_0()
             .toggled(connected)
-            .disabled(connect_disabled)
             .icon(Icon::default().path(if connected {
                 "alchitry/icons/link-off.svg"
             } else {
@@ -359,10 +358,13 @@ impl<V: 'static> BoardConnectionControls<V> {
             .when(!self.icon_only_connect, |btn| btn.label(connect_tooltip))
             .tooltip(connect_tooltip)
             .accessibility_label(connect_tooltip)
-            .when(use_primary, |btn| btn.primary())
-            .when(!use_primary && self.primary_when_connected, |btn| {
-                btn.outline()
+            .when(use_primary, |btn| {
+                btn.primary()
+                    .when(self.primary_when_connected, |b| b.pressed_in(cx))
+                    .when(!self.primary_when_connected, |b| b.raised(cx))
             })
+            .when(!use_primary, |btn| btn.secondary().raised(cx))
+            .disabled_flat(connect_disabled)
             .when(connected, |btn| {
                 btn.on_click(cx.listener(move |panel, _, window, cx| {
                     on_disconnect(panel, window, cx);

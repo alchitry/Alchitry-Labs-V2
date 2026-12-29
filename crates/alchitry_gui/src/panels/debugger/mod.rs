@@ -29,13 +29,11 @@ use alchitry_project::{
 };
 use alchitry_waveform::ValueRadix;
 use gpui_kit::{
-    base::{Disableable as _, StyledExt as _, TestSupportExt as _},
+    base::{StyledExt as _, TestSupportExt as _},
     component::{
         ActiveTheme, Icon, IconName, Sizable,
-        button::{Button, ButtonCustomVariant, ButtonVariants},
-        checkbox::Checkbox,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
@@ -51,8 +49,10 @@ use worker::{
 use crate::ui::spawn_board_scan;
 use crate::{
     ui::{
-        BoardConnectionControls, BoardConnectionState, SmoothScrollExt, SmoothScrollHandle,
-        fading_tab_close_button, tab_close_button, toggle_button,
+        BoardConnectionControls, BoardConnectionState, LabsButtonExt, LabsCheckbox as Checkbox,
+        MultiSlider, MultiSliderOption, SmoothScrollExt, SmoothScrollHandle,
+        fading_tab_close_button, ghost_button, icon_button, multi_slider_compact, primary_button,
+        secondary_button, tab_close_button, text_input, toggle_button,
     },
     workspace::{SharedWorkspace, WorkspaceShell, actions::BuildProject},
 };
@@ -872,7 +872,7 @@ impl HardwareDebuggerPanel {
         });
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let connected = self.connection.is_some();
         let has_core = self.state.connected_info.is_some();
@@ -883,24 +883,28 @@ impl HardwareDebuggerPanel {
             )
         });
 
-        let transport_label = match self.selected_transport {
-            ActiveTransportChoice::Jtag => "JTAG (USER4)",
-            ActiveTransportChoice::Uart => "UART",
-        };
-        let transport_btn = Button::new("dbg-transport-toggle")
-            .small()
-            .outline()
-            .flex_shrink_0()
-            .disabled(connected)
-            .label(transport_label)
-            .tooltip("Toggle between JTAG USER4 (Artix-7 Au/Pt) and UART transport")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.selected_transport = match this.selected_transport {
-                    ActiveTransportChoice::Jtag => ActiveTransportChoice::Uart,
-                    ActiveTransportChoice::Uart => ActiveTransportChoice::Jtag,
-                };
-                cx.notify();
-            }));
+        let panel_for_transport = cx.weak_entity();
+        let transport_slider = MultiSlider::new(
+            "dbg-transport-slider",
+            vec![
+                MultiSliderOption::new(ActiveTransportChoice::Jtag, "JTAG", "dbg-transport-jtag")
+                    .tooltip("JTAG USER4 transport (Artix-7 Au/Pt)"),
+                MultiSliderOption::new(ActiveTransportChoice::Uart, "UART", "dbg-transport-uart")
+                    .tooltip("UART serial transport"),
+            ],
+            self.selected_transport,
+            move |choice, _window, cx| {
+                let _ = panel_for_transport.update(cx, |this, cx| {
+                    if this.selected_transport != choice {
+                        this.selected_transport = choice;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .compact()
+        .disabled(connected)
+        .render(window, cx);
 
         let mut connection_controls = BoardConnectionControls::new(
             cx.entity(),
@@ -920,78 +924,70 @@ impl HardwareDebuggerPanel {
             |panel, _, cx| panel.disconnect(None, cx),
         )
         .small()
-        .middle_control(transport_btn);
+        .middle_control(transport_slider);
         if self.selected_transport == ActiveTransportChoice::Uart {
             connection_controls = connection_controls.baud_input(self.baud_input.clone(), px(92.));
         }
         let connection_controls = connection_controls.render(cx);
 
-        let arm_btn = Button::new("dbg-arm-capture")
-            .small()
-            .primary()
-            .flex_shrink_0()
-            .disabled(!has_core)
-            .icon(Icon::default().path("alchitry/icons/play.svg"))
-            .label(if self.state.streaming_mode {
+        let arm_btn = primary_button(
+            "dbg-arm-capture",
+            if self.state.streaming_mode {
                 "Start Stream"
             } else {
                 "Arm"
-            })
-            .on_click(cx.listener(|this, _, _, cx| this.arm_capture(cx)));
+            },
+            cx,
+        )
+        .small()
+        .flex_shrink_0()
+        .disabled_flat(!has_core)
+        .icon(Icon::default().path("alchitry/icons/play.svg"))
+        .on_click(cx.listener(|this, _, _, cx| this.arm_capture(cx)));
 
-        let force_btn = Button::new("dbg-force-trigger")
+        let force_btn = secondary_button("dbg-force-trigger", "Force Trigger", cx)
             .small()
-            .outline()
             .flex_shrink_0()
-            .disabled(!has_core || self.state.streaming_mode)
-            .label("Force Trigger")
+            .disabled_flat(!has_core || self.state.streaming_mode)
             .on_click(cx.listener(|this, _, _, cx| this.force_trigger(cx)));
 
-        let stop_btn = Button::new("dbg-stop-capture")
+        let stop_btn = secondary_button("dbg-stop-capture", "Stop", cx)
             .small()
-            .outline()
             .flex_shrink_0()
-            .disabled(!has_core || !is_running)
+            .disabled_flat(!has_core || !is_running)
             .icon(Icon::default().path("alchitry/icons/pause.svg"))
-            .label("Stop")
             .on_click(cx.listener(|this, _, _, cx| this.stop_capture(cx)));
 
-        let view_wave_btn = Button::new("dbg-open-waveform")
+        let view_wave_btn = secondary_button("dbg-open-waveform", "View Waveform", cx)
             .small()
-            .outline()
             .flex_shrink_0()
-            .disabled(self.state.last_waveform.is_none())
+            .disabled_flat(self.state.last_waveform.is_none())
             .icon(Icon::default().path("alchitry/icons/chart.svg"))
-            .label("View Waveform")
             .on_click(cx.listener(|this, _, window, cx| this.view_last_waveform(window, cx)));
 
-        let tab_btn = |id: &'static str, label: &'static str, target: DebuggerViewTab| {
-            let active = self.active_tab == target;
-            let variant = if active {
-                ButtonCustomVariant::new(cx)
-                    .color(theme.primary.alpha(0.18))
-                    .foreground(theme.primary)
-                    .hover(theme.primary.alpha(0.24))
-                    .hover_foreground(theme.primary)
-                    .active(theme.primary.alpha(0.30))
-            } else {
-                ButtonCustomVariant::new(cx)
-                    .color(theme.muted.alpha(0.45))
-                    .foreground(theme.muted_foreground)
-                    .hover(theme.muted)
-                    .hover_foreground(theme.foreground)
-                    .active(theme.border)
-            };
-            Button::new(id)
-                .small()
-                .flex_shrink_0()
-                .custom(variant)
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.active_tab = target;
-                    cx.notify();
-                }))
-        };
+        let panel_for_tabs = cx.weak_entity();
+        let tab_slider = multi_slider_compact(
+            "dbg-tab-slider",
+            vec![
+                MultiSliderOption::new(
+                    DebuggerViewTab::LiveCapture,
+                    "Live Capture",
+                    "dbg-tab-live",
+                ),
+                MultiSliderOption::new(DebuggerViewTab::ProbeSetup, "Probe Setup", "dbg-tab-setup"),
+            ],
+            self.active_tab,
+            window,
+            cx,
+            move |target, _window, cx| {
+                let _ = panel_for_tabs.update(cx, |this, cx| {
+                    if this.active_tab != target {
+                        this.active_tab = target;
+                        cx.notify();
+                    }
+                });
+            },
+        );
 
         let toolbar_content = div()
             .flex_none()
@@ -1011,16 +1007,7 @@ impl HardwareDebuggerPanel {
                     .flex_row()
                     .items_center()
                     .gap_1p5()
-                    .child(tab_btn(
-                        "dbg-tab-live",
-                        "Live Capture",
-                        DebuggerViewTab::LiveCapture,
-                    ))
-                    .child(tab_btn(
-                        "dbg-tab-setup",
-                        "Probe Setup",
-                        DebuggerViewTab::ProbeSetup,
-                    ))
+                    .child(tab_slider)
                     .child(div().w(px(1.)).h(px(18.)).mx_1().bg(theme.border))
                     .child(connection_controls),
             )
@@ -1067,7 +1054,7 @@ impl HardwareDebuggerPanel {
             .into_any_element()
     }
 
-    fn render_live_capture_view(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_live_capture_view(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let depth = self.state.effective_uncompressed_depth();
         let active_bits = self.state.enabled_bit_count();
@@ -1088,6 +1075,54 @@ impl HardwareDebuggerPanel {
             Some(CaptureState::Streaming) => ("Streaming", theme.success),
             _ => ("Disconnected", theme.muted_foreground),
         };
+
+        let panel_for_pre_trig = cx.weak_entity();
+        let pre_trigger_slider = MultiSlider::new_optional(
+            "dbg-pre-trigger-slider",
+            PRE_TRIGGER_PRESETS
+                .iter()
+                .copied()
+                .map(|pct| {
+                    MultiSliderOption::new(pct, format!("{pct}%"), format!("dbg-pre-trigger-{pct}"))
+                        .tooltip(format!("Set pre-trigger buffer to {pct}%"))
+                })
+                .collect(),
+            Some(self.state.pre_trigger_percent),
+            move |pct, _window, cx| {
+                let _ = panel_for_pre_trig.update(cx, |this, cx| {
+                    if this.state.pre_trigger_percent != pct {
+                        this.state.pre_trigger_percent = pct;
+                        cx.notify();
+                    }
+                });
+            },
+        )
+        .compact()
+        .render(window, cx);
+
+        let capture_mode_slider = supports_stream.then(|| {
+            let panel = cx.weak_entity();
+            multi_slider_compact(
+                "dbg-capture-mode-slider",
+                vec![
+                    MultiSliderOption::new(false, "Trigger", "dbg-mode-trigger")
+                        .tooltip("Capture a single triggered buffer"),
+                    MultiSliderOption::new(true, "Stream", "dbg-mode-stream")
+                        .tooltip("Continuously stream live captures"),
+                ],
+                self.state.streaming_mode,
+                window,
+                cx,
+                move |streaming, _window, cx| {
+                    let _ = panel.update(cx, |this, cx| {
+                        if this.state.streaming_mode != streaming {
+                            this.state.streaming_mode = streaming;
+                            cx.notify();
+                        }
+                    });
+                },
+            )
+        });
 
         let status_strip = div()
             .flex_none()
@@ -1146,65 +1181,52 @@ impl HardwareDebuggerPanel {
                             )),
                     )
                     .child(
-                        Button::new("dbg-pre-trigger-pct")
-                            .xsmall()
-                            .outline()
-                            .label(format!("Pre-trigger: {}%", self.state.pre_trigger_percent))
-                            .tooltip("Click to cycle pre-trigger buffer percentage")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let next = PRE_TRIGGER_PRESETS
-                                    .iter()
-                                    .copied()
-                                    .find(|&p| p > this.state.pre_trigger_percent)
-                                    .unwrap_or(PRE_TRIGGER_PRESETS[0]);
-                                this.state.pre_trigger_percent = next;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Pre-trigger:"),
+                            )
+                            .child(pre_trigger_slider),
                     )
                     .when(supports_rle, |el| {
                         let rle_on = self.state.rle_enabled;
                         el.child(
-                            Button::new("dbg-toggle-rle")
-                                .xsmall()
-                                .outline()
-                                .label(if rle_on { "RLE: On" } else { "RLE: Off" })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.rle_enabled = !this.state.rle_enabled;
-                                    cx.notify();
-                                })),
+                            toggle_button(
+                                "dbg-toggle-rle",
+                                if rle_on { "RLE: On" } else { "RLE: Off" },
+                                rle_on,
+                                cx,
+                            )
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.rle_enabled = !this.state.rle_enabled;
+                                cx.notify();
+                            })),
                         )
                     })
                     .when(is_full && supports_rle && self.state.rle_enabled, |el| {
                         let delta_on = self.state.delta_enabled;
                         el.child(
-                            Button::new("dbg-toggle-delta")
-                                .xsmall()
-                                .outline()
-                                .label(if delta_on { "Delta: On" } else { "Delta: Off" })
-                                .tooltip("Toggle sparse-byte delta compression (Full profile)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.delta_enabled = !this.state.delta_enabled;
-                                    cx.notify();
-                                })),
+                            toggle_button(
+                                "dbg-toggle-delta",
+                                if delta_on { "Delta: On" } else { "Delta: Off" },
+                                delta_on,
+                                cx,
+                            )
+                            .xsmall()
+                            .tooltip("Toggle sparse-byte delta compression (Full profile)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.delta_enabled = !this.state.delta_enabled;
+                                cx.notify();
+                            })),
                         )
                     })
-                    .when(supports_stream, |el| {
-                        let stream_on = self.state.streaming_mode;
-                        el.child(
-                            Button::new("dbg-toggle-stream")
-                                .xsmall()
-                                .outline()
-                                .label(if stream_on {
-                                    "Mode: Stream"
-                                } else {
-                                    "Mode: Trigger"
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.streaming_mode = !this.state.streaming_mode;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                    .children(capture_mode_slider),
             );
 
         let mismatch_banner = self.state.schema_mismatch.then(|| {
@@ -1258,10 +1280,8 @@ impl HardwareDebuggerPanel {
                     )
                     .child(
                         div().pt_1().child(
-                            Button::new("dbg-go-to-setup")
+                            primary_button("dbg-go-to-setup", "Configure Probes (Probe Setup)", cx)
                                 .small()
-                                .primary()
-                                .label("Configure Probes (Probe Setup)")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.active_tab = DebuggerViewTab::ProbeSetup;
                                     cx.notify();
@@ -1299,12 +1319,9 @@ impl HardwareDebuggerPanel {
                                 .gap_2()
                                 .min_w_0()
                                 .child(
-                                    Button::new(("dbg-en", idx))
+                                    toggle_button(("dbg-en", idx), en_label, row.enabled, cx)
                                         .xsmall()
-                                        .when(row.enabled, |b| b.primary())
-                                        .when(!row.enabled, |b| b.outline())
-                                        .disabled(!masking_enabled)
-                                        .label(en_label)
+                                        .disabled_flat(!masking_enabled)
                                         .tooltip(if masking_enabled {
                                             "Toggle capture enable to reclaim BRAM depth for other signals"
                                         } else {
@@ -1340,10 +1357,8 @@ impl HardwareDebuggerPanel {
                                 .gap_1p5()
                                 .flex_shrink_0()
                                 .child(
-                                    Button::new(("dbg-radix", idx))
+                                    ghost_button(("dbg-radix", idx), radix_label)
                                         .xsmall()
-                                        .ghost()
-                                        .label(radix_label)
                                         .tooltip("Cycle waveform display radix")
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.state.cycle_signal_radix(idx);
@@ -1351,20 +1366,18 @@ impl HardwareDebuggerPanel {
                                         })),
                                 )
                                 .child(
-                                    Button::new(("dbg-trig", idx))
-                                        .xsmall()
-                                        .when(row.trigger_rule != TriggerRule::DontCare, |b| {
-                                            b.primary()
-                                        })
-                                        .when(row.trigger_rule == TriggerRule::DontCare, |b| {
-                                            b.outline()
-                                        })
-                                        .label(format!("Trig: {trig_label}"))
-                                        .tooltip("Cycle trigger rule (X, 0, 1, Rise, Fall, Any)")
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.state.cycle_trigger_rule(idx);
-                                            cx.notify();
-                                        })),
+                                    toggle_button(
+                                        ("dbg-trig", idx),
+                                        format!("Trig: {trig_label}"),
+                                        row.trigger_rule != TriggerRule::DontCare,
+                                        cx,
+                                    )
+                                    .xsmall()
+                                    .tooltip("Cycle trigger rule (X, 0, 1, Rise, Fall, Any)")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.cycle_trigger_rule(idx);
+                                        cx.notify();
+                                    })),
                                 ),
                         ),
                 );
@@ -1399,7 +1412,11 @@ impl HardwareDebuggerPanel {
             .into_any_element()
     }
 
-    fn render_probe_setup_view(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_probe_setup_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         self.refresh_project_signal_tree();
         let theme = cx.theme().clone();
         let project_info = self.current_project_info();
@@ -1444,32 +1461,82 @@ impl HardwareDebuggerPanel {
             );
         }
 
-        let profile_btn = |id: &'static str, label: &'static str, choice: DebugProfileChoice| {
-            let active = self.config.profile == choice;
-            Button::new(id)
-                .xsmall()
-                .when(active, |b| b.primary())
-                .when(!active, |b| b.outline())
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.config.profile = choice;
-                    this.save_debug_config(cx);
-                }))
-        };
+        let panel_for_profile = cx.weak_entity();
+        let profile_slider = multi_slider_compact(
+            "dbg-prof-slider",
+            vec![
+                MultiSliderOption::new(DebugProfileChoice::Auto, "Auto", "dbg-prof-auto"),
+                MultiSliderOption::new(DebugProfileChoice::Simple, "Simple", "dbg-prof-simple"),
+                MultiSliderOption::new(
+                    DebugProfileChoice::Balanced,
+                    "Balanced",
+                    "dbg-prof-balanced",
+                ),
+                MultiSliderOption::new(DebugProfileChoice::Full, "Full", "dbg-prof-full"),
+            ],
+            self.config.profile,
+            window,
+            cx,
+            move |choice, _window, cx| {
+                let _ = panel_for_profile.update(cx, |this, cx| {
+                    if this.config.profile != choice {
+                        this.config.profile = choice;
+                        this.save_debug_config(cx);
+                    }
+                });
+            },
+        );
 
-        let transport_btn =
-            |id: &'static str, label: &'static str, choice: DebugTransportChoice| {
-                let active = self.config.transport == choice;
-                Button::new(id)
-                    .xsmall()
-                    .when(active, |b| b.primary())
-                    .when(!active, |b| b.outline())
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+        let panel_for_transport = cx.weak_entity();
+        let transport_slider = multi_slider_compact(
+            "dbg-tr-slider",
+            vec![
+                MultiSliderOption::new(DebugTransportChoice::Auto, "Auto", "dbg-tr-auto"),
+                MultiSliderOption::new(DebugTransportChoice::Jtag, "JTAG", "dbg-tr-jtag"),
+                MultiSliderOption::new(DebugTransportChoice::Uart, "UART", "dbg-tr-uart"),
+                MultiSliderOption::new(DebugTransportChoice::Spi, "SPI", "dbg-tr-spi"),
+                MultiSliderOption::new(DebugTransportChoice::Ft, "Ft", "dbg-tr-ft"),
+            ],
+            self.config.transport,
+            window,
+            cx,
+            move |choice, _window, cx| {
+                let _ = panel_for_transport.update(cx, |this, cx| {
+                    if this.config.transport != choice {
                         this.config.transport = choice;
                         this.save_debug_config(cx);
-                    }))
-            };
+                    }
+                });
+            },
+        );
+
+        let panel_for_depth = cx.weak_entity();
+        let ram_depth_slider = MultiSlider::new_optional(
+            "dbg-ram-depth-slider",
+            RAM_DEPTH_PRESETS
+                .iter()
+                .copied()
+                .map(|depth| {
+                    MultiSliderOption::new(
+                        depth,
+                        format!("{depth}"),
+                        format!("dbg-ram-depth-{depth}"),
+                    )
+                    .tooltip(format!("Set BRAM capture depth to {depth} words"))
+                })
+                .collect(),
+            Some(self.config.ram_depth),
+            move |depth, _window, cx| {
+                let _ = panel_for_depth.update(cx, |this, cx| {
+                    if this.config.ram_depth != depth {
+                        this.config.ram_depth = depth;
+                        this.save_debug_config(cx);
+                    }
+                });
+            },
+        )
+        .compact()
+        .render(window, cx);
 
         let settings_card = div()
             .flex()
@@ -1501,7 +1568,9 @@ impl HardwareDebuggerPanel {
                                         "Instrumentation: Disabled"
                                     },
                                     self.config.enabled,
+                                    cx,
                                 )
+                                .small()
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.config.enabled = !this.config.enabled;
@@ -1517,12 +1586,10 @@ impl HardwareDebuggerPanel {
                             ),
                     )
                     .child(
-                        Button::new("dbg-build-project")
+                        primary_button("dbg-build-project", "Build with Debugger", cx)
                             .small()
-                            .primary()
-                            .disabled(project_info.is_none())
+                            .disabled_flat(project_info.is_none())
                             .icon(Icon::default().path("alchitry/icons/build.svg"))
-                            .label("Build with Debugger")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.sync_domain_metadata_from_inputs(cx);
                                 window.dispatch_action(Box::new(BuildProject), cx);
@@ -1546,26 +1613,7 @@ impl HardwareDebuggerPanel {
                                     .text_color(theme.muted_foreground)
                                     .child("Profile:"),
                             )
-                            .child(profile_btn(
-                                "dbg-prof-auto",
-                                "Auto",
-                                DebugProfileChoice::Auto,
-                            ))
-                            .child(profile_btn(
-                                "dbg-prof-simple",
-                                "Simple",
-                                DebugProfileChoice::Simple,
-                            ))
-                            .child(profile_btn(
-                                "dbg-prof-balanced",
-                                "Balanced",
-                                DebugProfileChoice::Balanced,
-                            ))
-                            .child(profile_btn(
-                                "dbg-prof-full",
-                                "Full",
-                                DebugProfileChoice::Full,
-                            )),
+                            .child(profile_slider),
                     )
                     .child(
                         div()
@@ -1578,27 +1626,7 @@ impl HardwareDebuggerPanel {
                                     .text_color(theme.muted_foreground)
                                     .child("Transport:"),
                             )
-                            .child(transport_btn(
-                                "dbg-tr-auto",
-                                "Auto",
-                                DebugTransportChoice::Auto,
-                            ))
-                            .child(transport_btn(
-                                "dbg-tr-jtag",
-                                "JTAG",
-                                DebugTransportChoice::Jtag,
-                            ))
-                            .child(transport_btn(
-                                "dbg-tr-uart",
-                                "UART",
-                                DebugTransportChoice::Uart,
-                            ))
-                            .child(transport_btn(
-                                "dbg-tr-spi",
-                                "SPI",
-                                DebugTransportChoice::Spi,
-                            ))
-                            .child(transport_btn("dbg-tr-ft", "Ft", DebugTransportChoice::Ft)),
+                            .child(transport_slider),
                     )
                     .child(
                         div()
@@ -1609,24 +1637,9 @@ impl HardwareDebuggerPanel {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("RAM Depth:"),
+                                    .child("RAM Depth (words):"),
                             )
-                            .child(
-                                Button::new("dbg-ram-depth-cycle")
-                                    .xsmall()
-                                    .outline()
-                                    .label(format!("{} words", self.config.ram_depth))
-                                    .tooltip("Click to cycle BRAM capture depth")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let next = RAM_DEPTH_PRESETS
-                                            .iter()
-                                            .copied()
-                                            .find(|&d| d > this.config.ram_depth)
-                                            .unwrap_or(RAM_DEPTH_PRESETS[0]);
-                                        this.config.ram_depth = next;
-                                        this.save_debug_config(cx);
-                                    })),
-                            ),
+                            .child(ram_depth_slider),
                     )
                     .child(
                         div()
@@ -1642,12 +1655,12 @@ impl HardwareDebuggerPanel {
                             .child(
                                 div()
                                     .w(px(80.))
-                                    .child(Input::new(&self.clock_input).xsmall()),
+                                    .child(text_input(&self.clock_input).xsmall()),
                             )
                             .child(
                                 div()
                                     .w(px(64.))
-                                    .child(Input::new(&self.freq_mhz_input).xsmall()),
+                                    .child(text_input(&self.freq_mhz_input).xsmall()),
                             )
                             .child(
                                 div()
@@ -1695,14 +1708,12 @@ impl HardwareDebuggerPanel {
                         .child(
                             div()
                                 .flex_1()
-                                .child(Input::new(&self.custom_signal_input).small()),
+                                .child(text_input(&self.custom_signal_input).small()),
                         )
                         .child(
-                            Button::new("dbg-add-custom-signal")
+                            secondary_button("dbg-add-custom-signal", "Add", cx)
                                 .small()
-                                .outline()
                                 .icon(Icon::default().path("alchitry/icons/add.svg"))
-                                .label("Add")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_custom_signal_from_input(window, cx);
                                 })),
@@ -1756,22 +1767,24 @@ impl HardwareDebuggerPanel {
                                 .items_center()
                                 .gap_1()
                                 .child(
-                                    Button::new(("dbg-cfg-radix", idx))
+                                    ghost_button(("dbg-cfg-radix", idx), radix_label)
                                         .xsmall()
-                                        .ghost()
-                                        .label(radix_label)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.cycle_probe_config_radix(idx, cx);
                                         })),
                                 )
                                 .child(
-                                    Button::new(("dbg-cfg-remove", idx))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(Icon::default().path("alchitry/icons/close.svg"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                    icon_button(
+                                        ("dbg-cfg-remove", idx),
+                                        Icon::default().path("alchitry/icons/close.svg"),
+                                        "Remove Probe",
+                                    )
+                                    .xsmall()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
                                             this.remove_probe_signal(idx, cx);
-                                        })),
+                                        },
+                                    )),
                                 ),
                         ),
                 );
@@ -1807,10 +1820,8 @@ impl HardwareDebuggerPanel {
                             )
                             .when(has_expanded, |el| {
                                 el.child(
-                                    Button::new("dbg-tree-collapse-all")
+                                    ghost_button("dbg-tree-collapse-all", "Collapse All")
                                         .xsmall()
-                                        .ghost()
-                                        .label("Collapse All")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.expanded_tree_nodes.clear();
                                             cx.notify();
@@ -1821,7 +1832,7 @@ impl HardwareDebuggerPanel {
                     .child(
                         div()
                             .w(px(240.))
-                            .child(Input::new(&self.signal_filter_input).xsmall()),
+                            .child(text_input(&self.signal_filter_input).xsmall()),
                     ),
             );
 
@@ -1970,6 +1981,7 @@ impl HardwareDebuggerPanel {
                                 .child(
                                     Checkbox::new(("dbg-signal-check", idx))
                                         .checked(checked)
+                                        .accessibility_label(format!("Probe signal {check_path}"))
                                         .on_click(cx.listener(
                                             move |this, next_checked: &bool, _, cx| {
                                                 cx.stop_propagation();
@@ -2045,12 +2057,12 @@ impl HardwareDebuggerPanel {
 }
 
 impl Render for HardwareDebuggerPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let toolbar = self.render_toolbar(cx);
+        let toolbar = self.render_toolbar(window, cx);
         let body = match self.active_tab {
-            DebuggerViewTab::LiveCapture => self.render_live_capture_view(cx),
-            DebuggerViewTab::ProbeSetup => self.render_probe_setup_view(cx),
+            DebuggerViewTab::LiveCapture => self.render_live_capture_view(window, cx),
+            DebuggerViewTab::ProbeSetup => self.render_probe_setup_view(window, cx),
         };
 
         div()

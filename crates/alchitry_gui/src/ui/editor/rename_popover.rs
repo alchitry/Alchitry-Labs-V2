@@ -5,15 +5,13 @@ use gpui_kit::{
     Anchor, AnyElement, App, Bounds, Entity, InteractiveElement, IntoElement, KeyDownEvent,
     MouseDownEvent, ParentElement, Pixels, SharedString, Styled, Window, anchored,
     base::{StyledExt, TestSupportExt, input::Escape},
-    component::{
-        ActiveTheme, Sizable,
-        button::{Button, ButtonVariants},
-        input::{Input, InputState},
-    },
+    component::{ActiveTheme, Sizable, input::InputState},
     deferred, div,
     prelude::FluentBuilder as _,
     px,
 };
+
+use crate::ui::{ghost_button, popup_shadow, primary_button, text_input};
 
 type RenameCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -57,14 +55,10 @@ impl RenameSymbolPopover {
         let on_dismiss_action = self.on_dismiss.clone();
         let on_dismiss_key = self.on_dismiss;
 
-        let mut field = Input::new(&self.input)
+        let field = text_input(&self.input)
             .id("rename-symbol-input")
-            .focus_bordered(false)
-            .w_full()
-            .shadow_none();
-        if self.error.is_some() {
-            field = field.border_color(theme.danger);
-        }
+            .invalid(self.error.is_some())
+            .w_full();
 
         let content = div()
             .id("rename-symbol-popover")
@@ -80,7 +74,7 @@ impl RenameSymbolPopover {
             .border_1()
             .border_color(theme.border)
             .rounded(theme.radius)
-            .shadow_md()
+            .shadow(popup_shadow(theme.is_dark()))
             .on_action(move |_: &Escape, window: &mut Window, cx: &mut App| {
                 cx.stop_propagation();
                 on_dismiss_action(window, cx);
@@ -160,20 +154,16 @@ impl RenameSymbolPopover {
                                     .items_center()
                                     .gap_1()
                                     .child(
-                                        Button::new("rename-symbol-cancel")
-                                            .ghost()
+                                        ghost_button("rename-symbol-cancel", "Cancel")
                                             .small()
-                                            .label("Cancel")
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 on_dismiss_btn(window, cx);
                                             }),
                                     )
                                     .child(
-                                        Button::new("rename-symbol-submit")
-                                            .primary()
+                                        primary_button("rename-symbol-submit", "Rename", cx)
                                             .small()
-                                            .label("Rename")
                                             .on_click(move |_, window, cx| {
                                                 cx.stop_propagation();
                                                 on_submit_btn(window, cx);

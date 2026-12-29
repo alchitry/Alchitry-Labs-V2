@@ -6,16 +6,17 @@ use gpui_kit::{
     component::{
         ActiveTheme, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent},
-        input::{Input, InputEvent, InputState},
+        input::{InputEvent, InputState},
         scroll::ScrollableElement,
     },
-    prelude::FluentBuilder as _,
     *,
 };
 
 use crate::{
     panels::simulation::SimulationRunState,
-    ui::{SmoothScrollExt, SmoothScrollHandle},
+    ui::{
+        MultiSliderOption, SmoothScrollExt, SmoothScrollHandle, multi_slider_compact, text_input,
+    },
     workspace::{BuildState, SharedWorkspace, WorkspaceShell},
 };
 
@@ -270,7 +271,7 @@ impl Panel for ProjectSummaryPanel {
 }
 
 impl Render for ProjectSummaryPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = {
             let session = self.shared.session.borrow();
             let Some(session) = session.as_ref() else {
@@ -610,11 +611,6 @@ impl Render for ProjectSummaryPanel {
             .children(timing_marginal_line)
             .child(div().flex().flex_wrap().gap_2().children(utilization_rows));
 
-        let border = theme.border;
-        let bg = theme.background;
-        let active_bg = theme.accent;
-        let active_fg = theme.accent_foreground;
-        let primary = theme.primary;
         let danger = theme.danger;
         let warning_color = theme.warning;
         let info_color = theme.info;
@@ -622,40 +618,50 @@ impl Render for ProjectSummaryPanel {
         let filter_query = self.filter_input.read(cx).value().to_string();
         let filtered_problems = filter_problems(&problems, self.severity_filter, &filter_query);
 
-        let filter_chip = |id: &'static str,
-                           label: String,
-                           aria: &'static str,
-                           target: ProblemSeverityFilter,
-                           accent: Option<Hsla>,
-                           cx: &mut Context<Self>| {
-            let active = self.severity_filter == target;
-            let text_color = if active {
-                active_fg
-            } else {
-                accent.unwrap_or(muted)
-            };
-            div()
-                .id(id)
-                .test_support()
-                .aria_label(aria)
-                .flex()
-                .items_center()
-                .h(rems(1.5))
-                .px_2()
-                .rounded_sm()
-                .border_1()
-                .border_color(if active { primary } else { border })
-                .bg(if active { active_bg } else { bg })
-                .text_xs()
-                .text_color(text_color)
-                .whitespace_nowrap()
-                .cursor_pointer()
-                .when(!active, |chip| chip.hover(move |chip| chip.bg(hover_bg)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_severity_filter(target, cx);
-                }))
-                .child(label)
-        };
+        let panel = cx.weak_entity();
+        let severity_slider = multi_slider_compact(
+            "summary-filter-slider",
+            vec![
+                MultiSliderOption::new(
+                    ProblemSeverityFilter::All,
+                    if total_problems > 0 {
+                        format!("All ({total_problems})")
+                    } else {
+                        "All".to_owned()
+                    },
+                    "summary-filter-all",
+                )
+                .aria_label("Filter problems: All"),
+                MultiSliderOption::new(
+                    ProblemSeverityFilter::Errors,
+                    if errors > 0 {
+                        format!("Errors ({errors})")
+                    } else {
+                        "Errors".to_owned()
+                    },
+                    "summary-filter-errors",
+                )
+                .aria_label("Filter problems: Errors")
+                .inactive_color((errors > 0).then_some(danger)),
+                MultiSliderOption::new(
+                    ProblemSeverityFilter::Warnings,
+                    if warnings > 0 {
+                        format!("Warnings ({warnings})")
+                    } else {
+                        "Warnings".to_owned()
+                    },
+                    "summary-filter-warnings",
+                )
+                .aria_label("Filter problems: Warnings")
+                .inactive_color((warnings > 0).then_some(warning_color)),
+            ],
+            self.severity_filter,
+            window,
+            cx,
+            move |filter, _window, cx| {
+                let _ = panel.update(cx, |this, cx| this.set_severity_filter(filter, cx));
+            },
+        );
 
         let problems_header = div()
             .flex_none()
@@ -687,52 +693,11 @@ impl Render for ProjectSummaryPanel {
                                 plural(warnings, "warning")
                             )),
                     )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(filter_chip(
-                                "summary-filter-all",
-                                if total_problems > 0 {
-                                    format!("All ({total_problems})")
-                                } else {
-                                    "All".to_owned()
-                                },
-                                "Filter problems: All",
-                                ProblemSeverityFilter::All,
-                                None,
-                                cx,
-                            ))
-                            .child(filter_chip(
-                                "summary-filter-errors",
-                                if errors > 0 {
-                                    format!("Errors ({errors})")
-                                } else {
-                                    "Errors".to_owned()
-                                },
-                                "Filter problems: Errors",
-                                ProblemSeverityFilter::Errors,
-                                (errors > 0).then_some(danger),
-                                cx,
-                            ))
-                            .child(filter_chip(
-                                "summary-filter-warnings",
-                                if warnings > 0 {
-                                    format!("Warnings ({warnings})")
-                                } else {
-                                    "Warnings".to_owned()
-                                },
-                                "Filter problems: Warnings",
-                                ProblemSeverityFilter::Warnings,
-                                (warnings > 0).then_some(warning_color),
-                                cx,
-                            )),
-                    ),
+                    .child(severity_slider),
             )
             .child(
                 div().w(px(220.)).max_w_full().child(
-                    Input::new(&self.filter_input)
+                    text_input(&self.filter_input)
                         .id("summary-problem-filter")
                         .small()
                         .cleanable(true),

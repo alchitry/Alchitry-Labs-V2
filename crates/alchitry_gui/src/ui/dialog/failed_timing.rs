@@ -2,15 +2,12 @@ use std::{cell::RefCell, rc::Rc};
 
 use gpui_kit::{
     base::TestSupportExt,
-    component::{
-        ActiveTheme, Icon, IconName,
-        button::{Button, ButtonVariants},
-        checkbox::Checkbox,
-    },
+    component::{ActiveTheme, Icon, IconName},
     *,
 };
 
 use super::dialog_footer;
+use crate::ui::{LabsCheckbox as Checkbox, ghost_button, primary_button, secondary_button};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FailedTimingChoice {
@@ -159,25 +156,24 @@ impl Render for FailedTimingDialog {
                 dialog_footer(cx)
                     .flex_shrink_0()
                     .child(
-                        Button::new("failed-timing-cancel")
-                            .ghost()
-                            .label(self.cancel_label.clone())
-                            .on_click(cx.listener(|this, _, window, cx| {
+                        ghost_button("failed-timing-cancel", self.cancel_label.clone()).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.choose(FailedTimingChoice::Cancel, window, cx)
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::new("failed-timing-load-anyway")
-                            .outline()
-                            .label(self.load_anyway_label.clone())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose(FailedTimingChoice::LoadAnyway, window, cx)
-                            })),
+                        secondary_button(
+                            "failed-timing-load-anyway",
+                            self.load_anyway_label.clone(),
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.choose(FailedTimingChoice::LoadAnyway, window, cx)
+                        })),
                     )
                     .child(
-                        Button::new("failed-timing-inspect")
-                            .primary()
-                            .label(self.inspect_label.clone())
+                        primary_button("failed-timing-inspect", self.inspect_label.clone(), cx)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.choose(FailedTimingChoice::InspectTiming, window, cx)
                             })),
