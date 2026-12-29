@@ -28,7 +28,6 @@ pub(crate) fn toggle_icon_button(
     let tooltip = tooltip.into();
 
     Button::new(id)
-        .small()
         .toggled(active)
         .rounded(ButtonRounded::Medium)
         .flex_shrink_0()
