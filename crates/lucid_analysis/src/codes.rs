@@ -13,6 +13,7 @@ pub const DEFAULT_CONSTRAINT: &str = "L0109";
 pub const UNKNOWN_FUNCTION: &str = "L0112";
 pub const UNKNOWN_STRUCT: &str = "L0113";
 pub const UNKNOWN_STRUCT_MEMBER: &str = "L0114";
+pub const MISSING_DFF_SUFFIX: &str = "L0115";
 pub const INVALID_DIMENSIONS: &str = "L0201";
 pub const INVALID_CONSTANT: &str = "L0202";
 pub const INVALID_BOUNDS: &str = "L0203";

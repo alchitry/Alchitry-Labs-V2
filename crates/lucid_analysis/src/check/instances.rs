@@ -181,7 +181,7 @@ impl CheckContext<'_> {
             let value = if let Some(connection) = connected {
                 explicit_parameters.insert(parameter.name.clone(), connection.range);
                 self.record_connection_reads(connection);
-                self.connection_value(connection)
+                self.connection_value(connection, None)
             } else if let Some(default) = &parameter.default {
                 if parameter.test_only {
                     self.emit(
@@ -463,7 +463,7 @@ impl CheckContext<'_> {
                     Vec::new(),
                 );
             }
-            let actual = self.connection_value(connection);
+            let actual = self.connection_value(connection, Some(port.direction));
             if actual.is_poisoned() {
                 continue;
             }
@@ -693,8 +693,47 @@ impl CheckContext<'_> {
         (params, ports)
     }
 
-    fn connection_value(&mut self, connection: &ConnectionEntry) -> ExprInfo {
+    fn connection_value(
+        &mut self,
+        connection: &ConnectionEntry,
+        direction: Option<Direction>,
+    ) -> ExprInfo {
         if let Some(expression) = &connection.value {
+            if direction == Some(Direction::Output)
+                && let ast::Expr::Signal(signal) = expression
+                && let Some(dff_name) = self.missing_dff_suffix(signal)
+            {
+                self.emit(
+                    signal.syntax().text_range(),
+                    Severity::Error,
+                    codes::MISSING_DFF_SUFFIX,
+                    format!(
+                        "DFF '{dff_name}' requires a '.d' or '.q' suffix. Use '{dff_name}.d' to write to the DFF."
+                    ),
+                    Vec::new(),
+                );
+                for sel_expr in crate::eval::select::signal_selection_exprs(signal) {
+                    let _ = self.evaluate(&sel_expr);
+                    self.record_reads(&sel_expr);
+                }
+                return ExprInfo::poison();
+            }
+            if direction == Some(Direction::InOut)
+                && let ast::Expr::Signal(signal) = expression
+                && self.missing_dff_suffix(signal).is_some()
+            {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    INOUT_MISMATCH,
+                    format!(
+                        "Inout port '.{}' must connect directly to an 'inout' port of this module.",
+                        connection.name
+                    ),
+                    Vec::new(),
+                );
+                return ExprInfo::poison();
+            }
             return self.evaluate(expression);
         }
         if connection.has_parens {
@@ -720,6 +759,37 @@ impl CheckContext<'_> {
             .resolve_signal(std::slice::from_ref(&connection.name))
         {
             return value;
+        }
+        if !connection.is_param && self.scope.is_dff(&connection.name) {
+            if direction == Some(Direction::InOut) {
+                self.emit(
+                    connection.range,
+                    Severity::Error,
+                    INOUT_MISMATCH,
+                    format!(
+                        "Inout port '.{}' must connect directly to an 'inout' port of this module.",
+                        connection.name
+                    ),
+                    Vec::new(),
+                );
+                return ExprInfo::poison();
+            }
+            let (suffix, action) = if direction == Some(Direction::Output) {
+                ("d", "write to the DFF")
+            } else {
+                ("q", "read the DFF's value")
+            };
+            self.emit(
+                connection.range,
+                Severity::Error,
+                codes::MISSING_DFF_SUFFIX,
+                format!(
+                    "DFF '{}' requires a '.d' or '.q' suffix. Connect '.{}({}.{suffix})' to {action}.",
+                    connection.name, connection.name, connection.name
+                ),
+                Vec::new(),
+            );
+            return ExprInfo::poison();
         }
         self.emit(
             connection.range,

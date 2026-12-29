@@ -86,6 +86,11 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let Some((mut resolved_names, mut current)) = resolved else {
             if let Some((code, message)) = self.scope.unresolved_signal(&names) {
                 self.emit(signal.syntax().text_range(), Severity::Error, code, message);
+                if code == crate::codes::MISSING_DFF_SUFFIX {
+                    for expression in crate::eval::select::signal_selection_exprs(signal) {
+                        let _ = self.evaluate(&expression);
+                    }
+                }
             }
             return ExprInfo::poison();
         };

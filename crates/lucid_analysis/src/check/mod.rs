@@ -553,6 +553,22 @@ impl<'db> CheckContext<'db> {
         .accumulate(self.db);
     }
 
+    pub(crate) fn missing_dff_suffix(&self, signal: &ast::Signal) -> Option<String> {
+        let names: Vec<_> = signal.names().map(|name| name.text()).collect();
+        let base = names.first()?;
+        if !self.scope.is_dff(base) {
+            return None;
+        }
+        if (1..=names.len()).any(|count| self.scope.resolve_signal(&names[..count]).is_some()) {
+            return None;
+        }
+        if names.len() == 1 || self.scope.dff_has_struct_member(base, &names[1]) {
+            Some(base.clone())
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn evaluate(&self, expression: &ast::Expr) -> ExprInfo {
         let mut diagnostics = Vec::new();
         let mut evaluator = Evaluator::new(&self.scope, &mut diagnostics);

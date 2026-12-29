@@ -3073,4 +3073,154 @@ hls module hls_add (input clk, input a[8], output res[8]) {
         let after_hls = apply_edits(source, file, hls_fix);
         assert!(after_hls.contains("res = total"), "{after_hls}");
     }
+
+    #[test]
+    fn quick_fix_adds_context_aware_dff_d_or_q_suffix() {
+        let source = "\
+module child (input in_sig[8], output out_sig[8]) {
+    always {
+        out_sig = in_sig
+    }
+}
+module top (input clk, output out[8]) {
+    struct pkt { val[8] }
+    .clk(clk) {
+        dff count[8]
+        dff arr[4][8]
+        dff idx[2]
+        dff p<pkt>
+        dff out_sig[8]
+        dff in_sig[8]
+    }
+    child u1 (.in_sig(count), .out_sig(arr[0]))
+    child u2 (.in_sig, .out_sig)
+    always {
+        count = 8d1
+        arr[idx] = p.val
+        p.val = count[7:0]
+        out = count + arr[idx] + p.val
+    }
+}
+";
+        let mut workspace = Workspace::new();
+        let file = workspace
+            .upsert_file("top.luc", source, FileRole::Source)
+            .unwrap();
+
+        // 1. Write target `count = 8d1` -> `count.d = 8d1`.
+        let write_pos = source.find("count = 8d1").unwrap();
+        let write_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(write_pos as u32)));
+        let write_fix = write_actions
+            .iter()
+            .find(|a| a.title == "Add '.d' suffix to 'count'")
+            .expect("expected .d quick fix on write target");
+        assert_eq!(write_fix.diagnostic_code.as_deref(), Some("L0115"));
+        assert!(write_fix.is_preferred);
+        let after_write = apply_edits(source, file, write_fix);
+        assert!(after_write.contains("count.d = 8d1"), "{after_write}");
+
+        // 2. Read expression `count[7:0]` -> `count.q[7:0]`.
+        let read_pos = source.find("count[7:0]").unwrap();
+        let read_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(read_pos as u32)));
+        let read_fix = read_actions
+            .iter()
+            .find(|a| a.title == "Add '.q' suffix to 'count'")
+            .expect("expected .q quick fix on indexed read");
+        let after_read = apply_edits(source, file, read_fix);
+        assert!(after_read.contains("p.val = count.q[7:0]"), "{after_read}");
+
+        // 3. Nested DFF `arr[idx] = p.val`: outer `arr` -> `.d`, inner `idx` -> `.q`, RHS `p.val` -> `p.q.val`.
+        let nested_line = source.find("arr[idx] = p.val").unwrap();
+        let arr_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(nested_line as u32)));
+        let arr_fix = arr_actions
+            .iter()
+            .find(|a| a.title == "Add '.d' suffix to 'arr'")
+            .expect("expected .d quick fix on arr[idx] target");
+        let after_arr = apply_edits(source, file, arr_fix);
+        assert!(after_arr.contains("arr.d[idx] = p.val"), "{after_arr}");
+
+        let idx_actions = workspace.code_actions(
+            file,
+            TextRange::empty(TextSize::from((nested_line + 4) as u32)),
+        );
+        let idx_fix = idx_actions
+            .iter()
+            .find(|a| a.title == "Add '.q' suffix to 'idx'")
+            .expect("expected .q quick fix on nested idx inside arr[idx]");
+        let after_idx = apply_edits(source, file, idx_fix);
+        assert!(after_idx.contains("arr[idx.q] = p.val"), "{after_idx}");
+
+        // 4. Struct DFF write `p.val = ...` -> `p.d.val = ...`, read `p.val` -> `p.q.val`.
+        let p_write_pos = source.find("p.val = count").unwrap();
+        let p_write_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(p_write_pos as u32)));
+        let p_write_fix = p_write_actions
+            .iter()
+            .find(|a| a.title == "Add '.d' suffix to 'p'")
+            .expect("expected .d quick fix on struct DFF write");
+        let after_p_write = apply_edits(source, file, p_write_fix);
+        assert!(
+            after_p_write.contains("p.d.val = count[7:0]"),
+            "{after_p_write}"
+        );
+
+        let p_read_pos = source.find("= p.val").unwrap() + 2;
+        let p_read_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(p_read_pos as u32)));
+        let p_read_fix = p_read_actions
+            .iter()
+            .find(|a| a.title == "Add '.q' suffix to 'p'")
+            .expect("expected .q quick fix on struct DFF read");
+        let after_p_read = apply_edits(source, file, p_read_fix);
+        assert!(
+            after_p_read.contains("arr[idx] = p.q.val"),
+            "{after_p_read}"
+        );
+
+        // 5. Instance port connections: `.in_sig(count)` -> `.q`, `.out_sig(arr[0])` -> `.d`.
+        let in_conn_pos = source.find(".in_sig(count)").unwrap() + 8;
+        let in_conn_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(in_conn_pos as u32)));
+        let in_conn_fix = in_conn_actions
+            .iter()
+            .find(|a| a.title == "Add '.q' suffix to 'count'")
+            .expect("expected .q quick fix on input port connection");
+        assert!(apply_edits(source, file, in_conn_fix).contains(".in_sig(count.q)"));
+
+        let out_conn_pos = source.find(".out_sig(arr[0])").unwrap() + 9;
+        let out_conn_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(out_conn_pos as u32)));
+        let out_conn_fix = out_conn_actions
+            .iter()
+            .find(|a| a.title == "Add '.d' suffix to 'arr'")
+            .expect("expected .d quick fix on output port connection");
+        assert!(apply_edits(source, file, out_conn_fix).contains(".out_sig(arr.d[0])"));
+
+        // 6. Shorthand connections on `u2`: `.in_sig` -> `.in_sig(in_sig.q)`, `.out_sig` -> `.out_sig(out_sig.d)`.
+        let sh_in_pos = source.find("child u2 (.in_sig").unwrap() + 10;
+        let sh_in_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(sh_in_pos as u32)));
+        let sh_in_fix = sh_in_actions
+            .iter()
+            .find(|a| a.title == "Connect '.in_sig(in_sig.q)'")
+            .expect("expected shorthand input DFF connection fix");
+        assert!(
+            apply_edits(source, file, sh_in_fix).contains("child u2 (.in_sig(in_sig.q), .out_sig)")
+        );
+
+        let sh_out_pos = source.find(", .out_sig)").unwrap() + 2;
+        let sh_out_actions =
+            workspace.code_actions(file, TextRange::empty(TextSize::from(sh_out_pos as u32)));
+        let sh_out_fix = sh_out_actions
+            .iter()
+            .find(|a| a.title == "Connect '.out_sig(out_sig.d)'")
+            .expect("expected shorthand output DFF connection fix");
+        assert!(
+            apply_edits(source, file, sh_out_fix)
+                .contains("child u2 (.in_sig, .out_sig(out_sig.d))")
+        );
+    }
 }

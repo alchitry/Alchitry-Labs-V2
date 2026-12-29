@@ -313,6 +313,25 @@ impl CheckContext<'_> {
         read: bool,
     ) -> crate::value::ExprInfo {
         if let Some(value) = &connection.value {
+            if !read
+                && let ast::Expr::Signal(signal) = value
+                && let Some(dff_name) = self.missing_dff_suffix(signal)
+            {
+                self.emit(
+                    signal.syntax().text_range(),
+                    Severity::Error,
+                    crate::codes::MISSING_DFF_SUFFIX,
+                    format!(
+                        "DFF '{dff_name}' requires a '.d' or '.q' suffix. Use '{dff_name}.d' to write to the DFF."
+                    ),
+                    Vec::new(),
+                );
+                for sel_expr in crate::eval::select::signal_selection_exprs(signal) {
+                    let _ = self.evaluate(&sel_expr);
+                    self.record_reads(&sel_expr);
+                }
+                return crate::value::ExprInfo::poison();
+            }
             if read {
                 self.record_reads(value);
             }
@@ -346,6 +365,23 @@ impl CheckContext<'_> {
                 self.mark_instance_port_connected(name);
             }
             return value;
+        }
+        if name != "INIT" && self.scope.is_dff(name) {
+            let (suffix, action) = if read {
+                ("q", "read the DFF's value")
+            } else {
+                ("d", "write to the DFF")
+            };
+            self.emit(
+                connection.range,
+                Severity::Error,
+                crate::codes::MISSING_DFF_SUFFIX,
+                format!(
+                    "DFF '{name}' requires a '.d' or '.q' suffix. Connect '.{name}({name}.{suffix})' to {action}."
+                ),
+                Vec::new(),
+            );
+            return crate::value::ExprInfo::poison();
         }
         self.emit(
             connection.range,

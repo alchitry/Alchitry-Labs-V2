@@ -1,13 +1,14 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::codes;
 use crate::eval::EvalScope;
 use crate::global::GlobalScope;
-use crate::value::{ExprInfo, StructType};
+use crate::value::{ExprInfo, StructType, Width};
 
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
     locals: HashMap<Vec<String>, ExprInfo>,
+    dffs: HashSet<String>,
     params: HashMap<String, ExprInfo>,
     ports: HashMap<String, ExprInfo>,
     globals: GlobalScope,
@@ -24,6 +25,32 @@ impl Scope {
 
     pub fn add_local(&mut self, path: Vec<String>, value: ExprInfo) {
         self.locals.insert(path, value);
+    }
+
+    pub fn add_dff(&mut self, name: impl Into<String>) {
+        self.dffs.insert(name.into());
+    }
+
+    pub fn is_dff(&self, name: &str) -> bool {
+        self.dffs.contains(name)
+    }
+
+    pub fn dff_has_struct_member(&self, dff_name: &str, member: &str) -> bool {
+        let Some(info) = self.locals.get(&vec![dff_name.to_owned(), "q".to_owned()]) else {
+            return false;
+        };
+        let mut width = info.width();
+        loop {
+            match width {
+                Width::Array(_, element) | Width::UnknownArray(element) => width = *element,
+                Width::Struct(id) => {
+                    return self
+                        .struct_type(id)
+                        .is_some_and(|st| st.members.iter().any(|m| m.name == member));
+                }
+                _ => return false,
+            }
+        }
     }
 
     pub fn remove_local(&mut self, path: &[String]) -> Option<ExprInfo> {
@@ -89,6 +116,23 @@ impl EvalScope for Scope {
                 || self.ports.contains_key(name))
         {
             return None;
+        }
+        if self.dffs.contains(name) {
+            if path.len() == 1 || self.dff_has_struct_member(name, &path[1]) {
+                return Some((
+                    codes::MISSING_DFF_SUFFIX,
+                    format!(
+                        "DFF '{name}' requires a '.d' or '.q' suffix. Use '{name}.q' to read the DFF's value."
+                    ),
+                ));
+            }
+            return Some((
+                codes::UNKNOWN_SIGNAL,
+                format!(
+                    "Unknown member '{}' on DFF '{name}'. Use '{name}.q' to read or '{name}.d' to write a DFF.",
+                    path[1]
+                ),
+            ));
         }
         if path.len() > 1 {
             if self

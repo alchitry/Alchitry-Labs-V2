@@ -140,6 +140,7 @@ impl CheckContext<'_> {
         let range = name.syntax().text_range();
         self.check_declaration_name(&name_text, range, false);
         self.declare(&name_text, range, false);
+        self.scope.add_dff(name_text.clone());
         let width = self.resolve_width(dff.width());
         self.signedness.insert(name_text.clone(), dff.is_signed());
         for field in ["d", "q", "clk", "rst", "arst"] {

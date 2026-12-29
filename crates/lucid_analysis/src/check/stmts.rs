@@ -974,14 +974,32 @@ impl CheckContext<'_> {
             .find(|name| self.widths.contains_key(name))
             .unwrap_or_else(|| base_name.clone());
         let target_range = target.syntax().text_range();
-        let target_value = self.evaluate(&ast::Expr::Signal(target.clone()));
+        let missing_dff = self.missing_dff_suffix(&target);
+        let target_value = if let Some(dff_name) = &missing_dff {
+            self.emit(
+                target_range,
+                Severity::Error,
+                crate::codes::MISSING_DFF_SUFFIX,
+                format!(
+                    "DFF '{dff_name}' requires a '.d' or '.q' suffix. Use '{dff_name}.d' to write to the DFF."
+                ),
+                Vec::new(),
+            );
+            for expression in crate::eval::select::signal_selection_exprs(&target) {
+                let _ = self.evaluate(&expression);
+            }
+            ExprInfo::poison()
+        } else {
+            self.evaluate(&ast::Expr::Signal(target.clone()))
+        };
         for expression in crate::eval::select::signal_selection_exprs(&target) {
             self.record_reads(&expression);
         }
-        if self.readonly.contains(&full_name)
-            || self.readonly.contains(&write_name)
-            || self.readonly.contains(base_name)
-            || (!target_value.is_poisoned() && target_value.constness.is_known())
+        if missing_dff.is_none()
+            && (self.readonly.contains(&full_name)
+                || self.readonly.contains(&write_name)
+                || self.readonly.contains(base_name)
+                || (!target_value.is_poisoned() && target_value.constness.is_known()))
         {
             self.emit(
                 target_range,
@@ -1016,7 +1034,9 @@ impl CheckContext<'_> {
             value_expr.syntax().text_range(),
             "Assignment",
         );
-        self.record_write(&write_name, target_range);
+        if missing_dff.is_none() {
+            self.record_write(&write_name, target_range);
+        }
     }
 
     fn check_if(&mut self, if_stat: ast::IfStat) {

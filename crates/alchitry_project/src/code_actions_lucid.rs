@@ -73,6 +73,9 @@ impl Workspace {
                 codes::UNKNOWN_STRUCT_MEMBER => {
                     collect_unknown_struct_member_actions(file, root, diag, actions);
                 }
+                codes::MISSING_DFF_SUFFIX => {
+                    collect_missing_dff_suffix_action(file, root, diag, actions);
+                }
                 codes::INVALID_DIMENSIONS => {
                     self.collect_missing_struct_member_actions(file, root, diag, actions);
                 }
@@ -1171,6 +1174,108 @@ fn collect_unknown_struct_member_actions(
             diagnostic_code: Some(diag.code.to_owned()),
         });
     }
+}
+
+fn collect_missing_dff_suffix_action(
+    file: FileId,
+    root: &ast::SourceFile,
+    diag: &Diagnostic,
+    actions: &mut Vec<WorkspaceCodeAction>,
+) {
+    let suffix = if diag.message.contains("to write to the DFF") {
+        "d"
+    } else {
+        "q"
+    };
+
+    // Shorthand connection on an instance or DFF, e.g. `.count` -> `.count(count.q)` / `.count(count.d)`.
+    if diag.message.contains("Connect '.") {
+        let sig_cons: Vec<ast::SigCon> = root
+            .syntax()
+            .descendants()
+            .filter_map(ast::SigCon::cast)
+            .filter(|con| ranges_intersect(con.syntax().text_range(), diag.range))
+            .collect();
+        let Some(sig_con) = sig_cons
+            .iter()
+            .find(|con| con.syntax().text_range() == diag.range)
+            .or_else(|| {
+                sig_cons.iter().find(|con| {
+                    con.syntax().text_range().end() == diag.range.end()
+                        && con.syntax().text_range().start() <= diag.range.start()
+                })
+            })
+            .or_else(|| {
+                sig_cons
+                    .iter()
+                    .min_by_key(|con| con.syntax().text_range().len())
+            })
+            .cloned()
+        else {
+            return;
+        };
+        if sig_con.value().is_some() {
+            return;
+        }
+        let Some(name) = sig_con.name() else {
+            return;
+        };
+        let port_name = name.text();
+        actions.push(WorkspaceCodeAction {
+            title: format!("Connect '.{port_name}({port_name}.{suffix})'"),
+            kind: CodeActionKind::QuickFix,
+            edits: vec![(
+                file,
+                TextRange::empty(name.syntax().text_range().end()),
+                format!("({port_name}.{suffix})"),
+            )],
+            is_preferred: true,
+            diagnostic_code: Some(diag.code.to_owned()),
+        });
+        return;
+    }
+
+    // Signal expression or assignment target, e.g. `count`, `count[3:0]`, `pkt.field`, `arr[idx]`.
+    // Prefer an exact `diag.range` match so nested signals like `arr[count]` target the right node.
+    let signals: Vec<ast::Signal> = root
+        .syntax()
+        .descendants()
+        .filter_map(ast::Signal::cast)
+        .filter(|sig| ranges_intersect(sig.syntax().text_range(), diag.range))
+        .collect();
+    let Some(signal) = signals
+        .iter()
+        .find(|sig| sig.syntax().text_range() == diag.range)
+        .or_else(|| {
+            signals.iter().find(|sig| {
+                sig.syntax().text_range().end() == diag.range.end()
+                    && sig.syntax().text_range().start() <= diag.range.start()
+            })
+        })
+        .or_else(|| {
+            signals
+                .iter()
+                .min_by_key(|sig| sig.syntax().text_range().len())
+        })
+        .cloned()
+    else {
+        return;
+    };
+    let Some(first_name) = signal.name() else {
+        return;
+    };
+    let dff_name = first_name.text();
+    actions.push(WorkspaceCodeAction {
+        title: format!("Add '.{suffix}' suffix to '{dff_name}'"),
+        kind: CodeActionKind::QuickFix,
+        edits: vec![(
+            file,
+            TextRange::empty(first_name.syntax().text_range().end()),
+            format!(".{suffix}"),
+        )],
+        is_preferred: true,
+        diagnostic_code: Some(diag.code.to_owned()),
+    });
 }
 
 fn find_signal_for_range(root: &ast::SourceFile, range: TextRange) -> Option<ast::Signal> {
