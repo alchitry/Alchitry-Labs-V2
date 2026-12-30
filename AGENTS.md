@@ -101,3 +101,7 @@ Whenever a change (or rework) is "done" and local verification checks pass, **au
 
 - Keep changes focused on your assigned scope to minimize merge conflicts with other agents.
 - Avoid modifying build scripts (`Cargo.toml`, `build.rs`, `.cargo/config.toml`, `.github/workflows/*`, shell scripts) unless required by the task; if you do, explain why in the commit body.
+
+## Mac Testing
+
+If running locally (not a remote agent), to build or test on macOS (Apple Silicon), run ./scripts/mac-run.sh cargo check --all-targets or ./scripts/mac-run.sh cargo test. Do not run cargo clean unless necessary.
