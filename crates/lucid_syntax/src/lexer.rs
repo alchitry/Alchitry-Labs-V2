@@ -277,7 +277,7 @@ enum Radix {
 
 fn radix_len(word: &str, marker: u8, radix: Radix) -> usize {
     let bytes = word.as_bytes();
-    let marker_pos = if bytes
+    let mut marker_pos = if bytes
         .first()
         .is_some_and(|byte| (b'1'..=b'9').contains(byte))
     {
@@ -289,18 +289,31 @@ fn radix_len(word: &str, marker: u8, radix: Radix) -> usize {
     } else {
         0
     };
+    if bytes.get(marker_pos) == Some(&b's') {
+        marker_pos += 1;
+    }
     if bytes.get(marker_pos) != Some(&marker) {
         return 0;
     }
     let mut end = marker_pos + 1;
-    while bytes.get(end).is_some_and(|byte| match radix {
-        Radix::Hex => byte.is_ascii_hexdigit() || matches!(byte, b'z' | b'Z' | b'X' | b'x' | b'_'),
-        Radix::Bin => matches!(byte, b'0' | b'1' | b'z' | b'Z' | b'X' | b'x' | b'_'),
-        Radix::Dec => byte.is_ascii_digit() || *byte == b'_',
-    }) {
+    let mut has_digit = false;
+    while let Some(&byte) = bytes.get(end) {
+        let valid = match radix {
+            Radix::Hex => {
+                byte.is_ascii_hexdigit() || matches!(byte, b'z' | b'Z' | b'X' | b'x' | b'_')
+            }
+            Radix::Bin => matches!(byte, b'0' | b'1' | b'z' | b'Z' | b'X' | b'x' | b'_'),
+            Radix::Dec => byte.is_ascii_digit() || byte == b'_',
+        };
+        if !valid {
+            break;
+        }
+        if byte != b'_' {
+            has_digit = true;
+        }
         end += 1;
     }
-    if end == marker_pos + 1 { 0 } else { end }
+    if has_digit { end } else { 0 }
 }
 
 fn digit_len(word: &str) -> usize {

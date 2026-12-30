@@ -351,3 +351,43 @@ fn block_comments_preserve_offsets_with_internal_slashes_strings_utf8_and_slash_
     assert_eq!(kinds("/*/"), vec![K::SLASH, K::STAR, K::SLASH]);
     assert_eq!(kinds("/*/*/"), vec![K::BLOCK_COMMENT]);
 }
+
+#[test]
+fn signed_radix_literals_lex_cleanly_without_breaking_identifiers() {
+    let source = "sd8 4sb0010 8shFF sb1011 shF sbx sbz 8shx 4sb10x{ shift sdata sb sh sd sb_ sh_ sd_ b_ h_ d_ 0sb10 12s";
+    assert_eq!(text_from_tokens(source), source);
+    let non_ws: Vec<_> = kinds(source)
+        .into_iter()
+        .filter(|kind| *kind != K::WHITESPACE)
+        .collect();
+    assert_eq!(
+        non_ws,
+        vec![
+            K::DEC,     // sd8
+            K::BIN,     // 4sb0010
+            K::HEX,     // 8shFF
+            K::BIN,     // sb1011
+            K::HEX,     // shF
+            K::BIN,     // sbx
+            K::BIN,     // sbz
+            K::HEX,     // 8shx
+            K::BIN,     // 4sb10
+            K::X_OPEN,  // x{
+            K::TYPE_ID, // shift
+            K::TYPE_ID, // sdata
+            K::TYPE_ID, // sb
+            K::TYPE_ID, // sh
+            K::TYPE_ID, // sd
+            K::TYPE_ID, // sb_
+            K::TYPE_ID, // sh_
+            K::TYPE_ID, // sd_
+            K::TYPE_ID, // b_
+            K::TYPE_ID, // h_
+            K::TYPE_ID, // d_
+            K::INT,     // 0
+            K::BIN,     // sb10
+            K::INT,     // 12
+            K::TYPE_ID, // s
+        ]
+    );
+}

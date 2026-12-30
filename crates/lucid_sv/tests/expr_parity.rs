@@ -103,6 +103,22 @@ fn cases() -> Vec<ExpressionCase> {
         "$cdiv($signed(-8d7), $signed(-8d2))",
         "$cdiv($signed(-8d7), 8d2)",
         "$is_sim()",
+        "sd8",
+        "sd1",
+        "sd0",
+        "4sb0010",
+        "8shFF",
+        "sb1011",
+        "shF",
+        "8shF",
+        "-4sb1000",
+        "-sb1",
+        "s + sd8",
+        "s < sb1011",
+        "8shFF + s",
+        "a & b == b",
+        "&a | b[0]",
+        "|a & b[0]",
     ];
     values
         .iter()

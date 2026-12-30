@@ -151,6 +151,17 @@ impl BitList {
         }
     }
 
+    pub fn minimum_signed_bits(value: &BigInt) -> u32 {
+        match value.sign() {
+            Sign::NoSign => 1,
+            Sign::Plus => u32::try_from(value.bits().saturating_add(1)).unwrap_or(u32::MAX),
+            Sign::Minus => {
+                let complement = BigInt::from(-1) - value;
+                u32::try_from(complement.bits().saturating_add(1)).unwrap_or(u32::MAX)
+            }
+        }
+    }
+
     pub fn to_bigint(&self, signed: bool) -> Option<BigInt> {
         if self
             .bits
@@ -178,10 +189,11 @@ impl BitList {
             .take(width as usize)
             .copied()
             .collect::<Vec<_>>();
-        let extension = if self.signed {
-            self.bits.last().copied().unwrap_or(Bit::B0)
-        } else {
-            Bit::B0
+        let extension = match self.bits.last().copied() {
+            Some(Bit::Bx) => Bit::Bx,
+            Some(Bit::Bz) => Bit::Bz,
+            Some(Bit::B1) if self.signed => Bit::B1,
+            _ => Bit::B0,
         };
         bits.resize(width as usize, extension);
         Self::new(bits, self.signed)
@@ -193,10 +205,10 @@ impl BitList {
 
     fn fit(mut bits: Vec<Bit>, width: u32, signed: bool) -> Self {
         bits.truncate(width as usize);
-        let extension = if signed {
-            bits.last().copied().unwrap_or(Bit::B0)
-        } else {
-            Bit::B0
+        let extension = match bits.last().copied() {
+            Some(Bit::Bx) => Bit::Bx,
+            Some(Bit::Bz) => Bit::Bz,
+            _ => Bit::B0,
         };
         bits.resize(width as usize, extension);
         Self { bits, signed }

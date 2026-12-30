@@ -18,27 +18,27 @@ const BP_PREFIX: u8 = 120;
 const BP_MULT: u8 = 110;
 const BP_ADD: u8 = 100;
 const BP_SHIFT: u8 = 90;
-const BP_AND: u8 = 80;
-const BP_XOR: u8 = 70;
-const BP_OR: u8 = 60;
-const BP_REDUCTION: u8 = 55;
-const BP_COMPARE: u8 = 50;
+const BP_RELATIONAL: u8 = 80;
+const BP_EQUALITY: u8 = 70;
+const BP_AND: u8 = 60;
+const BP_XOR: u8 = 55;
+const BP_OR: u8 = 50;
 const BP_LOGICAL_AND: u8 = 40;
 const BP_LOGICAL_OR: u8 = 30;
 const BP_TERNARY: u8 = 20;
 
 pub fn expr(parser: &mut Parser<'_>) -> CompletedMarker {
-    expr_bp(parser, 0)
+    expr_bp(parser, 0, true)
 }
 
-/// Parses an expression stopping before comparison operators (`<`, `>`, `<=`, `>=`, `==`, `!=`),
+/// Parses an expression keeping `<` and `>` as angle-bracket delimiters,
 /// used inside angle-bracketed type syntax like `fixed<INT, FRAC>`.
 pub(crate) fn expr_no_compare(parser: &mut Parser<'_>) -> CompletedMarker {
-    expr_bp(parser, BP_COMPARE + 1)
+    expr_bp(parser, 0, false)
 }
 
-fn expr_bp(parser: &mut Parser<'_>, min_bp: u8) -> CompletedMarker {
-    let mut lhs = prefix(parser);
+fn expr_bp(parser: &mut Parser<'_>, min_bp: u8, allow_angle_compare: bool) -> CompletedMarker {
+    let mut lhs = prefix(parser, allow_angle_compare);
     while let Some(operator) = parser.nth_skip_nls(0) {
         if operator == SyntaxKind::X_OPEN {
             if BP_DUP < min_bp {
@@ -48,7 +48,7 @@ fn expr_bp(parser: &mut Parser<'_>, min_bp: u8) -> CompletedMarker {
             parser.eat_nls();
             parser.bump();
             parser.eat_nls();
-            expr_bp(parser, 0);
+            expr_bp(parser, 0, true);
             parser.eat_nls_before(SyntaxKind::R_BRACE);
             parser.expect_close(SyntaxKind::R_BRACE, TokenSet::default());
             lhs = marker.complete(parser, SyntaxKind::DUP_EXPR);
@@ -63,15 +63,18 @@ fn expr_bp(parser: &mut Parser<'_>, min_bp: u8) -> CompletedMarker {
             parser.eat_nls();
             parser.bump();
             parser.eat_nls();
-            expr_bp(parser, 0);
+            expr_bp(parser, 0, allow_angle_compare);
             parser.eat_nls_before(SyntaxKind::COLON);
             parser.expect(SyntaxKind::COLON);
             parser.eat_nls();
-            expr_bp(parser, BP_TERNARY);
+            expr_bp(parser, BP_TERNARY, allow_angle_compare);
             lhs = marker.complete(parser, SyntaxKind::TERNARY_EXPR);
             continue;
         }
 
+        if !allow_angle_compare && matches!(operator, SyntaxKind::LT | SyntaxKind::GT) {
+            break;
+        }
         let Some((left_bp, right_bp)) = infix_binding_power(operator) else {
             break;
         };
@@ -88,26 +91,26 @@ fn expr_bp(parser: &mut Parser<'_>, min_bp: u8) -> CompletedMarker {
         parser.eat_nls();
         parser.bump();
         parser.eat_nls();
-        expr_bp(parser, right_bp);
+        expr_bp(parser, right_bp, allow_angle_compare);
         lhs = marker.complete(parser, SyntaxKind::BIN_EXPR);
     }
     lhs
 }
 
-fn prefix(parser: &mut Parser<'_>) -> CompletedMarker {
+fn prefix(parser: &mut Parser<'_>, allow_angle_compare: bool) -> CompletedMarker {
     match parser.nth(0) {
-        Some(SyntaxKind::TILDE | SyntaxKind::BANG | SyntaxKind::MINUS) => {
+        Some(
+            SyntaxKind::TILDE
+            | SyntaxKind::BANG
+            | SyntaxKind::MINUS
+            | SyntaxKind::PIPE
+            | SyntaxKind::AMP
+            | SyntaxKind::CARET,
+        ) => {
             let marker = parser.start();
             parser.bump();
             parser.eat_nls();
-            expr_bp(parser, BP_PREFIX);
-            marker.complete(parser, SyntaxKind::PREFIX_EXPR)
-        }
-        Some(SyntaxKind::PIPE | SyntaxKind::AMP | SyntaxKind::CARET) => {
-            let marker = parser.start();
-            parser.bump();
-            parser.eat_nls();
-            expr_bp(parser, BP_REDUCTION);
+            expr_bp(parser, BP_PREFIX, allow_angle_compare);
             marker.complete(parser, SyntaxKind::PREFIX_EXPR)
         }
         Some(SyntaxKind::TYPE_ID | SyntaxKind::CONST_ID | SyntaxKind::SPACE_ID) => {
@@ -148,15 +151,11 @@ fn infix_binding_power(kind: SyntaxKind) -> Option<(u8, u8)> {
         SyntaxKind::SHR | SyntaxKind::SHL | SyntaxKind::SHR_ARITH | SyntaxKind::SHL_ARITH => {
             BP_SHIFT
         }
+        SyntaxKind::LT | SyntaxKind::GT | SyntaxKind::GE | SyntaxKind::LE => BP_RELATIONAL,
+        SyntaxKind::EQ_EQ | SyntaxKind::NOT_EQ => BP_EQUALITY,
         SyntaxKind::AMP => BP_AND,
         SyntaxKind::CARET => BP_XOR,
         SyntaxKind::PIPE => BP_OR,
-        SyntaxKind::LT
-        | SyntaxKind::GT
-        | SyntaxKind::EQ_EQ
-        | SyntaxKind::NOT_EQ
-        | SyntaxKind::GE
-        | SyntaxKind::LE => BP_COMPARE,
         SyntaxKind::AND_AND => BP_LOGICAL_AND,
         SyntaxKind::OR_OR => BP_LOGICAL_OR,
         _ => return None,

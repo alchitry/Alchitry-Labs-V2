@@ -251,7 +251,10 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
         let Some(marker_index) = text.find(marker) else {
             return ExprInfo::poison();
         };
-        let prefix = &text[..marker_index];
+        let (prefix, signed) = match text[..marker_index].strip_suffix('s') {
+            Some(prefix) => (prefix, true),
+            None => (&text[..marker_index], false),
+        };
         let explicit_width = if prefix.is_empty() {
             None
         } else {
@@ -291,7 +294,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                     .unwrap_or(u32::MAX)
                     .max(1)
                 }),
-                false,
+                signed,
             ),
             'b' => BitList::from_binary_digits(
                 digits,
@@ -300,18 +303,26 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                         .unwrap_or(u32::MAX)
                         .max(1)
                 }),
-                false,
+                signed,
             ),
             'd' => {
                 let clean = digits.replace('_', "");
                 let natural_width = if clean.chars().any(|ch| matches!(ch, 'x' | 'X' | 'z' | 'Z')) {
                     u32::try_from(clean.len()).unwrap_or(u32::MAX).max(1)
                 } else if let Some(value) = BigInt::parse_bytes(clean.as_bytes(), 10) {
-                    BitList::minimum_bits(&value)
+                    if signed {
+                        BitList::minimum_signed_bits(&value)
+                    } else {
+                        BitList::minimum_bits(&value)
+                    }
                 } else {
                     1
                 };
-                BitList::from_decimal_digits(digits, explicit_width.unwrap_or(natural_width), false)
+                BitList::from_decimal_digits(
+                    digits,
+                    explicit_width.unwrap_or(natural_width),
+                    signed,
+                )
             }
             _ => None,
         };
@@ -346,7 +357,13 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 u32::try_from(digits.chars().filter(|ch| *ch != '_').count()).unwrap_or(u32::MAX)
             }
             'd' => BigInt::parse_bytes(digits.replace('_', "").as_bytes(), 10)
-                .map(|value| BitList::minimum_bits(&value))
+                .map(|value| {
+                    if signed {
+                        BitList::minimum_signed_bits(&value)
+                    } else {
+                        BitList::minimum_bits(&value)
+                    }
+                })
                 .unwrap_or_else(|| u32::try_from(digits.len()).unwrap_or(u32::MAX)),
             _ => 0,
         };
@@ -610,7 +627,7 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 Some(number) => {
                     let negated = -number;
                     let result_width = if literal_operand && value.constness.is_known() {
-                        width.max(BitList::minimum_bits(&negated))
+                        width.max(BitList::minimum_signed_bits(&negated))
                     } else {
                         width
                     };

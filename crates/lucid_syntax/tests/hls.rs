@@ -495,3 +495,18 @@ hls module real_lex_parse (
     let parsed = valid(source);
     assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
 }
+
+#[test]
+fn fixed_type_arguments_allow_bitwise_and_equality_while_delimiting_angle_brackets() {
+    let source = r#"
+hls module fx_expr_args #(A = 8, B = 4) (
+    signed fixed<A & 15, B | 4> input x,
+    signed fixed<A ^ 4, A == 8 ? 8 : 4> input y,
+    signed fixed<A != 0 ? 8 : 4, (A > B) ? 8 : 4> output z
+) {
+    z = x + y
+}
+"#;
+    let parsed = valid(source);
+    assert!(parsed.errors().is_empty(), "{:?}", parsed.errors());
+}

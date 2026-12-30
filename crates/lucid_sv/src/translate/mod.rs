@@ -2600,4 +2600,626 @@ endmodule
             assert!(out.contains("ARR 1 -1"), "unexpected output: {out}");
         }
     }
+
+    fn translate_source(source: &str) -> crate::Translation {
+        let db = AnalysisDatabase::default();
+        let file = SourceFile::new(&db, FileId(1), PathBuf::from("test.luc"), source.to_owned());
+        let project = Project::new(&db, vec![file], Vec::new(), Vec::new(), None);
+        translate(&db, project)
+    }
+
+    #[test]
+    fn xz_extension_and_signed_literals_translate_and_analyze_cleanly() {
+        let source = r#"
+global Types {
+    struct Pair {
+        hi[8],
+        lo[8]
+    }
+}
+
+module xz_concrete (
+    input clk,
+    input rst,
+    input oe,
+    input a[8],
+    output dc[8],
+    output dc_grouped[8],
+    output dc_z[8],
+    output dc_partial[8],
+    output dc_zero[8],
+    output bus[8],
+    output bus_grouped[8],
+    output eq_x,
+    output arr[2][8],
+    output s_glob<Types.Pair>,
+    output s_loc[16],
+    output mask[8],
+    output reg_out[8],
+    output lit_x[12],
+    output lit_z[12],
+    output lit_0x[12],
+    signed output lit_sx[8],
+    signed output s_neg[5]
+) {
+    struct LocalPair {
+        hi[8],
+        lo[8]
+    }
+
+    sig lp<LocalPair>
+    dff r[8](.clk(clk), .rst(rst), #INIT(bx))
+
+    always {
+        dc = bx
+        dc_grouped = (bx)
+        dc_z = bz
+        dc_partial = bx0
+        dc_zero = b0x
+        bus = oe ? 8hA5 : bz
+        bus_grouped = (oe ? 8hA5 : bz)
+        eq_x = a == bx
+        arr = {a, bx}
+        s_glob = <Types.Pair>(.hi(bx), .lo(a))
+        lp = <LocalPair>(.hi(bx), .lo(a))
+        s_loc = $flatten(lp)
+        mask = a & bx
+        r.d = a
+        reg_out = r.q
+        lit_x = 12hx0
+        lit_z = 12hz0
+        lit_0x = 12h0x
+        lit_sx = 8shx
+        s_neg = -4sb1000
+    }
+}
+
+module xz_param_generic #(WIDTH = 8) (
+    input oe,
+    input data[WIDTH],
+    output dc_param[WIDTH],
+    output dc_param_grouped[WIDTH],
+    output dc_param_z[WIDTH],
+    output dc_param_partial[WIDTH],
+    signed output dc_param_signed[WIDTH],
+    signed output dc_param_signed_partial[WIDTH],
+    output bus[WIDTH],
+    output fn_bw[WIDTH]
+) {
+    always {
+        dc_param = bx
+        dc_param_grouped = (bx)
+        dc_param_z = bz
+        dc_param_partial = bx0
+        dc_param_signed = sbx
+        dc_param_signed_partial = sbx0
+        bus = oe ? data : bz
+        fn_bw = $unsigned(data | 4b0001) & bx
+    }
+}
+
+module xz_param_mono #(WIDTH = 8) (
+    input data[WIDTH],
+    output arr[2][WIDTH],
+    output arr_elem[2][WIDTH],
+    output resized[WIDTH]
+) {
+    always {
+        arr = {data, bx}
+        arr_elem[0] = bx
+        arr_elem[1] = data
+        resized = $resize(bx, WIDTH)
+    }
+}
+"#;
+        let translated = translate_source(source);
+        assert!(
+            translated
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != Severity::Error),
+            "unexpected diagnostics: {:#?}",
+            translated.diagnostics
+        );
+        assert_sv_clean(&translated.files);
+
+        let concrete = translated
+            .files
+            .iter()
+            .find(|f| f.name == "xz_concrete.sv")
+            .expect("xz_concrete.sv");
+        assert!(
+            concrete.text.contains("dc = 8'bxxxxxxxx;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("dc_grouped = 8'bxxxxxxxx;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("dc_z = 8'bzzzzzzzz;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("dc_partial = 8'bxxxxxxx0;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("dc_zero = 2'b0x;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("bus = (oe ? 8'hA5 : 8'bzzzzzzzz);"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete
+                .text
+                .contains("bus_grouped = ((oe ? 8'hA5 : 8'bzzzzzzzz));"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("eq_x = (a == 8'bxxxxxxxx);"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("arr = {a, 8'bxxxxxxxx};"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("s_glob = {8'bxxxxxxxx, 8'(a)};"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("lp = '{hi: 8'bxxxxxxxx, lo: a};"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("mask = (a & 8'bxxxxxxxx);"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("D_r_q <= 8'bxxxxxxxx;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("lit_x = 12'hxx0;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("lit_z = 12'hzz0;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("lit_0x = 12'h00x;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("lit_sx = 8'shxx;"),
+            "{}",
+            concrete.text
+        );
+        assert!(
+            concrete.text.contains("s_neg = 5'sb01000;"),
+            "{}",
+            concrete.text
+        );
+
+        let param_generic = translated
+            .files
+            .iter()
+            .find(|f| f.name == "xz_param_generic.sv")
+            .expect("xz_param_generic.sv");
+        assert!(
+            param_generic.text.contains("parameter WIDTH = 8"),
+            "expected xz_param_generic to stay generic:\n{}",
+            param_generic.text
+        );
+        assert!(
+            param_generic.text.contains("dc_param = 'x;"),
+            "{}",
+            param_generic.text
+        );
+        assert!(
+            param_generic.text.contains("dc_param_grouped = 'x;"),
+            "{}",
+            param_generic.text
+        );
+        assert!(
+            param_generic.text.contains("dc_param_z = 'z;"),
+            "{}",
+            param_generic.text
+        );
+        assert!(
+            param_generic
+                .text
+                .contains("dc_param_partial = $unsigned(WIDTH'(2'sbx0));"),
+            "{}",
+            param_generic.text
+        );
+        assert!(
+            param_generic
+                .text
+                .contains("dc_param_signed = $signed({(WIDTH){1'bx}});"),
+            "{}",
+            param_generic.text
+        );
+        assert!(
+            param_generic
+                .text
+                .contains("dc_param_signed_partial = WIDTH'(2'sbx0);"),
+            "{}",
+            param_generic.text
+        );
+        assert!(
+            param_generic
+                .text
+                .contains("bus = (oe ? data : {(WIDTH){1'bz}});"),
+            "{}",
+            param_generic.text
+        );
+        assert!(
+            !param_generic
+                .text
+                .contains("fn_bw = ($unsigned((data | 4'b0001)) & 1'bx);")
+                && param_generic.text.contains("fn_bw =")
+                && param_generic.text.contains("$bits(data)"),
+            "{}",
+            param_generic.text
+        );
+
+        let param_mono = translated
+            .files
+            .iter()
+            .find(|f| f.name == "xz_param_mono.sv")
+            .expect("xz_param_mono.sv");
+        assert!(
+            param_mono.text.contains("arr = {data, 8'bxxxxxxxx};"),
+            "{}",
+            param_mono.text
+        );
+        assert!(
+            param_mono
+                .text
+                .contains("arr_elem[(1'd0) * (8) +: (8)] = 8'bxxxxxxxx;"),
+            "{}",
+            param_mono.text
+        );
+        assert!(
+            param_mono.text.contains("resized = 8'bxxxxxxxx;"),
+            "{}",
+            param_mono.text
+        );
+
+        // Verify exact 4-state evaluation of symbolic x/z widening idioms in sv_adapter.
+        let eval_sv = r#"module xz_eval_check #(parameter WIDTH = 8);
+    localparam logic [WIDTH-1:0] u_x = {(WIDTH){1'bx}};
+    localparam logic [WIDTH-1:0] u_x0 = $unsigned(WIDTH'(2'sbx0));
+    localparam logic u_x0_lo = u_x0[0];
+    localparam logic u_x0_hi = u_x0[WIDTH-1];
+    localparam logic signed [WIDTH-1:0] s_x0 = WIDTH'(2'sbx0);
+    localparam logic s_x0_lo = s_x0[0];
+    localparam logic s_x0_hi = s_x0[WIDTH-1];
+    localparam logic eq_all_x = (8'hFF == 8'bxxxxxxxx);
+endmodule
+"#;
+        let sv_analysis = sv_adapter::analyze(
+            &[sv_adapter::SvSource {
+                file: FileId(101),
+                path: PathBuf::from("xz_eval_check.sv"),
+                text: eval_sv.to_owned(),
+            }],
+            &[],
+            &sv_adapter::SvOptions {
+                lint: false,
+                ..Default::default()
+            },
+        );
+        let sv_errs: Vec<_> = sv_analysis
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert!(sv_errs.is_empty(), "{sv_errs:#?}");
+        let check_mod = sv_analysis
+            .modules
+            .iter()
+            .find(|m| m.name == "xz_eval_check")
+            .expect("xz_eval_check");
+        let get_param = |name: &str| {
+            check_mod
+                .params
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing param {name}"))
+        };
+        assert!(get_param("u_x").default.is_none());
+        assert!(get_param("u_x0").default.is_none());
+        assert_eq!(
+            get_param("u_x0_lo").default.as_ref().unwrap().bits,
+            vec![false]
+        );
+        assert!(get_param("u_x0_hi").default.is_none());
+        assert!(get_param("s_x0").default.is_none());
+        assert_eq!(
+            get_param("s_x0_lo").default.as_ref().unwrap().bits,
+            vec![false]
+        );
+        assert!(get_param("s_x0_hi").default.is_none());
+        assert!(get_param("eq_all_x").default.is_none());
+    }
+
+    #[test]
+    fn hls_signed_literals_and_sign_extension_work() {
+        assert_eq!(super::hls::sign_extend_u128(0, 0), Some(0));
+        assert_eq!(super::hls::sign_extend_u128(1, 1), Some(-1));
+        assert_eq!(super::hls::sign_extend_u128(0b1011, 4), Some(-5));
+        assert_eq!(super::hls::sign_extend_u128(0b0010, 4), Some(2));
+        assert_eq!(super::hls::sign_extend_u128(0xFF, 8), Some(-1));
+        assert_eq!(super::hls::sign_extend_u128(u128::MAX, 128), Some(-1));
+        assert_eq!(super::hls::sign_extend_u128(42, 129), Some(42));
+        assert_eq!(super::hls::sign_extend_u128(u128::MAX, 129), None);
+
+        let source = r#"
+hls module signed_lit_hls (
+    signed input x[8],
+    signed output y[8]
+) {
+    signed var acc[8] = x + sd8 + 4sb1011 + 8shFF
+    y = acc
+}
+"#;
+        let translated = translate_source(source);
+        assert!(
+            translated
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != Severity::Error),
+            "unexpected HLS diagnostics: {:#?}",
+            translated.diagnostics
+        );
+        assert_sv_clean(&translated.files);
+        let hls_sv = translated
+            .files
+            .iter()
+            .find(|f| f.name == "signed_lit_hls.sv")
+            .expect("signed_lit_hls.sv");
+        assert!(
+            hls_sv.text.contains("signed"),
+            "expected signed HLS lowering:\n{}",
+            hls_sv.text
+        );
+        // Constant-folded signed sum: +8 + (-5) + (-1) == +2, or individual signed literals preserved.
+        assert!(
+            hls_sv.text.contains("8'sd2")
+                || hls_sv.text.contains("5'sd8")
+                || hls_sv.text.contains("8'shFF")
+                || hls_sv.text.contains("-8'sd1")
+                || hls_sv.text.contains("8'd2"),
+            "expected signed literal arithmetic in HLS SV:\n{}",
+            hls_sv.text
+        );
+
+        // Negating 128-bit signed minimum must not panic during HLS constant evaluation.
+        let min_src = r#"
+hls module hls_i128_min (
+    input x[8],
+    output y[8]
+) {
+    if (-128sh80000000000000000000000000000000) {
+        y = x + 8d1
+    } else {
+        y = x
+    }
+}
+"#;
+        let min_translated = translate_source(min_src);
+        assert!(
+            min_translated
+                .files
+                .iter()
+                .any(|f| f.name == "hls_i128_min.sv"),
+            "expected hls_i128_min.sv to translate without panicking: {:#?}",
+            min_translated.diagnostics
+        );
+    }
+
+    #[test]
+    fn non_literal_constant_expressions_do_not_over_widen_xz() {
+        let source = r#"
+module non_lit_const_xz (
+    output cmp_const[8],
+    output cmp_named[8],
+    output not_const[8],
+    output red_const[8],
+    output and_const[8],
+    output or_const[8],
+    output cat_const[8]
+) {
+    const CMP = (4b1111 == bx)
+    always {
+        cmp_const = (4b1111 == bx)
+        cmp_named = CMP
+        not_const = !bx
+        red_const = &4b111x
+        and_const = 4b1111 & bx
+        or_const = 4b0000 | bx
+        cat_const = c{bx, 4b0000}
+    }
+}
+"#;
+        let translated = translate_source(source);
+        assert!(
+            translated
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != Severity::Error),
+            "unexpected diagnostics: {:#?}",
+            translated.diagnostics
+        );
+        assert_sv_clean(&translated.files);
+        let text = &translated
+            .files
+            .iter()
+            .find(|f| f.name == "non_lit_const_xz.sv")
+            .expect("non_lit_const_xz.sv")
+            .text;
+        assert!(text.contains("cmp_const = 1'bx;"), "{text}");
+        assert!(text.contains("cmp_named = 1'bx;"), "{text}");
+        assert!(text.contains("not_const = 1'bx;"), "{text}");
+        assert!(text.contains("red_const = 1'bx;"), "{text}");
+        assert!(text.contains("and_const = 4'bxxxx;"), "{text}");
+        assert!(text.contains("or_const = 4'bxxxx;"), "{text}");
+        assert!(text.contains("cat_const = 5'bx0000;"), "{text}");
+    }
+
+    #[test]
+    fn generic_multibit_xz_literals_never_truncate_when_param_narrower() {
+        let source = r#"
+module generic_xz_merge #(W = 8) (
+    input sel,
+    input a[W],
+    output eq_lit,
+    output or_lit[4],
+    output tern_cmp
+) {
+    always {
+        eq_lit = (a == 4bx010)
+        or_lit = a | 4bx
+        tern_cmp = (sel ? a : 4bx010) == 4b0010
+    }
+}
+
+module generic_xz_arr #(W = 8) (
+    input a[W],
+    output arr_flat[8]
+) {
+    always {
+        arr_flat = $flatten({a, 4bx010})
+    }
+}
+
+module generic_xz_top (
+    input a2[2],
+    output arr_flat2[8]
+) {
+    generic_xz_arr inst(#W(2), .a(a2))
+    always {
+        arr_flat2 = inst.arr_flat
+    }
+}
+"#;
+        let translated = translate_source(source);
+        assert!(
+            translated
+                .diagnostics
+                .iter()
+                .all(|d| d.severity != Severity::Error),
+            "unexpected diagnostics: {:#?}",
+            translated.diagnostics
+        );
+        assert_sv_clean(&translated.files);
+        let text = &translated
+            .files
+            .iter()
+            .find(|f| f.name == "generic_xz_merge.sv")
+            .expect("generic_xz_merge.sv")
+            .text;
+        assert!(
+            text.contains("parameter W = 8"),
+            "expected generic_xz_merge to stay generic:\n{text}"
+        );
+        assert!(
+            text.contains("eq_lit = ((a == $unsigned((((W) > (4)) ? (W) : (4))'(4'sbx010))));")
+                || text
+                    .contains("eq_lit = (a == $unsigned((((W) > (4)) ? (W) : (4))'(4'sbx010)));"),
+            "{text}"
+        );
+        assert!(
+            text.contains("or_lit = (a | {((((W) > (4)) ? (W) : (4))){1'bx}});"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "tern_cmp = (((sel ? a : $unsigned((((W) > (4)) ? (W) : (4))'(4'sbx010)))) == 4'b0010);"
+            ),
+            "{text}"
+        );
+        let arr_text = &translated
+            .files
+            .iter()
+            .find(|f| f.name.starts_with("generic_xz_arr") && f.text.contains("[(2)-1:0] a"))
+            .expect("monomorphized W=2 generic_xz_arr output")
+            .text;
+        assert!(
+            arr_text.contains("arr_flat = {4'(a), 4'bx010};"),
+            "{arr_text}"
+        );
+
+        // Verify 4-state SV evaluation when W = 2 (< 4) and W = 8 (> 4):
+        // when W = 2 and a = 2'b10, a == 4bx010 and (0 ? a : 4bx010) == 4b0010 must be 1'bx (not 1'b1),
+        // and bits [3:2] of (a | 4bx) must remain x.
+        let eval_sv = r#"module xz_merge_narrow_check #(parameter W = 2);
+    localparam logic [W-1:0] a = 2'b10;
+    localparam logic eq_res = (a == $unsigned((((W) > (4)) ? (W) : (4))'(4'sbx010)));
+    localparam logic [3:0] or_res = (a | {((((W) > (4)) ? (W) : (4))){1'bx}});
+    localparam logic or_res_hi = or_res[3];
+    localparam logic or_res_b1 = or_res[1];
+    localparam logic tern_res = ((1'b0 ? a : $unsigned((((W) > (4)) ? (W) : (4))'(4'sbx010))) == 4'b0010);
+endmodule
+"#;
+        let sv_analysis = sv_adapter::analyze(
+            &[sv_adapter::SvSource {
+                file: FileId(102),
+                path: PathBuf::from("xz_merge_narrow_check.sv"),
+                text: eval_sv.to_owned(),
+            }],
+            &[],
+            &sv_adapter::SvOptions {
+                lint: false,
+                ..Default::default()
+            },
+        );
+        let sv_errs: Vec<_> = sv_analysis
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert!(sv_errs.is_empty(), "{sv_errs:#?}");
+        let check_mod = sv_analysis
+            .modules
+            .iter()
+            .find(|m| m.name == "xz_merge_narrow_check")
+            .expect("xz_merge_narrow_check");
+        let get_param = |name: &str| {
+            check_mod
+                .params
+                .iter()
+                .find(|p| p.name == name)
+                .unwrap_or_else(|| panic!("missing param {name}"))
+        };
+        assert!(get_param("eq_res").default.is_none());
+        assert!(get_param("or_res_hi").default.is_none());
+        assert_eq!(
+            get_param("or_res_b1").default.as_ref().unwrap().bits,
+            vec![true]
+        );
+        assert!(get_param("tern_res").default.is_none());
+    }
 }

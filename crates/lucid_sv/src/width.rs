@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use lucid_analysis::value::BitList;
 use lucid_syntax::ast;
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
@@ -161,16 +162,57 @@ impl WExpr {
 
 fn parse_number(text: &str) -> Option<u64> {
     let compact = text.replace('_', "").to_ascii_lowercase();
-    let (radix, digits) = if let Some((_, digits)) = compact.split_once('h') {
-        (16, digits)
-    } else if let Some((_, digits)) = compact.split_once('b') {
-        (2, digits)
-    } else if let Some((_, digits)) = compact.split_once('d') {
-        (10, digits)
+    let (marker, prefix, digits) = if let Some((prefix, digits)) = compact.split_once('h') {
+        ('h', prefix, digits)
+    } else if let Some((prefix, digits)) = compact.split_once('b') {
+        ('b', prefix, digits)
+    } else if let Some((prefix, digits)) = compact.split_once('d') {
+        ('d', prefix, digits)
     } else {
-        (10, compact.as_str())
+        return BigInt::parse_bytes(compact.as_bytes(), 10)?.to_u64();
     };
-    BigInt::parse_bytes(digits.as_bytes(), radix)?.to_u64()
+    let (width_str, signed) = match prefix.strip_suffix('s') {
+        Some(width) => (width, true),
+        None => (prefix, false),
+    };
+    let explicit_width = if width_str.is_empty() {
+        None
+    } else {
+        Some(
+            width_str
+                .parse::<u32>()
+                .ok()
+                .filter(|&width| width <= 1_048_576)?,
+        )
+    };
+    let bits = match marker {
+        'h' => {
+            let width = explicit_width.unwrap_or_else(|| {
+                u32::try_from(digits.len().saturating_mul(4))
+                    .unwrap_or(u32::MAX)
+                    .max(1)
+            });
+            BitList::from_hex_digits(digits, width, signed)?
+        }
+        'b' => {
+            let width = explicit_width
+                .unwrap_or_else(|| u32::try_from(digits.len()).unwrap_or(u32::MAX).max(1));
+            BitList::from_binary_digits(digits, width, signed)?
+        }
+        'd' => {
+            let value = BigInt::parse_bytes(digits.as_bytes(), 10)?;
+            let width = explicit_width.unwrap_or_else(|| {
+                if signed {
+                    BitList::minimum_signed_bits(&value)
+                } else {
+                    BitList::minimum_bits(&value)
+                }
+            });
+            BitList::from_bigint(&value, width, signed)
+        }
+        _ => return None,
+    };
+    bits.to_bigint(bits.signed)?.to_u64()
 }
 
 #[cfg(test)]
@@ -265,6 +307,21 @@ mod tests {
             WExpr::from_expr(&parse_const_expr("8d12")),
             Some(WExpr::Const(12))
         );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("sd8")),
+            Some(WExpr::Const(8))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("4sb0010")),
+            Some(WExpr::Const(2))
+        );
+        assert_eq!(
+            WExpr::from_expr(&parse_const_expr("8shF")),
+            Some(WExpr::Const(15))
+        );
+        assert_eq!(WExpr::from_expr(&parse_const_expr("sb1011")), None);
+        assert_eq!(WExpr::from_expr(&parse_const_expr("8shFF")), None);
+        assert_eq!(WExpr::from_expr(&parse_const_expr("4sd8")), None);
         assert_eq!(
             WExpr::from_expr(&parse_const_expr("Cfg.SIZE")),
             Some(WExpr::Global("Cfg".to_owned(), "SIZE".to_owned()))

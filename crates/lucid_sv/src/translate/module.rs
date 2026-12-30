@@ -903,7 +903,29 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         );
         let init = params
             .get("INIT")
-            .map(|connection| self.connection_value(connection, "INIT", true, SignalMode::Read))
+            .map(|connection| {
+                if let Some(expr) = &connection.expr {
+                    let concrete =
+                        self.state
+                            .signal_widths
+                            .get(&name)
+                            .and_then(|width| match width {
+                                Width::Bits(bits) if *bits > 0 => Some(*bits),
+                                _ => None,
+                            });
+                    let symbolic = self
+                        .state
+                        .symbolic_dimensions
+                        .get(&name)
+                        .and_then(|dims| (dims.len() == 1).then(|| dims[0].clone()));
+                    if let Some(widened) =
+                        self.try_format_xz_widened_expr(expr, concrete, symbolic.as_deref(), true)
+                    {
+                        return widened;
+                    }
+                }
+                self.connection_value(connection, "INIT", true, SignalMode::Read)
+            })
             .unwrap_or_else(|| "'0".to_owned());
         let is_async_reg = dff
             .attributes()

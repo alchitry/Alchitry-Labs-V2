@@ -180,10 +180,30 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             && !self.references_locals(expression)
             && let Some(info) = self.expression_info(expression)
             && matches!(info.info.constness, Constness::Constant | Constness::Known)
-            && let Some(literal) =
-                self.constant_literal_for_expr(&info.info.value, Some(expression))
         {
-            return literal;
+            if let WidthContext::Target {
+                concrete,
+                symbolic,
+                direct_assign,
+            } = ctx
+                && is_xz_extensible_expr(expression)
+                && let Value::Bits(bits) = &info.info.value
+                && let Some(widened) = self.format_xz_widened_bits(
+                    bits,
+                    Some(expression),
+                    *concrete,
+                    symbolic.as_deref(),
+                    *direct_assign,
+                    true,
+                )
+            {
+                return widened;
+            }
+            if let Some(literal) =
+                self.constant_literal_for_expr(&info.info.value, Some(expression))
+            {
+                return literal;
+            }
         }
         match expression {
             ast::Expr::Signal(signal) => self.signal(signal, true),
@@ -211,7 +231,12 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 .unwrap_or_else(|| "'x".to_owned()),
             ast::Expr::Group(group) => group
                 .expr()
-                .map(|value| format!("({})", self.expression_in_context(&value, ctx)))
+                .map(|value| {
+                    format!(
+                        "({})",
+                        self.expression_in_context(&value, &ctx.child_propagated())
+                    )
+                })
                 .unwrap_or_else(|| "'x".to_owned()),
             ast::Expr::Prefix(prefix) => {
                 let operator = prefix
@@ -258,12 +283,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             ast::Expr::Bin(binary) => {
                 let op = binary.op();
                 let elide = self.bin_cast_is_redundant(expression, binary, ctx);
-                let lhs_signed = binary
-                    .lhs()
-                    .is_some_and(|value| self.expression_signed(&value));
-                let rhs_signed = binary
-                    .rhs()
-                    .is_some_and(|value| self.expression_signed(&value));
+                let lhs_expr = binary.lhs();
+                let rhs_expr = binary.rhs();
+                let lhs_signed = lhs_expr
+                    .as_ref()
+                    .is_some_and(|value| self.expression_signed(value));
+                let rhs_signed = rhs_expr
+                    .as_ref()
+                    .is_some_and(|value| self.expression_signed(value));
                 let propagate_to_children = matches!(
                     op,
                     Some(
@@ -288,13 +315,53 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 } else {
                     WidthContext::SelfDetermined
                 };
-                let mut left = binary
-                    .lhs()
-                    .map(|value| self.expression_in_context(&value, &child_ctx))
+                let widen_xz_operand = matches!(
+                    op,
+                    Some(
+                        ast::BinOp::BitAnd
+                            | ast::BinOp::BitOr
+                            | ast::BinOp::BitXor
+                            | ast::BinOp::Equal
+                            | ast::BinOp::NotEqual
+                    )
+                );
+                let mut left = lhs_expr
+                    .as_ref()
+                    .map(|value| {
+                        if widen_xz_operand && let Some(rhs) = rhs_expr.as_ref() {
+                            let rhs_sym = self
+                                .expr_symbolic_1d_width(rhs)
+                                .or_else(|| self.expression_width(rhs));
+                            if let Some(widened) = self.try_format_xz_widened_expr(
+                                value,
+                                self.concrete_expr_width(rhs),
+                                rhs_sym.as_deref(),
+                                false,
+                            ) {
+                                return widened;
+                            }
+                        }
+                        self.expression_in_context(value, &child_ctx)
+                    })
                     .unwrap_or_else(|| "'x".to_owned());
-                let mut right = binary
-                    .rhs()
-                    .map(|value| self.expression_in_context(&value, &child_ctx))
+                let mut right = rhs_expr
+                    .as_ref()
+                    .map(|value| {
+                        if widen_xz_operand && let Some(lhs) = lhs_expr.as_ref() {
+                            let lhs_sym = self
+                                .expr_symbolic_1d_width(lhs)
+                                .or_else(|| self.expression_width(lhs));
+                            if let Some(widened) = self.try_format_xz_widened_expr(
+                                value,
+                                self.concrete_expr_width(lhs),
+                                lhs_sym.as_deref(),
+                                false,
+                            ) {
+                                return widened;
+                            }
+                        }
+                        self.expression_in_context(value, &child_ctx)
+                    })
                     .unwrap_or_else(|| "'x".to_owned());
                 if !self.state.monomorphized
                     && lhs_signed != rhs_signed
@@ -311,16 +378,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     )
                 {
                     if !lhs_signed
-                        && binary
-                            .lhs()
+                        && lhs_expr
                             .as_ref()
                             .is_some_and(|e| self.is_generic_param_signal(e))
                     {
                         left = format!("$unsigned({left})");
                     }
                     if !rhs_signed
-                        && binary
-                            .rhs()
+                        && rhs_expr
                             .as_ref()
                             .is_some_and(|e| self.is_generic_param_signal(e))
                     {
@@ -393,14 +458,70 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 let else_signed = else_expr
                     .as_ref()
                     .is_some_and(|value| self.expression_signed(value));
-                let mut then_value = then_expr
+                let then_concrete = then_expr
                     .as_ref()
-                    .map(|value| self.expression(value))
-                    .unwrap_or_else(|| "'x".to_owned());
-                let mut else_value = else_expr
+                    .and_then(|value| self.concrete_expr_width(value));
+                let else_concrete = else_expr
                     .as_ref()
-                    .map(|value| self.expression(value))
-                    .unwrap_or_else(|| "'x".to_owned());
+                    .and_then(|value| self.concrete_expr_width(value));
+                let tern_concrete = then_concrete.zip(else_concrete).map(|(a, b)| a.max(b));
+                let (target_concrete, target_symbolic) = match ctx {
+                    WidthContext::Target {
+                        concrete, symbolic, ..
+                    } => (*concrete, symbolic.clone()),
+                    _ => (None, None),
+                };
+                let (branch_concrete, fallback_sym) =
+                    match (tern_concrete, target_concrete, target_symbolic) {
+                        (Some(a), Some(b), _) => (Some(a.max(b)), None),
+                        (None, Some(b), _) => (Some(b), None),
+                        (_, None, Some(sym)) => (None, Some(sym)),
+                        (Some(a), None, None) => (Some(a), None),
+                        (None, None, None) => (None, None),
+                    };
+                let allow_narrow = false;
+                let then_sym = if branch_concrete.is_none() {
+                    fallback_sym.clone().or_else(|| {
+                        else_expr.as_ref().and_then(|s| {
+                            self.expr_symbolic_1d_width(s)
+                                .or_else(|| self.expression_width(s))
+                        })
+                    })
+                } else {
+                    None
+                };
+                let else_sym = if branch_concrete.is_none() {
+                    fallback_sym.or_else(|| {
+                        then_expr.as_ref().and_then(|s| {
+                            self.expr_symbolic_1d_width(s)
+                                .or_else(|| self.expression_width(s))
+                        })
+                    })
+                } else {
+                    None
+                };
+                let (mut then_value, then_widened) = then_expr
+                    .as_ref()
+                    .map(|value| {
+                        self.translate_ternary_branch(
+                            value,
+                            branch_concrete,
+                            then_sym.as_deref(),
+                            allow_narrow,
+                        )
+                    })
+                    .unwrap_or_else(|| ("'x".to_owned(), false));
+                let (mut else_value, else_widened) = else_expr
+                    .as_ref()
+                    .map(|value| {
+                        self.translate_ternary_branch(
+                            value,
+                            branch_concrete,
+                            else_sym.as_deref(),
+                            allow_narrow,
+                        )
+                    })
+                    .unwrap_or_else(|| ("'x".to_owned(), false));
                 if then_signed != else_signed {
                     if then_signed {
                         then_value = format!("$unsigned({then_value})");
@@ -414,10 +535,10 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     let else_width = else_expr
                         .as_ref()
                         .and_then(|value| self.expression_width(value));
-                    if then_width.as_deref() != Some(width.as_str()) {
+                    if !then_widened && then_width.as_deref() != Some(width.as_str()) {
                         then_value = self.cast_to_lucid_width(expression, &then_value);
                     }
-                    if else_width.as_deref() != Some(width.as_str()) {
+                    if !else_widened && else_width.as_deref() != Some(width.as_str()) {
                         else_value = self.cast_to_lucid_width(expression, &else_value);
                     }
                 }
@@ -444,7 +565,10 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             }
             ast::Expr::Array(array) => {
                 // Lucid resizes elements to the merged element width before packing them.
-                let element_width =
+                let all_elements_concrete = array
+                    .elements()
+                    .all(|elem| self.concrete_expr_width(&elem).is_some());
+                let element_width = if all_elements_concrete {
                     self.expression_info(expression)
                         .and_then(|info| match info.info.width() {
                             Width::Array(_, element) => match *element {
@@ -452,10 +576,56 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                                 _ => None,
                             },
                             _ => None,
-                        });
+                        })
+                } else {
+                    None
+                };
+                let element_symbolic = if element_width.is_none() {
+                    let mut acc: Option<String> = None;
+                    for elem in array.elements() {
+                        let is_1bit_xz_const = is_xz_extensible_expr(&elem)
+                            && self.expression_info(&elem).is_some_and(|info| {
+                                matches!(info.info.constness, Constness::Constant | Constness::Known)
+                                    && matches!(
+                                        &info.info.value,
+                                        Value::Bits(bits) if bits.width() == 1 && xz_msb_bit(bits).is_some()
+                                    )
+                            });
+                        if is_1bit_xz_const {
+                            continue;
+                        }
+                        if let Some(w) = self
+                            .expr_symbolic_1d_width(&elem)
+                            .or_else(|| self.expression_width(&elem))
+                        {
+                            let nw = normalize_symbolic_width(&w);
+                            acc = Some(match acc {
+                                None => w,
+                                Some(prev)
+                                    if normalize_symbolic_width(&prev) == nw || nw == "1" =>
+                                {
+                                    prev
+                                }
+                                Some(prev) if normalize_symbolic_width(&prev) == "1" => w,
+                                Some(prev) => symbolic_max(&prev, &w),
+                            });
+                        }
+                    }
+                    acc
+                } else {
+                    None
+                };
                 let elements = array
                     .elements()
                     .map(|value| {
+                        if let Some(widened) = self.try_format_xz_widened_expr(
+                            &value,
+                            element_width,
+                            element_symbolic.as_deref(),
+                            true,
+                        ) {
+                            return widened;
+                        }
                         let translated = self.expression(&value);
                         match element_width {
                             Some(width)
@@ -489,12 +659,15 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     .members()
                     .filter_map(|member| Some((member.name()?.text(), member.value()?)))
                     .collect::<HashMap<_, _>>();
-                let structure = self.expression_info(expression).and_then(|info| {
+                let struct_id = self.expression_info(expression).and_then(|info| {
                     match info.info.value.width() {
-                        Width::Struct(id) => self.ctx.struct_layouts.get(&id).cloned(),
+                        Width::Struct(id) => Some(id),
                         _ => None,
                     }
                 });
+                let structure = struct_id
+                    .and_then(|id| self.ctx.struct_layouts.get(&id))
+                    .cloned();
                 if let Some(structure) = structure {
                     let values = structure
                         .members
@@ -505,6 +678,16 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             values
                                 .get(&member.name)
                                 .map(|value| {
+                                    if let Some(bits) = member_bits
+                                        && let Some(widened) = self.try_format_xz_widened_expr(
+                                            value,
+                                            Some(bits),
+                                            None,
+                                            true,
+                                        )
+                                    {
+                                        return widened;
+                                    }
                                     let translated = self.expression(value);
                                     match member_bits {
                                         Some(bits) => sized_cast(&bits.to_string(), &translated),
@@ -521,13 +704,59 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         .join(", ");
                     format!("{{{values}}}")
                 } else {
+                    let local_struct = struct_id.and_then(|id| {
+                        self.state
+                            .types
+                            .structs
+                            .iter()
+                            .find(|s| s.id == id)
+                            .cloned()
+                    });
                     let members = struct_const
                         .members()
                         .filter_map(|member| {
+                            let name = member.name()?.text();
+                            let value = member.value()?;
+                            let member_bits = local_struct.as_ref().and_then(|s| {
+                                s.members.iter().find(|m| m.name == name).and_then(|m| {
+                                    match m.width {
+                                        Width::Bits(bits) if bits > 0 => Some(bits),
+                                        _ => None,
+                                    }
+                                })
+                            });
+                            let translated = if let Some(bits) = member_bits
+                                && let Some(widened) =
+                                    self.try_format_xz_widened_expr(&value, Some(bits), None, true)
+                            {
+                                widened
+                            } else if member_bits.is_none()
+                                && is_xz_extensible_expr(&value)
+                                && let Some(info) = self.expression_info(&value)
+                                && !self.references_locals(&value)
+                                && matches!(
+                                    info.info.constness,
+                                    Constness::Constant | Constness::Known
+                                )
+                                && let Value::Bits(bits) = &info.info.value
+                                && let Some(msb) = xz_msb_bit(bits)
+                            {
+                                if bits.bits.iter().all(|bit| *bit == msb) {
+                                    if msb == Bit::Bx { "'x" } else { "'z" }.to_owned()
+                                } else {
+                                    let radix =
+                                        self.expression_radix(&value).unwrap_or(LiteralRadix::Bin);
+                                    let signed_bits = BitList::new(bits.bits.clone(), true);
+                                    value_literal_with_radix(&Value::Bits(signed_bits), radix)
+                                        .unwrap_or_else(|| self.expression(&value))
+                                }
+                            } else {
+                                self.expression(&value)
+                            };
                             Some(format!(
                                 "{}: {}",
-                                crate::names::legal_name(member.name()?.text()),
-                                self.expression(&member.value()?)
+                                crate::names::legal_name(name),
+                                translated
                             ))
                         })
                         .collect::<Vec<_>>()
@@ -591,6 +820,16 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             })
                     })
                     .unwrap_or_else(|| width.clone());
+                if let Some(value_arg) = call.args().next()
+                    && let Some(widened) = self.try_format_xz_widened_expr(
+                        &value_arg,
+                        width.trim().parse::<u32>().ok(),
+                        Some(width.as_str()),
+                        true,
+                    )
+                {
+                    return widened;
+                }
                 sized_cast(&width, value)
             }
             ("$width", [value]) => call
@@ -707,6 +946,111 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         }
     }
 
+    /// Widens a constant `BitList` whose MSB is `x` or `z` to match a target width
+    /// (concrete or symbolic), aligning with IEEE 1800-2017 §5.7.1.
+    pub(super) fn format_xz_widened_bits(
+        &self,
+        bits: &BitList,
+        expression: Option<&ast::Expr>,
+        concrete: Option<u32>,
+        symbolic: Option<&str>,
+        allow_unbased_fill: bool,
+        allow_narrow: bool,
+    ) -> Option<String> {
+        let msb = xz_msb_bit(bits)?;
+        let concrete = concrete.or_else(|| symbolic.and_then(|s| s.trim().parse::<u32>().ok()));
+        let radix = expression
+            .and_then(|expr| self.expression_radix(expr))
+            .unwrap_or(LiteralRadix::Bin);
+        if let Some(target_w) = concrete {
+            if target_w <= bits.width() {
+                return None;
+            }
+            return value_literal_with_radix(&Value::Bits(bits.resize(target_w)), radix);
+        }
+        let raw_sym_w = symbolic?;
+        let widened_sym;
+        let sym_w = if !allow_narrow && bits.width() > 1 {
+            widened_sym = symbolic_max(raw_sym_w, &bits.width().to_string());
+            widened_sym.as_str()
+        } else {
+            raw_sym_w
+        };
+        if bits.bits.iter().all(|bit| *bit == msb) {
+            let ext_ch = msb.as_char();
+            if !bits.signed && allow_unbased_fill {
+                return Some(format!("'{ext_ch}"));
+            }
+            let replicated = format!("{{({sym_w}){{1'b{ext_ch}}}}}");
+            if bits.signed {
+                Some(format!("$signed({replicated})"))
+            } else {
+                Some(replicated)
+            }
+        } else {
+            let signed_bits = BitList::new(bits.bits.clone(), true);
+            let lit = value_literal_with_radix(&Value::Bits(signed_bits), radix)?;
+            let cast = sized_cast(sym_w, &lit);
+            if bits.signed {
+                Some(cast)
+            } else {
+                Some(format!("$unsigned({cast})"))
+            }
+        }
+    }
+
+    pub(super) fn try_format_xz_widened_expr(
+        &self,
+        expression: &ast::Expr,
+        concrete: Option<u32>,
+        symbolic: Option<&str>,
+        allow_narrow: bool,
+    ) -> Option<String> {
+        if !is_xz_extensible_expr(expression) || self.references_locals(expression) {
+            return None;
+        }
+        let info = self.expression_info(expression)?;
+        if !matches!(info.info.constness, Constness::Constant | Constness::Known) {
+            return None;
+        }
+        let Value::Bits(bits) = &info.info.value else {
+            return None;
+        };
+        self.format_xz_widened_bits(
+            bits,
+            Some(expression),
+            concrete,
+            symbolic,
+            false,
+            allow_narrow,
+        )
+    }
+
+    fn translate_ternary_branch(
+        &mut self,
+        branch: &ast::Expr,
+        concrete: Option<u32>,
+        symbolic: Option<&str>,
+        allow_narrow: bool,
+    ) -> (String, bool) {
+        if let Some(widened) =
+            self.try_format_xz_widened_expr(branch, concrete, symbolic, allow_narrow)
+        {
+            return (widened, true);
+        }
+        match unwrap_groups(branch.clone()) {
+            ast::Expr::Ternary(_) if concrete.is_some() || symbolic.is_some() => {
+                let nested_ctx = WidthContext::Target {
+                    concrete,
+                    symbolic: symbolic.map(str::to_owned),
+                    direct_assign: false,
+                };
+                (self.expression_in_context(branch, &nested_ctx), false)
+            }
+            _ => (self.expression(branch), false),
+        }
+    }
+
     pub(super) fn expression_info(
         &self,
         expression: &ast::Expr,
@@ -724,6 +1068,9 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             return bits.signed;
         }
         match expression {
+            ast::Expr::Literal(literal) => literal
+                .token()
+                .is_some_and(|token| is_signed_radix_literal(token.text(), token.kind())),
             ast::Expr::Signal(signal) => {
                 if signal.bit_selection().is_some() {
                     return false;
@@ -826,7 +1173,6 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     direct_assign: true,
                 };
             }
-            return WidthContext::SelfDetermined;
         }
         let range = signal.syntax().text_range();
         if let Some(info) = self.state.types.expressions.iter().find(|info| {
@@ -839,6 +1185,35 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 symbolic: Some(bits.to_string()),
                 direct_assign: true,
             };
+        }
+        if let Some(selection) = signal.bit_selection()
+            && selection.const_selectors().next().is_none()
+            && selection.fixed_width_selectors().next().is_none()
+        {
+            let index_count = selection.array_indices().count();
+            let names: Vec<String> = signal.names().map(|name| name.text()).collect();
+            let joined = self.resolve_signal_lookup_key(&names);
+            let root = super::strip_dff_suffix(&joined);
+            let is_struct_array = self
+                .state
+                .signal_widths
+                .get(&joined)
+                .or_else(|| self.state.signal_widths.get(root))
+                .is_some_and(has_struct_leaf);
+            if !is_struct_array
+                && let Some(dims) = self
+                    .state
+                    .symbolic_dimensions
+                    .get(&joined)
+                    .or_else(|| self.state.symbolic_dimensions.get(root))
+                && dims.len() == index_count + 1
+            {
+                return WidthContext::Target {
+                    concrete: None,
+                    symbolic: Some(normalize_symbolic_width(&dims[index_count])),
+                    direct_assign: true,
+                };
+            }
         }
         WidthContext::SelfDetermined
     }
@@ -960,7 +1335,89 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         })
     }
 
+    fn has_unknown_width_operand(&self, expression: &ast::Expr) -> bool {
+        if self.state.monomorphized {
+            return false;
+        }
+        if self
+            .expression_info(expression)
+            .is_some_and(|info| matches!(info.info.width(), Width::Unknown | Width::UnknownBits))
+        {
+            return true;
+        }
+        match expression {
+            ast::Expr::Group(group) => group
+                .expr()
+                .is_some_and(|inner| self.has_unknown_width_operand(&inner)),
+            ast::Expr::Prefix(prefix)
+                if matches!(
+                    prefix.op(),
+                    Some(ast::PrefixOp::Invert | ast::PrefixOp::Negate)
+                ) =>
+            {
+                prefix
+                    .expr()
+                    .is_some_and(|inner| self.has_unknown_width_operand(&inner))
+            }
+            ast::Expr::Bin(binary) => match binary.op() {
+                Some(
+                    ast::BinOp::Add
+                    | ast::BinOp::Subtract
+                    | ast::BinOp::Multiply
+                    | ast::BinOp::Divide
+                    | ast::BinOp::BitAnd
+                    | ast::BinOp::BitOr
+                    | ast::BinOp::BitXor,
+                ) => {
+                    binary
+                        .lhs()
+                        .is_some_and(|lhs| self.has_unknown_width_operand(&lhs))
+                        || binary
+                            .rhs()
+                            .is_some_and(|rhs| self.has_unknown_width_operand(&rhs))
+                }
+                Some(
+                    ast::BinOp::ShiftLeft
+                    | ast::BinOp::ShiftLeftArithmetic
+                    | ast::BinOp::ShiftRight
+                    | ast::BinOp::ShiftRightArithmetic,
+                ) => binary
+                    .lhs()
+                    .is_some_and(|lhs| self.has_unknown_width_operand(&lhs)),
+                _ => false,
+            },
+            ast::Expr::Ternary(ternary) => {
+                ternary
+                    .then_expr()
+                    .is_some_and(|branch| self.has_unknown_width_operand(&branch))
+                    || ternary
+                        .else_expr()
+                        .is_some_and(|branch| self.has_unknown_width_operand(&branch))
+            }
+            ast::Expr::Concat(concat) => concat
+                .elements()
+                .any(|elem| self.has_unknown_width_operand(&elem)),
+            ast::Expr::Array(array) => array
+                .elements()
+                .any(|elem| self.has_unknown_width_operand(&elem)),
+            ast::Expr::FunctionCall(call)
+                if matches!(
+                    call.function_id().as_ref().map(|id| id.text()),
+                    Some("$signed" | "$unsigned" | "$reverse" | "$flatten")
+                ) =>
+            {
+                call.args()
+                    .next()
+                    .is_some_and(|arg| self.has_unknown_width_operand(&arg))
+            }
+            _ => false,
+        }
+    }
+
     fn concrete_expr_width(&self, expression: &ast::Expr) -> Option<u32> {
+        if self.has_unknown_width_operand(expression) {
+            return None;
+        }
         match self.expression_info(expression)?.info.width() {
             Width::Bits(bits) if bits > 0 => Some(bits),
             _ => None,
@@ -1126,7 +1583,9 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             let value = self.function(call);
             return Some(minimum_unsigned_width(&value));
         }
-        if let Some(info) = self.expression_info(expression) {
+        if !self.has_unknown_width_operand(expression)
+            && let Some(info) = self.expression_info(expression)
+        {
             match info.info.width() {
                 Width::Bits(width) if width > 0 => return Some(width.to_string()),
                 Width::Unknown | Width::UnknownBits => {}
@@ -2292,6 +2751,55 @@ fn format_hex_digits(bits: &BitList) -> Option<String> {
     Some(digits)
 }
 
+fn xz_msb_bit(bits: &BitList) -> Option<Bit> {
+    match bits.bits.last().copied() {
+        Some(bit @ (Bit::Bx | Bit::Bz)) => Some(bit),
+        _ => None,
+    }
+}
+
+/// Returns `true` only for literal-based constant expressions that should `x`/`z`-extend
+/// when widened (excluding comparisons, logical/reduction ops, bitwise ops, arithmetic,
+/// concatenations, duplications, signals/named constants, and bit-selections so constant
+/// folding matches dynamic SV).
+fn is_xz_extensible_expr(expression: &ast::Expr) -> bool {
+    match expression {
+        ast::Expr::Literal(_) => true,
+        ast::Expr::Group(group) => group
+            .expr()
+            .is_some_and(|inner| is_xz_extensible_expr(&inner)),
+        ast::Expr::FunctionCall(call) => {
+            matches!(
+                call.function_id().as_ref().map(|id| id.text()),
+                Some("$signed" | "$unsigned")
+            ) && call
+                .args()
+                .next()
+                .is_some_and(|arg| is_xz_extensible_expr(&arg))
+        }
+        _ => false,
+    }
+}
+
+fn has_struct_leaf(width: &Width) -> bool {
+    match width {
+        Width::Struct(_) => true,
+        Width::Array(_, elem) => has_struct_leaf(elem),
+        _ => false,
+    }
+}
+
+fn is_signed_radix_literal(text: &str, kind: lucid_syntax::SyntaxKind) -> bool {
+    use lucid_syntax::SyntaxKind as K;
+    let split = match kind {
+        K::HEX => text.split_once('h').or_else(|| text.split_once('H')),
+        K::BIN => text.split_once('b').or_else(|| text.split_once('B')),
+        K::DEC => text.split_once('d').or_else(|| text.split_once('D')),
+        _ => None,
+    };
+    split.is_some_and(|(prefix, _)| prefix.ends_with('s'))
+}
+
 pub(super) fn translate_literal(text: &str, kind: lucid_syntax::SyntaxKind) -> String {
     use lucid_syntax::SyntaxKind as K;
     let clean = text.replace('_', "");
@@ -2313,16 +2821,25 @@ pub(super) fn translate_literal(text: &str, kind: lucid_syntax::SyntaxKind) -> S
         ),
         _ => return text.to_owned(),
     };
-    let Some((width, digits)) = digits else {
+    let Some((raw_width, digits)) = digits else {
         return text.to_owned();
     };
+    let (width, signed) = match raw_width.strip_suffix('s') {
+        Some(width) => (width, true),
+        None => (raw_width, false),
+    };
+    let sign = if signed { "s" } else { "" };
     let (width, digits) = if width.is_empty() {
         let width = match marker {
             'h' => digits.len().saturating_mul(4).max(1),
             'b' => digits.len().max(1),
             _ => BigInt::parse_bytes(digits.as_bytes(), radix)
                 .map(|value| {
-                    let bits = value.bits().max(1);
+                    let bits = if signed {
+                        BitList::minimum_signed_bits(&value)
+                    } else {
+                        BitList::minimum_bits(&value)
+                    };
                     usize::try_from(bits).unwrap_or(32)
                 })
                 .unwrap_or(32),
@@ -2331,5 +2848,5 @@ pub(super) fn translate_literal(text: &str, kind: lucid_syntax::SyntaxKind) -> S
     } else {
         (width.to_owned(), digits)
     };
-    format!("{width}'{marker}{digits}")
+    format!("{width}'{sign}{marker}{digits}")
 }

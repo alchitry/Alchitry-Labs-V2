@@ -851,7 +851,7 @@ hls pipeline sign_flip_pipe (
 hls module agg_kernel (
     input idx[1],
     input ub1[1],
-    signed input sb1[1],
+    signed input sbit1[1],
     float32 input x_in,
     float16 input h_in,
     float32 output out_arr,
@@ -889,7 +889,7 @@ hls module agg_kernel (
     cmp_out = (1.0 + 2.0) < h_in
     u1_out = $to_int(x_in, 1)
     s1_out = $to_signed(x_in, 1)
-    out_expr = (1.0-0.5) + (x_in-1.5) + 5e-1 + $sqrt(1.0 + 3.0) + $to_float(neg_h) + $to_float(ub1) + $to_float(sb1)
+    out_expr = (1.0-0.5) + (x_in-1.5) + 5e-1 + $sqrt(1.0 + 3.0) + $to_float(neg_h) + $to_float(ub1) + $to_float(sbit1)
 }
 
 module top_fp_agg (
@@ -904,7 +904,7 @@ module top_fp_agg (
     input start,
     input idx,
     input ub1,
-    signed input sb1,
+    signed input sbit1,
     input x_in[32],
     input h_in[16],
     output out_arr[32],
@@ -929,7 +929,7 @@ module top_fp_agg (
         u_agg.start = start
         u_agg.idx = idx
         u_agg.ub1 = ub1
-        u_agg.sb1 = sb1
+        u_agg.sbit1 = sbit1
         u_agg.x_in = x_in
         u_agg.h_in = h_in
         out_arr = u_agg.out_arr
@@ -991,7 +991,7 @@ module top_fp_agg (
         // - lut = {-0.5, 0.25} -> lut[1] = -0.5
         // - out_arr = 2.5 + 4.0 + (-0.5) = 6.0 (32'h40c0_0000)
         // - out_struct = 1.5 + 0.5 + 1.25 + 0.75 = 4.0 (32'h4080_0000)
-        // - x_in = -2.0 (32'hc000_0000), h_in = 4.0 (16'h4400), b1 = 1 (+1.0), sb1 = 1 (-1.0):
+        // - x_in = -2.0 (32'hc000_0000), h_in = 4.0 (16'h4400), ub1 = 1 (+1.0), sbit1 = 1 (-1.0):
         //   neg_h = -(4.0 + 1.0) = -5.0
         //   cmp_out = (3.0 < 4.0) = 1
         //   u1_out = $to_int(-2.0, 1) = 0
@@ -1006,7 +1006,7 @@ module top_fp_agg (
   logic [31:0] pipe_x = 0, pipe_y;
   logic pipe_out_valid, pipe_in_ready;
   logic start = 0, idx = 1, ub1 = 1;
-  logic signed sb1 = 1'sb1;
+  logic signed sbit1 = 1'sb1;
   logic [31:0] x_in = 32'hc000_0000;
   logic [15:0] h_in = 16'h4400;
   logic [31:0] out_arr, out_struct, out_expr;

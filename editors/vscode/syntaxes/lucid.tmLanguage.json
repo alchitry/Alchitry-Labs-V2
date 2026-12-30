@@ -88,15 +88,15 @@
       "patterns": [
         {
           "name": "constant.numeric.hex.lucid",
-          "match": "\\b(?:[0-9]+)?[hH](?:(?!x\\{)[0-9a-fA-FxXzZ_])+(?:\\b|(?=x\\{))"
+          "match": "\\b(?:[0-9]+)?s?[hH]_*(?:(?!x\\{)[0-9a-fA-FxXzZ])(?:(?!x\\{)[0-9a-fA-FxXzZ_])*(?:\\b|(?=x\\{))"
         },
         {
           "name": "constant.numeric.binary.lucid",
-          "match": "\\b(?:[0-9]+)?[bB](?:(?!x\\{)[01xXzZ_])+(?:\\b|(?=x\\{))"
+          "match": "\\b(?:[0-9]+)?s?[bB]_*(?:(?!x\\{)[01xXzZ])(?:(?!x\\{)[01xXzZ_])*(?:\\b|(?=x\\{))"
         },
         {
           "name": "constant.numeric.decimal.lucid",
-          "match": "\\b(?:[0-9]+)?[dD]-?[0-9_]+(?:\\b|(?=x\\{))"
+          "match": "\\b(?:[0-9]+)?s?[dD]-?_*[0-9][0-9_]*(?:\\b|(?=x\\{))"
         },
         {
           "name": "constant.numeric.real.lucid",

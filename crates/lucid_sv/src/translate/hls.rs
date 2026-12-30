@@ -1712,8 +1712,15 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             ast::Expr::Group(g) => self.eval_const_i128(&g.expr()?),
             ast::Expr::Literal(lit) => {
                 let tok = lit.token()?;
-                parse_literal_value(&tok.text().replace('_', ""), tok.kind())
-                    .map(|(v, _, _)| v as i128)
+                parse_literal_value(&tok.text().replace('_', ""), tok.kind()).and_then(
+                    |(v, width, signed)| {
+                        if signed {
+                            sign_extend_u128(v, width)
+                        } else {
+                            i128::try_from(v).ok()
+                        }
+                    },
+                )
             }
             ast::Expr::Signal(sig) => {
                 let names: Vec<_> = sig.names().map(|n| n.text()).collect();
@@ -1737,7 +1744,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             ast::Expr::Prefix(p) => {
                 let v = self.eval_const_i128(&p.operand()?)?;
                 match p.op()? {
-                    ast::PrefixOp::Negate => Some(-v),
+                    ast::PrefixOp::Negate => v.checked_neg(),
                     ast::PrefixOp::Not => Some(i128::from(v == 0)),
                     ast::PrefixOp::Invert => Some(!v),
                     _ => None,
@@ -1750,7 +1757,7 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
                     ast::BinOp::Add => l.checked_add(r),
                     ast::BinOp::Subtract => l.checked_sub(r),
                     ast::BinOp::Multiply => l.checked_mul(r),
-                    ast::BinOp::Divide => (r != 0).then(|| l / r),
+                    ast::BinOp::Divide => l.checked_div(r),
                     ast::BinOp::ShiftLeft | ast::BinOp::ShiftLeftArithmetic => {
                         u32::try_from(r).ok().and_then(|s| l.checked_shl(s))
                     }
@@ -3222,7 +3229,20 @@ fn extract_real_literal(expr: &ast::Expr) -> Option<f64> {
     eval_real(expr).and_then(|(v, saw_real)| (saw_real && v.is_finite()).then_some(v))
 }
 
-/// Parses a Lucid numeric literal (`8hFF`, `16d10`, `4b1010`, `42`) into
+pub(super) fn sign_extend_u128(val: u128, width: u32) -> Option<i128> {
+    if width == 0 {
+        Some(0)
+    } else if width > 128 {
+        i128::try_from(val).ok()
+    } else if width == 128 {
+        Some(val as i128)
+    } else {
+        let shift = 128 - width;
+        Some(((val << shift) as i128) >> shift)
+    }
+}
+
+/// Parses a Lucid numeric literal (`8hFF`, `8shFF`, `16d10`, `sd8`, `4sb0010`, `42`) into
 /// `(raw_bits, width, signed)`.
 fn parse_literal_value(text: &str, kind: SyntaxKind) -> Option<(u128, u32, bool)> {
     match kind {
@@ -3240,7 +3260,10 @@ fn parse_literal_value(text: &str, kind: SyntaxKind) -> Option<(u128, u32, bool)
                 _ => unreachable!(),
             };
             let idx = text.find(|c: char| c.eq_ignore_ascii_case(&sep))?;
-            let prefix = &text[..idx];
+            let (prefix, signed) = match text[..idx].strip_suffix('s') {
+                Some(prefix) => (prefix, true),
+                None => (&text[..idx], false),
+            };
             let digits = &text[idx + 1..];
             let clean_digits: String = digits
                 .chars()
@@ -3249,23 +3272,34 @@ fn parse_literal_value(text: &str, kind: SyntaxKind) -> Option<(u128, u32, bool)
                     other => other,
                 })
                 .collect();
-            let val = u128::from_str_radix(&clean_digits, radix).ok()?;
+            let raw_val = u128::from_str_radix(&clean_digits, radix).ok()?;
             let width = if !prefix.is_empty() {
                 prefix.parse::<u32>().ok()?
             } else {
                 match radix {
                     2 => clean_digits.len() as u32,
-                    16 => (clean_digits.len() as u32) * 4,
+                    16 => (clean_digits.len() as u32).saturating_mul(4),
                     _ => {
-                        if val == 0 {
+                        if raw_val == 0 {
                             1
                         } else {
-                            128 - val.leading_zeros()
+                            let min_unsigned = 128 - raw_val.leading_zeros();
+                            if signed {
+                                min_unsigned.saturating_add(1)
+                            } else {
+                                min_unsigned
+                            }
                         }
                     }
                 }
             };
-            Some((val, width.max(1), false))
+            let width = width.max(1);
+            let val = if width < 128 {
+                raw_val & ((1u128 << width) - 1)
+            } else {
+                raw_val
+            };
+            Some((val, width, signed))
         }
         _ => None,
     }

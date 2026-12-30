@@ -176,3 +176,81 @@ fn width_can_assign_will_truncate_and_bit_count_overflow() {
     );
     assert_eq!(Width::Struct(1).bit_count(), None);
 }
+
+#[test]
+fn bit_list_xz_extension_and_signed_literal_rules() {
+    assert_eq!(BitList::minimum_signed_bits(&BigInt::from(0)), 1);
+    assert_eq!(BitList::minimum_signed_bits(&BigInt::from(1)), 2);
+    assert_eq!(BitList::minimum_signed_bits(&BigInt::from(7)), 4);
+    assert_eq!(BitList::minimum_signed_bits(&BigInt::from(8)), 5);
+    assert_eq!(BitList::minimum_signed_bits(&BigInt::from(-1)), 1);
+    assert_eq!(BitList::minimum_signed_bits(&BigInt::from(-8)), 4);
+
+    // IEEE 1800-2017 §5.7.1 literal padding: x/z MSB extends x/z; 0/1 MSB zero-pads even when signed.
+    let hex_x = BitList::from_hex_digits("x0", 12, false).unwrap();
+    assert_eq!(
+        hex_x.bits,
+        vec![
+            Bit::B0,
+            Bit::B0,
+            Bit::B0,
+            Bit::B0,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+        ]
+    );
+    let hex_z = BitList::from_hex_digits("z0", 12, false).unwrap();
+    assert_eq!(hex_z.bits[..4], [Bit::B0; 4]);
+    assert_eq!(hex_z.bits[4..], [Bit::Bz; 8]);
+    let hex_0x = BitList::from_hex_digits("0x", 12, false).unwrap();
+    assert_eq!(hex_0x.bits[..4], [Bit::Bx; 4]);
+    assert_eq!(hex_0x.bits[4..], [Bit::B0; 8]);
+
+    let signed_hex_f = BitList::from_hex_digits("F", 8, true).unwrap();
+    assert!(signed_hex_f.signed);
+    assert_eq!(signed_hex_f.to_bigint(true), Some(BigInt::from(15)));
+
+    let signed_hex_x = BitList::from_hex_digits("x", 8, true).unwrap();
+    assert!(signed_hex_x.signed);
+    assert_eq!(signed_hex_x.bits, vec![Bit::Bx; 8]);
+
+    // BitList::resize x/z-extends when MSB is x/z, sign-extends when signed & MSB is 1, else 0-extends.
+    assert_eq!(
+        BitList::new(vec![Bit::Bx], false).resize(4).bits,
+        vec![Bit::Bx; 4]
+    );
+    assert_eq!(
+        BitList::new(vec![Bit::Bz], false).resize(4).bits,
+        vec![Bit::Bz; 4]
+    );
+    assert_eq!(
+        BitList::new(vec![Bit::B0, Bit::Bx], false).resize(4).bits,
+        vec![Bit::B0, Bit::Bx, Bit::Bx, Bit::Bx]
+    );
+    assert_eq!(
+        BitList::new(vec![Bit::Bx, Bit::B0], false).resize(4).bits,
+        vec![Bit::Bx, Bit::B0, Bit::B0, Bit::B0]
+    );
+    assert_eq!(
+        BitList::new(vec![Bit::Bx], true).resize(4).bits,
+        vec![Bit::Bx; 4]
+    );
+    assert_eq!(
+        BitList::new(vec![Bit::B0, Bit::B0, Bit::B0, Bit::B1], true)
+            .resize(6)
+            .to_bigint(true),
+        Some(BigInt::from(-8))
+    );
+    assert_eq!(
+        BitList::new(vec![Bit::B0, Bit::B0, Bit::B0, Bit::B1], false)
+            .resize(6)
+            .to_bigint(false),
+        Some(BigInt::from(8))
+    );
+}

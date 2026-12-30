@@ -24,127 +24,127 @@ SOURCE_FILE@0..681
             BIN_EXPR@39..128
               BIN_EXPR@39..123
                 BIN_EXPR@39..118
-                  BIN_EXPR@39..113
-                    BIN_EXPR@39..108
-                      BIN_EXPR@39..103
-                        BIN_EXPR@39..98
-                          BIN_EXPR@39..94
-                            BIN_EXPR@39..90
-                              BIN_EXPR@39..86
-                                BIN_EXPR@39..82
-                                  BIN_EXPR@39..78
-                                    BIN_EXPR@39..72
-                                      BIN_EXPR@39..66
-                                        BIN_EXPR@39..61
-                                          BIN_EXPR@39..56
-                                            BIN_EXPR@39..52
-                                              BIN_EXPR@39..48
-                                                BIN_EXPR@39..44
-                                                  SIGNAL@39..40
-                                                    NAME@39..40
-                                                      TYPE_ID@39..40 "a"
-                                                  WHITESPACE@40..41 " "
-                                                  STAR@41..42 "*"
-                                                  WHITESPACE@42..43 " "
-                                                  SIGNAL@43..44
-                                                    NAME@43..44
-                                                      TYPE_ID@43..44 "b"
-                                                WHITESPACE@44..45 " "
-                                                SLASH@45..46 "/"
-                                                WHITESPACE@46..47 " "
-                                                SIGNAL@47..48
-                                                  NAME@47..48
-                                                    TYPE_ID@47..48 "c"
-                                              WHITESPACE@48..49 " "
-                                              PLUS@49..50 "+"
-                                              WHITESPACE@50..51 " "
-                                              SIGNAL@51..52
-                                                NAME@51..52
-                                                  TYPE_ID@51..52 "d"
-                                            WHITESPACE@52..53 " "
-                                            MINUS@53..54 "-"
-                                            WHITESPACE@54..55 " "
-                                            SIGNAL@55..56
-                                              NAME@55..56
-                                                TYPE_ID@55..56 "e"
-                                          WHITESPACE@56..57 " "
-                                          SHL@57..59 "<<"
-                                          WHITESPACE@59..60 " "
-                                          SIGNAL@60..61
-                                            NAME@60..61
-                                              TYPE_ID@60..61 "f"
-                                        WHITESPACE@61..62 " "
-                                        SHR@62..64 ">>"
-                                        WHITESPACE@64..65 " "
-                                        SIGNAL@65..66
-                                          NAME@65..66
-                                            TYPE_ID@65..66 "g"
-                                      WHITESPACE@66..67 " "
-                                      SHL_ARITH@67..70 "<<<"
-                                      WHITESPACE@70..71 " "
-                                      SIGNAL@71..72
-                                        NAME@71..72
-                                          TYPE_ID@71..72 "h"
-                                    WHITESPACE@72..73 " "
-                                    SHR_ARITH@73..76 ">>>"
-                                    WHITESPACE@76..77 " "
-                                    SIGNAL@77..78
-                                      NAME@77..78
-                                        TYPE_ID@77..78 "i"
-                                  WHITESPACE@78..79 " "
-                                  AMP@79..80 "&"
-                                  WHITESPACE@80..81 " "
-                                  SIGNAL@81..82
-                                    NAME@81..82
-                                      TYPE_ID@81..82 "j"
-                                WHITESPACE@82..83 " "
-                                CARET@83..84 "^"
-                                WHITESPACE@84..85 " "
-                                SIGNAL@85..86
-                                  NAME@85..86
-                                    TYPE_ID@85..86 "k"
-                              WHITESPACE@86..87 " "
-                              PIPE@87..88 "|"
-                              WHITESPACE@88..89 " "
-                              SIGNAL@89..90
-                                NAME@89..90
-                                  TYPE_ID@89..90 "l"
-                            WHITESPACE@90..91 " "
-                            LT@91..92 "<"
-                            WHITESPACE@92..93 " "
-                            SIGNAL@93..94
-                              NAME@93..94
-                                TYPE_ID@93..94 "m"
-                          WHITESPACE@94..95 " "
-                          GT@95..96 ">"
-                          WHITESPACE@96..97 " "
-                          SIGNAL@97..98
-                            NAME@97..98
-                              TYPE_ID@97..98 "n"
-                        WHITESPACE@98..99 " "
-                        EQ_EQ@99..101 "=="
-                        WHITESPACE@101..102 " "
-                        SIGNAL@102..103
-                          NAME@102..103
-                            TYPE_ID@102..103 "o"
-                      WHITESPACE@103..104 " "
-                      NOT_EQ@104..106 "!="
-                      WHITESPACE@106..107 " "
-                      SIGNAL@107..108
-                        NAME@107..108
-                          TYPE_ID@107..108 "p"
-                    WHITESPACE@108..109 " "
-                    GE@109..111 ">="
-                    WHITESPACE@111..112 " "
-                    SIGNAL@112..113
-                      NAME@112..113
-                        TYPE_ID@112..113 "q"
-                  WHITESPACE@113..114 " "
-                  LE@114..116 "<="
-                  WHITESPACE@116..117 " "
-                  SIGNAL@117..118
-                    NAME@117..118
-                      TYPE_ID@117..118 "r"
+                  BIN_EXPR@39..86
+                    BIN_EXPR@39..82
+                      BIN_EXPR@39..78
+                        BIN_EXPR@39..72
+                          BIN_EXPR@39..66
+                            BIN_EXPR@39..61
+                              BIN_EXPR@39..56
+                                BIN_EXPR@39..52
+                                  BIN_EXPR@39..48
+                                    BIN_EXPR@39..44
+                                      SIGNAL@39..40
+                                        NAME@39..40
+                                          TYPE_ID@39..40 "a"
+                                      WHITESPACE@40..41 " "
+                                      STAR@41..42 "*"
+                                      WHITESPACE@42..43 " "
+                                      SIGNAL@43..44
+                                        NAME@43..44
+                                          TYPE_ID@43..44 "b"
+                                    WHITESPACE@44..45 " "
+                                    SLASH@45..46 "/"
+                                    WHITESPACE@46..47 " "
+                                    SIGNAL@47..48
+                                      NAME@47..48
+                                        TYPE_ID@47..48 "c"
+                                  WHITESPACE@48..49 " "
+                                  PLUS@49..50 "+"
+                                  WHITESPACE@50..51 " "
+                                  SIGNAL@51..52
+                                    NAME@51..52
+                                      TYPE_ID@51..52 "d"
+                                WHITESPACE@52..53 " "
+                                MINUS@53..54 "-"
+                                WHITESPACE@54..55 " "
+                                SIGNAL@55..56
+                                  NAME@55..56
+                                    TYPE_ID@55..56 "e"
+                              WHITESPACE@56..57 " "
+                              SHL@57..59 "<<"
+                              WHITESPACE@59..60 " "
+                              SIGNAL@60..61
+                                NAME@60..61
+                                  TYPE_ID@60..61 "f"
+                            WHITESPACE@61..62 " "
+                            SHR@62..64 ">>"
+                            WHITESPACE@64..65 " "
+                            SIGNAL@65..66
+                              NAME@65..66
+                                TYPE_ID@65..66 "g"
+                          WHITESPACE@66..67 " "
+                          SHL_ARITH@67..70 "<<<"
+                          WHITESPACE@70..71 " "
+                          SIGNAL@71..72
+                            NAME@71..72
+                              TYPE_ID@71..72 "h"
+                        WHITESPACE@72..73 " "
+                        SHR_ARITH@73..76 ">>>"
+                        WHITESPACE@76..77 " "
+                        SIGNAL@77..78
+                          NAME@77..78
+                            TYPE_ID@77..78 "i"
+                      WHITESPACE@78..79 " "
+                      AMP@79..80 "&"
+                      WHITESPACE@80..81 " "
+                      SIGNAL@81..82
+                        NAME@81..82
+                          TYPE_ID@81..82 "j"
+                    WHITESPACE@82..83 " "
+                    CARET@83..84 "^"
+                    WHITESPACE@84..85 " "
+                    SIGNAL@85..86
+                      NAME@85..86
+                        TYPE_ID@85..86 "k"
+                  WHITESPACE@86..87 " "
+                  PIPE@87..88 "|"
+                  WHITESPACE@88..89 " "
+                  BIN_EXPR@89..118
+                    BIN_EXPR@89..103
+                      BIN_EXPR@89..98
+                        BIN_EXPR@89..94
+                          SIGNAL@89..90
+                            NAME@89..90
+                              TYPE_ID@89..90 "l"
+                          WHITESPACE@90..91 " "
+                          LT@91..92 "<"
+                          WHITESPACE@92..93 " "
+                          SIGNAL@93..94
+                            NAME@93..94
+                              TYPE_ID@93..94 "m"
+                        WHITESPACE@94..95 " "
+                        GT@95..96 ">"
+                        WHITESPACE@96..97 " "
+                        SIGNAL@97..98
+                          NAME@97..98
+                            TYPE_ID@97..98 "n"
+                      WHITESPACE@98..99 " "
+                      EQ_EQ@99..101 "=="
+                      WHITESPACE@101..102 " "
+                      SIGNAL@102..103
+                        NAME@102..103
+                          TYPE_ID@102..103 "o"
+                    WHITESPACE@103..104 " "
+                    NOT_EQ@104..106 "!="
+                    WHITESPACE@106..107 " "
+                    BIN_EXPR@107..118
+                      BIN_EXPR@107..113
+                        SIGNAL@107..108
+                          NAME@107..108
+                            TYPE_ID@107..108 "p"
+                        WHITESPACE@108..109 " "
+                        GE@109..111 ">="
+                        WHITESPACE@111..112 " "
+                        SIGNAL@112..113
+                          NAME@112..113
+                            TYPE_ID@112..113 "q"
+                      WHITESPACE@113..114 " "
+                      LE@114..116 "<="
+                      WHITESPACE@116..117 " "
+                      SIGNAL@117..118
+                        NAME@117..118
+                          TYPE_ID@117..118 "r"
                 WHITESPACE@118..119 " "
                 AND_AND@119..121 "&&"
                 WHITESPACE@121..122 " "
@@ -192,16 +192,16 @@ SOURCE_FILE@0..681
         PARAM_DEFAULT@160..166
           EQ@160..161 "="
           WHITESPACE@161..162 " "
-          PREFIX_EXPR@162..166
-            PIPE@162..163 "|"
-            BIN_EXPR@163..166
+          BIN_EXPR@162..166
+            PREFIX_EXPR@162..164
+              PIPE@162..163 "|"
               SIGNAL@163..164
                 NAME@163..164
                   TYPE_ID@163..164 "a"
-              AMP@164..165 "&"
-              SIGNAL@165..166
-                NAME@165..166
-                  TYPE_ID@165..166 "b"
+            AMP@164..165 "&"
+            SIGNAL@165..166
+              NAME@165..166
+                TYPE_ID@165..166 "b"
       COMMA@166..167 ","
       NEWLINE@167..168 "\n"
       WHITESPACE@168..172 "    "
@@ -212,16 +212,16 @@ SOURCE_FILE@0..681
         PARAM_DEFAULT@183..189
           EQ@183..184 "="
           WHITESPACE@184..185 " "
-          PREFIX_EXPR@185..189
-            AMP@185..186 "&"
-            BIN_EXPR@186..189
+          BIN_EXPR@185..189
+            PREFIX_EXPR@185..187
+              AMP@185..186 "&"
               SIGNAL@186..187
                 NAME@186..187
                   TYPE_ID@186..187 "a"
-              PIPE@187..188 "|"
-              SIGNAL@188..189
-                NAME@188..189
-                  TYPE_ID@188..189 "b"
+            PIPE@187..188 "|"
+            SIGNAL@188..189
+              NAME@188..189
+                TYPE_ID@188..189 "b"
       COMMA@189..190 ","
       NEWLINE@190..191 "\n"
       WHITESPACE@191..195 "    "

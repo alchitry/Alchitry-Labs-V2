@@ -151,17 +151,150 @@ fn evaluator_literal_widths_unknown_padding_and_truncation_match_reference() {
     let (padded, diagnostics) = evaluate("12hx0");
     assert!(diagnostics.is_empty());
     assert_eq!(bits(&padded).bits.len(), 12);
-    assert!(bits(&padded).bits[4..8].iter().all(|bit| *bit == Bit::Bx));
-    assert!(bits(&padded).bits[8..].iter().all(|bit| *bit == Bit::B0));
+    assert!(bits(&padded).bits[..4].iter().all(|bit| *bit == Bit::B0));
+    assert!(bits(&padded).bits[4..].iter().all(|bit| *bit == Bit::Bx));
 
     let (z_padded, diagnostics) = evaluate("12hz0");
     assert!(diagnostics.is_empty());
-    assert!(bits(&z_padded).bits[4..8].iter().all(|bit| *bit == Bit::Bz));
+    assert_eq!(bits(&z_padded).bits.len(), 12);
+    assert!(bits(&z_padded).bits[..4].iter().all(|bit| *bit == Bit::B0));
+    assert!(bits(&z_padded).bits[4..].iter().all(|bit| *bit == Bit::Bz));
+
+    let (zero_padded, diagnostics) = evaluate("12h0x");
+    assert!(diagnostics.is_empty());
+    assert_eq!(bits(&zero_padded).bits.len(), 12);
+    assert!(
+        bits(&zero_padded).bits[..4]
+            .iter()
+            .all(|bit| *bit == Bit::Bx)
+    );
+    assert!(
+        bits(&zero_padded).bits[4..]
+            .iter()
+            .all(|bit| *bit == Bit::B0)
+    );
+
+    let (signed_x_padded, diagnostics) = evaluate("8shx");
+    assert!(diagnostics.is_empty());
+    assert_eq!(bits(&signed_x_padded).bits.len(), 8);
+    assert!(bits(&signed_x_padded).signed);
+    assert!(
+        bits(&signed_x_padded)
+            .bits
+            .iter()
+            .all(|bit| *bit == Bit::Bx)
+    );
 
     let (truncated, diagnostics) = evaluate("4d300");
     assert_eq!(integer(&truncated), BigInt::from(12));
     assert_eq!(diagnostics.len(), 1);
     assert_eq!(diagnostics[0].code, "L0205");
+}
+
+#[test]
+fn signed_literals_negation_xz_extension_and_precedence_evaluate_per_sv() {
+    let (sd8, diagnostics) = evaluate("sd8");
+    assert!(diagnostics.is_empty());
+    assert_eq!(sd8.width(), Width::Bits(5));
+    assert!(bits(&sd8).signed);
+    assert_eq!(integer(&sd8), BigInt::from(8));
+
+    let (sd1, diagnostics) = evaluate("sd1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(sd1.width(), Width::Bits(2));
+    assert!(bits(&sd1).signed);
+    assert_eq!(integer(&sd1), BigInt::from(1));
+
+    let (sd0, diagnostics) = evaluate("sd0");
+    assert!(diagnostics.is_empty());
+    assert_eq!(sd0.width(), Width::Bits(1));
+    assert!(bits(&sd0).signed);
+    assert_eq!(integer(&sd0), BigInt::from(0));
+
+    let (sb_pos, diagnostics) = evaluate("4sb0010");
+    assert!(diagnostics.is_empty());
+    assert_eq!(sb_pos.width(), Width::Bits(4));
+    assert!(bits(&sb_pos).signed);
+    assert_eq!(integer(&sb_pos), BigInt::from(2));
+
+    let (sh_ff, diagnostics) = evaluate("8shFF");
+    assert!(diagnostics.is_empty());
+    assert_eq!(sh_ff.width(), Width::Bits(8));
+    assert!(bits(&sh_ff).signed);
+    assert_eq!(integer(&sh_ff), BigInt::from(-1));
+
+    let (sb_neg, diagnostics) = evaluate("sb1011");
+    assert!(diagnostics.is_empty());
+    assert_eq!(sb_neg.width(), Width::Bits(4));
+    assert!(bits(&sb_neg).signed);
+    assert_eq!(integer(&sb_neg), BigInt::from(-5));
+
+    let (sh_f, diagnostics) = evaluate("shF");
+    assert!(diagnostics.is_empty());
+    assert_eq!(sh_f.width(), Width::Bits(4));
+    assert!(bits(&sh_f).signed);
+    assert_eq!(integer(&sh_f), BigInt::from(-1));
+
+    let (wide_sh_f, diagnostics) = evaluate("8shF");
+    assert!(diagnostics.is_empty());
+    assert_eq!(wide_sh_f.width(), Width::Bits(8));
+    assert!(bits(&wide_sh_f).signed);
+    assert_eq!(integer(&wide_sh_f), BigInt::from(15));
+
+    let (neg_min, diagnostics) = evaluate("-4sb1000");
+    assert!(diagnostics.is_empty());
+    assert_eq!(neg_min.width(), Width::Bits(5));
+    assert!(bits(&neg_min).signed);
+    assert_eq!(integer(&neg_min), BigInt::from(8));
+
+    let (neg_sb1, diagnostics) = evaluate("-sb1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(neg_sb1.width(), Width::Bits(2));
+    assert!(bits(&neg_sb1).signed);
+    assert_eq!(integer(&neg_sb1), BigInt::from(1));
+
+    let (sbx, diagnostics) = evaluate("sbx");
+    assert!(diagnostics.is_empty());
+    assert_eq!(bits(&sbx).bits, vec![Bit::Bx]);
+    assert!(bits(&sbx).signed);
+
+    let (sbz, diagnostics) = evaluate("sbz");
+    assert!(diagnostics.is_empty());
+    assert_eq!(bits(&sbz).bits, vec![Bit::Bz]);
+    assert!(bits(&sbz).signed);
+
+    let (resized_bx0, diagnostics) = evaluate("$resize(bx0, 8)");
+    assert!(diagnostics.is_empty());
+    assert_eq!(
+        bits(&resized_bx0).bits,
+        vec![
+            Bit::B0,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx,
+            Bit::Bx
+        ]
+    );
+
+    let (tern_z, diagnostics) = evaluate("0 ? 8hA5 : bz");
+    assert!(diagnostics.is_empty());
+    assert_eq!(bits(&tern_z).bits, vec![Bit::Bz; 8]);
+
+    // SystemVerilog precedence: `&` binds looser than `==`, and unary reductions bind at prefix level.
+    let (and_eq, diagnostics) = evaluate("4b0001 & 4b0010 == 4b0010");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&and_eq), BigInt::from(1));
+
+    let (red_or_and, diagnostics) = evaluate("|4b0010 & 1b1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&red_or_and), BigInt::from(1));
+
+    let (red_and_or, diagnostics) = evaluate("&4b1010 | 1b1");
+    assert!(diagnostics.is_empty());
+    assert_eq!(integer(&red_and_or), BigInt::from(1));
 }
 
 #[test]
@@ -713,4 +846,21 @@ fn testbench_constructs_keep_the_unsupported_reference_diagnostic() {
         Project::new(&db, vec![file], Vec::new(), Vec::new(), None),
     );
     assert!(contains_code(&diagnostics, "L0002"), "{diagnostics:#?}");
+}
+
+#[test]
+fn signed_decimal_literal_truncation_warning_accounts_for_sign_bit() {
+    let truncated =
+        analyze("module top (signed output o[4]) {\n    always {\n        o = 4sd8\n    }\n}\n");
+    assert!(
+        truncated.iter().any(|d| d.code == "L0205"),
+        "expected WIDTH_TRUNCATION (L0205) for 4sd8, got: {truncated:#?}"
+    );
+
+    let exact =
+        analyze("module top (signed output o[5]) {\n    always {\n        o = 5sd8\n    }\n}\n");
+    assert!(
+        exact.iter().all(|d| d.code != "L0205"),
+        "unexpected WIDTH_TRUNCATION for 5sd8: {exact:#?}"
+    );
 }

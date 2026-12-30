@@ -188,14 +188,119 @@ fn prefix_and_binary_precedence_accessors() {
     };
     assert_eq!(negate.op(), Some(PrefixOp::Negate));
 
-    let Expr::Prefix(reduce_or) = param_expr(&module, "REDUCE_OR") else {
-        panic!("expected reduction-or prefix expression");
+    let Expr::Bin(reduce_or_and) = param_expr(&module, "REDUCE_OR") else {
+        panic!("expected bitwise-and expression with reduction-or lhs");
+    };
+    assert_eq!(reduce_or_and.op(), Some(BinOp::BitAnd));
+    let Expr::Prefix(reduce_or) = reduce_or_and.lhs().unwrap() else {
+        panic!("expected reduction-or prefix expression on the left");
     };
     assert_eq!(reduce_or.op(), Some(PrefixOp::ReduceOr));
-    let Expr::Bin(and_expr) = reduce_or.operand().unwrap() else {
-        panic!("expected the reduction operand to include bitwise and");
+
+    let Expr::Bin(reduce_and_or) = param_expr(&module, "REDUCE_AND") else {
+        panic!("expected bitwise-or expression with reduction-and lhs");
     };
-    assert_eq!(and_expr.op(), Some(BinOp::BitAnd));
+    assert_eq!(reduce_and_or.op(), Some(BinOp::BitOr));
+    let Expr::Prefix(reduce_and) = reduce_and_or.lhs().unwrap() else {
+        panic!("expected reduction-and prefix expression on the left");
+    };
+    assert_eq!(reduce_and.op(), Some(PrefixOp::ReduceAnd));
+}
+
+#[test]
+fn systemverilog_operator_precedence_for_comparisons_and_bitwise() {
+    let source = "\
+module prec #(
+    AND_EQ = a & b == c,
+    OR_NE = a | b != c,
+    XOR_LT = a ^ b < c,
+    EQ_LT = a == b < c,
+    LT_EQ_GT = a < b == c > d,
+    BITWISE = a | b ^ c & d,
+    REDUCE_XOR_AND = ^a & b,
+    INV_REDUCE = ~&a
+) () {}
+";
+    let parsed = parse(source);
+    assert!(parsed.errors().is_empty(), "{}", parsed.debug_tree());
+    let module = module_from(source);
+
+    // a & b == c  =>  a & (b == c)
+    let Expr::Bin(and_eq) = param_expr(&module, "AND_EQ") else {
+        panic!("expected BinExpr");
+    };
+    assert_eq!(and_eq.op(), Some(BinOp::BitAnd));
+    let Expr::Bin(eq_rhs) = and_eq.rhs().unwrap() else {
+        panic!("expected equality on rhs of &");
+    };
+    assert_eq!(eq_rhs.op(), Some(BinOp::Equal));
+
+    // a | b != c  =>  a | (b != c)
+    let Expr::Bin(or_ne) = param_expr(&module, "OR_NE") else {
+        panic!("expected BinExpr");
+    };
+    assert_eq!(or_ne.op(), Some(BinOp::BitOr));
+    let Expr::Bin(ne_rhs) = or_ne.rhs().unwrap() else {
+        panic!("expected != on rhs of |");
+    };
+    assert_eq!(ne_rhs.op(), Some(BinOp::NotEqual));
+
+    // a ^ b < c  =>  a ^ (b < c)
+    let Expr::Bin(xor_lt) = param_expr(&module, "XOR_LT") else {
+        panic!("expected BinExpr");
+    };
+    assert_eq!(xor_lt.op(), Some(BinOp::BitXor));
+    let Expr::Bin(lt_rhs) = xor_lt.rhs().unwrap() else {
+        panic!("expected < on rhs of ^");
+    };
+    assert_eq!(lt_rhs.op(), Some(BinOp::LessThan));
+
+    // a == b < c  =>  a == (b < c)
+    let Expr::Bin(eq_lt) = param_expr(&module, "EQ_LT") else {
+        panic!("expected BinExpr");
+    };
+    assert_eq!(eq_lt.op(), Some(BinOp::Equal));
+    let Expr::Bin(lt_rhs) = eq_lt.rhs().unwrap() else {
+        panic!("expected < on rhs of ==");
+    };
+    assert_eq!(lt_rhs.op(), Some(BinOp::LessThan));
+
+    // a < b == c > d  =>  (a < b) == (c > d)
+    let Expr::Bin(lt_eq_gt) = param_expr(&module, "LT_EQ_GT") else {
+        panic!("expected BinExpr");
+    };
+    assert_eq!(lt_eq_gt.op(), Some(BinOp::Equal));
+    assert!(matches!(lt_eq_gt.lhs(), Some(Expr::Bin(ref b)) if b.op() == Some(BinOp::LessThan)));
+    assert!(matches!(lt_eq_gt.rhs(), Some(Expr::Bin(ref b)) if b.op() == Some(BinOp::GreaterThan)));
+
+    // a | b ^ c & d  =>  a | (b ^ (c & d))
+    let Expr::Bin(bitwise) = param_expr(&module, "BITWISE") else {
+        panic!("expected BinExpr");
+    };
+    assert_eq!(bitwise.op(), Some(BinOp::BitOr));
+    let Expr::Bin(xor) = bitwise.rhs().unwrap() else {
+        panic!("expected ^ on rhs of |");
+    };
+    assert_eq!(xor.op(), Some(BinOp::BitXor));
+    assert!(matches!(xor.rhs(), Some(Expr::Bin(ref b)) if b.op() == Some(BinOp::BitAnd)));
+
+    // ^a & b  =>  (^a) & b
+    let Expr::Bin(rx_and) = param_expr(&module, "REDUCE_XOR_AND") else {
+        panic!("expected BinExpr");
+    };
+    assert_eq!(rx_and.op(), Some(BinOp::BitAnd));
+    assert!(
+        matches!(rx_and.lhs(), Some(Expr::Prefix(ref p)) if p.op() == Some(PrefixOp::ReduceXor))
+    );
+
+    // ~&a  =>  ~(&a)
+    let Expr::Prefix(inv_red) = param_expr(&module, "INV_REDUCE") else {
+        panic!("expected PrefixExpr");
+    };
+    assert_eq!(inv_red.op(), Some(PrefixOp::Invert));
+    assert!(
+        matches!(inv_red.operand(), Some(Expr::Prefix(ref p)) if p.op() == Some(PrefixOp::ReduceAnd))
+    );
 }
 
 #[test]
