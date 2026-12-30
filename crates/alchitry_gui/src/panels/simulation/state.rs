@@ -640,7 +640,7 @@ pub(crate) enum VisibleRow {
         signal_count: usize,
     },
     Signal {
-        signal: WaveSignal,
+        signal: Arc<WaveSignal>,
         depth: usize,
         has_children: bool,
         expanded: bool,
@@ -649,35 +649,143 @@ pub(crate) enum VisibleRow {
         is_pinned: bool,
         is_bit_slice: bool,
         enum_table: Option<Arc<EnumStateTable>>,
+        numeric_range: Option<(f64, f64)>,
     },
 }
 
-/// Caches lazily-expanded 1-bit children for multi-bit signals so interactive
-/// hover/pan/zoom repaints do not re-slice transitions on every frame.
+/// Caches `Arc<WaveSignal>` handles and lazily-expanded 1-bit children for a
+/// `LoadedWaveform` so interactive hover/pan/zoom repaints never deep-clone
+/// `WaveSignal::transitions` vectors or re-slice bit transitions on every frame.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ExpandedBitsCache {
     wave: Option<Weak<LoadedWaveform>>,
-    entries: HashMap<String, Vec<WaveSignal>>,
+    signal_arcs: HashMap<usize, Arc<WaveSignal>>,
+    entries: HashMap<String, Vec<Arc<WaveSignal>>>,
 }
 
 impl ExpandedBitsCache {
-    pub(crate) fn bits_for(
-        &mut self,
-        wave: &Arc<LoadedWaveform>,
-        signal: &WaveSignal,
-    ) -> &[WaveSignal] {
+    fn sync_wave(&mut self, wave: &Arc<LoadedWaveform>) {
         let same_wave = self
             .wave
             .as_ref()
             .and_then(Weak::upgrade)
             .is_some_and(|prev| Arc::ptr_eq(&prev, wave));
         if !same_wave {
+            self.signal_arcs.clear();
             self.entries.clear();
             self.wave = Some(Arc::downgrade(wave));
         }
+    }
+
+    /// Returns a cached `Arc<WaveSignal>` for `signal`.
+    ///
+    /// Precondition: `signal` must be borrowed directly from `wave` (not a
+    /// stack temporary) so its address uniquely identifies the signal for the
+    /// lifetime of `wave`.
+    pub(crate) fn arc_for(
+        &mut self,
+        wave: &Arc<LoadedWaveform>,
+        signal: &WaveSignal,
+    ) -> Arc<WaveSignal> {
+        self.sync_wave(wave);
+        let key = std::ptr::from_ref(signal) as usize;
+        self.signal_arcs
+            .entry(key)
+            .or_insert_with(|| Arc::new(signal.clone()))
+            .clone()
+    }
+
+    pub(crate) fn bits_for(
+        &mut self,
+        wave: &Arc<LoadedWaveform>,
+        signal: &WaveSignal,
+    ) -> &[Arc<WaveSignal>] {
+        self.sync_wave(wave);
         self.entries
             .entry(signal.id.clone())
-            .or_insert_with(|| signal.expand_bits())
+            .or_insert_with(|| signal.expand_bits().into_iter().map(Arc::new).collect())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct VisibleRowsCacheKey {
+    wave_ptr: usize,
+    scope_filter: SignalScopeFilter,
+    hide_static: bool,
+    signal_filter: String,
+    expanded_groups: HashSet<String>,
+    expanded_signals: HashSet<String>,
+    pinned_signals: Vec<String>,
+    global_radix: Option<ValueRadix>,
+    radix_overrides: HashMap<String, ValueRadix>,
+    target_module: Option<String>,
+}
+
+impl VisibleRowsCacheKey {
+    fn from_state(wave: &Arc<LoadedWaveform>, viewport: &WaveformViewport) -> Self {
+        Self {
+            wave_ptr: Arc::as_ptr(wave) as usize,
+            scope_filter: viewport.scope_filter,
+            hide_static: viewport.hide_static,
+            signal_filter: viewport.signal_filter.clone(),
+            expanded_groups: viewport.expanded_groups.clone(),
+            expanded_signals: viewport.expanded_signals.clone(),
+            pinned_signals: viewport.pinned_signals.clone(),
+            global_radix: viewport.global_radix,
+            radix_overrides: viewport.radix_overrides.clone(),
+            target_module: viewport.target_module.clone(),
+        }
+    }
+}
+
+/// Caches the flattened `Arc<Vec<VisibleRow>>` across hover, pan, zoom, scroll,
+/// and cursor-selection frames where only viewport timing/selection changes.
+#[derive(Default)]
+pub(crate) struct VisibleRowsCache {
+    wave: Option<Weak<LoadedWaveform>>,
+    waveform_index: Option<Weak<ProjectWaveformIndex>>,
+    key: Option<VisibleRowsCacheKey>,
+    rows: Option<Arc<Vec<VisibleRow>>>,
+}
+
+impl VisibleRowsCache {
+    pub(crate) fn get_or_build(
+        &mut self,
+        wave: &Arc<LoadedWaveform>,
+        viewport: &WaveformViewport,
+        bit_cache: &mut ExpandedBitsCache,
+    ) -> Arc<Vec<VisibleRow>> {
+        let same_wave = self
+            .wave
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|prev| Arc::ptr_eq(&prev, wave));
+        let same_index = self
+            .waveform_index
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|prev| Arc::ptr_eq(&prev, &viewport.waveform_index));
+        if same_wave
+            && same_index
+            && let (Some(cached_key), Some(rows)) = (&self.key, &self.rows)
+            && cached_key.scope_filter == viewport.scope_filter
+            && cached_key.hide_static == viewport.hide_static
+            && cached_key.signal_filter == viewport.signal_filter
+            && cached_key.global_radix == viewport.global_radix
+            && cached_key.target_module == viewport.target_module
+            && cached_key.pinned_signals == viewport.pinned_signals
+            && cached_key.expanded_groups == viewport.expanded_groups
+            && cached_key.expanded_signals == viewport.expanded_signals
+            && cached_key.radix_overrides == viewport.radix_overrides
+        {
+            return Arc::clone(rows);
+        }
+        let rows = Arc::new(flatten_visible_rows_cached(wave, viewport, bit_cache));
+        self.wave = Some(Arc::downgrade(wave));
+        self.waveform_index = Some(Arc::downgrade(&viewport.waveform_index));
+        self.key = Some(VisibleRowsCacheKey::from_state(wave, viewport));
+        self.rows = Some(Arc::clone(&rows));
+        rows
     }
 }
 
@@ -770,7 +878,7 @@ fn search_structural_signal<'a>(
 pub(crate) fn find_signal_with_kind(
     wave: &LoadedWaveform,
     signal_id: &str,
-) -> Option<(WaveSignal, bool)> {
+) -> Option<(Arc<WaveSignal>, bool)> {
     find_signal_with_kind_cached(wave, signal_id, None)
 }
 
@@ -778,9 +886,14 @@ fn find_signal_with_kind_cached(
     wave: &LoadedWaveform,
     signal_id: &str,
     bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
-) -> Option<(WaveSignal, bool)> {
+) -> Option<(Arc<WaveSignal>, bool)> {
     if let Some(found) = search_structural_signal(wave, signal_id) {
-        return Some((found.clone(), false));
+        let arc = if let Some((wave_arc, cache)) = bit_cache {
+            cache.arc_for(wave_arc, found)
+        } else {
+            Arc::new(found.clone())
+        };
+        return Some((arc, false));
     }
     if let Some((parent_id, bit_idx)) = parse_bit_child_id(signal_id)
         && let Some(parent) = search_structural_signal(wave, parent_id)
@@ -793,7 +906,7 @@ fn find_signal_with_kind_cached(
                 .cloned()
                 .map(|sig| (sig, true));
         }
-        return parent.slice_bit(bit_idx).map(|sig| (sig, true));
+        return parent.slice_bit(bit_idx).map(|sig| (Arc::new(sig), true));
     }
     None
 }
@@ -802,7 +915,7 @@ fn find_signal_with_kind_cached(
 /// children and lazily-expanded individual bit slices such as `ports/led/[3]`).
 #[cfg(test)]
 pub(crate) fn find_signal_by_id(wave: &LoadedWaveform, signal_id: &str) -> Option<WaveSignal> {
-    find_signal_with_kind(wave, signal_id).map(|(sig, _)| sig)
+    find_signal_with_kind(wave, signal_id).map(|(sig, _)| (*sig).clone())
 }
 
 /// Flattens a `LoadedWaveform` into visible rows according to pinning, expansion, scope, static toggle, and filter text.
@@ -833,7 +946,7 @@ fn flatten_visible_rows_inner(
 
     // Top "Pinned" section (ignores scope_filter and hide_static so curated debug signals stay visible).
     if !viewport.pinned_signals.is_empty() {
-        let mut resolved_pinned: Vec<(usize, WaveSignal, bool)> = Vec::new();
+        let mut resolved_pinned: Vec<(usize, Arc<WaveSignal>, bool)> = Vec::new();
         for (pin_idx, sig_id) in viewport.pinned_signals.iter().enumerate() {
             let Some((sig, is_bit_slice)) =
                 find_signal_with_kind_cached(wave, sig_id, bit_cache.as_mut())
@@ -898,11 +1011,11 @@ fn collect_bit_child_rows(
     bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
-    let owned_bits;
-    let bit_signals: &[WaveSignal] = if let Some((wave_arc, cache)) = bit_cache {
+    let owned_bits: Vec<Arc<WaveSignal>>;
+    let bit_signals: &[Arc<WaveSignal>] = if let Some((wave_arc, cache)) = bit_cache {
         cache.bits_for(wave_arc, parent)
     } else {
-        owned_bits = parent.expand_bits();
+        owned_bits = parent.expand_bits().into_iter().map(Arc::new).collect();
         &owned_bits
     };
     for bit_sig in bit_signals {
@@ -910,7 +1023,7 @@ fn collect_bit_child_rows(
             continue;
         }
         out.push(VisibleRow::Signal {
-            signal: bit_sig.clone(),
+            signal: Arc::clone(bit_sig),
             depth: child_depth,
             has_children: false,
             expanded: false,
@@ -919,13 +1032,14 @@ fn collect_bit_child_rows(
             is_pinned: viewport.is_pinned(&bit_sig.id),
             is_bit_slice: true,
             enum_table: None,
+            numeric_range: None,
         });
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn collect_pinned_signal_rows(
-    signal: &WaveSignal,
+    signal: &Arc<WaveSignal>,
     pin_idx: usize,
     is_bit_slice: bool,
     filter: &str,
@@ -959,8 +1073,11 @@ fn collect_pinned_signal_rows(
     } else {
         viewport.effective_radix(signal)
     };
+    let numeric_range = (radix == ValueRadix::Analog)
+        .then(|| signal.numeric_range())
+        .flatten();
     out.push(VisibleRow::Signal {
-        signal: signal.clone(),
+        signal: Arc::clone(signal),
         depth: 1,
         has_children,
         expanded,
@@ -969,6 +1086,7 @@ fn collect_pinned_signal_rows(
         is_pinned: true,
         is_bit_slice,
         enum_table,
+        numeric_range,
     });
     if expanded {
         if has_structural_children {
@@ -1080,16 +1198,26 @@ fn collect_signal_rows(
         && ((filtering && (structural_child_matches || bit_filter_matches))
             || viewport.expanded_signals.contains(&signal.id));
     let enum_table = viewport.enum_table_for(signal);
+    let radix = viewport.effective_radix(signal);
+    let signal_arc = if let Some((wave_arc, cache)) = bit_cache.as_deref_mut() {
+        cache.arc_for(wave_arc, signal)
+    } else {
+        Arc::new(signal.clone())
+    };
+    let numeric_range = (radix == ValueRadix::Analog)
+        .then(|| signal_arc.numeric_range())
+        .flatten();
     out.push(VisibleRow::Signal {
-        signal: signal.clone(),
+        signal: signal_arc,
         depth,
         has_children,
         expanded,
-        radix: viewport.effective_radix(signal),
+        radix,
         pinned_index: None,
         is_pinned: viewport.is_pinned(&signal.id),
         is_bit_slice: false,
         enum_table,
+        numeric_range,
     });
     if expanded {
         if has_structural_children {

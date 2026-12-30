@@ -36,7 +36,7 @@ pub(crate) struct MinimapSource {
 }
 
 impl MinimapSource {
-    pub(super) fn new(
+    pub(crate) fn new(
         revision: u64,
         text: String,
         spans: Vec<(Range<usize>, Hsla)>,

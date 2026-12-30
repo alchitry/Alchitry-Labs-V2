@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::Arc};
 
 use alchitry_waveform::{
     BitState, EnumStateTable, LoadedWaveform, SignalRole, SignalValueKind, Transition, ValueRadix,
@@ -8,13 +8,44 @@ use gpui_kit::{component::ActiveTheme, *};
 
 use crate::ui::waveform_graph::{
     DragPanInteraction, paint_analog_step_segments, paint_time_ruler, paint_vertical_marker,
-    pick_tick_step_ps,
+    pick_tick_step_ps, shape_cached_label,
 };
 
 use super::state::{SimulationModel, VisibleRow, WaveformViewport};
 
 pub(crate) const RULER_HEIGHT_PX: f32 = 28.0;
 pub(crate) const ROW_HEIGHT_PX: f32 = 26.0;
+
+#[derive(Clone, Copy)]
+pub(crate) struct WaveformPalette {
+    pub(crate) background: Hsla,
+    pub(crate) foreground: Hsla,
+    pub(crate) muted: Hsla,
+    pub(crate) muted_foreground: Hsla,
+    pub(crate) border: Hsla,
+    pub(crate) primary: Hsla,
+    pub(crate) info: Hsla,
+    pub(crate) success: Hsla,
+    pub(crate) warning: Hsla,
+    pub(crate) danger: Hsla,
+}
+
+impl WaveformPalette {
+    pub(crate) fn from_theme(theme: &gpui_kit::component::Theme) -> Self {
+        Self {
+            background: theme.background,
+            foreground: theme.foreground,
+            muted: theme.muted,
+            muted_foreground: theme.muted_foreground,
+            border: theme.border,
+            primary: theme.primary,
+            info: theme.info,
+            success: theme.success,
+            warning: theme.warning,
+            danger: theme.danger,
+        }
+    }
+}
 
 pub(crate) type CanvasInteractionState = DragPanInteraction;
 
@@ -88,8 +119,13 @@ impl Element for WaveformCanvas {
         }
 
         let viewport = self.simulation.borrow().viewport.clone();
-        let theme = cx.theme().clone();
-        let mono_font = font(theme.mono_font_family.clone());
+        let (theme, mono_font) = {
+            let t = cx.theme();
+            (
+                WaveformPalette::from_theme(t),
+                font(t.mono_font_family.clone()),
+            )
+        };
         let ruler_bounds = Bounds::new(bounds.origin, size(bounds.size.width, px(RULER_HEIGHT_PX)));
         let body_bounds = Bounds::new(
             point(bounds.origin.x, bounds.origin.y + px(RULER_HEIGHT_PX)),
@@ -214,6 +250,7 @@ impl Element for WaveformCanvas {
                         signal,
                         radix,
                         enum_table,
+                        numeric_range,
                         ..
                     } = row
                     else {
@@ -225,21 +262,23 @@ impl Element for WaveformCanvas {
                         point(body_bounds.origin.x, px(row_y)),
                         size(body_bounds.size.width, px(ROW_HEIGHT_PX)),
                     );
-                    let base_color = signal_color(signal, &theme);
+                    let base_color = signal_color_palette(signal, theme);
                     let stroke_color = if signal.is_static && !signal.is_clock {
                         base_color.alpha(0.58)
                     } else {
                         base_color
                     };
-                    paint_signal_row(
+                    paint_signal_row_with_palette(
                         row_bounds,
                         signal,
                         *radix,
+                        signal.signed,
                         enum_table.as_deref(),
+                        *numeric_range,
                         &viewport,
                         stroke_color,
                         &mono_font,
-                        &theme,
+                        theme,
                         window,
                         cx,
                     );
@@ -551,7 +590,7 @@ pub(crate) fn snap_to_nearest_edge(
     best.map(|(_, t)| t)
 }
 
-pub(crate) fn signal_color(signal: &WaveSignal, theme: &gpui_kit::component::Theme) -> Hsla {
+pub(crate) fn signal_color_palette(signal: &WaveSignal, theme: WaveformPalette) -> Hsla {
     match signal.role {
         SignalRole::Clock => theme.muted_foreground.alpha(0.75),
         SignalRole::Input => theme.info,
@@ -626,15 +665,17 @@ fn paint_clock_gridlines(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_signal_row(
+pub(crate) fn paint_signal_row_with_palette(
     row_bounds: Bounds<Pixels>,
     signal: &WaveSignal,
     radix: ValueRadix,
+    signed: bool,
     enum_table: Option<&EnumStateTable>,
+    cached_numeric_range: Option<(f64, f64)>,
     viewport: &WaveformViewport,
     color: Hsla,
     mono_font: &Font,
-    theme: &gpui_kit::component::Theme,
+    theme: WaveformPalette,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -642,7 +683,6 @@ pub(crate) fn paint_signal_row(
         return;
     }
 
-    let width_px = f32::from(row_bounds.size.width);
     let start_ps = viewport.view_start_ps.max(0.0) as u64;
     let end_ps = viewport
         .view_end_ps
@@ -676,14 +716,23 @@ pub(crate) fn paint_signal_row(
             window,
         );
     } else if radix == ValueRadix::Analog {
-        paint_analog_trace(row_bounds, signal, slice, viewport, color, theme, window);
+        paint_analog_trace(
+            row_bounds,
+            signal,
+            slice,
+            signed,
+            cached_numeric_range,
+            viewport,
+            color,
+            theme,
+            window,
+        );
     } else {
         paint_bus_trace(
-            row_bounds, signal, slice, radix, enum_table, viewport, color, mono_font, theme,
+            row_bounds, slice, radix, signed, enum_table, viewport, color, mono_font, theme,
             window, cx,
         );
     }
-    let _ = width_px;
 }
 
 fn segment_x_span(
@@ -702,13 +751,57 @@ fn segment_x_span(
     (x0, x1)
 }
 
+/// Advances `j` past a contiguous burst of dense sub-pixel transitions whose
+/// individual widths are `< break_width_px`, using binary search (`partition_point`)
+/// to jump across pixel buckets in O(log N) when thousands of transitions fall
+/// within the visible window.
+fn advance_dense_burst(
+    slice: &[Transition],
+    start_j: usize,
+    initial_end_x: f32,
+    break_width_px: f32,
+    viewport: &WaveformViewport,
+    width_px: f32,
+) -> (usize, f32) {
+    let mut j = start_j;
+    let mut band_end = initial_end_x;
+    let bucket_px = (break_width_px * 0.8).max(1.5);
+
+    while j < slice.len() {
+        let (nx0, nx1) = segment_x_span(slice, j, viewport, width_px);
+        if nx1 - nx0 >= break_width_px {
+            break;
+        }
+        band_end = band_end.max(nx1);
+
+        // If many transitions remain and the next pixel bucket contains multiple
+        // transitions, jump directly to the last transition in that bucket:
+        // none of the skipped transitions can be wider than `bucket_px < break_width_px`.
+        if j + 8 < slice.len() {
+            let bucket_end_x = (nx0 + bucket_px).min(width_px);
+            let bucket_end_ps = viewport.x_to_time_ps(bucket_end_x, width_px);
+            let rel_end = slice[j + 1..].partition_point(|t| t.time_ps <= bucket_end_ps);
+            if rel_end >= 2 {
+                let last_in_bucket = j + rel_end;
+                let (_, bx1) = segment_x_span(slice, last_in_bucket, viewport, width_px);
+                band_end = band_end.max(bx1.min(bucket_end_x));
+                j = last_in_bucket;
+                continue;
+            }
+        }
+        j += 1;
+    }
+
+    (j, band_end)
+}
+
 fn paint_single_bit_trace(
     row_bounds: Bounds<Pixels>,
     slice: &[Transition],
     is_clock: bool,
     viewport: &WaveformViewport,
     color: Hsla,
-    theme: &gpui_kit::component::Theme,
+    theme: WaveformPalette,
     window: &mut Window,
 ) {
     let origin_x = f32::from(row_bounds.origin.x);
@@ -733,16 +826,7 @@ fn paint_single_bit_trace(
         // guaranteed-visible activity marker/band so pin changes never vanish.
         if seg_w < 2.0 && (i + 1 < slice.len() || (i > 0 && seg_w > 0.0)) {
             let band_start = x0;
-            let mut band_end = x1;
-            let mut j = i + 1;
-            while j < slice.len() {
-                let (nx0, nx1) = segment_x_span(slice, j, viewport, width_px);
-                if nx1 - nx0 >= 2.5 {
-                    break;
-                }
-                band_end = band_end.max(nx1);
-                j += 1;
-            }
+            let (j, band_end) = advance_dense_burst(slice, i + 1, x1, 2.5, viewport, width_px);
             let raw_w = (band_end - band_start).max(0.0);
             let draw_w = raw_w.max(2.0).min(width_px);
             let draw_x = band_start.min((width_px - draw_w).max(0.0));
@@ -850,16 +934,40 @@ fn paint_single_bit_trace(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn push_hex_capsule(
+    builder: &mut PathBuilder,
+    left_x: f32,
+    right_x: f32,
+    slope: f32,
+    y_top: f32,
+    y_mid: f32,
+    y_bot: f32,
+    close: bool,
+) {
+    builder.move_to(point(px(left_x), px(y_mid)));
+    builder.line_to(point(px(left_x + slope), px(y_top)));
+    builder.line_to(point(px(right_x - slope), px(y_top)));
+    builder.line_to(point(px(right_x), px(y_mid)));
+    builder.line_to(point(px(right_x - slope), px(y_bot)));
+    builder.line_to(point(px(left_x + slope), px(y_bot)));
+    if close {
+        builder.close();
+    } else {
+        builder.line_to(point(px(left_x), px(y_mid)));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_bus_trace(
     row_bounds: Bounds<Pixels>,
-    signal: &WaveSignal,
     slice: &[Transition],
     radix: ValueRadix,
+    signed: bool,
     enum_table: Option<&EnumStateTable>,
     viewport: &WaveformViewport,
     color: Hsla,
     mono_font: &Font,
-    theme: &gpui_kit::component::Theme,
+    theme: WaveformPalette,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -871,6 +979,22 @@ fn paint_bus_trace(
     let y_bot = origin_y + row_h - 4.0;
     let y_mid = (y_top + y_bot) * 0.5;
 
+    // Batch all bus capsule fills and outlines per row into at most 5 PathBuilders
+    // instead of building 2 separate lyon_path tessellations per segment.
+    let mut fill_normal = PathBuilder::fill();
+    let mut has_fill_normal = false;
+    let mut fill_enum = PathBuilder::fill();
+    let mut has_fill_enum = false;
+    let mut fill_x = PathBuilder::fill();
+    let mut has_fill_x = false;
+    let mut outline_normal = PathBuilder::stroke(px(1.2));
+    let mut has_outline_normal = false;
+    let mut outline_x = PathBuilder::stroke(px(1.2));
+    let mut has_outline_x = false;
+
+    let mut labels: Vec<(f32, f32, ShapedLine)> = Vec::new();
+    let normal_text_color = theme.foreground.alpha(0.92);
+
     let mut i = 0usize;
     while i < slice.len() {
         let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
@@ -880,18 +1004,16 @@ fn paint_bus_trace(
         // zero-pixel bursts in multi-second traces) into a visible activity band.
         if seg_w < 4.5 && (i + 1 < slice.len() || (i > 0 && seg_w > 0.0)) {
             let band_start = x0;
-            let mut band_end = x1;
-            let mut any_x = slice[i].value.has_x();
-            let mut j = i + 1;
-            while j < slice.len() {
-                let (nx0, nx1) = segment_x_span(slice, j, viewport, width_px);
-                if nx1 - nx0 >= 5.0 {
-                    break;
-                }
-                any_x |= slice[j].value.has_x();
-                band_end = band_end.max(nx1);
-                j += 1;
-            }
+            let (j, band_end) = advance_dense_burst(slice, i + 1, x1, 5.0, viewport, width_px);
+            let burst_len = j - i;
+            // Check for X values accurately on small bursts and with bounded sampling on huge bursts.
+            let any_x = if burst_len <= 64 {
+                slice[i..j].iter().any(|t| t.value.has_x())
+            } else {
+                let stride = (burst_len / 64).max(1);
+                slice[i..j].iter().step_by(stride).any(|t| t.value.has_x())
+                    || slice[j - 1].value.has_x()
+            };
             let raw_w = (band_end - band_start).max(0.0);
             let draw_w = raw_w.max(2.0).min(width_px);
             let draw_x = band_start.min((width_px - draw_w).max(0.0));
@@ -933,94 +1055,134 @@ fn paint_bus_trace(
         let has_x = value.has_x();
         let is_decoded_enum = radix == ValueRadix::Enum
             && enum_table.is_some_and(|table| table.decode_value(value).is_some());
-        let seg_color = if has_x { theme.danger } else { color };
         let slope = 4.0_f32.min(seg_w * 0.35);
         let left_x = origin_x + x0;
         let right_x = origin_x + x1;
 
-        // Filled hexagonal bus capsule
-        let mut fill_path = PathBuilder::fill();
-        fill_path.move_to(point(px(left_x), px(y_mid)));
-        fill_path.line_to(point(px(left_x + slope), px(y_top)));
-        fill_path.line_to(point(px(right_x - slope), px(y_top)));
-        fill_path.line_to(point(px(right_x), px(y_mid)));
-        fill_path.line_to(point(px(right_x - slope), px(y_bot)));
-        fill_path.line_to(point(px(left_x + slope), px(y_bot)));
-        fill_path.close();
-        if let Ok(path) = fill_path.build() {
-            let fill_alpha = if has_x {
-                0.22
-            } else if is_decoded_enum {
-                0.16
+        if has_x {
+            push_hex_capsule(
+                &mut fill_x,
+                left_x,
+                right_x,
+                slope,
+                y_top,
+                y_mid,
+                y_bot,
+                true,
+            );
+            has_fill_x = true;
+            push_hex_capsule(
+                &mut outline_x,
+                left_x,
+                right_x,
+                slope,
+                y_top,
+                y_mid,
+                y_bot,
+                false,
+            );
+            has_outline_x = true;
+        } else {
+            if is_decoded_enum {
+                push_hex_capsule(
+                    &mut fill_enum,
+                    left_x,
+                    right_x,
+                    slope,
+                    y_top,
+                    y_mid,
+                    y_bot,
+                    true,
+                );
+                has_fill_enum = true;
             } else {
-                0.10
-            };
-            window.paint_path(path, seg_color.alpha(fill_alpha));
-        }
-
-        // Crisp hexagonal outline
-        let mut outline = PathBuilder::stroke(px(1.2));
-        outline.move_to(point(px(left_x), px(y_mid)));
-        outline.line_to(point(px(left_x + slope), px(y_top)));
-        outline.line_to(point(px(right_x - slope), px(y_top)));
-        outline.line_to(point(px(right_x), px(y_mid)));
-        outline.line_to(point(px(right_x - slope), px(y_bot)));
-        outline.line_to(point(px(left_x + slope), px(y_bot)));
-        outline.line_to(point(px(left_x), px(y_mid)));
-        if let Ok(path) = outline.build() {
-            window.paint_path(path, seg_color.alpha(0.88));
+                push_hex_capsule(
+                    &mut fill_normal,
+                    left_x,
+                    right_x,
+                    slope,
+                    y_top,
+                    y_mid,
+                    y_bot,
+                    true,
+                );
+                has_fill_normal = true;
+            }
+            push_hex_capsule(
+                &mut outline_normal,
+                left_x,
+                right_x,
+                slope,
+                y_top,
+                y_mid,
+                y_bot,
+                false,
+            );
+            has_outline_normal = true;
         }
 
         // Value label inside capsule when there's comfortable breathing room
         let inner_w = seg_w - slope * 2.0 - 6.0;
         if inner_w >= 18.0 {
-            let raw_text = value.format_with_enum(radix, signal.signed, enum_table);
+            let raw_text = value.format_with_enum(radix, signed, enum_table);
             let label = elide_monospace(&raw_text, inner_w, 6.8);
             if !label.is_empty() {
                 let text_color = if has_x {
                     theme.danger
                 } else {
-                    theme.foreground.alpha(0.92)
+                    normal_text_color
                 };
-                let shared = SharedString::from(label);
-                let run = TextRun {
-                    len: shared.len(),
-                    font: mono_font.clone(),
-                    color: text_color,
-                    background_color: None,
-                    underline: None,
-                    strikethrough: None,
-                };
-                let shaped = window
-                    .text_system()
-                    .shape_line(shared, px(11.5), &[run], None);
+                let shaped = shape_cached_label(&label, px(11.5), mono_font, text_color, window);
                 let text_w = f32::from(shaped.width());
                 if text_w <= inner_w + 2.0 {
                     let center_x = left_x + slope + 3.0 + (inner_w - text_w) * 0.5;
                     let text_y = origin_y + (row_h - 14.0) * 0.5;
-                    let _ = shaped.paint(
-                        point(px(center_x), px(text_y)),
-                        px(14.0),
-                        TextAlign::Left,
-                        None,
-                        window,
-                        cx,
-                    );
+                    labels.push((center_x, text_y, shaped));
                 }
             }
         }
 
         i += 1;
     }
+
+    if has_fill_normal && let Ok(path) = fill_normal.build() {
+        window.paint_path(path, color.alpha(0.10));
+    }
+    if has_fill_enum && let Ok(path) = fill_enum.build() {
+        window.paint_path(path, color.alpha(0.16));
+    }
+    if has_fill_x && let Ok(path) = fill_x.build() {
+        window.paint_path(path, theme.danger.alpha(0.22));
+    }
+    if has_outline_normal && let Ok(path) = outline_normal.build() {
+        window.paint_path(path, color.alpha(0.88));
+    }
+    if has_outline_x && let Ok(path) = outline_x.build() {
+        window.paint_path(path, theme.danger.alpha(0.88));
+    }
+
+    for (center_x, text_y, shaped) in labels {
+        let _ = shaped.paint(
+            point(px(center_x), px(text_y)),
+            px(14.0),
+            TextAlign::Left,
+            None,
+            window,
+            cx,
+        );
+    }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_analog_trace(
     row_bounds: Bounds<Pixels>,
     signal: &WaveSignal,
     slice: &[Transition],
+    signed: bool,
+    cached_numeric_range: Option<(f64, f64)>,
     viewport: &WaveformViewport,
     color: Hsla,
-    theme: &gpui_kit::component::Theme,
+    theme: WaveformPalette,
     window: &mut Window,
 ) {
     let origin_x = f32::from(row_bounds.origin.x);
@@ -1029,39 +1191,85 @@ fn paint_analog_trace(
     let row_h = f32::from(row_bounds.size.height);
     let y_top = origin_y + 4.0;
     let y_bot = origin_y + row_h - 4.0;
-    let (min_v, max_v) = signal.numeric_range().unwrap_or((0.0, 1.0));
-    let segments = slice.iter().enumerate().map(|(i, transition)| {
-        let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
-        (x0, x1, transition.value.to_f64(signal.signed))
-    });
-    paint_analog_step_segments(
-        origin_x,
-        y_top,
-        y_bot,
-        min_v,
-        max_v,
-        segments,
-        color,
-        theme.danger,
-        window,
-    );
+    let (min_v, max_v) = cached_numeric_range
+        .or_else(|| {
+            if signed == signal.signed {
+                signal.numeric_range()
+            } else {
+                let mut min_v = f64::INFINITY;
+                let mut max_v = f64::NEG_INFINITY;
+                for t in &signal.transitions {
+                    if let Some(v) = t.value.to_f64(signed) {
+                        min_v = min_v.min(v);
+                        max_v = max_v.max(v);
+                    }
+                }
+                (min_v <= max_v).then_some((min_v, max_v))
+            }
+        })
+        .unwrap_or((0.0, 1.0));
+    let max_segments = (width_px.ceil() as usize).saturating_mul(2).max(64);
+    if slice.len() <= max_segments {
+        let segments = slice.iter().enumerate().map(|(i, transition)| {
+            let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
+            (x0, x1, transition.value.to_f64(signed))
+        });
+        paint_analog_step_segments(
+            origin_x,
+            y_top,
+            y_bot,
+            min_v,
+            max_v,
+            segments,
+            color,
+            theme.danger,
+            window,
+        );
+    } else {
+        let cols = (width_px.ceil() as usize).clamp(32, 4096);
+        let mut downsampled = Vec::with_capacity(cols);
+        for col in 0..cols {
+            let x0 = col as f32;
+            let x1 = ((col + 1) as f32).min(width_px);
+            if x1 <= x0 {
+                break;
+            }
+            let t_mid = viewport.x_to_time_ps((x0 + x1) * 0.5, width_px);
+            let idx = slice
+                .partition_point(|t| t.time_ps <= t_mid)
+                .saturating_sub(1);
+            let val = slice.get(idx).and_then(|t| t.value.to_f64(signed));
+            downsampled.push((x0, x1, val));
+        }
+        paint_analog_step_segments(
+            origin_x,
+            y_top,
+            y_bot,
+            min_v,
+            max_v,
+            downsampled,
+            color,
+            theme.danger,
+            window,
+        );
+    }
 }
 
-fn elide_monospace(text: &str, max_width_px: f32, char_width_px: f32) -> String {
+fn elide_monospace(text: &str, max_width_px: f32, char_width_px: f32) -> Cow<'_, str> {
     let max_chars = (max_width_px / char_width_px).floor() as usize;
     if max_chars == 0 {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let count = text.chars().count();
     if count <= max_chars {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     if max_chars <= 2 {
-        return String::new();
+        return Cow::Borrowed("");
     }
     let mut out: String = text.chars().take(max_chars - 1).collect();
     out.push('…');
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]

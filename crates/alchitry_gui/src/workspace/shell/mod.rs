@@ -518,11 +518,12 @@ impl WorkspaceShell {
                     .await;
                 let updated = fps_window.update(cx, |_, window, cx| {
                     weak_shell.update(cx, |shell, cx| {
-                        if !shell.settings_store.settings().show_fps {
+                        let show_fps = shell.settings_store.settings().show_fps;
+                        if !show_fps && !shell.frame_rate.perf_log_enabled() {
                             return;
                         }
                         let sample = shell.frame_rate.sample(window, cx);
-                        if sample != shell.displayed_fps {
+                        if show_fps && sample != shell.displayed_fps {
                             shell.displayed_fps = sample;
                             cx.notify();
                         }
@@ -539,10 +540,77 @@ impl WorkspaceShell {
             let weak_shell = cx.entity().downgrade();
             let window_handle = window.window_handle();
             cx.spawn(async move |_, cx| {
+                use crate::services::{
+                    document::ExternalFileState,
+                    file_watcher::{DiskProbe, probe_file},
+                };
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(1500))
                         .await;
+                    let targets = window_handle
+                        .update(cx, |_, _, cx| {
+                            weak_shell
+                                .update(cx, |shell, _| {
+                                    if shell.dialog_modal_blocked() {
+                                        return None;
+                                    }
+                                    let project_target =
+                                        shell.shared.session.borrow().as_ref().map(|session| {
+                                            (
+                                                session.info.path.clone(),
+                                                shell.project_file_fingerprint.clone(),
+                                            )
+                                        })?;
+                                    let doc_targets = shell
+                                        .shared
+                                        .documents
+                                        .borrow()
+                                        .iter()
+                                        .filter(|doc| !doc.read_only)
+                                        .map(|doc| {
+                                            (
+                                                doc.path.clone(),
+                                                doc.disk_fingerprint().cloned(),
+                                                doc.external_state,
+                                            )
+                                        })
+                                        .collect::<Vec<_>>();
+                                    Some((project_target, doc_targets))
+                                })
+                                .ok()
+                                .flatten()
+                        })
+                        .ok();
+                    let Some(targets) = targets else {
+                        break;
+                    };
+                    let Some(((project_path, project_fp), doc_targets)) = targets else {
+                        continue;
+                    };
+                    let any_changed = cx
+                        .background_executor()
+                        .spawn(async move {
+                            if !matches!(
+                                probe_file(&project_path, project_fp.as_ref()),
+                                DiskProbe::Unchanged
+                            ) {
+                                return true;
+                            }
+                            doc_targets.into_iter().any(|(path, fp, state)| {
+                                match probe_file(&path, fp.as_ref()) {
+                                    DiskProbe::Unchanged => state != ExternalFileState::InSync,
+                                    DiskProbe::Deleted => state != ExternalFileState::DeletedOnDisk,
+                                    DiskProbe::Modified { .. }
+                                    | DiskProbe::MetadataOnlyChanged(_)
+                                    | DiskProbe::Unreadable => true,
+                                }
+                            })
+                        })
+                        .await;
+                    if !any_changed {
+                        continue;
+                    }
                     let updated = window_handle.update(cx, |_, window, cx| {
                         weak_shell.update(cx, |shell, cx| {
                             shell.check_external_file_changes(window, cx);
@@ -652,6 +720,39 @@ impl WorkspaceShell {
             });
         }
         for panel in &self.timing_panels {
+            panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
+        }
+    }
+
+    /// Targeted notification for live text edits in `file`, avoiding unnecessary
+    /// re-renders of unrelated panels (output log, waveform viewers, board sim,
+    /// other editor tabs, etc.) on every keystroke.
+    pub(crate) fn notify_panels_for_document_edit(&self, file: FileId, cx: &mut Context<Self>) {
+        self.project_panel.update(cx, |_, cx| cx.notify());
+        for entry in &self.editor_panels {
+            if entry.panel.read(cx).file == file {
+                entry.panel.update(cx, |panel, cx| {
+                    panel.notify_tab_group(cx);
+                    cx.notify();
+                });
+            }
+        }
+        for panel in &self.hardware_debuggers {
+            panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
+        }
+        for panel in &self.sv_preview_panels {
+            panel.update(cx, |panel, cx| {
+                panel.notify_tab_group(cx);
+                cx.notify();
+            });
+        }
+        for panel in &self.pin_planners {
             panel.update(cx, |panel, cx| {
                 panel.notify_tab_group(cx);
                 cx.notify();

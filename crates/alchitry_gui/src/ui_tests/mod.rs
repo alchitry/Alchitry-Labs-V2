@@ -13,6 +13,7 @@ mod language_features;
 mod loader;
 mod navigation;
 mod output_and_summary;
+mod perf_bench;
 mod pin_planner;
 mod project_creation;
 mod project_panel;

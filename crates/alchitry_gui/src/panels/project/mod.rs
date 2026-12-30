@@ -78,6 +78,7 @@ pub(crate) struct ProjectPanel {
     hierarchy_scroll: SmoothScrollHandle,
     mode: SidebarMode,
     tree_state: TreeViewState,
+    cached_project_tree: Option<(std::path::PathBuf, u64, usize, usize, TreeNode)>,
     hierarchy_tree_state: TreeViewState,
     selected_file: Option<FileId>,
     pub(super) selected_hierarchy_key: Option<String>,
@@ -104,6 +105,7 @@ impl ProjectPanel {
             hierarchy_scroll: SmoothScrollHandle::default(),
             mode: SidebarMode::Files,
             tree_state: TreeViewState::default(),
+            cached_project_tree: None,
             hierarchy_tree_state: TreeViewState::default(),
             selected_file: None,
             selected_hierarchy_key: None,
@@ -120,6 +122,7 @@ impl ProjectPanel {
     pub(crate) fn reset_for_project(&mut self) {
         self.scroll.reset_to_origin();
         self.hierarchy_scroll.reset_to_origin();
+        self.cached_project_tree = None;
         self.hierarchy_tree_state = TreeViewState::default();
         self.selected_file = None;
         self.selected_hierarchy_key = None;
@@ -672,14 +675,42 @@ impl ProjectPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let session = self.shared.session.borrow();
+        let (has_project, board_family) = {
+            let session = self.shared.session.borrow();
+            if let Some(session) = session.as_ref() {
+                let generation = session.analysis.generation();
+                let files_len = session.info.files.len();
+                let cores_len = session.info.ip_cores.len();
+                let cache_hit = self.cached_project_tree.as_ref().is_some_and(
+                    |(path, cached_gen, f_len, c_len, _)| {
+                        *path == session.info.path
+                            && *cached_gen == generation
+                            && *f_len == files_len
+                            && *c_len == cores_len
+                    },
+                );
+                if !cache_hit {
+                    let tree = build_project_tree(session);
+                    let mut default_collapsed = HashSet::new();
+                    collect_default_collapsed_keys(&tree, &mut default_collapsed);
+                    self.tree_state.seed_collapsed(default_collapsed);
+                    self.cached_project_tree = Some((
+                        session.info.path.clone(),
+                        generation,
+                        files_len,
+                        cores_len,
+                        tree,
+                    ));
+                }
+                (true, session.info.board.map(|board| board.family()))
+            } else {
+                self.cached_project_tree = None;
+                (false, None)
+            }
+        };
         let mut content = div().flex().flex_col().gap_0p5().p_2().text_sm();
-        if let Some(session) = session.as_ref() {
-            let tree = build_project_tree(session);
-            let mut default_collapsed = HashSet::new();
-            collect_default_collapsed_keys(&tree, &mut default_collapsed);
-            self.tree_state.seed_collapsed(default_collapsed);
-            let item = self.tree_item(&tree, file_severities, active_file, cx);
+        if let Some((_, _, _, _, tree)) = &self.cached_project_tree {
+            let item = self.tree_item(tree, file_severities, active_file, cx);
             content = content.child(
                 TreeView::new("project-tree", vec![item], Self::tree_state_mut)
                     .indent_step(14.0)
@@ -693,12 +724,6 @@ impl ProjectPanel {
                     .child("Open or create a project"),
             );
         }
-        let has_project = session.is_some();
-        let board_family = session
-            .as_ref()
-            .and_then(|session| session.info.board)
-            .map(|board| board.family());
-        drop(session);
 
         let action_context = self.focus_handle.clone();
         let scroll_area = div()

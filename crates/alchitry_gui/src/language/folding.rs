@@ -18,55 +18,89 @@ fn line_for_offset(starts: &[usize], offset: usize) -> usize {
 }
 
 pub(super) fn lucid_fold_ranges(text: &str) -> Vec<FoldRange> {
-    use lucid_syntax::{SyntaxElement, SyntaxKind as Kind};
-    let starts = line_starts(text);
-    let mut stack: Vec<usize> = Vec::new();
+    use lucid_syntax::SyntaxKind as Kind;
+
+    let mut brace_stack: Vec<usize> = Vec::new();
+    // Each paren entry is `(start_line, is_foldable)`.
+    let mut paren_stack: Vec<(usize, bool)> = Vec::new();
     let mut folds = Vec::new();
-    let parsed = lucid_syntax::parse(text);
-    for element in parsed.syntax_node().descendants_with_tokens() {
-        match element {
-            SyntaxElement::Token(token) => {
-                let range = token.text_range();
-                let start = usize::from(range.start());
-                let end = usize::from(range.end());
-                match token.kind() {
-                    Kind::L_BRACE | Kind::C_OPEN | Kind::X_OPEN => {
-                        stack.push(line_for_offset(&starts, start))
-                    }
-                    Kind::R_BRACE => {
-                        if let Some(start_line) = stack.pop() {
-                            let end_line = line_for_offset(&starts, start);
-                            if end_line.saturating_sub(start_line) >= 2 {
-                                folds.push(FoldRange::new(start_line, end_line));
-                            }
-                        }
-                    }
-                    Kind::BLOCK_COMMENT => {
-                        let start_line = line_for_offset(&starts, start);
-                        let end_line = line_for_offset(&starts, end.saturating_sub(1));
-                        if end_line.saturating_sub(start_line) >= 2 {
-                            folds.push(FoldRange::new(start_line, end_line));
-                        }
-                    }
-                    _ => {}
+    let mut offset = 0usize;
+    let mut line = 0usize;
+    let mut in_module_header = false;
+    let mut prev_sig_kind: Option<Kind> = None;
+
+    for token in lucid_syntax::lex(text) {
+        let len = u32::from(token.len) as usize;
+        let start = offset;
+        offset += len;
+        let start_line = line;
+
+        match token.kind {
+            Kind::NEWLINE => {
+                line += 1;
+                continue;
+            }
+            Kind::WHITESPACE | Kind::COMMENT => {
+                continue;
+            }
+            Kind::BLOCK_COMMENT => {
+                let newlines = text[start..offset].bytes().filter(|&b| b == b'\n').count();
+                if newlines >= 2 {
+                    folds.push(FoldRange::new(start_line, start_line + newlines));
+                }
+                line += newlines;
+                continue;
+            }
+            Kind::MODULE_KW | Kind::TESTBENCH_KW | Kind::GLOBAL_KW | Kind::HLS_KW => {
+                in_module_header = true;
+            }
+            Kind::TYPE_ID if brace_stack.is_empty() && &text[start..offset] == "hls" => {
+                in_module_header = true;
+            }
+            Kind::L_BRACE => {
+                in_module_header = false;
+                brace_stack.push(start_line);
+            }
+            Kind::C_OPEN | Kind::X_OPEN => {
+                brace_stack.push(start_line);
+            }
+            Kind::R_BRACE => {
+                if let Some(open_line) = brace_stack.pop()
+                    && start_line.saturating_sub(open_line) >= 2
+                {
+                    folds.push(FoldRange::new(open_line, start_line));
                 }
             }
-            SyntaxElement::Node(node)
-                if matches!(
-                    node.kind(),
-                    Kind::PARAM_LIST | Kind::PORT_LIST | Kind::INST_CONS
-                ) =>
-            {
-                let range = node.text_range();
-                let start_line = line_for_offset(&starts, usize::from(range.start()));
-                let end_line = line_for_offset(&starts, usize::from(range.end()).saturating_sub(1));
-                if end_line > start_line {
-                    folds.push(FoldRange::new(start_line, end_line));
+            Kind::HASH_PAREN => {
+                // Parameter list `#(...)`
+                paren_stack.push((start_line, true));
+            }
+            Kind::L_PAREN => {
+                // Module/testbench port list `(...)` is foldable immediately;
+                // instantiation connection lists `(...)` become foldable as soon
+                // as a `.port(...)` or `#PARAM(...)` entry is seen inside.
+                paren_stack.push((start_line, in_module_header));
+            }
+            Kind::DOT | Kind::HASH => {
+                if matches!(prev_sig_kind, Some(Kind::L_PAREN | Kind::COMMA))
+                    && let Some(top) = paren_stack.last_mut()
+                {
+                    top.1 = true;
                 }
             }
-            SyntaxElement::Node(_) => {}
+            Kind::R_PAREN => {
+                if let Some((open_line, foldable)) = paren_stack.pop()
+                    && foldable
+                    && start_line > open_line
+                {
+                    folds.push(FoldRange::new(open_line, start_line));
+                }
+            }
+            _ => {}
         }
+        prev_sig_kind = Some(token.kind);
     }
+
     folds.sort_by_key(|fold| fold.start_line);
     folds.dedup_by_key(|fold| fold.start_line);
     folds

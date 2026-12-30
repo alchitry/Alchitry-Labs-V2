@@ -8,6 +8,8 @@ pub(crate) mod search_bar;
 pub(crate) use chrome::EditorChrome;
 pub(crate) use code_actions_popover::{CodeActionRow, CodeActionsPopover};
 pub(crate) use hover_popover::{HoverQuickFix, MarkdownHoverPopover};
-pub(crate) use minimap::{Minimap, MinimapState, horizontal_only_scrollbar_renderer};
+pub(crate) use minimap::{
+    Minimap, MinimapSource, MinimapState, horizontal_only_scrollbar_renderer,
+};
 pub(crate) use rename_popover::RenameSymbolPopover;
 pub(crate) use search_bar::EditorSearchBar;

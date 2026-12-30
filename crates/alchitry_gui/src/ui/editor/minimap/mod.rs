@@ -69,25 +69,45 @@ pub(crate) struct MinimapState {
 }
 
 impl MinimapState {
+    pub(crate) fn cached_source(&self) -> Option<Rc<MinimapSource>> {
+        self.source.as_ref().cloned()
+    }
+
+    pub(crate) fn needs_source_refresh(&self, revision: u64, foreground: Hsla) -> bool {
+        self.cached_revision != Some(revision)
+            || self.cached_foreground != Some(foreground)
+            || self.source.is_none()
+    }
+
+    pub(crate) fn install_source(
+        &mut self,
+        revision: u64,
+        foreground: Hsla,
+        source: MinimapSource,
+    ) -> Rc<MinimapSource> {
+        let rc = Rc::new(source);
+        self.source = Some(rc.clone());
+        self.cached_revision = Some(revision);
+        self.cached_foreground = Some(foreground);
+        self.cached_rows_key = None;
+        self.cached_rows_start = 0;
+        self.cached_rows.clear();
+        rc
+    }
+
     pub(crate) fn ensure_source(
         &mut self,
         revision: u64,
         foreground: Hsla,
         build: impl FnOnce() -> (String, Vec<(Range<usize>, Hsla)>),
     ) -> Rc<MinimapSource> {
-        if self.cached_revision != Some(revision)
-            || self.cached_foreground != Some(foreground)
-            || self.source.is_none()
-        {
+        if self.needs_source_refresh(revision, foreground) {
             let (text, spans) = build();
-            self.source = Some(Rc::new(MinimapSource::new(
-                revision, text, spans, foreground,
-            )));
-            self.cached_revision = Some(revision);
-            self.cached_foreground = Some(foreground);
-            self.cached_rows_key = None;
-            self.cached_rows_start = 0;
-            self.cached_rows.clear();
+            return self.install_source(
+                revision,
+                foreground,
+                MinimapSource::new(revision, text, spans, foreground),
+            );
         }
         self.source
             .as_ref()

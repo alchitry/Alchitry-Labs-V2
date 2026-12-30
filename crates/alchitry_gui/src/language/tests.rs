@@ -385,6 +385,22 @@ fn lucid_fold_ranges_cover_module_parameter_declarations() {
 }
 
 #[test]
+fn lucid_fold_ranges_cover_hls_pipeline_port_list() {
+    let text = concat!(
+        "#[backpressure]\n",
+        "hls pipeline fir (\n",
+        "    signed fixed<8, 8> stream input x,\n",
+        "    signed fixed<8, 8> stream output y\n",
+        ") {\n",
+        "    y = x\n",
+        "}\n",
+    );
+    let folds = lucid_fold_ranges(text);
+    assert!(folds.contains(&FoldRange::new(1, 4)));
+    assert!(folds.contains(&FoldRange::new(4, 6)));
+}
+
+#[test]
 fn fold_ranges_cover_lucid_sv_and_python_blocks() {
     let lucid = "module top () {\n    always {\n        led = 0\n    }\n}\n";
     let lucid_folds = lucid_fold_ranges(lucid);

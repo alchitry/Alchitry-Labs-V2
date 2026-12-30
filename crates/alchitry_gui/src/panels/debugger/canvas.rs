@@ -11,12 +11,14 @@ use gpui_kit::{component::ActiveTheme, *};
 use crate::{
     panels::simulation::{
         canvas::{
-            RULER_HEIGHT_PX, paint_ruler, paint_signal_row, signal_color, snap_to_nearest_edge,
+            RULER_HEIGHT_PX, WaveformPalette, paint_ruler, paint_signal_row_with_palette,
+            signal_color_palette, snap_to_nearest_edge,
         },
         state::WaveformViewport,
     },
     ui::waveform_graph::{
         DragPanInteraction, paint_time_ruler, paint_vertical_marker, pick_nice_step,
+        shape_cached_label,
     },
 };
 
@@ -29,8 +31,9 @@ pub(crate) type CanvasScrollCallback = Rc<dyn Fn(f32, &mut App)>;
 
 #[derive(Clone)]
 pub(crate) struct DebuggerCanvasRow {
-    pub(crate) signal: Option<WaveSignal>,
+    pub(crate) signal: Option<Arc<WaveSignal>>,
     pub(crate) radix: ValueRadix,
+    pub(crate) signed: bool,
     pub(crate) enabled: bool,
     pub(crate) selected: bool,
     pub(crate) has_trigger: bool,
@@ -104,8 +107,14 @@ impl Element for DebuggerWaveformCanvas {
         }
 
         let viewport = self.viewport.borrow().clone();
-        let theme = cx.theme().clone();
-        let mono_font = font(theme.mono_font_family.clone());
+        let (theme, mono_font, ui_font) = {
+            let t = cx.theme();
+            (
+                WaveformPalette::from_theme(t),
+                font(t.mono_font_family.clone()),
+                font(t.font_family.clone()),
+            )
+        };
         let ruler_bounds = Bounds::new(
             bounds.origin,
             size(bounds.size.width, px(DEBUGGER_RULER_HEIGHT_PX)),
@@ -258,22 +267,17 @@ impl Element for DebuggerWaveformCanvas {
 
                         if !row.enabled || row.signal.is_none() {
                             let note = if !row.enabled {
-                                SharedString::from("Masked off (BRAM reclaimed)")
+                                "Masked off (BRAM reclaimed)"
                             } else {
-                                SharedString::from("Not in last capture")
+                                "Not in last capture"
                             };
-                            let run = TextRun {
-                                len: note.len(),
-                                font: font(theme.font_family.clone()),
-                                color: theme.muted_foreground.alpha(0.55),
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            let shaped =
-                                window
-                                    .text_system()
-                                    .shape_line(note, px(11.0), &[run], None);
+                            let shaped = shape_cached_label(
+                                note,
+                                px(11.0),
+                                &ui_font,
+                                theme.muted_foreground.alpha(0.55),
+                                window,
+                            );
                             let _ = shaped.paint(
                                 point(
                                     body_bounds.origin.x + px(10.0),
@@ -292,11 +296,11 @@ impl Element for DebuggerWaveformCanvas {
                             let color = if row.has_trigger && signal.bits <= 1 {
                                 theme.warning
                             } else {
-                                signal_color(signal, &theme)
+                                signal_color_palette(signal, theme)
                             };
-                            paint_signal_row(
-                                row_bounds, signal, row.radix, None, &viewport, color, &mono_font,
-                                &theme, window, cx,
+                            paint_signal_row_with_palette(
+                                row_bounds, signal, row.radix, row.signed, None, None, &viewport,
+                                color, &mono_font, theme, window, cx,
                             );
                         }
                     }

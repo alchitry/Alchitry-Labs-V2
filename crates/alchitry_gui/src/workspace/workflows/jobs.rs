@@ -859,6 +859,9 @@ impl WorkspaceShell {
             event,
             JobEvent::Finished { .. } | JobEvent::Failed(_) | JobEvent::Cancelled
         );
+        let is_output_only = matches!(event, JobEvent::Output(_));
+        let is_status_or_load = matches!(event, JobEvent::Status(_) | JobEvent::Load(_));
+        let is_test_report = matches!(event, JobEvent::TestReport(_));
         let is_load = self.active_job_is_load;
         let is_simulation = self.active_job_is_simulation;
         let mut follow_up_load: Option<LoadTarget> = None;
@@ -1094,6 +1097,29 @@ impl WorkspaceShell {
                     panel.on_build_finished(cx);
                 });
             }
+        }
+        if is_output_only {
+            if !is_load {
+                self.output_panel.update(cx, |_, cx| cx.notify());
+                if is_simulation {
+                    for panel in &self.simulation_panels {
+                        panel.update(cx, |_, cx| cx.notify());
+                    }
+                }
+            }
+            return;
+        }
+        if is_status_or_load {
+            cx.notify();
+            return;
+        }
+        if is_test_report {
+            self.output_panel.update(cx, |_, cx| cx.notify());
+            for panel in &self.simulation_panels {
+                panel.update(cx, |panel, cx| panel.on_simulation_updated(cx));
+            }
+            cx.notify();
+            return;
         }
         if !is_load {
             self.notify_panels(cx);

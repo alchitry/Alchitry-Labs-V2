@@ -13,6 +13,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
+    time::Duration,
 };
 
 use alchitry_diagnostics::{Diagnostic as ProjectDiagnostic, FileId, Severity};
@@ -55,8 +56,8 @@ use crate::{
         settings::ScrollbarStyle,
     },
     ui::{
-        EditorChrome, EditorSearchBar, Minimap, MinimapState, PanelToolbar, SmoothEditorScroll,
-        SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
+        EditorChrome, EditorSearchBar, Minimap, MinimapSource, MinimapState, PanelToolbar,
+        SmoothEditorScroll, SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
         horizontal_only_scrollbar_renderer, primary_button, secondary_button, tab_close_button,
     },
     workspace::{
@@ -99,6 +100,7 @@ pub(crate) struct EditorTabPanel {
     smooth_scroll: SmoothEditorScroll,
     pub(crate) hover_scroll: SmoothScrollHandle,
     minimap_state: Rc<RefCell<MinimapState>>,
+    minimap_refresh_task: Option<Task<()>>,
     last_scrollbar_style: Option<ScrollbarStyle>,
     cached_char_advance: Option<(SharedString, Pixels, f64)>,
     cached_markers: Option<CachedMinimapMarkers>,
@@ -446,6 +448,7 @@ impl EditorTabPanel {
             smooth_scroll,
             hover_scroll: SmoothScrollHandle::default(),
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
+            minimap_refresh_task: None,
             last_scrollbar_style: None,
             cached_char_advance: None,
             cached_markers: None,
@@ -565,10 +568,16 @@ impl EditorTabPanel {
         {
             return;
         }
-        let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
+        let doc_meta = {
+            let documents = self.shared.documents.borrow();
+            documents
+                .get(self.file)
+                .map(|doc| (doc.id, doc.path.clone(), doc.role, doc.revision))
+        };
+        let Some((doc_id, doc_path, doc_role, doc_revision)) = doc_meta else {
             return;
         };
-        self.synced_revision = document.revision;
+        self.synced_revision = doc_revision;
         self.dismiss_symbol_hover(cx);
         self.dismiss_code_actions(None, cx);
         self.dismiss_rename_symbol(None, cx);
@@ -576,17 +585,17 @@ impl EditorTabPanel {
         self.clear_symbol_highlights(cx);
         if let Some(session) = self.shared.session.borrow().as_ref() {
             match session.analysis.update_document(
-                document.id,
-                document.path.clone(),
+                doc_id,
+                doc_path.clone(),
                 text,
-                document.role,
-                document.revision,
+                doc_role,
+                doc_revision,
             ) {
                 Ok(_) => {
                     *self.shared.status.borrow_mut() = format!(
                         "Analyzing {} · revision {}",
-                        document.path.display(),
-                        document.revision
+                        doc_path.display(),
+                        doc_revision
                     );
                 }
                 Err(error) => {
@@ -1240,6 +1249,55 @@ impl EditorTabPanel {
             })
             .detach();
     }
+
+    fn schedule_minimap_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.minimap_refresh_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let snapshot = this
+                .update(cx, |panel, cx| {
+                    let revision = panel
+                        .shared
+                        .documents
+                        .borrow()
+                        .get(panel.file)
+                        .map_or(panel.synced_revision, |document| document.revision);
+                    let foreground = cx.theme().foreground;
+                    let palette = crate::theme::current_syntax_palette();
+                    let language_id = panel.language_id;
+                    let text = panel.editor.read(cx).value().to_string();
+                    (revision, foreground, palette, language_id, text)
+                })
+                .ok();
+            let Some((revision, foreground, palette, language_id, text)) = snapshot else {
+                return;
+            };
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let spans =
+                        language::highlight_code_block_with_palette(language_id, &text, palette)
+                            .into_iter()
+                            .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
+                            .collect::<Vec<_>>();
+                    MinimapSource::new(revision, text, spans, foreground)
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.minimap_refresh_task = None;
+                panel
+                    .minimap_state
+                    .borrow_mut()
+                    .install_source(revision, foreground, built);
+                cx.notify();
+            });
+        });
+        self.minimap_refresh_task = Some(task);
+    }
 }
 
 impl Render for EditorTabPanel {
@@ -1289,8 +1347,19 @@ impl Render for EditorTabPanel {
                 .map_or(self.synced_revision, |document| document.revision);
             let foreground = cx.theme().foreground;
             let language_id = self.language_id;
-            let source =
-                self.minimap_state
+            let cached = self.minimap_state.borrow().cached_source();
+            let needs_refresh = self
+                .minimap_state
+                .borrow()
+                .needs_source_refresh(revision, foreground);
+            let source = match cached {
+                Some(existing) if needs_refresh => {
+                    self.schedule_minimap_refresh(cx);
+                    existing
+                }
+                Some(existing) => existing,
+                None => self
+                    .minimap_state
                     .borrow_mut()
                     .ensure_source(revision, foreground, || {
                         let text = self.editor.read(cx).value().to_string();
@@ -1299,7 +1368,8 @@ impl Render for EditorTabPanel {
                             .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
                             .collect::<Vec<_>>();
                         (text, spans)
-                    });
+                    }),
+            };
             let char_advance = match &self.cached_char_advance {
                 Some((family, size, advance))
                     if *family == mono_font_family && *size == mono_font_size =>
