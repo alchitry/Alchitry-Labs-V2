@@ -81,6 +81,11 @@ impl DocumentModel {
         &self.disk_text
     }
 
+    #[cfg(not(test))]
+    pub(crate) fn disk_fingerprint(&self) -> Option<&DiskFingerprint> {
+        self.disk_fingerprint.as_ref()
+    }
+
     pub(crate) fn disk_snapshot(&self) -> DocumentDiskSnapshot {
         DocumentDiskSnapshot {
             text: self.text.clone(),

@@ -60,7 +60,7 @@ pub(crate) use drag_reorder::{
 pub(crate) use dropdown_menu::LabsDropdownMenu;
 pub(crate) use editor::{
     CodeActionRow, CodeActionsPopover, EditorChrome, EditorSearchBar, HoverQuickFix,
-    MarkdownHoverPopover, Minimap, MinimapState, RenameSymbolPopover,
+    MarkdownHoverPopover, Minimap, MinimapSource, MinimapState, RenameSymbolPopover,
     horizontal_only_scrollbar_renderer,
 };
 pub(crate) use frame_rate::{FrameRateMonitor, FrameRateSample};

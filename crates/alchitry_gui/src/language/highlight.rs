@@ -9,7 +9,8 @@ use gpui_kit::{
 };
 
 use super::folding::{
-    acf_fold_ranges, lucid_fold_ranges, python_fold_ranges, sv_fold_ranges, tcl_fold_ranges,
+    LucidFoldTracker, acf_fold_ranges, lucid_fold_ranges, python_fold_ranges, sv_fold_ranges,
+    tcl_fold_ranges,
 };
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub(super) struct AlchitryHighlighter {
     pub(super) language: SharedString,
     pub(super) source: String,
     pub(super) tokens: Vec<(ByteRange<usize>, &'static str)>,
+    pub(super) cached_folds: Option<Vec<FoldRange>>,
 }
 
 pub(crate) fn highlighter_factory() -> InputHighlighterFactory {
@@ -30,6 +32,7 @@ pub(crate) fn highlighter_factory() -> InputHighlighterFactory {
                 language: SharedString::from(language),
                 source: String::new(),
                 tokens: Vec::new(),
+                cached_folds: None,
             }) as Box<dyn InputHighlighter>
         })
     })
@@ -104,6 +107,43 @@ fn styles_from_tokens(
     styles
 }
 
+fn rope_matches_str(rope: &Rope, expected: &str) -> bool {
+    if rope.len() != expected.len() {
+        return false;
+    }
+    let mut offset = 0usize;
+    let bytes = expected.as_bytes();
+    for chunk in rope.chunks() {
+        let chunk_bytes = chunk.as_bytes();
+        let end = offset + chunk_bytes.len();
+        if end > bytes.len() || &bytes[offset..end] != chunk_bytes {
+            return false;
+        }
+        offset = end;
+    }
+    offset == bytes.len()
+}
+
+fn lucid_tokens_and_folds_fast(
+    text: &str,
+) -> (Vec<(ByteRange<usize>, &'static str)>, Vec<FoldRange>) {
+    let mut offset = 0usize;
+    let lexed = lucid_syntax::lex(text);
+    let mut tokens = Vec::with_capacity(lexed.len() / 2);
+    let mut fold_tracker = LucidFoldTracker::new();
+    for token in lexed {
+        let start = offset;
+        offset += u32::from(token.len) as usize;
+        if start < offset {
+            fold_tracker.feed(token.kind, &text[start..offset]);
+            if let Some(kind) = lucid_regular_token_kind(token.kind) {
+                tokens.push((start..offset, kind));
+            }
+        }
+    }
+    (tokens, fold_tracker.finish())
+}
+
 impl InputHighlighter for AlchitryHighlighter {
     fn language(&self) -> SharedString {
         self.language.clone()
@@ -118,7 +158,17 @@ impl InputHighlighter for AlchitryHighlighter {
         _: &mut Context<EditorState>,
     ) {
         self.source = text.to_string();
-        self.tokens = tokens_for_language(self.language.as_ref(), &self.source);
+        if self.language.as_ref() == "lucid"
+            && !self.source.contains("hls")
+            && !self.source.contains("#[")
+        {
+            let (tokens, folds) = lucid_tokens_and_folds_fast(&self.source);
+            self.tokens = tokens;
+            self.cached_folds = Some(folds);
+        } else {
+            self.tokens = tokens_for_language(self.language.as_ref(), &self.source);
+            self.cached_folds = None;
+        }
     }
 
     fn styles(
@@ -130,13 +180,23 @@ impl InputHighlighter for AlchitryHighlighter {
     }
 
     fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
-        let source = text.to_string();
+        let matches_source = rope_matches_str(text, &self.source);
+        if matches_source && let Some(cached) = &self.cached_folds {
+            return cached.clone();
+        }
+        let owned;
+        let source = if matches_source {
+            self.source.as_str()
+        } else {
+            owned = text.to_string();
+            owned.as_str()
+        };
         match self.language.as_ref() {
-            "lucid" => lucid_fold_ranges(&source),
-            "acf" => acf_fold_ranges(&source),
-            "xdc" | "sdc" => tcl_fold_ranges(&source),
-            "verilog" | "systemverilog" => sv_fold_ranges(&source),
-            "python" => python_fold_ranges(&source),
+            "lucid" => lucid_fold_ranges(source),
+            "acf" => acf_fold_ranges(source),
+            "xdc" | "sdc" => tcl_fold_ranges(source),
+            "verilog" | "systemverilog" => sv_fold_ranges(source),
+            "python" => python_fold_ranges(source),
             _ => Vec::new(),
         }
     }
@@ -146,137 +206,165 @@ fn highlight_style(kind: &str) -> HighlightStyle {
     crate::theme::syntax_style(kind)
 }
 
+fn lucid_regular_token_kind(kind: lucid_syntax::SyntaxKind) -> Option<&'static str> {
+    use lucid_syntax::SyntaxKind as Kind;
+    match kind {
+        Kind::GLOBAL_KW | Kind::MODULE_KW | Kind::TESTBENCH_KW | Kind::HLS_KW => Some("module"),
+        Kind::INPUT_KW
+        | Kind::OUTPUT_KW
+        | Kind::INOUT_KW
+        | Kind::SIG_KW
+        | Kind::VAR_KW
+        | Kind::MEM_KW
+        | Kind::STREAM_KW
+        | Kind::DFF_KW
+        | Kind::CONST_KW
+        | Kind::ENUM_KW
+        | Kind::STRUCT_KW => Some("declaration"),
+        Kind::SIGNED_KW
+        | Kind::FIXED_KW
+        | Kind::FLOAT32_KW
+        | Kind::FLOAT16_KW
+        | Kind::BFLOAT16_KW => Some("signed"),
+        Kind::FUN_KW
+        | Kind::TEST_KW
+        | Kind::ALWAYS_KW
+        | Kind::IF_KW
+        | Kind::ELSE_KW
+        | Kind::CASE_KW
+        | Kind::REPEAT_KW
+        | Kind::WHILE_KW
+        | Kind::FOR_KW
+        | Kind::PAR_KW
+        | Kind::PIPELINE_KW => Some("keyword"),
+        Kind::DEFAULT_KW => Some("default_keyword"),
+        Kind::STRING => Some("string"),
+        Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
+        Kind::REAL => Some("real"),
+        Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
+        Kind::FUNCTION_ID => Some("function"),
+        Kind::CONST_ID => Some("constant"),
+        Kind::SPACE_ID => Some("namespace"),
+        Kind::SEMICOLON => Some("punctuation"),
+        Kind::HASH
+        | Kind::HASH_PAREN
+        | Kind::HASH_BRACKET
+        | Kind::ARROW
+        | Kind::DOT
+        | Kind::COMMA
+        | Kind::L_PAREN
+        | Kind::R_PAREN
+        | Kind::L_BRACKET
+        | Kind::R_BRACKET
+        | Kind::L_BRACE
+        | Kind::R_BRACE
+        | Kind::LT
+        | Kind::GT
+        | Kind::C_OPEN
+        | Kind::X_OPEN
+        | Kind::COLON
+        | Kind::EQ
+        | Kind::TILDE
+        | Kind::BANG
+        | Kind::MINUS
+        | Kind::PLUS
+        | Kind::STAR
+        | Kind::SLASH
+        | Kind::SHR
+        | Kind::SHL
+        | Kind::SHR_ARITH
+        | Kind::SHL_ARITH
+        | Kind::AMP
+        | Kind::CARET
+        | Kind::PIPE
+        | Kind::AND_AND
+        | Kind::OR_OR
+        | Kind::EQ_EQ
+        | Kind::NOT_EQ
+        | Kind::GE
+        | Kind::LE
+        | Kind::QUESTION => Some("operator"),
+        _ => None,
+    }
+}
+
 pub(super) fn lucid_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {
-    use lucid_syntax::{SyntaxElement, SyntaxKind as Kind};
-    let parsed = lucid_syntax::parse(text);
-    parsed
-        .syntax_node()
-        .descendants_with_tokens()
-        .filter_map(|element| {
-            let SyntaxElement::Token(token) = element else {
-                return None;
-            };
-            let range = token.text_range();
-            let start = usize::from(range.start());
-            let end = usize::from(range.end());
-            let in_attribute = token
-                .parent_ancestors()
-                .any(|parent| parent.kind() == Kind::ATTRIBUTE);
-            let is_attr_or_arg_name = in_attribute
-                && token.parent().is_some_and(|parent| {
-                    parent.kind() == Kind::NAME
-                        && parent
-                            .parent()
-                            .is_some_and(|gp| matches!(gp.kind(), Kind::ATTRIBUTE | Kind::ATTR_ARG))
-                });
-            let kind = if is_attr_or_arg_name {
-                Some("annotation")
-            } else if in_attribute {
-                match token.kind() {
-                    Kind::WHITESPACE | Kind::NEWLINE => None,
-                    Kind::STRING => Some("string"),
-                    Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
-                    Kind::REAL => Some("real"),
-                    Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
-                    Kind::FUNCTION_ID => Some("function"),
-                    Kind::CONST_ID => Some("constant"),
-                    Kind::SPACE_ID => Some("namespace"),
-                    _ => Some("annotation"),
+    // Fast path: standard RTL Lucid without attributes (`#[`) or `hls` modules
+    // needs zero CST parsing because every non-HLS keyword and literal is
+    // already classified directly by `lucid_syntax::lex`.
+    if !text.contains("hls") && !text.contains("#[") {
+        let mut offset = 0usize;
+        let lexed = lucid_syntax::lex(text);
+        let mut tokens = Vec::with_capacity(lexed.len() / 2);
+        for token in lexed {
+            let start = offset;
+            offset += u32::from(token.len) as usize;
+            if start < offset
+                && let Some(kind) = lucid_regular_token_kind(token.kind)
+            {
+                tokens.push((start..offset, kind));
+            }
+        }
+        return tokens;
+    }
+
+    use lucid_syntax::{SyntaxElement, SyntaxKind as Kind, SyntaxNode};
+
+    fn walk_lucid_node(
+        node: &SyntaxNode,
+        parent_kind: Option<Kind>,
+        attr_depth: usize,
+        tokens: &mut Vec<(ByteRange<usize>, &'static str)>,
+    ) {
+        let node_kind = node.kind();
+        let next_attr_depth = attr_depth + usize::from(node_kind == Kind::ATTRIBUTE);
+        for element in node.children_with_tokens() {
+            match element {
+                SyntaxElement::Node(child) => {
+                    walk_lucid_node(&child, Some(node_kind), next_attr_depth, tokens);
                 }
-            } else {
-                match token.kind() {
-                    Kind::GLOBAL_KW | Kind::MODULE_KW | Kind::TESTBENCH_KW | Kind::HLS_KW => {
-                        Some("module")
+                SyntaxElement::Token(token) => {
+                    let range = token.text_range();
+                    let start = usize::from(range.start());
+                    let end = usize::from(range.end());
+                    if start >= end {
+                        continue;
                     }
-                    Kind::PIPELINE_KW => {
-                        if token
-                            .parent()
-                            .is_some_and(|parent| parent.kind() == Kind::HLS_MODULE)
-                        {
-                            Some("module")
-                        } else {
-                            Some("keyword")
+                    let in_attribute = next_attr_depth > 0;
+                    let is_attr_or_arg_name = in_attribute
+                        && node_kind == Kind::NAME
+                        && matches!(parent_kind, Some(Kind::ATTRIBUTE | Kind::ATTR_ARG));
+                    let kind = if is_attr_or_arg_name {
+                        Some("annotation")
+                    } else if in_attribute {
+                        match token.kind() {
+                            Kind::WHITESPACE | Kind::NEWLINE => None,
+                            Kind::STRING => Some("string"),
+                            Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
+                            Kind::REAL => Some("real"),
+                            Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
+                            Kind::FUNCTION_ID => Some("function"),
+                            Kind::CONST_ID => Some("constant"),
+                            Kind::SPACE_ID => Some("namespace"),
+                            _ => Some("annotation"),
                         }
+                    } else if token.kind() == Kind::PIPELINE_KW && node_kind == Kind::HLS_MODULE {
+                        Some("module")
+                    } else {
+                        lucid_regular_token_kind(token.kind())
+                    };
+                    if let Some(kind) = kind {
+                        tokens.push((start..end, kind));
                     }
-                    Kind::INPUT_KW
-                    | Kind::OUTPUT_KW
-                    | Kind::INOUT_KW
-                    | Kind::SIG_KW
-                    | Kind::VAR_KW
-                    | Kind::MEM_KW
-                    | Kind::STREAM_KW
-                    | Kind::DFF_KW
-                    | Kind::CONST_KW
-                    | Kind::ENUM_KW
-                    | Kind::STRUCT_KW => Some("declaration"),
-                    Kind::SIGNED_KW
-                    | Kind::FIXED_KW
-                    | Kind::FLOAT32_KW
-                    | Kind::FLOAT16_KW
-                    | Kind::BFLOAT16_KW => Some("signed"),
-                    Kind::FUN_KW
-                    | Kind::TEST_KW
-                    | Kind::ALWAYS_KW
-                    | Kind::IF_KW
-                    | Kind::ELSE_KW
-                    | Kind::CASE_KW
-                    | Kind::REPEAT_KW
-                    | Kind::WHILE_KW
-                    | Kind::FOR_KW
-                    | Kind::PAR_KW => Some("keyword"),
-                    Kind::DEFAULT_KW => Some("default_keyword"),
-                    Kind::STRING => Some("string"),
-                    Kind::HEX | Kind::BIN | Kind::DEC | Kind::INT => Some("number"),
-                    Kind::REAL => Some("real"),
-                    Kind::COMMENT | Kind::BLOCK_COMMENT => Some("comment"),
-                    Kind::FUNCTION_ID => Some("function"),
-                    Kind::CONST_ID => Some("constant"),
-                    Kind::SPACE_ID => Some("namespace"),
-                    Kind::SEMICOLON => Some("punctuation"),
-                    Kind::HASH
-                    | Kind::HASH_PAREN
-                    | Kind::HASH_BRACKET
-                    | Kind::ARROW
-                    | Kind::DOT
-                    | Kind::COMMA
-                    | Kind::L_PAREN
-                    | Kind::R_PAREN
-                    | Kind::L_BRACKET
-                    | Kind::R_BRACKET
-                    | Kind::L_BRACE
-                    | Kind::R_BRACE
-                    | Kind::LT
-                    | Kind::GT
-                    | Kind::C_OPEN
-                    | Kind::X_OPEN
-                    | Kind::COLON
-                    | Kind::EQ
-                    | Kind::TILDE
-                    | Kind::BANG
-                    | Kind::MINUS
-                    | Kind::PLUS
-                    | Kind::STAR
-                    | Kind::SLASH
-                    | Kind::SHR
-                    | Kind::SHL
-                    | Kind::SHR_ARITH
-                    | Kind::SHL_ARITH
-                    | Kind::AMP
-                    | Kind::CARET
-                    | Kind::PIPE
-                    | Kind::AND_AND
-                    | Kind::OR_OR
-                    | Kind::EQ_EQ
-                    | Kind::NOT_EQ
-                    | Kind::GE
-                    | Kind::LE
-                    | Kind::QUESTION => Some("operator"),
-                    _ => None,
                 }
-            }?;
-            (start < end).then_some((start..end, kind))
-        })
-        .collect()
+            }
+        }
+    }
+
+    let parsed = lucid_syntax::parse(text);
+    let mut tokens = Vec::new();
+    walk_lucid_node(&parsed.syntax_node(), None, 0, &mut tokens);
+    tokens
 }
 
 pub(super) fn acf_tokens(text: &str) -> Vec<(ByteRange<usize>, &'static str)> {

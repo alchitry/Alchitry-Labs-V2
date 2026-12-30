@@ -56,8 +56,8 @@ use canvas::{CanvasInteractionState, ROW_HEIGHT_PX, RULER_HEIGHT_PX, WaveformCan
 pub(crate) use state::find_signal_by_id;
 pub(crate) use state::{
     ConsoleFilter, ConsoleSeverity, ExpandedBitsCache, SignalScopeFilter, SimulationModel,
-    SimulationRunState, VisibleRow, WaveformLoadState, extract_python_test_functions,
-    find_signal_with_kind, flatten_visible_rows, flatten_visible_rows_cached,
+    SimulationRunState, VisibleRow, VisibleRowsCache, WaveformLoadState,
+    extract_python_test_functions, find_signal_with_kind, flatten_visible_rows,
 };
 
 pub(crate) const SIMULATION_PANEL_CONTEXT: &str = "SimulationPanel";
@@ -105,6 +105,7 @@ pub(crate) struct SimulationPanel {
     pin_bounds: ReorderBoundsRegistry<usize>,
     canvas_interaction: Rc<RefCell<CanvasInteractionState>>,
     bit_children_cache: RefCell<ExpandedBitsCache>,
+    visible_rows_cache: RefCell<VisibleRowsCache>,
     signal_scroll_y: f32,
     pub(crate) console_editor: Entity<EditorState>,
     console_smooth_scroll: SmoothEditorScroll,
@@ -315,6 +316,7 @@ impl SimulationPanel {
             pin_bounds: ReorderBoundsRegistry::default(),
             canvas_interaction: Rc::new(RefCell::new(CanvasInteractionState::default())),
             bit_children_cache: RefCell::new(ExpandedBitsCache::default()),
+            visible_rows_cache: RefCell::new(VisibleRowsCache::default()),
             signal_scroll_y: 0.0,
             console_editor,
             console_smooth_scroll,
@@ -611,7 +613,7 @@ impl SimulationPanel {
     fn resolve_target_signal(
         wave: &LoadedWaveform,
         viewport: &state::WaveformViewport,
-    ) -> Option<(WaveSignal, bool)> {
+    ) -> Option<(Arc<WaveSignal>, bool)> {
         if let Some(id) = viewport.selected_signal_id.as_deref()
             && let Some(found) = find_signal_with_kind(wave, id)
         {
@@ -1469,14 +1471,15 @@ impl SimulationPanel {
             }
         };
 
-        let rows = Arc::new(flatten_visible_rows_cached(
+        let rows = self.visible_rows_cache.borrow_mut().get_or_build(
             &wave,
             &viewport,
             &mut self.bit_children_cache.borrow_mut(),
-        ));
+        );
         let total_content_h = rows.len() as f32 * ROW_HEIGHT_PX;
+        let max_scroll = (total_content_h - 120.0).max(0.0);
+        let scroll_y = self.signal_scroll_y.clamp(0.0, max_scroll);
         let inspect_ps = viewport.inspect_time_ps();
-        let scroll_y = self.signal_scroll_y;
         let view = cx.entity();
         let pinned_total = viewport.pinned_signals.len();
         let visible_pinned_count = rows
@@ -1498,10 +1501,43 @@ impl SimulationPanel {
         }
         let active_pin_drag = self.pin_drag.clone();
 
-        // Build left signal/value rows aligned pixel-for-pixel with WaveformCanvas
-        let mut signal_row_elements = Vec::with_capacity(rows.len());
-        let mut visible_pin_pos = 0usize;
-        for (row_idx, row) in rows.iter().enumerate() {
+        // Virtualize left signal/value rows identically to WaveformCanvas so large
+        // waveforms only build GPUI elements for the visible viewport window.
+        let viewport_h = f32::from(self.pin_bounds.viewport.get().size.height);
+        let effective_h = if viewport_h > 1.0 { viewport_h } else { 900.0 };
+        let first_visible = ((scroll_y / ROW_HEIGHT_PX).floor().max(0.0) as usize).min(rows.len());
+        let visible_count = (effective_h / ROW_HEIGHT_PX).ceil() as usize + 4;
+        let last_visible = first_visible.saturating_add(visible_count).min(rows.len());
+
+        let mut visible_pin_pos = rows[..first_visible]
+            .iter()
+            .filter(|row| {
+                matches!(
+                    row,
+                    VisibleRow::Signal {
+                        pinned_index: Some(_),
+                        ..
+                    }
+                )
+            })
+            .count();
+
+        let mut signal_row_elements =
+            Vec::with_capacity(last_visible.saturating_sub(first_visible) + 2);
+        if first_visible > 0 {
+            signal_row_elements.push(
+                div()
+                    .h(px(first_visible as f32 * ROW_HEIGHT_PX))
+                    .flex_none()
+                    .into_any_element(),
+            );
+        }
+        for (row_idx, row) in rows
+            .iter()
+            .enumerate()
+            .take(last_visible)
+            .skip(first_visible)
+        {
             match row {
                 VisibleRow::GroupHeader {
                     id,
@@ -1577,13 +1613,14 @@ impl SimulationPanel {
                     is_pinned,
                     is_bit_slice,
                     enum_table,
+                    ..
                 } => {
                     let sig_id = signal.id.clone();
                     let sig_id_for_expand = signal.id.clone();
                     let sig_id_for_pin = signal.id.clone();
                     let sig_id_for_menu = signal.id.clone();
-                    let sig_for_dblclick = signal.clone();
-                    let sig_for_menu = signal.clone();
+                    let sig_for_dblclick = Arc::clone(signal);
+                    let sig_for_menu = Arc::clone(signal);
                     let is_pinned = *is_pinned;
                     let is_bit_slice = *is_bit_slice;
                     let pinned_index = *pinned_index;
@@ -1646,7 +1683,6 @@ impl SimulationPanel {
                     let width_tag = (signal.bits > 1).then(|| format!("[{}]", signal.bits));
                     let current_override = viewport.radix_overrides.get(&signal.id).copied();
                     let view_for_menu = view.clone();
-                    let source_loc = self.resolve_signal_source(signal);
 
                     let pin_bounds_observer = pinned_index.map(|pin_idx| {
                         let slot_idx = visible_pin_pos;
@@ -1764,7 +1800,7 @@ impl SimulationPanel {
                                 }
                                 cx.notify();
                             }))
-                            .context_menu(move |menu, window, _cx| {
+                            .context_menu(move |menu, window, cx| {
                                 let sig_id_pin = sig_id_for_menu.clone();
                                 let pin_label = if is_pinned {
                                     "Unpin Signal"
@@ -1831,8 +1867,12 @@ impl SimulationPanel {
                                         );
                                     }
                                 }
-                                if source_loc.is_some() {
-                                    let sig_jump = sig_for_menu.clone();
+                                if view_for_menu
+                                    .read(cx)
+                                    .resolve_signal_source(&sig_for_menu)
+                                    .is_some()
+                                {
+                                    let sig_jump = Arc::clone(&sig_for_menu);
                                     menu =
                                         menu.item(PopupMenuItem::new("Jump to Source").on_click(
                                             window.listener_for(
@@ -1994,6 +2034,14 @@ impl SimulationPanel {
                     );
                 }
             }
+        }
+        if last_visible < rows.len() {
+            signal_row_elements.push(
+                div()
+                    .h(px((rows.len() - last_visible) as f32 * ROW_HEIGHT_PX))
+                    .flex_none()
+                    .into_any_element(),
+            );
         }
 
         let failure_time_ps = matches!(

@@ -1,5 +1,7 @@
 use std::{
     collections::VecDeque,
+    fs::OpenOptions,
+    io::{self, Write},
     time::{Duration, Instant},
 };
 
@@ -9,6 +11,130 @@ use gpui_kit::{
 };
 
 const WINDOW: Duration = Duration::from_millis(500);
+const PERF_LOG_ENV: &str = "ALCHITRY_PERF_LOG";
+const PERF_LOG_HEADER: &str = "elapsed_s,refresh_ms,fps,frames_on_time,frames_late,draw_count,draw_avg_ms,draw_p95_ms,draw_p99_ms,draw_max_ms,dirty_to_present_p95_ms,dirty_to_present_p99_ms,present_interval_p95_ms,present_interval_p99_ms,present_interval_max_ms";
+
+enum PerfLogSink {
+    Stderr,
+    File(std::fs::File),
+}
+
+impl PerfLogSink {
+    fn write_line(&mut self, line: &str) {
+        let _ = match self {
+            Self::Stderr => writeln!(io::stderr(), "{line}"),
+            Self::File(file) => writeln!(file, "{line}").and_then(|()| file.flush()),
+        };
+    }
+}
+
+struct PerfLogWriter {
+    started_at: Instant,
+    last_logged_at: Instant,
+    sink: PerfLogSink,
+}
+
+impl PerfLogWriter {
+    fn from_env(now: Instant) -> Option<Self> {
+        let target = std::env::var(PERF_LOG_ENV).ok()?;
+        let trimmed = target.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return None;
+        }
+        let mut sink = if trimmed.eq_ignore_ascii_case("stderr") || trimmed == "1" {
+            PerfLogSink::Stderr
+        } else {
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(trimmed)
+                .ok()?;
+            PerfLogSink::File(file)
+        };
+        sink.write_line(PERF_LOG_HEADER);
+        Some(Self {
+            started_at: now,
+            last_logged_at: now,
+            sink,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_log(
+        &mut self,
+        now: Instant,
+        baseline: &FrameDurationSnapshot,
+        current: &FrameDurationSnapshot,
+        sample: FrameRateSample,
+        on_time: u64,
+        late: u64,
+        draw_stats: (u64, f64, f64, f64, f64),
+        refresh_interval: Option<Duration>,
+    ) {
+        if now.saturating_duration_since(self.last_logged_at) < WINDOW {
+            return;
+        }
+        self.last_logged_at = now;
+
+        let (draw_count, draw_avg, draw_p95, draw_p99, draw_max) = draw_stats;
+        if draw_count == 0 && on_time == 0 && late == 0 {
+            return;
+        }
+
+        let (dirty_p95, dirty_p99) = if current.dirty_to_present_histogram.len()
+            > baseline.dirty_to_present_histogram.len()
+        {
+            let mut delta_dirty = current.dirty_to_present_histogram.clone();
+            if delta_dirty
+                .subtract(&baseline.dirty_to_present_histogram)
+                .is_ok()
+                && !delta_dirty.is_empty()
+            {
+                (
+                    delta_dirty.value_at_quantile(0.95) as f64 / 1e6,
+                    delta_dirty.value_at_quantile(0.99) as f64 / 1e6,
+                )
+            } else {
+                (0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0)
+        };
+
+        let (present_p95, present_p99, present_max) = if current.present_interval_histogram.len()
+            > baseline.present_interval_histogram.len()
+        {
+            let mut delta_present = current.present_interval_histogram.clone();
+            if delta_present
+                .subtract(&baseline.present_interval_histogram)
+                .is_ok()
+                && !delta_present.is_empty()
+            {
+                (
+                    delta_present.value_at_quantile(0.95) as f64 / 1e6,
+                    delta_present.value_at_quantile(0.99) as f64 / 1e6,
+                    delta_present.max() as f64 / 1e6,
+                )
+            } else {
+                (0.0, 0.0, 0.0)
+            }
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        let elapsed_s = now.saturating_duration_since(self.started_at).as_secs_f64();
+        let refresh_ms = refresh_interval
+            .unwrap_or(UNKNOWN_REFRESH_FRAME_BUDGET)
+            .as_secs_f64()
+            * 1000.0;
+
+        self.sink.write_line(&format!(
+            "{elapsed_s:.2},{refresh_ms:.2},{},{on_time},{late},{draw_count},{draw_avg:.3},{draw_p95:.3},{draw_p99:.3},{draw_max:.3},{dirty_p95:.3},{dirty_p99:.3},{present_p95:.3},{present_p99:.3},{present_max:.3}",
+            sample.fps
+        ));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FrameRateSample {
@@ -37,6 +163,7 @@ impl FrameRateSample {
 pub(crate) struct FrameRateMonitor {
     samples: VecDeque<(Instant, FrameDurationSnapshot)>,
     current: FrameRateSample,
+    perf_log: Option<PerfLogWriter>,
 }
 
 impl FrameRateMonitor {
@@ -46,7 +173,16 @@ impl FrameRateMonitor {
         let mut samples = VecDeque::with_capacity(4);
         samples.push_back((now, window.frame_duration_snapshot()));
         let current = effective_frame_rate(0.0, 0.0, 0, 0, refresh_interval);
-        Self { samples, current }
+        let perf_log = PerfLogWriter::from_env(now);
+        Self {
+            samples,
+            current,
+            perf_log,
+        }
+    }
+
+    pub(crate) fn perf_log_enabled(&self) -> bool {
+        self.perf_log.is_some()
     }
 
     pub(crate) fn current(&self) -> FrameRateSample {
@@ -75,7 +211,25 @@ impl FrameRateMonitor {
 
         let baseline = &self.samples.front().expect("just pushed").1;
         let current = &self.samples.back().expect("just pushed").1;
-        self.current = sample_between(baseline, current, refresh_interval);
+        let want_draw_quantiles = self
+            .perf_log
+            .as_ref()
+            .is_some_and(|log| now.saturating_duration_since(log.last_logged_at) >= WINDOW);
+        let (sample, on_time, late, draw_stats) =
+            sample_between(baseline, current, refresh_interval, want_draw_quantiles);
+        self.current = sample;
+        if let Some(perf_log) = self.perf_log.as_mut() {
+            perf_log.maybe_log(
+                now,
+                baseline,
+                current,
+                self.current,
+                on_time,
+                late,
+                draw_stats,
+                refresh_interval,
+            );
+        }
         self.current
     }
 }
@@ -84,19 +238,28 @@ fn sample_between(
     baseline: &FrameDurationSnapshot,
     current: &FrameDurationSnapshot,
     refresh_interval: Option<Duration>,
-) -> FrameRateSample {
-    let mut measured_frames = 0u64;
+    want_draw_quantiles: bool,
+) -> (FrameRateSample, u64, u64, (u64, f64, f64, f64, f64)) {
+    let mut on_time_frames = 0u64;
     let mut late_frames = 0u64;
     let mut total_work_ns = 0.0;
     let mut work_samples = 0u64;
 
     for cur in &current.by_refresh_interval {
-        let delta = baseline
+        let prev = baseline
             .by_refresh_interval
             .iter()
-            .find(|prev| prev.refresh_interval == cur.refresh_interval)
-            .map_or_else(|| cur.clone(), |prev| cur.since(prev));
-        measured_frames += delta.frames_on_time + delta.frames_late;
+            .find(|prev| prev.refresh_interval == cur.refresh_interval);
+        if let Some(prev) = prev
+            && cur.frames_on_time == prev.frames_on_time
+            && cur.frames_late == prev.frames_late
+            && cur.work.len() == prev.work.len()
+        {
+            // O(1) idle fast path: avoid cloning & subtracting the 20k-bucket work histogram.
+            continue;
+        }
+        let delta = prev.map_or_else(|| cur.clone(), |prev| cur.since(prev));
+        on_time_frames += delta.frames_on_time;
         late_frames += delta.frames_late;
         if !delta.work.is_empty() {
             let count = delta.work.len();
@@ -105,30 +268,49 @@ fn sample_between(
         }
     }
 
+    let measured_frames = on_time_frames + late_frames;
     let avg_work_ns = if work_samples > 0 {
         total_work_ns / work_samples as f64
     } else {
         0.0
     };
 
-    let mut delta_draw = current.draw_duration_histogram.clone();
-    let avg_draw_ns = if delta_draw
-        .subtract(&baseline.draw_duration_histogram)
-        .is_ok()
-        && !delta_draw.is_empty()
-    {
-        delta_draw.mean()
-    } else {
-        0.0
-    };
+    let (avg_draw_ns, draw_stats) =
+        if current.draw_duration_histogram.len() > baseline.draw_duration_histogram.len() {
+            let mut delta_draw = current.draw_duration_histogram.clone();
+            if delta_draw
+                .subtract(&baseline.draw_duration_histogram)
+                .is_ok()
+                && !delta_draw.is_empty()
+            {
+                let mean_ns = delta_draw.mean();
+                let stats = if want_draw_quantiles {
+                    (
+                        delta_draw.len(),
+                        mean_ns / 1e6,
+                        delta_draw.value_at_quantile(0.95) as f64 / 1e6,
+                        delta_draw.value_at_quantile(0.99) as f64 / 1e6,
+                        delta_draw.max() as f64 / 1e6,
+                    )
+                } else {
+                    (delta_draw.len(), mean_ns / 1e6, 0.0, 0.0, 0.0)
+                };
+                (mean_ns, stats)
+            } else {
+                (0.0, (0, 0.0, 0.0, 0.0, 0.0))
+            }
+        } else {
+            (0.0, (0, 0.0, 0.0, 0.0, 0.0))
+        };
 
-    effective_frame_rate(
+    let sample = effective_frame_rate(
         avg_work_ns,
         avg_draw_ns,
         measured_frames,
         late_frames,
         refresh_interval,
-    )
+    );
+    (sample, on_time_frames, late_frames, draw_stats)
 }
 
 fn effective_frame_rate(

@@ -235,6 +235,7 @@ pub(crate) struct HardwareDebuggerPanel {
     decim_input: Entity<InputState>,
     capture_split_state: Entity<ResizableState>,
     capture_scroll_y: f32,
+    capture_list_height: Rc<Cell<f32>>,
     pub(crate) selected_capture_row: Option<CaptureRowKey>,
     pub(crate) expanded_capture_signals: HashSet<String>,
     bit_children_cache: RefCell<ExpandedBitsCache>,
@@ -462,6 +463,7 @@ impl HardwareDebuggerPanel {
             decim_input,
             capture_split_state,
             capture_scroll_y: 0.0,
+            capture_list_height: Rc::new(Cell::new(0.0)),
             selected_capture_row: None,
             expanded_capture_signals: HashSet::new(),
             bit_children_cache: RefCell::new(ExpandedBitsCache::default()),
@@ -1159,7 +1161,10 @@ impl HardwareDebuggerPanel {
             return;
         };
         let sig = match key {
-            CaptureRowKey::Signal(path) => self.state.wave_signal(&path).cloned(),
+            CaptureRowKey::Signal(path) => self.state.wave_signal(&path).map(|s| {
+                let mut cache = self.bit_children_cache.borrow_mut();
+                cache.arc_for(&wave, s)
+            }),
             CaptureRowKey::Bit { path, bit } => self.state.wave_signal(&path).and_then(|parent| {
                 let mut cache = self.bit_children_cache.borrow_mut();
                 cache.bits_for(&wave, parent).get(bit as usize).cloned()
@@ -3147,8 +3152,25 @@ impl HardwareDebuggerPanel {
         let scroll_y = self.capture_scroll_y;
         let has_any_trigger = self.state.has_any_trigger();
 
+        let viewport_h = {
+            let measured = self.capture_list_height.get();
+            if measured > 1.0 { measured } else { 900.0 }
+        };
+        let first_visible = (scroll_y / DEBUGGER_ROW_HEIGHT_PX).floor().max(0.0) as usize;
+        let visible_count = (viewport_h / DEBUGGER_ROW_HEIGHT_PX).ceil() as usize + 3;
+        let last_visible = (first_visible + visible_count).min(visual_row_count);
+
         let mut canvas_rows = Vec::with_capacity(visual_row_count);
-        let mut signal_row_elements = Vec::with_capacity(visual_row_count);
+        let mut signal_row_elements: Vec<AnyElement> =
+            Vec::with_capacity((last_visible.saturating_sub(first_visible)) + 2);
+        if first_visible > 0 {
+            signal_row_elements.push(
+                div()
+                    .h(px(first_visible as f32 * DEBUGGER_ROW_HEIGHT_PX))
+                    .flex_none()
+                    .into_any_element(),
+            );
+        }
         let mut visual_row_keys = Vec::with_capacity(visual_row_count);
         let hover_bg = theme.muted.alpha(0.28);
         let wave_arc = self.state.last_waveform.clone();
@@ -3160,287 +3182,296 @@ impl HardwareDebuggerPanel {
             let trig_active = row.has_active_trigger();
             let value_radix = row.effective_value_radix();
             let canvas_radix = row.effective_canvas_radix();
-            let radix_label = radix_badge(row.radix);
             let can_expand = row.width > 1 && row.width <= MAX_EXPANDABLE_BIT_CHILDREN;
             let is_expanded = can_expand && self.expanded_capture_signals.contains(&row.lucid_path);
-            let raw_wave_sig = self.state.wave_signal(&row.lucid_path).cloned();
-            let mut wave_sig = raw_wave_sig.clone();
-            if let Some(sig) = wave_sig.as_mut() {
-                sig.signed = row.signed;
-            }
-            let value_text = if has_wave && row_enabled {
-                self.state
-                    .formatted_value_at(&row.lucid_path, inspect_ps, value_radix, row.signed)
-                    .unwrap_or_else(|| "—".to_owned())
-            } else {
-                "—".to_owned()
+            let raw_wave_sig = self.state.wave_signal(&row.lucid_path);
+            let wave_sig = match (&wave_arc, raw_wave_sig) {
+                (Some(wave), Some(sig)) => {
+                    Some(self.bit_children_cache.borrow_mut().arc_for(wave, sig))
+                }
+                _ => None,
             };
 
             let visual_idx = visual_row_keys.len();
             visual_row_keys.push(parent_key.clone());
             canvas_rows.push(DebuggerCanvasRow {
-                signal: wave_sig,
+                signal: wave_sig.clone(),
                 radix: canvas_radix,
+                signed: row.signed,
                 enabled: row_enabled,
                 selected: is_selected,
                 has_trigger: trig_active,
             });
 
-            let panel_for_radix = cx.entity();
-            let current_radix = row.radix;
-            let row_signed = row.signed;
-            let row_analog = row.analog;
-            let radix_cell: AnyElement = if row.width > 1 {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
-                    .child(
-                        dropdown_button(("dbg-radix", idx), radix_label, cx)
-                            .xsmall()
-                            .tooltip("Value display radix")
-                            .dropdown_menu(move |mut menu, _, _| {
-                                for &(r, lbl) in RADIX_CHOICES {
-                                    let panel = panel_for_radix.clone();
-                                    menu = menu.item(
-                                        PopupMenuItem::new(lbl)
-                                            .checked(r == current_radix)
-                                            .on_click(move |_, _, cx| {
-                                                panel.update(cx, |this, cx| {
-                                                    this.state.set_signal_radix(idx, r);
-                                                    cx.notify();
-                                                });
-                                            }),
-                                    );
-                                }
-                                menu
-                            }),
-                    )
-                    .child(
-                        toggle_button(("dbg-signed", idx), "±", row_signed, cx)
-                            .xsmall()
-                            .tooltip("Interpret as signed (two's complement)")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.toggle_signal_signed(idx);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        toggle_button(("dbg-analog", idx), "∿", row_analog, cx)
-                            .xsmall()
-                            .tooltip("Display as analog waveform")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.toggle_signal_analog(idx);
-                                cx.notify();
-                            })),
-                    )
-                    .into_any_element()
-            } else {
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("1b")
-                    .into_any_element()
-            };
-
-            let trig_cell: AnyElement = if row.width <= 1 {
-                let trig_label = trigger_rule_badge(row.bit_trigger(0));
-                toggle_button(("dbg-trig", idx), trig_label, trig_active, cx)
-                    .xsmall()
-                    .tooltip("Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.state.cycle_trigger_rule(idx);
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            } else {
-                let (summary_label, summary_tip) = multibit_trigger_summary(row);
-                let expand_for_trig = row.lucid_path.clone();
-                toggle_button(("dbg-trig", idx), summary_label, trig_active, cx)
-                    .xsmall()
-                    .tooltip(summary_tip)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        this.expanded_capture_signals
-                            .insert(expand_for_trig.clone());
-                        cx.notify();
-                    }))
-                    .into_any_element()
-            };
-
-            let row_bg = if is_selected {
-                theme.primary.alpha(0.10)
-            } else if visual_idx % 2 == 1 {
-                theme.muted.alpha(0.14)
-            } else {
-                theme.background
-            };
-            let expand_path = row.lucid_path.clone();
-            let click_key = parent_key;
-            let expand_control: AnyElement = if can_expand {
-                let chevron = if is_expanded {
-                    IconName::ChevronDown
+            if visual_idx >= first_visible && visual_idx < last_visible {
+                let radix_label = radix_badge(row.radix);
+                let value_text = if has_wave && row_enabled {
+                    wave_sig
+                        .as_deref()
+                        .and_then(|sig| sig.value_at(inspect_ps))
+                        .map(|val| val.format(value_radix, row.signed))
+                        .unwrap_or_else(|| "—".to_owned())
                 } else {
-                    IconName::ChevronRight
+                    "—".to_owned()
                 };
-                div()
-                    .id(("dbg-row-expand", idx))
-                    .test_support()
-                    .flex_none()
-                    .w(px(14.))
-                    .h(px(16.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .tooltip(move |window, cx| {
-                        crate::ui::labs_tooltip(
-                            if is_expanded {
-                                "Collapse bits"
-                            } else {
-                                "Expand individual bits"
-                            },
-                            window,
-                            cx,
-                        )
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.stop_propagation();
-                        if !this.expanded_capture_signals.remove(&expand_path) {
-                            this.expanded_capture_signals.insert(expand_path.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::new(chevron)
-                            .size(px(11.))
-                            .text_color(theme.muted_foreground),
-                    )
-                    .into_any_element()
-            } else {
-                div().flex_none().w(px(14.)).into_any_element()
-            };
 
-            signal_row_elements.push(
-                div()
-                    .id(("dbg-row", idx))
-                    .test_support()
-                    .h(px(DEBUGGER_ROW_HEIGHT_PX))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .px_2()
-                    .border_b_1()
-                    .border_color(theme.border.alpha(0.35))
-                    .bg(row_bg)
-                    .when(!row_enabled, |el| el.opacity(0.48))
-                    .hover(move |el| el.bg(hover_bg))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.selected_capture_row = Some(click_key.clone());
-                        cx.notify();
-                    }))
-                    .when(masking_enabled, |el| {
-                        let enabled = row.enabled;
-                        el.child(
-                            div()
-                                .w(px(22.))
-                                .flex()
-                                .justify_center()
-                                .flex_shrink_0()
-                                .child(
-                                    Checkbox::new(("dbg-en", idx))
-                                        .checked(enabled)
-                                        .accessibility_label(format!(
-                                            "Enable capture for {}",
-                                            row.lucid_path
-                                        ))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.state.toggle_signal_enabled(idx);
-                                            cx.notify();
-                                        })),
-                                ),
+                let panel_for_radix = cx.entity();
+                let current_radix = row.radix;
+                let row_signed = row.signed;
+                let row_analog = row.analog;
+                let radix_cell: AnyElement = if row.width > 1 {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_0p5()
+                        .child(
+                            dropdown_button(("dbg-radix", idx), radix_label, cx)
+                                .xsmall()
+                                .tooltip("Value display radix")
+                                .dropdown_menu(move |mut menu, _, _| {
+                                    for &(r, lbl) in RADIX_CHOICES {
+                                        let panel = panel_for_radix.clone();
+                                        menu = menu.item(
+                                            PopupMenuItem::new(lbl)
+                                                .checked(r == current_radix)
+                                                .on_click(move |_, _, cx| {
+                                                    panel.update(cx, |this, cx| {
+                                                        this.state.set_signal_radix(idx, r);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                        );
+                                    }
+                                    menu
+                                }),
                         )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .overflow_hidden()
-                            .child(expand_control)
-                            .child(
-                                div()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(if row_enabled {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .truncate()
-                                    .child(row.lucid_path.clone()),
+                        .child(
+                            toggle_button(("dbg-signed", idx), "±", row_signed, cx)
+                                .xsmall()
+                                .tooltip("Interpret as signed (two's complement)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.toggle_signal_signed(idx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            toggle_button(("dbg-analog", idx), "∿", row_analog, cx)
+                                .xsmall()
+                                .tooltip("Display as analog waveform")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.toggle_signal_analog(idx);
+                                    cx.notify();
+                                })),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("1b")
+                        .into_any_element()
+                };
+
+                let trig_cell: AnyElement = if row.width <= 1 {
+                    let trig_label = trigger_rule_badge(row.bit_trigger(0));
+                    toggle_button(("dbg-trig", idx), trig_label, trig_active, cx)
+                        .xsmall()
+                        .tooltip("Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.state.cycle_trigger_rule(idx);
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                } else {
+                    let (summary_label, summary_tip) = multibit_trigger_summary(row);
+                    let expand_for_trig = row.lucid_path.clone();
+                    toggle_button(("dbg-trig", idx), summary_label, trig_active, cx)
+                        .xsmall()
+                        .tooltip(summary_tip)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.expanded_capture_signals
+                                .insert(expand_for_trig.clone());
+                            cx.notify();
+                        }))
+                        .into_any_element()
+                };
+
+                let row_bg = if is_selected {
+                    theme.primary.alpha(0.10)
+                } else if visual_idx % 2 == 1 {
+                    theme.muted.alpha(0.14)
+                } else {
+                    theme.background
+                };
+                let expand_path = row.lucid_path.clone();
+                let click_key = parent_key;
+                let expand_control: AnyElement = if can_expand {
+                    let chevron = if is_expanded {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    };
+                    div()
+                        .id(("dbg-row-expand", idx))
+                        .test_support()
+                        .flex_none()
+                        .w(px(14.))
+                        .h(px(16.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .tooltip(move |window, cx| {
+                            crate::ui::labs_tooltip(
+                                if is_expanded {
+                                    "Collapse bits"
+                                } else {
+                                    "Expand individual bits"
+                                },
+                                window,
+                                cx,
                             )
-                            .when(row.width > 1, |el| {
-                                el.child(
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            if !this.expanded_capture_signals.remove(&expand_path) {
+                                this.expanded_capture_signals.insert(expand_path.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            Icon::new(chevron)
+                                .size(px(11.))
+                                .text_color(theme.muted_foreground),
+                        )
+                        .into_any_element()
+                } else {
+                    div().flex_none().w(px(14.)).into_any_element()
+                };
+
+                signal_row_elements.push(
+                    div()
+                        .id(("dbg-row", idx))
+                        .test_support()
+                        .h(px(DEBUGGER_ROW_HEIGHT_PX))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
+                        .px_2()
+                        .border_b_1()
+                        .border_color(theme.border.alpha(0.35))
+                        .bg(row_bg)
+                        .when(!row_enabled, |el| el.opacity(0.48))
+                        .hover(move |el| el.bg(hover_bg))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_capture_row = Some(click_key.clone());
+                            cx.notify();
+                        }))
+                        .when(masking_enabled, |el| {
+                            let enabled = row.enabled;
+                            el.child(
+                                div()
+                                    .w(px(22.))
+                                    .flex()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Checkbox::new(("dbg-en", idx))
+                                            .checked(enabled)
+                                            .accessibility_label(format!(
+                                                "Enable capture for {}",
+                                                row.lucid_path
+                                            ))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.state.toggle_signal_enabled(idx);
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .overflow_hidden()
+                                .child(expand_control)
+                                .child(
                                     div()
                                         .font_family(theme.mono_font_family.clone())
                                         .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .flex_shrink_0()
-                                        .child(format!("[{}]", row.width)),
+                                        .text_color(if row_enabled {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .truncate()
+                                        .child(row.lucid_path.clone()),
                                 )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .w(px(62.))
-                            .flex()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(trig_cell),
-                    )
-                    .child(
-                        div()
-                            .w(px(118.))
-                            .flex()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .child(radix_cell),
-                    )
-                    .child(
-                        div()
-                            .w(px(76.))
-                            .flex()
-                            .justify_end()
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .child(
-                                div()
-                                    .font_family(theme.mono_font_family.clone())
-                                    .text_xs()
-                                    .text_color(if has_wave && row_enabled {
-                                        theme.foreground
-                                    } else {
-                                        theme.muted_foreground
-                                    })
-                                    .truncate()
-                                    .child(value_text),
-                            ),
-                    ),
-            );
+                                .when(row.width > 1, |el| {
+                                    el.child(
+                                        div()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .flex_shrink_0()
+                                            .child(format!("[{}]", row.width)),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .w(px(62.))
+                                .flex()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(trig_cell),
+                        )
+                        .child(
+                            div()
+                                .w(px(118.))
+                                .flex()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .child(radix_cell),
+                        )
+                        .child(
+                            div()
+                                .w(px(76.))
+                                .flex()
+                                .justify_end()
+                                .flex_shrink_0()
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .font_family(theme.mono_font_family.clone())
+                                        .text_xs()
+                                        .text_color(if has_wave && row_enabled {
+                                            theme.foreground
+                                        } else {
+                                            theme.muted_foreground
+                                        })
+                                        .truncate()
+                                        .child(value_text),
+                                ),
+                        )
+                        .into_any_element(),
+                );
+            }
 
             if is_expanded {
                 let mut cache_borrow = self.bit_children_cache.borrow_mut();
-                let cached_bits: &[alchitry_waveform::WaveSignal] = if has_wave
+                let cached_bits: &[Arc<alchitry_waveform::WaveSignal>] = if has_wave
                     && row_enabled
-                    && let (Some(wave), Some(parent_sig)) = (&wave_arc, &raw_wave_sig)
+                    && let (Some(wave), Some(parent_sig)) = (&wave_arc, raw_wave_sig)
                 {
                     cache_borrow.bits_for(wave, parent_sig)
                 } else {
@@ -3453,29 +3484,34 @@ impl HardwareDebuggerPanel {
                     };
                     let bit_selected = self.selected_capture_row.as_ref() == Some(&bit_key);
                     let bit_wave = cached_bits.get(bit as usize).cloned();
+
+                    let bit_rule = row.bit_trigger(bit as usize);
+                    let bit_trig_active = bit_rule != TriggerRule::DontCare;
+                    let bit_visual_idx = visual_row_keys.len();
+                    visual_row_keys.push(bit_key.clone());
+                    canvas_rows.push(DebuggerCanvasRow {
+                        signal: bit_wave.clone(),
+                        radix: ValueRadix::Binary,
+                        signed: false,
+                        enabled: row_enabled,
+                        selected: bit_selected,
+                        has_trigger: bit_trig_active,
+                    });
+
+                    if bit_visual_idx < first_visible || bit_visual_idx >= last_visible {
+                        continue;
+                    }
+
                     let bit_value_text = if has_wave && row_enabled {
                         bit_wave
-                            .as_ref()
+                            .as_deref()
                             .and_then(|sig| sig.value_at(inspect_ps))
                             .map(|val| val.format(ValueRadix::Binary, false))
                             .unwrap_or_else(|| "—".to_owned())
                     } else {
                         "—".to_owned()
                     };
-
-                    let bit_rule = row.bit_trigger(bit as usize);
-                    let bit_trig_active = bit_rule != TriggerRule::DontCare;
                     let bit_trig_label = trigger_rule_badge(bit_rule);
-                    let bit_visual_idx = visual_row_keys.len();
-                    visual_row_keys.push(bit_key.clone());
-                    canvas_rows.push(DebuggerCanvasRow {
-                        signal: bit_wave,
-                        radix: ValueRadix::Binary,
-                        enabled: row_enabled,
-                        selected: bit_selected,
-                        has_trigger: bit_trig_active,
-                    });
-
                     let bit_row_bg = if bit_selected {
                         theme.primary.alpha(0.10)
                     } else if bit_visual_idx % 2 == 1 {
@@ -3582,12 +3618,24 @@ impl HardwareDebuggerPanel {
                                             .truncate()
                                             .child(bit_value_text),
                                     ),
-                            ),
+                            )
+                            .into_any_element(),
                     );
                 }
             }
         }
+        if last_visible < visual_row_count {
+            signal_row_elements.push(
+                div()
+                    .h(px(
+                        (visual_row_count - last_visible) as f32 * DEBUGGER_ROW_HEIGHT_PX
+                    ))
+                    .flex_none()
+                    .into_any_element(),
+            );
+        }
 
+        let capture_list_height = self.capture_list_height.clone();
         let signal_list_pane = div()
             .id("dbg-capture-signal-list")
             .test_support()
@@ -3646,14 +3694,22 @@ impl HardwareDebuggerPanel {
                     .child(div().w(px(76.)).flex().justify_end().child("Value")),
             )
             .child(
-                div().relative().flex_1().min_h_0().overflow_hidden().child(
-                    div()
-                        .w_full()
-                        .mt(px(-scroll_y))
-                        .flex()
-                        .flex_col()
-                        .children(signal_row_elements),
-                ),
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .child(BoundsObserver::new(move |bounds| {
+                        capture_list_height.set(f32::from(bounds.size.height));
+                    }))
+                    .child(
+                        div()
+                            .w_full()
+                            .mt(px(-scroll_y))
+                            .flex()
+                            .flex_col()
+                            .children(signal_row_elements),
+                    ),
             );
 
         let panel_for_change = cx.entity().downgrade();

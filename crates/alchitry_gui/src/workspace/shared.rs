@@ -113,6 +113,11 @@ pub(crate) struct SharedWorkspace {
     pub(crate) hierarchy_revision: Rc<Cell<u64>>,
     pub(crate) status: Rc<RefCell<String>>,
     pub(crate) job_output: Rc<RefCell<Vec<String>>>,
+    /// Monotonically incremented whenever `job_output` is mutated via `SharedWorkspace` helpers.
+    pub(crate) job_output_revision: Rc<Cell<u64>>,
+    /// Monotonically incremented whenever existing prefix lines in `job_output` are cleared,
+    /// replaced, or drained from the front (invalidating append-only incremental sync).
+    pub(crate) job_output_reset_revision: Rc<Cell<u64>>,
     pub(crate) last_build: Rc<RefCell<Option<BuildState>>>,
     pub(crate) timing_highlight: Rc<RefCell<Option<TimingEditorHighlight>>>,
     pub(crate) simulation: Rc<RefCell<SimulationModel>>,
@@ -123,4 +128,54 @@ pub(crate) struct SharedWorkspace {
     pub(crate) build_log_scrollbar: Rc<Cell<ScrollbarStyle>>,
     pub(crate) hardware_debugger_enabled: Rc<Cell<bool>>,
     pub(crate) debugger_probe_paths: Rc<RefCell<HashSet<String>>>,
+}
+
+impl SharedWorkspace {
+    pub(crate) fn clear_job_output(&self) {
+        self.job_output.borrow_mut().clear();
+        self.job_output_revision
+            .set(self.job_output_revision.get().wrapping_add(1));
+        self.job_output_reset_revision
+            .set(self.job_output_reset_revision.get().wrapping_add(1));
+    }
+
+    pub(crate) fn append_job_output(&self, output: &str, max_lines: usize) {
+        let mut lines = self.job_output.borrow_mut();
+        let prev_len = lines.len();
+        lines.extend(output.lines().map(str::to_owned));
+        let mut drained = false;
+        if lines.len() > max_lines {
+            let excess = lines.len() - max_lines;
+            lines.drain(0..excess);
+            drained = true;
+        }
+        if lines.len() != prev_len || drained {
+            self.job_output_revision
+                .set(self.job_output_revision.get().wrapping_add(1));
+            if drained {
+                self.job_output_reset_revision
+                    .set(self.job_output_reset_revision.get().wrapping_add(1));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_job_output(&self, next: Vec<String>) {
+        *self.job_output.borrow_mut() = next;
+        self.job_output_revision
+            .set(self.job_output_revision.get().wrapping_add(1));
+        self.job_output_reset_revision
+            .set(self.job_output_reset_revision.get().wrapping_add(1));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_job_output_lines(&self, extra: impl IntoIterator<Item = String>) {
+        let mut lines = self.job_output.borrow_mut();
+        let prev_len = lines.len();
+        lines.extend(extra);
+        if lines.len() != prev_len {
+            self.job_output_revision
+                .set(self.job_output_revision.get().wrapping_add(1));
+        }
+    }
 }

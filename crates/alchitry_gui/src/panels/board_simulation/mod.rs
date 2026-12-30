@@ -59,7 +59,6 @@ const DEFAULT_TARGET_RATE_HZ: u64 = 10_000;
 const DEFAULT_CAPTURE_SECONDS: f64 = 1.0;
 const MAX_CAPTURE_SECONDS: f64 = 3_600.0;
 const CAPTURE_SECOND_PRESETS: &[f64] = &[0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0];
-const UI_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureStatusTone {
@@ -1149,17 +1148,31 @@ impl BoardSimulationPanel {
         let generation = self.launch_generation;
         let window_handle = window.window_handle();
         let panel = cx.entity().downgrade();
+        let initial_interval = window
+            .refresh_interval(cx)
+            .unwrap_or(Duration::from_millis(16))
+            .clamp(Duration::from_millis(6), Duration::from_millis(16));
         self._poll_task = Some(cx.spawn(async move |_, cx| {
+            let mut poll_interval = initial_interval;
+            let mut last_tick = std::time::Instant::now();
             loop {
-                cx.background_executor().timer(UI_POLL_INTERVAL).await;
-                let keep_going = window_handle
+                cx.background_executor().timer(poll_interval).await;
+                let now = std::time::Instant::now();
+                let dt_secs = now.saturating_duration_since(last_tick).as_secs_f32();
+                last_tick = now;
+                let next_interval = window_handle
                     .update(cx, |_, window, cx| {
-                        panel
+                        let interval = window
+                            .refresh_interval(cx)
+                            .unwrap_or(Duration::from_millis(16))
+                            .clamp(Duration::from_millis(6), Duration::from_millis(16));
+                        let keep_going = panel
                             .update(cx, |this, cx| {
                                 if this.launch_generation != generation {
                                     return false;
                                 }
-                                let moved = this.interaction.borrow_mut().step_animations();
+                                let moved =
+                                    this.interaction.borrow_mut().step_animations_dt(dt_secs);
                                 let mut changed = moved;
                                 let latest = match &this.phase {
                                     BoardSimPhase::Running { sim: Some(sim), .. } => {
@@ -1178,12 +1191,15 @@ impl BoardSimulationPanel {
                                 }
                                 true
                             })
-                            .unwrap_or(false)
+                            .unwrap_or(false);
+                        keep_going.then_some(interval)
                     })
-                    .unwrap_or(false);
-                if !keep_going {
+                    .ok()
+                    .flatten();
+                let Some(interval) = next_interval else {
                     break;
-                }
+                };
+                poll_interval = interval;
             }
         }));
     }

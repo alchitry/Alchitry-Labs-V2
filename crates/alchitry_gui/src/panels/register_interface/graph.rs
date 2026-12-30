@@ -6,8 +6,8 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use gpui_kit::{component::ActiveTheme, *};
 
 use crate::ui::waveform_graph::{
-    DragPanInteraction, normalize_y, paint_analog_polyline, paint_time_ruler,
-    paint_vertical_marker, pick_nice_step,
+    DragPanInteraction, build_analog_polyline_paths, normalize_y, paint_time_ruler,
+    paint_vertical_marker, pick_nice_step, shape_cached_label,
 };
 
 use super::number::{Radix, format_value, raw_to_f64};
@@ -15,6 +15,125 @@ use super::number::{Radix, format_value, raw_to_f64};
 const GRAPH_RULER_HEIGHT_PX: f32 = 20.0;
 const GRAPH_VERTICAL_PAD_PX: f32 = 12.0;
 const MAX_POINTS_PER_SERIES: usize = 250_000;
+const MAX_CACHED_GRAPHS: usize = 32;
+const GRAPH_CHUNK_SIZE: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct GraphChunkSummary {
+    min_signed_rel: u16,
+    max_signed_rel: u16,
+    min_signed_raw: i32,
+    max_signed_raw: i32,
+    min_unsigned_rel: u16,
+    max_unsigned_rel: u16,
+    min_unsigned_raw: i32,
+    max_unsigned_raw: i32,
+}
+
+impl GraphChunkSummary {
+    #[inline]
+    fn from_first(raw: i32) -> Self {
+        Self {
+            min_signed_rel: 0,
+            max_signed_rel: 0,
+            min_signed_raw: raw,
+            max_signed_raw: raw,
+            min_unsigned_rel: 0,
+            max_unsigned_rel: 0,
+            min_unsigned_raw: raw,
+            max_unsigned_raw: raw,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, rel: u16, raw: i32) {
+        if raw < self.min_signed_raw {
+            self.min_signed_raw = raw;
+            self.min_signed_rel = rel;
+        }
+        if raw > self.max_signed_raw {
+            self.max_signed_raw = raw;
+            self.max_signed_rel = rel;
+        }
+        if (raw as u32) < (self.min_unsigned_raw as u32) {
+            self.min_unsigned_raw = raw;
+            self.min_unsigned_rel = rel;
+        }
+        if (raw as u32) > (self.max_unsigned_raw as u32) {
+            self.max_unsigned_raw = raw;
+            self.max_unsigned_rel = rel;
+        }
+    }
+
+    #[inline]
+    fn min_entry(&self, signed: bool) -> (usize, i32) {
+        if signed {
+            (usize::from(self.min_signed_rel), self.min_signed_raw)
+        } else {
+            (usize::from(self.min_unsigned_rel), self.min_unsigned_raw)
+        }
+    }
+
+    #[inline]
+    fn max_entry(&self, signed: bool) -> (usize, i32) {
+        if signed {
+            (usize::from(self.max_signed_rel), self.max_signed_raw)
+        } else {
+            (usize::from(self.max_unsigned_rel), self.max_unsigned_raw)
+        }
+    }
+}
+
+#[inline]
+fn raw_lt(a: i32, b: i32, signed: bool) -> bool {
+    if signed {
+        a < b
+    } else {
+        (a as u32) < (b as u32)
+    }
+}
+
+#[inline]
+fn raw_gt(a: i32, b: i32, signed: bool) -> bool {
+    if signed {
+        a > b
+    } else {
+        (a as u32) > (b as u32)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GraphPathCacheKey {
+    points_len: usize,
+    first_time_bits: u64,
+    last_time_bits: u64,
+    last_raw: i32,
+    x_offset_bits: u64,
+    x_scale_bits: u64,
+    origin_x_bits: u32,
+    y_top_bits: u32,
+    y_bot_bits: u32,
+    width_bits: u32,
+    fractional_bits: u32,
+    signed: bool,
+}
+
+#[derive(Clone)]
+struct CachedGraphPaths {
+    key: GraphPathCacheKey,
+    single_point: Option<(f32, f64)>,
+    fill_path: Option<Path>,
+    stroke_path: Option<Path>,
+    min_v: f64,
+    max_v: f64,
+    min_raw: Option<i32>,
+    max_raw: Option<i32>,
+}
+
+thread_local! {
+    static GRAPH_PATH_CACHE: RefCell<HashMap<(usize, u32), CachedGraphPaths>> =
+        RefCell::new(HashMap::new());
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct GraphPoint {
@@ -25,19 +144,64 @@ pub(crate) struct GraphPoint {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RealtimeGraphData {
     points: Vec<GraphPoint>,
+    /// Fixed-size (`GRAPH_CHUNK_SIZE`) min/max summaries aligned with `points`
+    /// so zoomed-out range scans and downsampling skip entire chunks in O(1).
+    chunks: Vec<GraphChunkSummary>,
 }
 
 impl RealtimeGraphData {
     pub(crate) fn push(&mut self, time_s: f64, raw_value: i32) {
         if self.points.len() >= MAX_POINTS_PER_SERIES {
-            let trim = MAX_POINTS_PER_SERIES / 10;
+            let trim_chunks = (MAX_POINTS_PER_SERIES / 10) / GRAPH_CHUNK_SIZE;
+            let trim = trim_chunks * GRAPH_CHUNK_SIZE;
             self.points.drain(..trim);
+            self.chunks.drain(..trim_chunks);
         }
+        let idx = self.points.len();
         self.points.push(GraphPoint { time_s, raw_value });
+        let rel = (idx % GRAPH_CHUNK_SIZE) as u16;
+        if rel == 0 {
+            self.chunks.push(GraphChunkSummary::from_first(raw_value));
+        } else if let Some(chunk) = self.chunks.last_mut() {
+            chunk.update(rel, raw_value);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.points.clear();
+        self.chunks.clear();
+    }
+
+    fn visible_raw_extrema(&self, first_idx: usize, last_idx: usize, signed: bool) -> (i32, i32) {
+        let first_raw = self.points[first_idx].raw_value;
+        let mut min_raw = first_raw;
+        let mut max_raw = first_raw;
+        let mut idx = first_idx;
+        let end = last_idx + 1;
+        while idx < end {
+            if idx.is_multiple_of(GRAPH_CHUNK_SIZE) && idx + GRAPH_CHUNK_SIZE <= end {
+                let chunk = &self.chunks[idx / GRAPH_CHUNK_SIZE];
+                let (_, cmin) = chunk.min_entry(signed);
+                let (_, cmax) = chunk.max_entry(signed);
+                if raw_lt(cmin, min_raw, signed) {
+                    min_raw = cmin;
+                }
+                if raw_gt(cmax, max_raw, signed) {
+                    max_raw = cmax;
+                }
+                idx += GRAPH_CHUNK_SIZE;
+            } else {
+                let raw = self.points[idx].raw_value;
+                if raw_lt(raw, min_raw, signed) {
+                    min_raw = raw;
+                }
+                if raw_gt(raw, max_raw, signed) {
+                    max_raw = raw;
+                }
+                idx += 1;
+            }
+        }
+        (min_raw, max_raw)
     }
 
     pub(crate) fn points(&self) -> &[GraphPoint] {
@@ -174,10 +338,6 @@ impl GraphLinkState {
         self.x_offset = self.max_offset();
     }
 
-    pub(crate) fn to_screen_x(&self, graph_x: f64) -> f32 {
-        ((graph_x - self.x_offset) * self.x_scale) as f32
-    }
-
     pub(crate) fn to_graph_x(&self, screen_x: f32) -> f64 {
         f64::from(screen_x) / self.x_scale + self.x_offset
     }
@@ -293,8 +453,38 @@ impl Element for RealtimeGraphCanvas {
             return;
         }
 
-        let theme = cx.theme().clone();
-        let mono_font = font(theme.mono_font_family.clone());
+        let data = self.data.borrow();
+        let points = data.points();
+        {
+            let mut link = self.link.borrow_mut();
+            if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                link.update_data_range(self.address, first.time_s, last.time_s, width_px);
+            } else {
+                link.viewport_width = width_px;
+                link.remove_data_range(self.address);
+            }
+        }
+
+        // Skip all ruler, gridline, chunk-scan, path-tessellation, and label work
+        // for graphs currently scrolled outside the visible viewport mask.
+        if !bounds.intersects(&window.content_mask().bounds) {
+            return;
+        }
+
+        let (bg, muted, border, primary, foreground, popover, is_dark, mono_font) = {
+            let t = cx.theme();
+            (
+                t.background,
+                t.muted,
+                t.border,
+                t.primary,
+                t.foreground,
+                t.popover,
+                t.is_dark(),
+                font(t.mono_font_family.clone()),
+            )
+        };
+        let muted_fg = cx.theme().muted_foreground;
         let ruler_bounds = Bounds::new(
             bounds.origin,
             size(bounds.size.width, px(GRAPH_RULER_HEIGHT_PX)),
@@ -308,8 +498,8 @@ impl Element for RealtimeGraphCanvas {
         );
 
         // Background & ruler chrome matching WaveformCanvas
-        window.paint_quad(fill(bounds, theme.background));
-        window.paint_quad(fill(ruler_bounds, theme.muted.alpha(0.32)));
+        window.paint_quad(fill(bounds, bg));
+        window.paint_quad(fill(ruler_bounds, muted.alpha(0.32)));
         window.paint_quad(fill(
             Bounds::new(
                 point(
@@ -318,20 +508,8 @@ impl Element for RealtimeGraphCanvas {
                 ),
                 size(bounds.size.width, px(1.0)),
             ),
-            theme.border.alpha(0.6),
+            border.alpha(0.6),
         ));
-
-        let data = self.data.borrow();
-        let points = data.points();
-        {
-            let mut link = self.link.borrow_mut();
-            if let (Some(first), Some(last)) = (points.first(), points.last()) {
-                link.update_data_range(self.address, first.time_s, last.time_s, width_px);
-            } else {
-                link.viewport_width = width_px;
-                link.remove_data_range(self.address);
-            }
-        }
 
         let (x_offset, x_scale, cursor_x, cursor_graph_x) = {
             let link = self.link.borrow();
@@ -360,8 +538,8 @@ impl Element for RealtimeGraphCanvas {
                     GRAPH_RULER_HEIGHT_PX,
                     true,
                     &mono_font,
-                    theme.muted_foreground,
-                    theme.border,
+                    muted_fg,
+                    border,
                     format_time_seconds,
                     window,
                     cx,
@@ -387,7 +565,7 @@ impl Element for RealtimeGraphCanvas {
                             point(plot_bounds.origin.x, px(y)),
                             size(plot_bounds.size.width, px(1.0)),
                         ),
-                        theme.border.alpha(0.25),
+                        border.alpha(0.25),
                     ));
                 }
             },
@@ -400,63 +578,206 @@ impl Element for RealtimeGraphCanvas {
                 .min(points.len().saturating_sub(1));
 
             if last_idx >= first_idx {
-                let mut min_v = f64::INFINITY;
-                let mut max_v = f64::NEG_INFINITY;
-                let mut screen_points = Vec::with_capacity(last_idx - first_idx + 1);
-                let link_ref = self.link.borrow();
-                for point in &points[first_idx..=last_idx] {
-                    let y_val = raw_to_f64(point.raw_value, self.fractional_bits, self.signed);
-                    if y_val < min_v {
-                        min_v = y_val;
-                    }
-                    if y_val > max_v {
-                        max_v = y_val;
-                    }
-                    screen_points.push((link_ref.to_screen_x(point.time_s), y_val));
-                }
-                drop(link_ref);
+                let first_pt = points[first_idx];
+                let last_pt = points[last_idx];
+                let cache_key = GraphPathCacheKey {
+                    points_len: last_idx - first_idx + 1,
+                    first_time_bits: first_pt.time_s.to_bits(),
+                    last_time_bits: last_pt.time_s.to_bits(),
+                    last_raw: last_pt.raw_value,
+                    x_offset_bits: x_offset.to_bits(),
+                    x_scale_bits: x_scale.to_bits(),
+                    origin_x_bits: origin_x.to_bits(),
+                    y_top_bits: y_top.to_bits(),
+                    y_bot_bits: y_bot.to_bits(),
+                    width_bits: width_px.to_bits(),
+                    fractional_bits: self.fractional_bits,
+                    signed: self.signed,
+                };
 
-                window.with_content_mask(
-                    Some(ContentMask {
-                        bounds: plot_bounds,
-                    }),
-                    |window| {
-                        paint_analog_polyline(
+                let cache_slot = (Rc::as_ptr(&self.data) as usize, self.address);
+                let cached = GRAPH_PATH_CACHE.with(|cache| {
+                    let map = cache.borrow();
+                    map.get(&cache_slot)
+                        .filter(|entry| entry.key == cache_key)
+                        .cloned()
+                });
+
+                let entry = if let Some(hit) = cached {
+                    hit
+                } else {
+                    let visible_len = last_idx - first_idx + 1;
+                    let (min_raw_val, max_raw_val) =
+                        data.visible_raw_extrema(first_idx, last_idx, self.signed);
+                    let min_v = raw_to_f64(min_raw_val, self.fractional_bits, self.signed);
+                    let max_v = raw_to_f64(max_raw_val, self.fractional_bits, self.signed);
+                    let min_raw = Some(min_raw_val);
+                    let max_raw = Some(max_raw_val);
+
+                    // When thousands of samples project onto the same screen columns,
+                    // collapse into 2px chronological min/max envelope buckets using
+                    // integer-only comparisons + 16-point chunk skipping so path
+                    // tessellation stays bounded and scanning 15k-250k points is O(width).
+                    let max_direct_points = (width_px.ceil() as usize).max(128);
+                    let y_span_v = (max_v - min_v).abs();
+                    let y_height_px = f64::from((y_bot - y_top).max(1.0));
+                    let flat_bucket_eps_v = if y_span_v > f64::EPSILON {
+                        (0.75 / y_height_px) * y_span_v
+                    } else {
+                        0.0
+                    };
+                    let screen_points = if visible_len <= max_direct_points {
+                        let mut out = Vec::with_capacity(visible_len);
+                        for pt in &points[first_idx..=last_idx] {
+                            let y_val = raw_to_f64(pt.raw_value, self.fractional_bits, self.signed);
+                            let sx = ((pt.time_s - x_offset) * x_scale) as f32;
+                            out.push((sx, y_val));
+                        }
+                        out
+                    } else {
+                        let bucket_px = 2.0_f64;
+                        let bucket_dt = bucket_px / x_scale;
+                        let signed = self.signed;
+                        let frac_bits = self.fractional_bits;
+                        let mut out = Vec::with_capacity((width_px.ceil() as usize).max(128));
+                        let mut idx = first_idx;
+                        let end = last_idx + 1;
+
+                        while idx < end {
+                            let start_t = points[idx].time_s;
+                            let bucket_idx = ((start_t - x_offset) / bucket_dt).floor();
+                            let bucket_end_t = x_offset + (bucket_idx + 1.0) * bucket_dt;
+
+                            let mut b_min_idx = idx;
+                            let mut b_min_raw = points[idx].raw_value;
+                            let mut b_max_idx = idx;
+                            let mut b_max_raw = b_min_raw;
+                            idx += 1;
+
+                            while idx < end && points[idx].time_s < bucket_end_t {
+                                if idx.is_multiple_of(GRAPH_CHUNK_SIZE)
+                                    && idx + GRAPH_CHUNK_SIZE <= end
+                                    && points[idx + GRAPH_CHUNK_SIZE - 1].time_s < bucket_end_t
+                                {
+                                    let chunk = &data.chunks[idx / GRAPH_CHUNK_SIZE];
+                                    let (cmin_rel, cmin_raw) = chunk.min_entry(signed);
+                                    let (cmax_rel, cmax_raw) = chunk.max_entry(signed);
+                                    if raw_lt(cmin_raw, b_min_raw, signed) {
+                                        b_min_raw = cmin_raw;
+                                        b_min_idx = idx + cmin_rel;
+                                    }
+                                    if raw_gt(cmax_raw, b_max_raw, signed) {
+                                        b_max_raw = cmax_raw;
+                                        b_max_idx = idx + cmax_rel;
+                                    }
+                                    idx += GRAPH_CHUNK_SIZE;
+                                } else {
+                                    let raw = points[idx].raw_value;
+                                    if raw_lt(raw, b_min_raw, signed) {
+                                        b_min_raw = raw;
+                                        b_min_idx = idx;
+                                    }
+                                    if raw_gt(raw, b_max_raw, signed) {
+                                        b_max_raw = raw;
+                                        b_max_idx = idx;
+                                    }
+                                    idx += 1;
+                                }
+                            }
+
+                            let min_y = raw_to_f64(b_min_raw, frac_bits, signed);
+                            let max_y = raw_to_f64(b_max_raw, frac_bits, signed);
+                            if b_min_idx == b_max_idx || (max_y - min_y) <= flat_bucket_eps_v {
+                                let sx = ((points[b_min_idx].time_s - x_offset) * x_scale) as f32;
+                                out.push((sx, (min_y + max_y) * 0.5));
+                            } else if b_min_idx < b_max_idx {
+                                let min_sx =
+                                    ((points[b_min_idx].time_s - x_offset) * x_scale) as f32;
+                                let max_sx =
+                                    ((points[b_max_idx].time_s - x_offset) * x_scale) as f32;
+                                out.push((min_sx, min_y));
+                                out.push((max_sx, max_y));
+                            } else {
+                                let max_sx =
+                                    ((points[b_max_idx].time_s - x_offset) * x_scale) as f32;
+                                let min_sx =
+                                    ((points[b_min_idx].time_s - x_offset) * x_scale) as f32;
+                                out.push((max_sx, max_y));
+                                out.push((min_sx, min_y));
+                            }
+                        }
+                        out
+                    };
+
+                    let (single_point, fill_path, stroke_path) = if screen_points.len() == 1 {
+                        (Some(screen_points[0]), None, None)
+                    } else {
+                        let (fp, sp) = build_analog_polyline_paths(
                             origin_x,
                             y_top,
                             y_bot,
                             min_v,
                             max_v,
                             &screen_points,
-                            theme.primary,
                             1.8,
-                            0.12,
-                            window,
+                            true,
                         );
+                        (None, fp, sp)
+                    };
+
+                    let built = CachedGraphPaths {
+                        key: cache_key,
+                        single_point,
+                        fill_path,
+                        stroke_path,
+                        min_v,
+                        max_v,
+                        min_raw,
+                        max_raw,
+                    };
+                    GRAPH_PATH_CACHE.with(|cache| {
+                        let mut map = cache.borrow_mut();
+                        if map.len() >= MAX_CACHED_GRAPHS && !map.contains_key(&cache_slot) {
+                            map.clear();
+                        }
+                        map.insert(cache_slot, built.clone());
+                    });
+                    built
+                };
+
+                let min_v = entry.min_v;
+                let max_v = entry.max_v;
+                let min_raw = entry.min_raw;
+                let max_raw = entry.max_raw;
+
+                window.with_content_mask(
+                    Some(ContentMask {
+                        bounds: plot_bounds,
+                    }),
+                    |window| {
+                        if let Some((x, val)) = entry.single_point {
+                            let y = normalize_y(val, min_v, max_v, y_top, y_bot);
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(origin_x + x - 3.0), px(y - 3.0)),
+                                    size(px(6.0), px(6.0)),
+                                ),
+                                px(3.0),
+                                primary,
+                                px(0.0),
+                                transparent_black(),
+                                BorderStyle::Solid,
+                            ));
+                        } else {
+                            if let Some(path) = entry.fill_path {
+                                window.paint_path(path, primary.alpha(0.12));
+                            }
+                            if let Some(path) = entry.stroke_path {
+                                window.paint_path(path, primary);
+                            }
+                        }
 
                         // Paint Y-axis min/max annotations in the left corner
-                        let max_raw = points[first_idx..=last_idx]
-                            .iter()
-                            .max_by(|a, b| {
-                                raw_to_f64(a.raw_value, self.fractional_bits, self.signed)
-                                    .total_cmp(&raw_to_f64(
-                                        b.raw_value,
-                                        self.fractional_bits,
-                                        self.signed,
-                                    ))
-                            })
-                            .map(|p| p.raw_value);
-                        let min_raw = points[first_idx..=last_idx]
-                            .iter()
-                            .min_by(|a, b| {
-                                raw_to_f64(a.raw_value, self.fractional_bits, self.signed)
-                                    .total_cmp(&raw_to_f64(
-                                        b.raw_value,
-                                        self.fractional_bits,
-                                        self.signed,
-                                    ))
-                            })
-                            .map(|p| p.raw_value);
                         let include_prefix = self.radix != Radix::Decimal;
                         if let Some(raw) = max_raw {
                             let text = format_value(
@@ -468,10 +789,10 @@ impl Element for RealtimeGraphCanvas {
                             );
                             paint_axis_label(
                                 point(plot_bounds.origin.x + px(6.0), px(y_top - 6.0)),
-                                text,
+                                &text,
                                 &mono_font,
-                                theme.muted_foreground,
-                                theme.background.alpha(0.75),
+                                muted_fg,
+                                bg.alpha(0.75),
                                 window,
                                 cx,
                             );
@@ -488,10 +809,10 @@ impl Element for RealtimeGraphCanvas {
                             );
                             paint_axis_label(
                                 point(plot_bounds.origin.x + px(6.0), px(y_bot - 10.0)),
-                                text,
+                                &text,
                                 &mono_font,
-                                theme.muted_foreground,
-                                theme.background.alpha(0.75),
+                                muted_fg,
+                                bg.alpha(0.75),
                                 window,
                                 cx,
                             );
@@ -512,10 +833,10 @@ impl Element for RealtimeGraphCanvas {
                         paint_vertical_marker(
                             bounds,
                             cx_px,
-                            theme.foreground.alpha(0.75),
+                            foreground.alpha(0.75),
                             time_label.as_deref(),
                             &mono_font,
-                            theme.background,
+                            bg,
                             window,
                             cx,
                         );
@@ -532,9 +853,9 @@ impl Element for RealtimeGraphCanvas {
                                         size(px(8.0), px(8.0)),
                                     ),
                                     px(4.0),
-                                    theme.foreground,
+                                    foreground,
                                     px(1.5),
-                                    theme.primary,
+                                    primary,
                                     BorderStyle::Solid,
                                 ));
                             }
@@ -550,9 +871,12 @@ impl Element for RealtimeGraphCanvas {
                                 plot_bounds,
                                 cx_px,
                                 dot_y,
-                                formatted,
+                                &formatted,
                                 &mono_font,
-                                &theme,
+                                foreground,
+                                popover,
+                                border,
+                                is_dark,
                                 window,
                                 cx,
                             );
@@ -568,10 +892,10 @@ impl Element for RealtimeGraphCanvas {
                 paint_vertical_marker(
                     bounds,
                     cx_px,
-                    theme.foreground.alpha(0.45),
+                    foreground.alpha(0.45),
                     None,
                     &mono_font,
-                    theme.background,
+                    bg,
                     window,
                     cx,
                 );
@@ -715,25 +1039,14 @@ impl RealtimeGraphCanvas {
 
 fn paint_axis_label(
     origin: Point<Pixels>,
-    text: String,
+    text: &str,
     mono_font: &Font,
     color: Hsla,
     bg: Hsla,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let label = SharedString::from(text);
-    let run = TextRun {
-        len: label.len(),
-        font: mono_font.clone(),
-        color,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped = window
-        .text_system()
-        .shape_line(label, px(10.0), &[run], None);
+    let shaped = shape_cached_label(text, px(10.0), mono_font, color, window);
     let pill = Bounds::new(
         point(origin.x - px(2.0), origin.y),
         size(shaped.width() + px(4.0), px(13.0)),
@@ -754,24 +1067,16 @@ fn paint_cursor_value_pill(
     plot_bounds: Bounds<Pixels>,
     cursor_x: f32,
     dot_y: f32,
-    text: String,
+    text: &str,
     mono_font: &Font,
-    theme: &gpui_kit::component::Theme,
+    foreground: Hsla,
+    popover: Hsla,
+    border: Hsla,
+    is_dark: bool,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let label = SharedString::from(text);
-    let run = TextRun {
-        len: label.len(),
-        font: mono_font.clone(),
-        color: theme.foreground,
-        background_color: None,
-        underline: None,
-        strikethrough: None,
-    };
-    let shaped = window
-        .text_system()
-        .shape_line(label, px(11.0), &[run], None);
+    let shaped = shape_cached_label(text, px(11.0), mono_font, foreground, window);
     let pill_w = f32::from(shaped.width()) + 12.0;
     let pill_h = 20.0;
     let width_px = f32::from(plot_bounds.size.width);
@@ -791,14 +1096,14 @@ fn paint_cursor_value_pill(
     window.paint_drop_shadows(
         pill_bounds,
         Corners::all(px(4.0)),
-        &crate::ui::popup_shadow(theme.is_dark()),
+        &crate::ui::popup_shadow(is_dark),
     );
     window.paint_quad(quad(
         pill_bounds,
         px(4.0),
-        theme.popover.alpha(0.92),
+        popover.alpha(0.92),
         px(1.0),
-        theme.border,
+        border,
         BorderStyle::Solid,
     ));
     let _ = shaped.paint(
@@ -885,5 +1190,68 @@ mod tests {
         assert_eq!(format_time_seconds(3.456), "3.46s");
         assert_eq!(format_time_seconds(42.34), "42.3s");
         assert_eq!(format_time_seconds(125.6), "126s");
+    }
+
+    #[test]
+    fn chunk_summaries_match_exact_signed_and_unsigned_extrema() {
+        let mut data = RealtimeGraphData::default();
+        let values = [10, -50, 200, 0, -1, 42, 1000, -999];
+        for i in 0..100 {
+            let raw = values[i % values.len()] + (i as i32 * 3);
+            data.push(i as f64 * 0.01, raw);
+        }
+        // Check a subrange that starts and ends mid-chunk and spans multiple full chunks.
+        for &(first, last) in &[(0, 99), (5, 73), (16, 47), (17, 17)] {
+            let (s_min, s_max) = data.visible_raw_extrema(first, last, true);
+            let exp_s_min = data.points()[first..=last]
+                .iter()
+                .map(|p| p.raw_value)
+                .min()
+                .unwrap();
+            let exp_s_max = data.points()[first..=last]
+                .iter()
+                .map(|p| p.raw_value)
+                .max()
+                .unwrap();
+            assert_eq!((s_min, s_max), (exp_s_min, exp_s_max));
+
+            let (u_min, u_max) = data.visible_raw_extrema(first, last, false);
+            let exp_u_min = data.points()[first..=last]
+                .iter()
+                .map(|p| p.raw_value as u32)
+                .min()
+                .unwrap() as i32;
+            let exp_u_max = data.points()[first..=last]
+                .iter()
+                .map(|p| p.raw_value as u32)
+                .max()
+                .unwrap() as i32;
+            assert_eq!((u_min, u_max), (exp_u_min, exp_u_max));
+        }
+    }
+
+    #[test]
+    fn chunk_summaries_remain_aligned_after_series_trim() {
+        let mut data = RealtimeGraphData::default();
+        for i in 0..super::MAX_POINTS_PER_SERIES + 37 {
+            let raw = if i == super::MAX_POINTS_PER_SERIES + 12 {
+                -77_777
+            } else if i == super::MAX_POINTS_PER_SERIES + 20 {
+                88_888
+            } else {
+                (i as i32 % 500) - 250
+            };
+            data.push(i as f64 * 0.001, raw);
+        }
+        let last = data.points().len() - 1;
+        assert_eq!(
+            data.chunks.len(),
+            data.points().len().div_ceil(super::GRAPH_CHUNK_SIZE)
+        );
+        let (min_s, max_s) = data.visible_raw_extrema(0, last, true);
+        assert_eq!((min_s, max_s), (-77_777, 88_888));
+        let tail_start = last - 50;
+        let (tail_min, tail_max) = data.visible_raw_extrema(tail_start, last, true);
+        assert_eq!((tail_min, tail_max), (-77_777, 88_888));
     }
 }

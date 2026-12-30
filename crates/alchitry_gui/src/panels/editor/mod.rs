@@ -13,6 +13,7 @@ use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
     rc::Rc,
+    time::Duration,
 };
 
 use alchitry_diagnostics::{Diagnostic as ProjectDiagnostic, FileId, Severity};
@@ -55,8 +56,8 @@ use crate::{
         settings::ScrollbarStyle,
     },
     ui::{
-        EditorChrome, EditorSearchBar, Minimap, MinimapState, PanelToolbar, SmoothEditorScroll,
-        SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
+        EditorChrome, EditorSearchBar, Minimap, MinimapSource, MinimapState, PanelToolbar,
+        SmoothEditorScroll, SmoothScrollEditor, SmoothScrollHandle, fading_tab_close_button,
         horizontal_only_scrollbar_renderer, primary_button, secondary_button, tab_close_button,
     },
     workspace::{
@@ -99,6 +100,7 @@ pub(crate) struct EditorTabPanel {
     smooth_scroll: SmoothEditorScroll,
     pub(crate) hover_scroll: SmoothScrollHandle,
     minimap_state: Rc<RefCell<MinimapState>>,
+    minimap_refresh_task: Option<Task<()>>,
     last_scrollbar_style: Option<ScrollbarStyle>,
     cached_char_advance: Option<(SharedString, Pixels, f64)>,
     cached_markers: Option<CachedMinimapMarkers>,
@@ -108,6 +110,8 @@ pub(crate) struct EditorTabPanel {
     git_overview_marks: Vec<OverviewRulerDecoration>,
     git_line_changes: Vec<GitLineChange>,
     last_git_gutter_key: Option<(u64, u64, bool)>,
+    git_gutter_refresh_task: Option<Task<()>>,
+    synchronizing_view: bool,
     timing_minimap_colors: BTreeMap<usize, Hsla>,
     timing_range_decorations: RangeDecorationCollection,
     timing_gutter_decorations: Option<GutterDecorationCollection>,
@@ -386,7 +390,7 @@ impl EditorTabPanel {
             )
         });
         let subscription = cx.subscribe(&editor, move |this, state, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
+            if matches!(event, InputEvent::Change) && !this.synchronizing_view {
                 this.update_document(state.read(cx).value().to_string(), cx);
             }
         });
@@ -446,6 +450,7 @@ impl EditorTabPanel {
             smooth_scroll,
             hover_scroll: SmoothScrollHandle::default(),
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
+            minimap_refresh_task: None,
             last_scrollbar_style: None,
             cached_char_advance: None,
             cached_markers: None,
@@ -455,6 +460,8 @@ impl EditorTabPanel {
             git_overview_marks: Vec::new(),
             git_line_changes: Vec::new(),
             last_git_gutter_key: None,
+            git_gutter_refresh_task: None,
+            synchronizing_view: false,
             timing_minimap_colors: BTreeMap::new(),
             timing_range_decorations,
             timing_gutter_decorations: None,
@@ -565,10 +572,16 @@ impl EditorTabPanel {
         {
             return;
         }
-        let Some(document) = self.shared.documents.borrow().get(self.file).cloned() else {
+        let doc_meta = {
+            let documents = self.shared.documents.borrow();
+            documents
+                .get(self.file)
+                .map(|doc| (doc.id, doc.path.clone(), doc.role, doc.revision))
+        };
+        let Some((doc_id, doc_path, doc_role, doc_revision)) = doc_meta else {
             return;
         };
-        self.synced_revision = document.revision;
+        self.synced_revision = doc_revision;
         self.dismiss_symbol_hover(cx);
         self.dismiss_code_actions(None, cx);
         self.dismiss_rename_symbol(None, cx);
@@ -576,17 +589,17 @@ impl EditorTabPanel {
         self.clear_symbol_highlights(cx);
         if let Some(session) = self.shared.session.borrow().as_ref() {
             match session.analysis.update_document(
-                document.id,
-                document.path.clone(),
+                doc_id,
+                doc_path.clone(),
                 text,
-                document.role,
-                document.revision,
+                doc_role,
+                doc_revision,
             ) {
                 Ok(_) => {
                     *self.shared.status.borrow_mut() = format!(
                         "Analyzing {} · revision {}",
-                        document.path.display(),
-                        document.revision
+                        doc_path.display(),
+                        doc_revision
                     );
                 }
                 Err(error) => {
@@ -625,6 +638,7 @@ impl EditorTabPanel {
         let Some((range, replacement)) = minimal_text_edit(&current, &updated_text) else {
             return;
         };
+        self.synchronizing_view = true;
         self.editor.update(cx, |state, cx| {
             let old_cursor = state.cursor();
             let old_selection = state.selected_range();
@@ -661,6 +675,7 @@ impl EditorTabPanel {
                 (old_scroll_y - (new_line - old_line as f64) * line_height).min(0.0);
             state.set_scroll_y_f64(next_scroll_y, cx);
         });
+        self.synchronizing_view = false;
         self.update_git_gutter(cx);
     }
 
@@ -961,7 +976,7 @@ impl EditorTabPanel {
         self.sync_overview_ruler(cx);
     }
 
-    pub(crate) fn update_git_gutter(&mut self, cx: &mut App) {
+    pub(crate) fn update_git_gutter(&mut self, cx: &mut Context<Self>) {
         let doc_info = {
             let documents = self.shared.documents.borrow();
             documents
@@ -977,6 +992,11 @@ impl EditorTabPanel {
         if self.last_git_gutter_key == Some(key) {
             return;
         }
+        let only_doc_edited = self
+            .last_git_gutter_key
+            .is_some_and(|(_, prev_git, prev_dark)| {
+                prev_git == git_revision && prev_dark == is_dark
+            });
         self.last_git_gutter_key = Some(key);
 
         let head_entry = {
@@ -990,6 +1010,7 @@ impl EditorTabPanel {
         };
 
         let Some(head_text) = head_entry else {
+            self.git_gutter_refresh_task = None;
             if let Some(collection) = self.git_gutter_decorations.take() {
                 collection.dispose(cx);
             }
@@ -999,10 +1020,63 @@ impl EditorTabPanel {
             return;
         };
 
-        let current_text = self.editor.read(cx).value().to_string();
-        let changes = diff_lines(head_text.as_deref(), &current_text);
-        let (gutter_marks, overview_marks) = build_git_decorations(&current_text, &changes, cx);
+        // During interactive typing in a Git-tracked file, debounce & offload `diff_lines`
+        // onto the background executor so large-file keystrokes stay well under 6.94 ms.
+        // Initial load, git status refreshes, theme flips, and tests still update immediately.
+        #[cfg(not(test))]
+        if only_doc_edited && self.git_gutter_decorations.is_some() {
+            let current_text = self
+                .shared
+                .documents
+                .borrow()
+                .get(self.file)
+                .filter(|doc| doc.revision == self.synced_revision)
+                .map(|doc| doc.text.clone())
+                .unwrap_or_else(|| self.editor.read(cx).value().to_string());
+            self.git_gutter_refresh_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(75))
+                    .await;
+                let (current_text, changes) = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let changes = diff_lines(head_text.as_deref(), &current_text);
+                        (current_text, changes)
+                    })
+                    .await;
+                let _ = this.update(cx, |panel, cx| {
+                    if panel.last_git_gutter_key != Some(key) {
+                        return;
+                    }
+                    panel.git_gutter_refresh_task = None;
+                    panel.apply_git_gutter_changes(&current_text, changes, cx);
+                    cx.notify();
+                });
+            }));
+            return;
+        }
+        let _ = only_doc_edited;
 
+        self.git_gutter_refresh_task = None;
+        let current_text = self
+            .shared
+            .documents
+            .borrow()
+            .get(self.file)
+            .filter(|doc| doc.revision == self.synced_revision)
+            .map(|doc| doc.text.clone())
+            .unwrap_or_else(|| self.editor.read(cx).value().to_string());
+        let changes = diff_lines(head_text.as_deref(), &current_text);
+        self.apply_git_gutter_changes(&current_text, changes, cx);
+    }
+
+    fn apply_git_gutter_changes(
+        &mut self,
+        current_text: &str,
+        changes: Vec<GitLineChange>,
+        cx: &mut App,
+    ) {
+        let (gutter_marks, overview_marks) = build_git_decorations(current_text, &changes, cx);
         if let Some(collection) = &self.git_gutter_decorations {
             collection.set(gutter_marks, cx);
         } else {
@@ -1240,6 +1314,55 @@ impl EditorTabPanel {
             })
             .detach();
     }
+
+    fn schedule_minimap_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.minimap_refresh_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+            let snapshot = this
+                .update(cx, |panel, cx| {
+                    let revision = panel
+                        .shared
+                        .documents
+                        .borrow()
+                        .get(panel.file)
+                        .map_or(panel.synced_revision, |document| document.revision);
+                    let foreground = cx.theme().foreground;
+                    let palette = crate::theme::current_syntax_palette();
+                    let language_id = panel.language_id;
+                    let text = panel.editor.read(cx).value().to_string();
+                    (revision, foreground, palette, language_id, text)
+                })
+                .ok();
+            let Some((revision, foreground, palette, language_id, text)) = snapshot else {
+                return;
+            };
+            let built = cx
+                .background_executor()
+                .spawn(async move {
+                    let spans =
+                        language::highlight_code_block_with_palette(language_id, &text, palette)
+                            .into_iter()
+                            .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
+                            .collect::<Vec<_>>();
+                    MinimapSource::new(revision, text, spans, foreground)
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.minimap_refresh_task = None;
+                panel
+                    .minimap_state
+                    .borrow_mut()
+                    .install_source(revision, foreground, built);
+                cx.notify();
+            });
+        });
+        self.minimap_refresh_task = Some(task);
+    }
 }
 
 impl Render for EditorTabPanel {
@@ -1289,8 +1412,19 @@ impl Render for EditorTabPanel {
                 .map_or(self.synced_revision, |document| document.revision);
             let foreground = cx.theme().foreground;
             let language_id = self.language_id;
-            let source =
-                self.minimap_state
+            let cached = self.minimap_state.borrow().cached_source();
+            let needs_refresh = self
+                .minimap_state
+                .borrow()
+                .needs_source_refresh(revision, foreground);
+            let source = match cached {
+                Some(existing) if needs_refresh => {
+                    self.schedule_minimap_refresh(cx);
+                    existing
+                }
+                Some(existing) => existing,
+                None => self
+                    .minimap_state
                     .borrow_mut()
                     .ensure_source(revision, foreground, || {
                         let text = self.editor.read(cx).value().to_string();
@@ -1299,7 +1433,8 @@ impl Render for EditorTabPanel {
                             .map(|(range, style)| (range, style.color.unwrap_or(foreground)))
                             .collect::<Vec<_>>();
                         (text, spans)
-                    });
+                    }),
+            };
             let char_advance = match &self.cached_char_advance {
                 Some((family, size, advance))
                     if *family == mono_font_family && *size == mono_font_size =>

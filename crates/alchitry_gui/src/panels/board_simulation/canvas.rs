@@ -45,8 +45,21 @@ impl Default for BoardInteractionState {
 }
 
 impl BoardInteractionState {
-    /// Steps DIP slider animations toward target states; returns `true` if any knob moved.
+    /// Steps DIP slider animations toward target states for a nominal 25 ms tick;
+    /// returns `true` if any knob moved.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn step_animations(&mut self) -> bool {
+        self.step_animations_dt(0.025)
+    }
+
+    /// Steps DIP slider animations toward target states with frame-rate-independent
+    /// exponential smoothing; returns `true` if any knob moved.
+    pub(crate) fn step_animations_dt(&mut self, dt_secs: f32) -> bool {
+        let factor = if (dt_secs - 0.025).abs() < 1e-6 {
+            0.32
+        } else {
+            (1.0 - (1.0 - 0.32_f32).powf((dt_secs.clamp(0.001, 0.1)) / 0.025)).clamp(0.05, 1.0)
+        };
         let mut moved = false;
         for bank in 0..3 {
             for bit in 0..8 {
@@ -54,7 +67,7 @@ impl BoardInteractionState {
                 let current = self.dip_anim[bank][bit];
                 let delta = target - current;
                 if delta.abs() > 0.005 {
-                    self.dip_anim[bank][bit] = (current + delta * 0.32).clamp(0.0, 1.0);
+                    self.dip_anim[bank][bit] = (current + delta * factor).clamp(0.0, 1.0);
                     moved = true;
                 } else if (current - target).abs() > f32::EPSILON {
                     self.dip_anim[bank][bit] = target;
@@ -231,12 +244,16 @@ impl Element for BoardCanvas {
                 }
             }
 
-            // 7-segment display vector paths (exact SVG geometry, infinitely crisp at all scales).
+            // 7-segment display vector paths (exact SVG geometry, cached per board layout).
+            let spec_ptr = std::ptr::from_ref(self.spec) as usize;
             for digit in 0..4 {
                 let (dx, dy) = io_spec.digit_origins[digit];
                 for seg in 0..8 {
                     let duty = io_snap.map_or(0.0, |snap| snap.segments[digit][seg]);
                     paint_seven_seg(
+                        spec_ptr,
+                        digit,
+                        seg,
                         io_spec.segments[seg],
                         dx,
                         dy,
@@ -481,8 +498,78 @@ fn paint_led(
     window.paint_quad(fill(led_bounds, base.alpha(alpha)).corner_radii(corner_radius));
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SevenSegCacheKey {
+    spec_ptr: usize,
+    ox: u32,
+    oy: u32,
+    sx: u32,
+    sy: u32,
+}
+
+struct SevenSegPathCache {
+    key: Option<SevenSegCacheKey>,
+    /// Cached `(glow_path, fill_path)` for all 4 digits × 8 segments.
+    entries: [Option<(Option<Path>, Option<Path>)>; 32],
+}
+
+impl SevenSegPathCache {
+    fn new() -> Self {
+        Self {
+            key: None,
+            entries: std::array::from_fn(|_| None),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_build(
+        &mut self,
+        key: SevenSegCacheKey,
+        slot: usize,
+        ops: &[PathOp],
+        dx: f32,
+        dy: f32,
+        glow_width_svg: f32,
+        ox: f32,
+        oy: f32,
+        sx: f32,
+        sy: f32,
+    ) -> (Option<Path>, Option<Path>) {
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.entries.fill(None);
+        }
+        if let Some((glow, fill)) = &self.entries[slot] {
+            return (glow.clone(), fill.clone());
+        }
+        let glow_px = (glow_width_svg * sx).max(1.2);
+        let glow_path = build_segment_path(
+            PathBuilder::stroke(px(glow_px)),
+            ops,
+            dx,
+            dy,
+            ox,
+            oy,
+            sx,
+            sy,
+        )
+        .ok();
+        let fill_path = build_segment_path(PathBuilder::fill(), ops, dx, dy, ox, oy, sx, sy).ok();
+        self.entries[slot] = Some((glow_path.clone(), fill_path.clone()));
+        (glow_path, fill_path)
+    }
+}
+
+thread_local! {
+    static SEVEN_SEG_PATH_CACHE: RefCell<SevenSegPathCache> =
+        RefCell::new(SevenSegPathCache::new());
+}
+
 #[allow(clippy::too_many_arguments)]
 fn paint_seven_seg(
+    spec_ptr: usize,
+    digit: usize,
+    seg: usize,
     ops: &[PathOp],
     dx: f32,
     dy: f32,
@@ -513,22 +600,25 @@ fn paint_seven_seg(
 
     let ox = f32::from(board_bounds.origin.x);
     let oy = f32::from(board_bounds.origin.y);
+    let key = SevenSegCacheKey {
+        spec_ptr,
+        ox: ox.to_bits(),
+        oy: oy.to_bits(),
+        sx: sx.to_bits(),
+        sy: sy.to_bits(),
+    };
+    let slot = digit * 8 + seg;
 
     // Paint soft outer red glow stroke first, then sharp filled segment on top.
-    let glow_px = (glow_width_svg * sx).max(1.2);
-    if let Ok(glow_path) = build_segment_path(
-        PathBuilder::stroke(px(glow_px)),
-        ops,
-        dx,
-        dy,
-        ox,
-        oy,
-        sx,
-        sy,
-    ) {
+    let (glow_path, fill_path) = SEVEN_SEG_PATH_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .get_or_build(key, slot, ops, dx, dy, glow_width_svg, ox, oy, sx, sy)
+    });
+    if let Some(glow_path) = glow_path {
         window.paint_path(glow_path, color.alpha(alpha * 0.30));
     }
-    if let Ok(fill_path) = build_segment_path(PathBuilder::fill(), ops, dx, dy, ox, oy, sx, sy) {
+    if let Some(fill_path) = fill_path {
         window.paint_path(fill_path, color.alpha(alpha));
     }
 }

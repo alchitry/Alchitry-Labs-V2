@@ -17,59 +17,118 @@ fn line_for_offset(starts: &[usize], offset: usize) -> usize {
     }
 }
 
-pub(super) fn lucid_fold_ranges(text: &str) -> Vec<FoldRange> {
-    use lucid_syntax::{SyntaxElement, SyntaxKind as Kind};
-    let starts = line_starts(text);
-    let mut stack: Vec<usize> = Vec::new();
-    let mut folds = Vec::new();
-    let parsed = lucid_syntax::parse(text);
-    for element in parsed.syntax_node().descendants_with_tokens() {
-        match element {
-            SyntaxElement::Token(token) => {
-                let range = token.text_range();
-                let start = usize::from(range.start());
-                let end = usize::from(range.end());
-                match token.kind() {
-                    Kind::L_BRACE | Kind::C_OPEN | Kind::X_OPEN => {
-                        stack.push(line_for_offset(&starts, start))
-                    }
-                    Kind::R_BRACE => {
-                        if let Some(start_line) = stack.pop() {
-                            let end_line = line_for_offset(&starts, start);
-                            if end_line.saturating_sub(start_line) >= 2 {
-                                folds.push(FoldRange::new(start_line, end_line));
-                            }
-                        }
-                    }
-                    Kind::BLOCK_COMMENT => {
-                        let start_line = line_for_offset(&starts, start);
-                        let end_line = line_for_offset(&starts, end.saturating_sub(1));
-                        if end_line.saturating_sub(start_line) >= 2 {
-                            folds.push(FoldRange::new(start_line, end_line));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            SyntaxElement::Node(node)
-                if matches!(
-                    node.kind(),
-                    Kind::PARAM_LIST | Kind::PORT_LIST | Kind::INST_CONS
-                ) =>
-            {
-                let range = node.text_range();
-                let start_line = line_for_offset(&starts, usize::from(range.start()));
-                let end_line = line_for_offset(&starts, usize::from(range.end()).saturating_sub(1));
-                if end_line > start_line {
-                    folds.push(FoldRange::new(start_line, end_line));
-                }
-            }
-            SyntaxElement::Node(_) => {}
+pub(super) struct LucidFoldTracker {
+    brace_stack: Vec<usize>,
+    // Each paren entry is `(start_line, is_foldable)`.
+    paren_stack: Vec<(usize, bool)>,
+    folds: Vec<FoldRange>,
+    line: usize,
+    in_module_header: bool,
+    prev_sig_kind: Option<lucid_syntax::SyntaxKind>,
+}
+
+impl LucidFoldTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            brace_stack: Vec::new(),
+            paren_stack: Vec::new(),
+            folds: Vec::new(),
+            line: 0,
+            in_module_header: false,
+            prev_sig_kind: None,
         }
     }
-    folds.sort_by_key(|fold| fold.start_line);
-    folds.dedup_by_key(|fold| fold.start_line);
-    folds
+
+    #[inline]
+    pub(super) fn feed(&mut self, kind: lucid_syntax::SyntaxKind, slice: &str) {
+        use lucid_syntax::SyntaxKind as Kind;
+
+        let start_line = self.line;
+        match kind {
+            Kind::NEWLINE => {
+                self.line += 1;
+                return;
+            }
+            Kind::WHITESPACE | Kind::COMMENT => {
+                return;
+            }
+            Kind::BLOCK_COMMENT => {
+                let newlines = slice.bytes().filter(|&b| b == b'\n').count();
+                if newlines >= 2 {
+                    self.folds
+                        .push(FoldRange::new(start_line, start_line + newlines));
+                }
+                self.line += newlines;
+                return;
+            }
+            Kind::MODULE_KW | Kind::TESTBENCH_KW | Kind::GLOBAL_KW | Kind::HLS_KW => {
+                self.in_module_header = true;
+            }
+            Kind::TYPE_ID if self.brace_stack.is_empty() && slice == "hls" => {
+                self.in_module_header = true;
+            }
+            Kind::L_BRACE => {
+                self.in_module_header = false;
+                self.brace_stack.push(start_line);
+            }
+            Kind::C_OPEN | Kind::X_OPEN => {
+                self.brace_stack.push(start_line);
+            }
+            Kind::R_BRACE => {
+                if let Some(open_line) = self.brace_stack.pop()
+                    && start_line.saturating_sub(open_line) >= 2
+                {
+                    self.folds.push(FoldRange::new(open_line, start_line));
+                }
+            }
+            Kind::HASH_PAREN => {
+                // Parameter list `#(...)`
+                self.paren_stack.push((start_line, true));
+            }
+            Kind::L_PAREN => {
+                // Top-level module/testbench port list `(...)` is foldable immediately;
+                // nested parens inside `#(...)` are not. Instantiation connection lists
+                // `(...)` become foldable once a `.port(...)` or `#PARAM(...)` is seen.
+                let is_port_list = self.in_module_header && self.paren_stack.is_empty();
+                self.paren_stack.push((start_line, is_port_list));
+            }
+            Kind::DOT | Kind::HASH => {
+                if matches!(self.prev_sig_kind, Some(Kind::L_PAREN | Kind::COMMA))
+                    && let Some(top) = self.paren_stack.last_mut()
+                {
+                    top.1 = true;
+                }
+            }
+            Kind::R_PAREN => {
+                if let Some((open_line, foldable)) = self.paren_stack.pop()
+                    && foldable
+                    && start_line > open_line
+                {
+                    self.folds.push(FoldRange::new(open_line, start_line));
+                }
+            }
+            _ => {}
+        }
+        self.prev_sig_kind = Some(kind);
+    }
+
+    pub(super) fn finish(mut self) -> Vec<FoldRange> {
+        self.folds.sort_by_key(|fold| fold.start_line);
+        self.folds.dedup_by_key(|fold| fold.start_line);
+        self.folds
+    }
+}
+
+pub(super) fn lucid_fold_ranges(text: &str) -> Vec<FoldRange> {
+    let mut tracker = LucidFoldTracker::new();
+    let mut offset = 0usize;
+    for token in lucid_syntax::lex(text) {
+        let len = u32::from(token.len) as usize;
+        let start = offset;
+        offset += len;
+        tracker.feed(token.kind, &text[start..offset]);
+    }
+    tracker.finish()
 }
 
 pub(super) fn acf_fold_ranges(text: &str) -> Vec<FoldRange> {

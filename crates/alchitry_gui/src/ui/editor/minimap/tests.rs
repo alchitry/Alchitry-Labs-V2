@@ -380,6 +380,28 @@ fn vertical_scrolling_reuses_cached_minimap_tiles(cx: &mut gpui_kit::TestAppCont
         );
         assert_eq!(tiles1[0].image.as_ref().unwrap().id, first_id);
         assert!(evicted.is_empty());
+
+        // Editing the DisplayMap while MinimapSource is waiting for its debounced refresh
+        // (`use_display_map == false`) must reuse existing cached tiles with zero re-rasterization.
+        let edited_text = format!("{text}\n// typed line\n");
+        let edited_rope = gpui_kit::base::input::Rope::from(edited_text.as_str());
+        map.set_text(&edited_rope, cx);
+        let (_, tiles2) = state.ensure_visible_tiles(
+            &source,
+            &map,
+            false,
+            map.version(),
+            source.line_ranges.len(),
+            geom1,
+            10.0,
+            0.0,
+            100.0,
+            400.0,
+            2.0,
+            &mut evicted,
+        );
+        assert_eq!(tiles2[0].image.as_ref().unwrap().id, first_id);
+        assert!(evicted.is_empty());
     });
 }
 

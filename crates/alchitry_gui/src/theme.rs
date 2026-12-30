@@ -124,6 +124,10 @@ thread_local! {
     static SYNTAX: Cell<SyntaxPalette> = Cell::new(SyntaxPalette::default());
 }
 
+pub(crate) fn current_syntax_palette() -> SyntaxPalette {
+    SYNTAX.with(Cell::get)
+}
+
 pub(crate) fn syntax_style(kind: &str) -> HighlightStyle {
     SYNTAX.with(|palette| palette.get().style(kind))
 }

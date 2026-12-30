@@ -1,4 +1,4 @@
-use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::LazyLock};
+use std::{cell::RefCell, ops::Range, path::Path, rc::Rc, sync::LazyLock, time::Duration};
 
 use alchitry_diagnostics::FileId;
 use gpui_kit::{
@@ -23,7 +23,7 @@ use crate::{
     panels::editor::minimal_text_edit,
     services::settings::ScrollbarStyle,
     ui::{
-        EditorSearchBar, LabsButtonExt, Minimap, MinimapState, MultiSliderOption,
+        EditorSearchBar, LabsButtonExt, Minimap, MinimapSource, MinimapState, MultiSliderOption,
         SmoothEditorScroll, SmoothScrollEditor, ghost_button, horizontal_only_scrollbar_renderer,
         multi_slider,
     },
@@ -176,16 +176,26 @@ pub(crate) struct OutputPanel {
     smooth_scroll: SmoothEditorScroll,
     minimap_state: Rc<RefCell<MinimapState>>,
     minimap_revision: u64,
+    minimap_refresh_task: Option<Task<()>>,
     last_scrollbar_style: Option<ScrollbarStyle>,
     cached_char_advance: Option<(SharedString, Pixels, f64)>,
     empty_markers: Rc<Vec<(usize, Hsla)>>,
     decorations: TextDecorationCollection,
+    cached_decorations: Vec<TextDecoration>,
+    cached_minimap_spans: Vec<(Range<usize>, Hsla)>,
     last_decoration_colors: Option<(Hsla, Hsla, Hsla)>,
     last_header_text: String,
     last_job_text: String,
     severity_filter: LogSeverityFilter,
     last_filter: LogSeverityFilter,
-    last_raw_fingerprint: Option<(usize, usize, u64)>,
+    synced_raw_len: usize,
+    synced_output_revision: u64,
+    synced_reset_revision: u64,
+    #[cfg(test)]
+    synced_test_raw_snapshot: Vec<String>,
+    cached_warning_count: usize,
+    cached_error_count: usize,
+    cached_highest_stage: Option<BuildStage>,
     last_documents_count: usize,
     last_generation: u64,
     links: Vec<LogFileLink>,
@@ -236,16 +246,26 @@ impl OutputPanel {
             smooth_scroll,
             minimap_state: Rc::new(RefCell::new(MinimapState::default())),
             minimap_revision: 0,
+            minimap_refresh_task: None,
             last_scrollbar_style: None,
             cached_char_advance: None,
             empty_markers: Rc::new(Vec::new()),
             decorations,
+            cached_decorations: Vec::new(),
+            cached_minimap_spans: Vec::new(),
             last_decoration_colors: None,
             last_header_text: String::new(),
             last_job_text: String::new(),
             severity_filter: LogSeverityFilter::All,
             last_filter: LogSeverityFilter::All,
-            last_raw_fingerprint: None,
+            synced_raw_len: 0,
+            synced_output_revision: 0,
+            synced_reset_revision: 0,
+            #[cfg(test)]
+            synced_test_raw_snapshot: Vec::new(),
+            cached_warning_count: 0,
+            cached_error_count: 0,
+            cached_highest_stage: None,
             last_documents_count: 0,
             last_generation: 0,
             links: Vec::new(),
@@ -266,7 +286,7 @@ impl OutputPanel {
     }
 
     pub(crate) fn clear_log(&mut self, cx: &mut Context<Self>) {
-        self.shared.job_output.borrow_mut().clear();
+        self.shared.clear_job_output();
         cx.notify();
     }
 
@@ -301,32 +321,55 @@ impl OutputPanel {
         });
     }
 
-    /// The build log only shows the output of the most recent job; live analysis
-    /// diagnostics belong to the project summary.
-    fn build_output_content(
+    /// Processes a slice of raw log lines starting from `base_offset`, updating
+    /// severity counts, highest detected build stage, filtered text, decorations,
+    /// file links, and minimap highlight spans in a single pass.
+    #[allow(clippy::too_many_arguments)]
+    fn process_raw_lines(
         &self,
-        cx: &App,
-    ) -> (String, String, Vec<TextDecoration>, Vec<LogFileLink>) {
-        let header_text = String::new();
-        let mut decorations = Vec::new();
-        let mut links = Vec::new();
-        let mut job_text = String::new();
-        let link_color = cx.theme().link;
-        let raw_lines = self.shared.job_output.borrow();
-        let mut displayed_index = 0usize;
-        for line in raw_lines.iter() {
+        lines: &[String],
+        has_existing_output: bool,
+        base_offset: usize,
+        decoration_colors: (Hsla, Hsla, Hsla),
+        warning_count: &mut usize,
+        error_count: &mut usize,
+        highest_stage: &mut Option<BuildStage>,
+        out_text: &mut String,
+        decorations: &mut Vec<TextDecoration>,
+        links: &mut Vec<LogFileLink>,
+        minimap_spans: &mut Vec<(Range<usize>, Hsla)>,
+    ) {
+        let (danger_color, warning_color, link_color) = decoration_colors;
+        let mut has_output = has_existing_output;
+        for line in lines {
             let severity = classify_log_line(line);
+            match severity {
+                LogLineSeverity::Error => *error_count += 1,
+                LogLineSeverity::Warning => *warning_count += 1,
+                LogLineSeverity::Info => {}
+            }
+            if let Some(stage) = detect_stage_in_line(line) {
+                *highest_stage = Some(match *highest_stage {
+                    Some(current) => current.max(stage),
+                    None => stage,
+                });
+            }
             if !self.severity_filter.matches(severity) {
                 continue;
             }
-            if displayed_index > 0 {
-                job_text.push('\n');
+            if has_output {
+                out_text.push('\n');
             }
-            displayed_index += 1;
-            let start = job_text.len();
-            job_text.push_str(line);
-            let end = job_text.len();
-            if let Some(color) = log_line_color(line, cx) {
+            has_output = true;
+            let start = base_offset + out_text.len();
+            out_text.push_str(line);
+            let end = base_offset + out_text.len();
+            let line_color = match severity {
+                LogLineSeverity::Error => Some(danger_color),
+                LogLineSeverity::Warning => Some(warning_color),
+                LogLineSeverity::Info => None,
+            };
+            if let Some(color) = line_color {
                 decorations.push(TextDecoration::new(
                     start..end,
                     HighlightStyle {
@@ -334,6 +377,7 @@ impl OutputPanel {
                         ..Default::default()
                     },
                 ));
+                minimap_spans.push((start..end, color));
             }
             for reference in parse_file_references(line) {
                 if let Some(file) = resolve_project_file(&reference.path, &self.shared) {
@@ -360,43 +404,231 @@ impl OutputPanel {
                 }
             }
         }
-        (header_text, job_text, decorations, links)
     }
 
     fn synchronize_output(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let decoration_colors = (cx.theme().danger, cx.theme().warning, cx.theme().link);
-        let raw_fingerprint = lines_fingerprint(&self.shared.job_output.borrow());
         let documents_count = self.shared.documents.borrow().iter().count();
         let generation = self.shared.generation.get();
-        if self.last_header_text.is_empty()
+        let meta_unchanged = self.last_header_text.is_empty()
             && self.last_decoration_colors == Some(decoration_colors)
             && self.last_filter == self.severity_filter
-            && self.last_raw_fingerprint == Some(raw_fingerprint)
             && self.last_documents_count == documents_count
-            && self.last_generation == generation
-            && (self.severity_filter != LogSeverityFilter::All
-                || job_output_matches_text(&self.shared.job_output.borrow(), &self.last_job_text))
-        {
+            && self.last_generation == generation;
+
+        let output_revision = self.shared.job_output_revision.get();
+        let reset_revision = self.shared.job_output_reset_revision.get();
+        let raw_len = self.shared.job_output.borrow().len();
+
+        let (revision_unchanged, prefix_intact) = {
+            let rev_same = output_revision == self.synced_output_revision;
+            let reset_same = reset_revision == self.synced_reset_revision;
+            #[cfg(not(test))]
+            {
+                (rev_same, reset_same && raw_len >= self.synced_raw_len)
+            }
+            #[cfg(test)]
+            {
+                // In tests, helpers may mutate `shared.job_output` directly without bumping
+                // `job_output_revision`; fall back to exact prefix check only when revision did
+                // not advance.
+                if !rev_same {
+                    (false, reset_same && raw_len >= self.synced_raw_len)
+                } else {
+                    let raw_lines = self.shared.job_output.borrow();
+                    let intact = raw_lines.len() >= self.synced_raw_len
+                        && raw_lines[..self.synced_raw_len] == self.synced_test_raw_snapshot[..];
+                    (intact && raw_lines.len() == self.synced_raw_len, intact)
+                }
+            }
+        };
+
+        // O(1) idle fast path: raw log unchanged since last sync.
+        if meta_unchanged && revision_unchanged && raw_len == self.synced_raw_len {
             return;
         }
-        let (header_text, job_text, decorations, links) = self.build_output_content(cx);
+
+        // O(delta) append-only fast path for streaming build/sim output.
+        if meta_unchanged
+            && self.synced_raw_len > 0
+            && raw_len > self.synced_raw_len
+            && prefix_intact
+        {
+            let mut appended_text = String::new();
+            let base_offset = self.last_job_text.len();
+            let had_output = !self.last_job_text.is_empty();
+            let prev_decorations_len = self.cached_decorations.len();
+            let mut warning_count = self.cached_warning_count;
+            let mut error_count = self.cached_error_count;
+            let mut highest_stage = self.cached_highest_stage;
+            let mut decorations = std::mem::take(&mut self.cached_decorations);
+            let mut links = std::mem::take(&mut self.links);
+            let mut minimap_spans = std::mem::take(&mut self.cached_minimap_spans);
+            {
+                let raw_lines = self.shared.job_output.borrow();
+                self.process_raw_lines(
+                    &raw_lines[self.synced_raw_len..],
+                    had_output,
+                    base_offset,
+                    decoration_colors,
+                    &mut warning_count,
+                    &mut error_count,
+                    &mut highest_stage,
+                    &mut appended_text,
+                    &mut decorations,
+                    &mut links,
+                    &mut minimap_spans,
+                );
+                #[cfg(test)]
+                self.synced_test_raw_snapshot
+                    .extend_from_slice(&raw_lines[self.synced_raw_len..]);
+                self.synced_raw_len = raw_lines.len();
+            }
+            self.synced_output_revision = output_revision;
+            self.synced_reset_revision = reset_revision;
+            self.cached_warning_count = warning_count;
+            self.cached_error_count = error_count;
+            self.cached_highest_stage = highest_stage;
+            self.cached_decorations = decorations;
+            self.links = links;
+            self.cached_minimap_spans = minimap_spans;
+
+            if !appended_text.is_empty() {
+                if self.last_job_text.is_empty() {
+                    self.editor.update(cx, |state, cx| {
+                        state.set_readonly(false, cx);
+                        state.set_value(appended_text.clone(), window, cx);
+                        state.set_readonly(true, cx);
+                        let end = state.text().len();
+                        state.set_selected_range(end..end, cx);
+                        state.set_scroll_y_f64(-1_000_000_000.0, cx);
+                    });
+                    self.smooth_scroll.stop();
+                } else {
+                    let mut tailing_to_bottom = false;
+                    self.editor.update(cx, |state, cx| {
+                        let prev_scroll = state.scroll_offset();
+                        let prev_scroll_y = state.scroll_y_f64();
+                        let viewport_height =
+                            f64::from(f32::from(state.input_bounds().size.height));
+                        let content_height = state.content_height_f64();
+                        let was_at_bottom = content_height <= viewport_height
+                            || (-prev_scroll_y + viewport_height + 4.0) >= content_height;
+                        let mut selections = state.selections();
+                        let had_selection = selections
+                            .iter()
+                            .any(|(selection, _)| !selection.is_empty());
+
+                        state.set_readonly(false, cx);
+                        let end_utf16 = state.text().len_utf16();
+                        let end_utf8 = state.text().len();
+                        EntityInputHandler::replace_text_in_range(
+                            state,
+                            Some(end_utf16..end_utf16),
+                            &appended_text,
+                            window,
+                            cx,
+                        );
+                        let new_len = state.text().len();
+                        for (selection, _) in &mut selections {
+                            *selection = adjust_selection_for_edit(
+                                selection.clone(),
+                                &(end_utf8..end_utf8),
+                                appended_text.len(),
+                                new_len,
+                            );
+                        }
+                        state.set_readonly(true, cx);
+
+                        if !(!had_selection && was_at_bottom) {
+                            state.set_selections(selections, cx);
+                            let effective = self.smooth_scroll.effective_offset(point(
+                                f64::from(f32::from(prev_scroll.x)),
+                                prev_scroll_y,
+                            ));
+                            state.set_scroll_offset(
+                                point(px(effective.x as f32), px(effective.y as f32)),
+                                cx,
+                            );
+                            state.set_scroll_y_f64(effective.y, cx);
+                        } else {
+                            let end = state.text().len();
+                            state.set_selected_range(end..end, cx);
+                            state.set_scroll_y_f64(-1_000_000_000.0, cx);
+                            tailing_to_bottom = true;
+                        }
+                    });
+                    if tailing_to_bottom {
+                        self.smooth_scroll.stop();
+                    }
+                }
+                self.last_job_text.push_str(&appended_text);
+                self.minimap_revision = self.minimap_revision.wrapping_add(1);
+                if self.cached_decorations.len() != prev_decorations_len {
+                    self.decorations.set(self.cached_decorations.clone(), cx);
+                }
+            }
+            return;
+        }
+
+        // Full rebuild path: log cleared/replaced/drained, filter changed, theme changed, or documents changed.
+        let header_text = String::new();
+        let mut job_text = String::new();
+        let mut decorations = Vec::new();
+        let mut links = Vec::new();
+        let mut minimap_spans = Vec::new();
+        let mut warning_count = 0usize;
+        let mut error_count = 0usize;
+        let mut highest_stage = None;
+        {
+            let raw_lines = self.shared.job_output.borrow();
+            let est_bytes: usize = raw_lines.iter().map(|l| l.len() + 1).sum();
+            job_text.reserve(est_bytes);
+            self.process_raw_lines(
+                &raw_lines,
+                false,
+                0,
+                decoration_colors,
+                &mut warning_count,
+                &mut error_count,
+                &mut highest_stage,
+                &mut job_text,
+                &mut decorations,
+                &mut links,
+                &mut minimap_spans,
+            );
+            self.synced_raw_len = raw_lines.len();
+            #[cfg(test)]
+            {
+                self.synced_test_raw_snapshot = raw_lines.clone();
+            }
+        }
+        self.synced_output_revision = output_revision;
+        self.synced_reset_revision = reset_revision;
+        self.cached_warning_count = warning_count;
+        self.cached_error_count = error_count;
+        self.cached_highest_stage = highest_stage;
         self.last_filter = self.severity_filter;
-        self.last_raw_fingerprint = Some(raw_fingerprint);
         self.last_documents_count = documents_count;
         self.last_generation = generation;
         self.links = links;
+        self.cached_decorations = decorations.clone();
+        self.cached_minimap_spans = minimap_spans;
 
+        let colors_changed = self.last_decoration_colors != Some(decoration_colors);
         if header_text == self.last_header_text && job_text == self.last_job_text {
             self.decorations.set(decorations, cx);
             self.last_decoration_colors = Some(decoration_colors);
+            if colors_changed {
+                self.minimap_revision = self.minimap_revision.wrapping_add(1);
+            }
             return;
         }
-        let full_text = format!("{header_text}{job_text}");
         if self.last_header_text.is_empty() && self.last_job_text.is_empty() {
             // An empty log is at its bottom, so a fresh build keeps tailing.
             self.editor.update(cx, |state, cx| {
                 state.set_readonly(false, cx);
-                state.set_value(full_text.clone(), window, cx);
+                state.set_value(job_text.clone(), window, cx);
                 state.set_readonly(true, cx);
                 let end = state.text().len();
                 state.set_selected_range(end..end, cx);
@@ -505,6 +737,44 @@ impl OutputPanel {
         self.last_job_text = job_text;
     }
 
+    fn schedule_minimap_refresh(&mut self, cx: &mut Context<Self>) {
+        if self.minimap_refresh_task.is_some() {
+            return;
+        }
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(60))
+                .await;
+            let snapshot = this
+                .update(cx, |panel, cx| {
+                    let fg = cx.theme().foreground;
+                    (
+                        panel.minimap_revision,
+                        fg,
+                        panel.last_job_text.clone(),
+                        panel.cached_minimap_spans.clone(),
+                    )
+                })
+                .ok();
+            let Some((rev, fg, text, spans)) = snapshot else {
+                return;
+            };
+            let built = cx
+                .background_executor()
+                .spawn(async move { MinimapSource::new(rev, text, spans, fg) })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.minimap_refresh_task = None;
+                panel
+                    .minimap_state
+                    .borrow_mut()
+                    .install_source(rev, fg, built);
+                cx.notify();
+            });
+        });
+        self.minimap_refresh_task = Some(task);
+    }
+
     fn render_toolbar(
         &self,
         window: &mut Window,
@@ -520,20 +790,12 @@ impl OutputPanel {
         let primary = theme.primary;
         let foreground = theme.foreground;
 
-        let (total_lines, warning_count, error_count, stage_progress) = {
-            let raw_lines = self.shared.job_output.borrow();
-            let mut warnings = 0usize;
-            let mut errors = 0usize;
-            for line in raw_lines.iter() {
-                match classify_log_line(line) {
-                    LogLineSeverity::Error => errors += 1,
-                    LogLineSeverity::Warning => warnings += 1,
-                    LogLineSeverity::Info => {}
-                }
-            }
+        let total_lines = self.synced_raw_len;
+        let warning_count = self.cached_warning_count;
+        let error_count = self.cached_error_count;
+        let stage_progress = {
             let last_build = self.shared.last_build.borrow();
-            let progress = detect_build_stage(&raw_lines, last_build.as_ref());
-            (raw_lines.len(), warnings, errors, progress)
+            build_stage_progress(self.cached_highest_stage, last_build.as_ref())
         };
         let warnings_plus_count = warning_count + error_count;
 
@@ -726,22 +988,27 @@ impl Render for OutputPanel {
         let font_size = cx.theme().font_size;
         let (minimap, minimap_width) = if scrollbar_style == ScrollbarStyle::Minimap {
             let foreground = cx.theme().foreground;
-            let last_job_text = &self.last_job_text;
-            let source = self.minimap_state.borrow_mut().ensure_source(
-                self.minimap_revision,
-                foreground,
-                || {
-                    let mut spans = Vec::new();
-                    let mut offset = 0;
-                    for line in last_job_text.split('\n') {
-                        if let Some(color) = log_line_color(line, cx) {
-                            spans.push((offset..offset + line.len(), color));
-                        }
-                        offset += line.len() + 1;
-                    }
-                    (last_job_text.clone(), spans)
-                },
-            );
+            let cached = self.minimap_state.borrow().cached_source();
+            let needs_refresh = self
+                .minimap_state
+                .borrow()
+                .needs_source_refresh(self.minimap_revision, foreground);
+            let source = match cached {
+                Some(existing) if needs_refresh => {
+                    self.schedule_minimap_refresh(cx);
+                    existing
+                }
+                Some(existing) => existing,
+                None => {
+                    let text = self.last_job_text.clone();
+                    let spans = self.cached_minimap_spans.clone();
+                    self.minimap_state.borrow_mut().ensure_source(
+                        self.minimap_revision,
+                        foreground,
+                        || (text, spans),
+                    )
+                }
+            };
             let char_advance = match &self.cached_char_advance {
                 Some((family, size, advance)) if *family == font_family && *size == font_size => {
                     *advance
@@ -875,21 +1142,7 @@ impl Render for OutputPanel {
     }
 }
 
-fn lines_fingerprint(lines: &[String]) -> (usize, usize, u64) {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut total_bytes = 0usize;
-    for line in lines {
-        total_bytes += line.len();
-        for &byte in line.as_bytes() {
-            hash ^= u64::from(byte);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        hash ^= u64::from(b'\n');
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    (lines.len(), total_bytes, hash)
-}
-
+#[cfg(test)]
 fn job_output_matches_text(lines: &[String], text: &str) -> bool {
     if lines.is_empty() {
         return text.is_empty();
@@ -940,6 +1193,7 @@ pub(crate) fn classify_log_line(line: &str) -> LogLineSeverity {
     }
 }
 
+#[cfg(test)]
 fn log_line_color(line: &str, cx: &App) -> Option<Hsla> {
     match classify_log_line(line) {
         LogLineSeverity::Error => Some(cx.theme().danger),
@@ -948,75 +1202,101 @@ fn log_line_color(line: &str, cx: &App) -> Option<Hsla> {
     }
 }
 
+/// Zero-allocation ASCII case-insensitive substring check (`needle` must be lowercase ASCII).
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if n.len() > h.len() {
+        return false;
+    }
+    let first = n[0];
+    let last_start = h.len() - n.len();
+    for i in 0..=last_start {
+        if h[i].to_ascii_lowercase() == first
+            && h[i + 1..i + n.len()]
+                .iter()
+                .zip(&n[1..])
+                .all(|(&hb, &nb)| hb.to_ascii_lowercase() == nb)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Zero-allocation ASCII case-insensitive prefix check (`prefix` must be lowercase ASCII).
+fn starts_with_ascii_ci(haystack: &str, prefix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let p = prefix.as_bytes();
+    h.len() >= p.len()
+        && h[..p.len()]
+            .iter()
+            .zip(p)
+            .all(|(&hb, &pb)| hb.to_ascii_lowercase() == pb)
+}
+
 pub(crate) fn detect_stage_in_line(line: &str) -> Option<BuildStage> {
-    let lower = line.to_ascii_lowercase();
-    if lower.contains("write_bitstream")
-        || lower.contains("writing bitstream")
-        || lower.contains("starting icepack")
-        || lower.contains("icepack ")
-        || lower.contains("starting fasm2frames")
-        || lower.contains("fasm2frames")
-        || lower.contains("starting xc7frames2bit")
-        || lower.contains("xc7frames2bit")
-        || lower.contains("running bitmap")
-        || lower.contains("bitmap ")
-        || lower.starts_with("bitstream:")
-        || lower.starts_with("build completed:")
+    if contains_ascii_ci(line, "write_bitstream")
+        || contains_ascii_ci(line, "writing bitstream")
+        || contains_ascii_ci(line, "starting icepack")
+        || contains_ascii_ci(line, "icepack ")
+        || contains_ascii_ci(line, "starting fasm2frames")
+        || contains_ascii_ci(line, "fasm2frames")
+        || contains_ascii_ci(line, "starting xc7frames2bit")
+        || contains_ascii_ci(line, "xc7frames2bit")
+        || contains_ascii_ci(line, "running bitmap")
+        || contains_ascii_ci(line, "bitmap ")
+        || starts_with_ascii_ci(line, "bitstream:")
+        || starts_with_ascii_ci(line, "build completed:")
     {
         return Some(BuildStage::Bitstream);
     }
-    if lower.contains("opt_design")
-        || lower.contains("place_design")
-        || lower.contains("route_design")
-        || lower.contains("phys_opt_design")
-        || lower.contains("report_timing_summary")
-        || lower.contains("report_utilization")
-        || lower.contains("starting nextpnr")
-        || lower.contains("nextpnr-ice40")
-        || lower.contains("nextpnr-xilinx")
-        || lower.contains("sbtplacer")
-        || lower.contains("sbrouter")
-        || lower.contains("icecube2 placer")
-        || lower.contains("icecube2 packer")
-        || lower.contains("icecube2 router")
+    if contains_ascii_ci(line, "opt_design")
+        || contains_ascii_ci(line, "place_design")
+        || contains_ascii_ci(line, "route_design")
+        || contains_ascii_ci(line, "phys_opt_design")
+        || contains_ascii_ci(line, "report_timing_summary")
+        || contains_ascii_ci(line, "report_utilization")
+        || contains_ascii_ci(line, "starting nextpnr")
+        || contains_ascii_ci(line, "nextpnr-ice40")
+        || contains_ascii_ci(line, "nextpnr-xilinx")
+        || contains_ascii_ci(line, "sbtplacer")
+        || contains_ascii_ci(line, "sbrouter")
+        || contains_ascii_ci(line, "icecube2 placer")
+        || contains_ascii_ci(line, "icecube2 packer")
+        || contains_ascii_ci(line, "icecube2 router")
     {
         return Some(BuildStage::PlaceAndRoute);
     }
-    if lower.contains("synth_design")
-        || lower.contains("synth_ip")
-        || lower.contains("starting yosys")
-        || lower.contains("yosys ")
-        || lower.contains("icecube2 synthesis")
-        || lower.contains("synpwrap")
-        || lower.contains("synplify")
-        || lower.contains("edifparser")
+    if contains_ascii_ci(line, "synth_design")
+        || contains_ascii_ci(line, "synth_ip")
+        || contains_ascii_ci(line, "starting yosys")
+        || contains_ascii_ci(line, "yosys ")
+        || contains_ascii_ci(line, "icecube2 synthesis")
+        || contains_ascii_ci(line, "synpwrap")
+        || contains_ascii_ci(line, "synplify")
+        || contains_ascii_ci(line, "edifparser")
     {
         return Some(BuildStage::Synthesize);
     }
-    if lower.contains("create_project")
-        || lower.contains("read_verilog")
-        || lower.contains("read_xdc")
-        || lower.contains("translating")
-        || lower.contains("staging sources")
+    if contains_ascii_ci(line, "create_project")
+        || contains_ascii_ci(line, "read_verilog")
+        || contains_ascii_ci(line, "read_xdc")
+        || contains_ascii_ci(line, "translating")
+        || contains_ascii_ci(line, "staging sources")
     {
         return Some(BuildStage::Translate);
     }
     None
 }
 
-pub(crate) fn detect_build_stage(
-    lines: &[String],
+fn build_stage_progress(
+    highest_stage: Option<BuildStage>,
     build_state: Option<&BuildState>,
 ) -> Option<BuildStageProgress> {
-    let mut highest_stage: Option<BuildStage> = None;
-    for line in lines {
-        if let Some(stage) = detect_stage_in_line(line) {
-            highest_stage = Some(match highest_stage {
-                Some(current) => current.max(stage),
-                None => stage,
-            });
-        }
-    }
     match build_state {
         Some(BuildState::Running) => Some(BuildStageProgress {
             stage: highest_stage.unwrap_or(BuildStage::Translate),
@@ -1045,6 +1325,23 @@ pub(crate) fn detect_build_stage(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn detect_build_stage(
+    lines: &[String],
+    build_state: Option<&BuildState>,
+) -> Option<BuildStageProgress> {
+    let mut highest_stage: Option<BuildStage> = None;
+    for line in lines {
+        if let Some(stage) = detect_stage_in_line(line) {
+            highest_stage = Some(match highest_stage {
+                Some(current) => current.max(stage),
+                None => stage,
+            });
+        }
+    }
+    build_stage_progress(highest_stage, build_state)
+}
+
 static PYTHON_TRACEBACK_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"File "([^"\r\n]+\.(?:py|luc|sv|svh|v|vh|acf|xdc|pcf|sdc|alp|xci))", line (\d+)"#)
         .expect("valid python file reference regex")
@@ -1063,6 +1360,13 @@ static FILE_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 pub(crate) fn parse_file_references(line: &str) -> Vec<ParsedFileRef> {
+    // Fast prefilter: every supported pattern requires a file extension ('.')
+    // and either a line delimiter (':') or Python traceback's `", line `.
+    if !line.as_bytes().contains(&b'.')
+        || (!line.as_bytes().contains(&b':') && !line.contains("\", line "))
+    {
+        return Vec::new();
+    }
     let mut results: Vec<ParsedFileRef> = Vec::new();
     let overlaps = |range: &Range<usize>, existing: &[ParsedFileRef]| {
         existing

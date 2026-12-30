@@ -1,7 +1,99 @@
 //! Shared waveform and real-time time-series graphing primitives used by both
 //! the simulation waveform viewer and the Register Interface live plotter.
 
+use std::{cell::RefCell, collections::HashMap};
+
 use gpui_kit::*;
+
+const MAX_SHAPED_LABEL_CACHE_ENTRIES: usize = 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct LabelStyleKey {
+    font_size_bits: u32,
+    color_bits: [u32; 4],
+}
+
+/// Bounded foreground-thread cache of `ShapedLine`s (which wrap `Arc<LineLayout>`)
+/// so waveform hover, pan, and zoom frames avoid re-shaping identical bus values
+/// and ruler tick labels with HarfBuzz on every frame (zero allocation on hit).
+#[derive(Default)]
+struct ShapedLabelCache {
+    by_family: HashMap<SharedString, HashMap<LabelStyleKey, HashMap<String, ShapedLine>>>,
+    total_entries: usize,
+}
+
+impl ShapedLabelCache {
+    fn shape_or_get(
+        &mut self,
+        text: &str,
+        font_size: Pixels,
+        label_font: &Font,
+        color: Hsla,
+        window: &Window,
+    ) -> ShapedLine {
+        let style_key = LabelStyleKey {
+            font_size_bits: f32::from(font_size).to_bits(),
+            color_bits: [
+                color.h.to_bits(),
+                color.s.to_bits(),
+                color.l.to_bits(),
+                color.a.to_bits(),
+            ],
+        };
+        if let Some(by_style) = self.by_family.get(&label_font.family)
+            && let Some(bucket) = by_style.get(&style_key)
+            && let Some(cached) = bucket.get(text)
+        {
+            return cached.clone();
+        }
+        if self.total_entries >= MAX_SHAPED_LABEL_CACHE_ENTRIES {
+            self.by_family.clear();
+            self.total_entries = 0;
+        }
+        let owned = text.to_owned();
+        let shared = SharedString::from(owned.clone());
+        let run = TextRun {
+            len: shared.len(),
+            font: label_font.clone(),
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(shared, font_size, &[run], None);
+        self.by_family
+            .entry(label_font.family.clone())
+            .or_default()
+            .entry(style_key)
+            .or_default()
+            .insert(owned, shaped.clone());
+        self.total_entries += 1;
+        shaped
+    }
+}
+
+thread_local! {
+    static WAVEFORM_LABEL_CACHE: RefCell<ShapedLabelCache> =
+        RefCell::new(ShapedLabelCache::default());
+}
+
+/// Shapes a monospace waveform/graph label, reusing a bounded foreground-thread
+/// `ShapedLine` cache across frames.
+pub(crate) fn shape_cached_label(
+    text: &str,
+    font_size: Pixels,
+    mono_font: &Font,
+    color: Hsla,
+    window: &Window,
+) -> ShapedLine {
+    WAVEFORM_LABEL_CACHE.with(|cache| {
+        cache
+            .borrow_mut()
+            .shape_or_get(text, font_size, mono_font, color, window)
+    })
+}
 
 /// Shared horizontal drag-pan interaction state for time-series graph canvases.
 #[derive(Default)]
@@ -135,18 +227,8 @@ pub(crate) fn paint_time_ruler<F>(
                 tick_color,
             ));
 
-            let label = SharedString::from(format_tick(t));
-            let run = TextRun {
-                len: label.len(),
-                font: mono_font.clone(),
-                color: text_color,
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let shaped = window
-                .text_system()
-                .shape_line(label, px(11.0), &[run], None);
+            let label = format_tick(t);
+            let shaped = shape_cached_label(&label, px(11.0), mono_font, text_color, window);
             let label_x = (x + 4.0).min(width_px - f32::from(shaped.width()) - 2.0);
             if label_x >= 0.0 {
                 let _ = shaped.paint(
@@ -200,18 +282,7 @@ pub(crate) fn paint_vertical_marker(
         color,
     ));
     if let Some(label) = pill_label {
-        let label = SharedString::from(label.to_owned());
-        let run = TextRun {
-            len: label.len(),
-            font: mono_font.clone(),
-            color: pill_text_color,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let shaped = window
-            .text_system()
-            .shape_line(label, px(10.5), &[run], None);
+        let shaped = shape_cached_label(label, px(10.5), mono_font, pill_text_color, window);
         let pill_w = f32::from(shaped.width()) + 8.0;
         let pill_h = 16.0;
         let pill_x = (x - pill_w * 0.5).clamp(2.0, (width_px - pill_w - 2.0).max(2.0));
@@ -241,130 +312,84 @@ pub(crate) fn paint_vertical_marker(
     }
 }
 
-/// Paints a step-wise analog waveform trace (used for simulation analog signals).
+/// Builds the filled area and stroke `Path`s for a continuous analog polyline
+/// (`points.len() >= 2`) so callers can cache and replay `Path`s (O(1) `Arc` clone)
+/// across hover/cursor frames when the data and viewport have not changed.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_analog_step_segments(
-    origin_x: f32,
-    y_top: f32,
-    y_bot: f32,
-    min_v: f64,
-    max_v: f64,
-    segments: impl IntoIterator<Item = (f32, f32, Option<f64>)>,
-    color: Hsla,
-    invalid_color: Hsla,
-    window: &mut Window,
-) {
-    let mut stroke = PathBuilder::stroke(px(1.5));
-    let mut has_stroke = false;
-    let mut prev_y: Option<f32> = None;
-
-    for (x0, x1, value) in segments {
-        if x1 <= x0 {
-            continue;
-        }
-        let Some(val) = value else {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(origin_x + x0), px(y_top)),
-                    size(px(x1 - x0), px(y_bot - y_top)),
-                ),
-                invalid_color.alpha(0.24),
-            ));
-            prev_y = None;
-            continue;
-        };
-        let y = normalize_y(val, min_v, max_v, y_top, y_bot);
-
-        // Subtle fill under analog step curve
-        if y_bot > y {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(origin_x + x0), px(y)),
-                    size(px(x1 - x0), px(y_bot - y)),
-                ),
-                color.alpha(0.12),
-            ));
-        }
-        if prev_y.is_some() {
-            stroke.line_to(point(px(origin_x + x0), px(y)));
-        } else {
-            stroke.move_to(point(px(origin_x + x0), px(y)));
-        }
-        stroke.line_to(point(px(origin_x + x1), px(y)));
-        has_stroke = true;
-        prev_y = Some(y);
-    }
-
-    if has_stroke && let Ok(path) = stroke.build() {
-        window.paint_path(path, color);
-    }
-}
-
-/// Paints a continuous time-series polyline with optional translucent fill under the curve.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_analog_polyline(
+pub(crate) fn build_analog_polyline_paths(
     origin_x: f32,
     y_top: f32,
     y_bot: f32,
     min_v: f64,
     max_v: f64,
     points: &[(f32, f64)],
-    color: Hsla,
     stroke_width: f32,
-    fill_alpha: f32,
-    window: &mut Window,
-) {
-    if points.is_empty() {
-        return;
-    }
-    if points.len() == 1 {
-        let (x, val) = points[0];
-        let y = normalize_y(val, min_v, max_v, y_top, y_bot);
-        window.paint_quad(quad(
-            Bounds::new(
-                point(px(origin_x + x - 3.0), px(y - 3.0)),
-                size(px(6.0), px(6.0)),
-            ),
-            px(3.0),
-            color,
-            px(0.0),
-            transparent_black(),
-            BorderStyle::Solid,
-        ));
-        return;
+    with_fill: bool,
+) -> (Option<Path>, Option<Path>) {
+    if points.len() < 2 {
+        return (None, None);
     }
 
-    if fill_alpha > 0.0 {
+    let fill_path = if with_fill {
         let mut area = PathBuilder::fill();
         let (first_x, first_v) = points[0];
         let first_y = normalize_y(first_v, min_v, max_v, y_top, y_bot);
         area.move_to(point(px(origin_x + first_x), px(y_bot)));
         area.line_to(point(px(origin_x + first_x), px(first_y)));
-        for &(x, val) in &points[1..] {
-            let y = normalize_y(val, min_v, max_v, y_top, y_bot);
-            area.line_to(point(px(origin_x + x), px(y)));
+        // For dense polylines, simplify the soft translucent area-fill silhouette
+        // to >= 4px horizontal steps so GPUI's winding-number binner tessellates
+        // ~4x fewer edges while staying visually indistinguishable under the stroke.
+        let min_fill_dx = if points.len() > 160 { 4.0 } else { 0.0 };
+        let mut last_fill_x = first_x;
+        let last_idx = points.len() - 1;
+        for (idx, &(x, val)) in points.iter().enumerate().skip(1) {
+            if idx == last_idx || (x - last_fill_x) >= min_fill_dx {
+                let y = normalize_y(val, min_v, max_v, y_top, y_bot);
+                area.line_to(point(px(origin_x + x), px(y)));
+                last_fill_x = x;
+            }
         }
-        let (last_x, _) = points[points.len() - 1];
+        let (last_x, _) = points[last_idx];
         area.line_to(point(px(origin_x + last_x), px(y_bot)));
         area.close();
-        if let Ok(path) = area.build() {
-            window.paint_path(path, color.alpha(fill_alpha));
-        }
-    }
+        area.build().ok()
+    } else {
+        None
+    };
 
     let mut stroke = PathBuilder::stroke(px(stroke_width));
-    for (idx, &(x, val)) in points.iter().enumerate() {
+    let (x0, v0) = points[0];
+    let mut prev_emitted = (x0, normalize_y(v0, min_v, max_v, y_top, y_bot));
+    stroke.move_to(point(px(origin_x + prev_emitted.0), px(prev_emitted.1)));
+    let mut pending: Option<(f32, f32)> = None;
+    for &(x, val) in &points[1..] {
         let y = normalize_y(val, min_v, max_v, y_top, y_bot);
-        let pt = point(px(origin_x + x), px(y));
-        if idx == 0 {
-            stroke.move_to(pt);
-        } else {
-            stroke.line_to(pt);
+        if let Some((px1, py1)) = pending {
+            // Drop intermediate collinear points within 0.25 px vertical deviation
+            // across short horizontal spans (<= 16 px) to reduce path-binner load
+            // without visibly altering smooth curves or sharp spikes.
+            let dx = x - prev_emitted.0;
+            let is_collinear = if dx > 1e-4 && dx <= 16.0 {
+                let t = (px1 - prev_emitted.0) / dx;
+                let expected_y = prev_emitted.1 + (y - prev_emitted.1) * t;
+                (py1 - expected_y).abs() <= 0.25
+            } else if dx.abs() <= 1e-4 {
+                (py1 - prev_emitted.1).abs() <= 0.25 && (y - prev_emitted.1).abs() <= 0.25
+            } else {
+                false
+            };
+            if !is_collinear {
+                stroke.line_to(point(px(origin_x + px1), px(py1)));
+                prev_emitted = (px1, py1);
+            }
         }
+        pending = Some((x, y));
     }
-    if let Ok(path) = stroke.build() {
-        window.paint_path(path, color);
+    if let Some((px_last, py_last)) = pending {
+        stroke.line_to(point(px(origin_x + px_last), px(py_last)));
     }
+    let stroke_path = stroke.build().ok();
+    (fill_path, stroke_path)
 }
 
 #[cfg(test)]

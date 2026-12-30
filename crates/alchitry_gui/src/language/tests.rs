@@ -27,6 +27,7 @@ fn assert_ranges_cover_text(source: &str, tokens: Vec<(std::ops::Range<usize>, &
         language: "lucid".into(),
         source: source.to_owned(),
         tokens,
+        cached_folds: None,
     };
     let styles = highlighter.styles(&(0..source.len()), &NoStyles);
     assert_eq!(styles.first().map(|(range, _)| range.start), Some(0));
@@ -382,6 +383,44 @@ fn lucid_fold_ranges_cover_module_parameter_declarations() {
         vec![FoldRange::new(0, 2)],
         "only the module body folds when the parameter list is on one line"
     );
+
+    // Nested multiline parentheses inside a parameter list `#(...)` must not
+    // be misclassified as a foldable module port list.
+    let nested_param_expr = concat!(
+        "module top #(\n",
+        "    W = (\n",
+        "        1 + 2\n",
+        "    )\n",
+        ") (\n",
+        "    input clk\n",
+        ") {\n",
+        "    led = clk\n",
+        "}\n",
+    );
+    let nested_folds = lucid_fold_ranges(nested_param_expr);
+    assert!(nested_folds.contains(&FoldRange::new(0, 4)));
+    assert!(nested_folds.contains(&FoldRange::new(4, 6)));
+    assert!(nested_folds.contains(&FoldRange::new(6, 8)));
+    assert!(
+        !nested_folds.contains(&FoldRange::new(1, 3)),
+        "nested parens inside `#(...)` should not create a fold range: {nested_folds:?}"
+    );
+}
+
+#[test]
+fn lucid_fold_ranges_cover_hls_pipeline_port_list() {
+    let text = concat!(
+        "#[backpressure]\n",
+        "hls pipeline fir (\n",
+        "    signed fixed<8, 8> stream input x,\n",
+        "    signed fixed<8, 8> stream output y\n",
+        ") {\n",
+        "    y = x\n",
+        "}\n",
+    );
+    let folds = lucid_fold_ranges(text);
+    assert!(folds.contains(&FoldRange::new(1, 4)));
+    assert!(folds.contains(&FoldRange::new(4, 6)));
 }
 
 #[test]

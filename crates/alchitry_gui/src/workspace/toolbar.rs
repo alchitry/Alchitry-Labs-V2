@@ -109,13 +109,6 @@ impl WorkspaceShell {
         let session = self.shared.session.borrow();
         let project_open = session.is_some();
         let current_board = session.as_ref().and_then(|session| session.info.board);
-        let has_regenerable_ip_cores = session.as_ref().is_some_and(|session| {
-            session
-                .info
-                .ip_cores
-                .iter()
-                .any(|core| core.xci.as_ref().is_some_and(|path| path.is_file()))
-        });
         drop(session);
         let job_running = self.active_job.is_some();
         let board_snapshot = self.board_connections.read(cx).snapshot().clone();
@@ -156,8 +149,19 @@ impl WorkspaceShell {
             current_board.filter(|board| board.family() == FpgaFamily::Artix7)
         {
             let view = view.clone();
+            let shared_for_menu = self.shared.clone();
             component_library_button
                 .dropdown_menu(move |menu, window, _cx| {
+                    let has_regenerable_ip_cores =
+                        shared_for_menu
+                            .session
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|session| {
+                                session.info.ip_cores.iter().any(|core| {
+                                    core.xci.as_ref().is_some_and(|path| path.is_file())
+                                })
+                            });
                     menu.item(PopupMenuItem::new("Component Library").on_click(
                         window.listener_for(&view, |this, _, window, cx| {
                             this.open_component_library(window, cx);
@@ -772,27 +776,27 @@ fn render_marching_board_sim_canvas(phase: f32, color: Hsla) -> impl IntoElement
                 window.paint_path(path, color);
             }
 
-            // 8 dashes marching clockwise around the rounded perimeter.
+            // 8 dashes marching clockwise around the rounded perimeter (batched into 1 stroke).
             let stroke_width = (BOARD_SIM_STROKE_WIDTH * scale).max(1.0);
             let offset = phase * PERIOD;
+            let mut builder = PathBuilder::stroke(px(stroke_width)).with_style(PathStyle::Stroke(
+                StrokeOptions {
+                    line_width: stroke_width,
+                    line_cap: LineCap::Butt,
+                    line_join: LineJoin::Round,
+                    ..Default::default()
+                },
+            ));
             for i in 0..BOARD_SIM_DASH_COUNT {
                 let s0 = i as f32 * PERIOD + offset;
-                let mut builder = PathBuilder::stroke(px(stroke_width)).with_style(
-                    PathStyle::Stroke(StrokeOptions {
-                        line_width: stroke_width,
-                        line_cap: LineCap::Butt,
-                        line_join: LineJoin::Round,
-                        ..Default::default()
-                    }),
-                );
                 builder.move_to(to_pt(board_sim_perimeter_point(s0)));
                 for step in 1..=DASH_SAMPLES {
                     let s = s0 + BOARD_SIM_DASH_LEN * (step as f32 / DASH_SAMPLES as f32);
                     builder.line_to(to_pt(board_sim_perimeter_point(s)));
                 }
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
             }
         },
     )
@@ -903,6 +907,13 @@ fn render_walking_debug_legs(phase: f32, color: Hsla) -> impl IntoElement {
             let origin_y = f32::from(bounds.origin.y) + (height - side) * 0.5;
             let stroke_width = (DEBUG_LEG_STROKE_WIDTH * scale).max(1.0);
 
+            let mut builder = PathBuilder::stroke(px(stroke_width)).with_style(PathStyle::Stroke(
+                StrokeOptions {
+                    line_width: stroke_width,
+                    line_cap: LineCap::Round,
+                    ..Default::default()
+                },
+            ));
             for leg in &DEBUG_LEGS {
                 let angle = leg.side * leg.tripod * DEBUG_LEG_SWING_RAD * gait;
                 let (sin_a, cos_a) = angle.sin_cos();
@@ -911,13 +922,6 @@ fn render_walking_debug_legs(phase: f32, color: Hsla) -> impl IntoElement {
                 let tip_x = leg.pivot_x + dx * cos_a - dy * sin_a;
                 let tip_y = leg.pivot_y + dx * sin_a + dy * cos_a;
 
-                let mut builder = PathBuilder::stroke(px(stroke_width)).with_style(
-                    PathStyle::Stroke(StrokeOptions {
-                        line_width: stroke_width,
-                        line_cap: LineCap::Round,
-                        ..Default::default()
-                    }),
-                );
                 builder.move_to(point(
                     px(origin_x + leg.pivot_x * scale),
                     px(origin_y + leg.pivot_y * scale),
@@ -926,9 +930,9 @@ fn render_walking_debug_legs(phase: f32, color: Hsla) -> impl IntoElement {
                     px(origin_x + tip_x * scale),
                     px(origin_y + tip_y * scale),
                 ));
-                if let Ok(path) = builder.build() {
-                    window.paint_path(path, color);
-                }
+            }
+            if let Ok(path) = builder.build() {
+                window.paint_path(path, color);
             }
         },
     )

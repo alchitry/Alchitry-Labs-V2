@@ -1918,24 +1918,20 @@ impl WorkspaceShell {
             &panel,
             window,
             |this, _, event: &DocumentChanged, window, cx| {
-                if let Some((ref changed, replacement_len)) = event.edit
-                    && let Some(new_text) = this
-                        .shared
-                        .documents
-                        .borrow()
-                        .get(event.file)
-                        .map(|doc| doc.text.clone())
-                {
-                    this.navigation_history.apply_text_edit(
-                        event.file,
-                        changed,
-                        replacement_len,
-                        &new_text,
-                    );
+                if let Some((ref changed, replacement_len)) = event.edit {
+                    let documents = this.shared.documents.borrow();
+                    if let Some(doc) = documents.get(event.file) {
+                        this.navigation_history.apply_text_edit(
+                            event.file,
+                            changed,
+                            replacement_len,
+                            &doc.text,
+                        );
+                    }
                 }
                 this.schedule_autosave(window, cx);
                 this.sync_document_views(event.file, window, cx);
-                this.notify_panels(cx);
+                this.notify_panels_for_document_edit(event.file, cx);
             },
         );
         let document_focus_lost_subscription = cx.subscribe_in(

@@ -3,6 +3,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     time::Duration,
 };
@@ -191,6 +192,101 @@ pub(crate) fn compute_skew_indicator_points(
     )
 }
 
+const MAX_CACHED_SKEW_PATHS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct SkewPathCacheKey {
+    origin_x_bits: u32,
+    origin_y_bits: u32,
+    inner_w_bits: u32,
+    inner_h_bits: u32,
+    inner_r_bits: u32,
+    inset_bits: u32,
+    skew_bits: u32,
+    x0_bits: u32,
+    x1_bits: u32,
+    left_offset_bits: u32,
+    right_offset_bits: u32,
+    spread_bits: u32,
+    dy_bits: u32,
+}
+
+thread_local! {
+    static SKEW_PATH_CACHE: RefCell<HashMap<SkewPathCacheKey, Option<Path>>> =
+        RefCell::new(HashMap::new());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn get_or_build_skew_path(
+    origin_x: f32,
+    origin_y: f32,
+    inner_w: f32,
+    inner_h: f32,
+    inner_r: f32,
+    inset: f32,
+    skew: f32,
+    x0: f32,
+    x1: f32,
+    left_offset: f32,
+    right_offset: f32,
+    spread: f32,
+    dy: f32,
+) -> Option<Path> {
+    let key = SkewPathCacheKey {
+        origin_x_bits: origin_x.to_bits(),
+        origin_y_bits: origin_y.to_bits(),
+        inner_w_bits: inner_w.to_bits(),
+        inner_h_bits: inner_h.to_bits(),
+        inner_r_bits: inner_r.to_bits(),
+        inset_bits: inset.to_bits(),
+        skew_bits: skew.to_bits(),
+        x0_bits: x0.to_bits(),
+        x1_bits: x1.to_bits(),
+        left_offset_bits: left_offset.to_bits(),
+        right_offset_bits: right_offset.to_bits(),
+        spread_bits: spread.to_bits(),
+        dy_bits: dy.to_bits(),
+    };
+    SKEW_PATH_CACHE.with(|cache| {
+        if let Some(hit) = cache.borrow().get(&key) {
+            return hit.clone();
+        }
+        let tx0 = (x0 - inset).clamp(0.0, inner_w);
+        let tx1 = (x1 - inset).clamp(0.0, inner_w);
+        let shell_h = inner_h + 2.0 * spread;
+        let shell_skew = skew * (shell_h / inner_h);
+        let pts = compute_skew_indicator_points_for_span(
+            inner_w + 2.0 * spread,
+            shell_h,
+            tx0,
+            tx1 + 2.0 * spread,
+            left_offset,
+            right_offset,
+            shell_skew,
+            inner_r + spread,
+        );
+        let built = if pts.len() < 3 {
+            None
+        } else {
+            let base_x = origin_x + inset - spread;
+            let base_y = origin_y + inset + dy - spread;
+            let mut builder = PathBuilder::fill();
+            builder.move_to(point(px(base_x + pts[0].0), px(base_y + pts[0].1)));
+            for &(x, y) in &pts[1..] {
+                builder.line_to(point(px(base_x + x), px(base_y + y)));
+            }
+            builder.close();
+            builder.build().ok()
+        };
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_CACHED_SKEW_PATHS {
+            map.clear();
+        }
+        map.insert(key, built.clone());
+        built
+    })
+}
+
 struct SkewIndicator {
     id: ElementId,
     count: usize,
@@ -297,32 +393,21 @@ impl Element for SkewIndicator {
                                 dy: f32,
                                 color: Hsla,
                                 window: &mut Window| {
-            let tx0 = (x0 - inset).clamp(0.0, inner_w);
-            let tx1 = (x1 - inset).clamp(0.0, inner_w);
-            let shell_h = inner_h + 2.0 * spread;
-            let shell_skew = self.skew * (shell_h / inner_h);
-            let pts = compute_skew_indicator_points_for_span(
-                inner_w + 2.0 * spread,
-                shell_h,
-                tx0,
-                tx1 + 2.0 * spread,
+            if let Some(path) = get_or_build_skew_path(
+                origin_x,
+                origin_y,
+                inner_w,
+                inner_h,
+                inner_r,
+                inset,
+                self.skew,
+                x0,
+                x1,
                 left_offset,
                 right_offset,
-                shell_skew,
-                inner_r + spread,
-            );
-            if pts.len() < 3 {
-                return;
-            }
-            let base_x = origin_x + inset - spread;
-            let base_y = origin_y + inset + dy - spread;
-            let mut builder = PathBuilder::fill();
-            builder.move_to(point(px(base_x + pts[0].0), px(base_y + pts[0].1)));
-            for &(x, y) in &pts[1..] {
-                builder.line_to(point(px(base_x + x), px(base_y + y)));
-            }
-            builder.close();
-            if let Ok(path) = builder.build() {
+                spread,
+                dy,
+            ) {
                 window.paint_path(path, color);
             }
         };
