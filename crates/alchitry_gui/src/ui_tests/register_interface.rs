@@ -27,7 +27,7 @@ use crate::{
 };
 
 use super::support::{
-    TestDirectory, open_project_for_ui_test, project, workspace, workspace_with_width,
+    TestDirectory, fast_click, open_project_for_ui_test, project, workspace, workspace_with_width,
 };
 
 struct SharedMockState {
@@ -132,8 +132,7 @@ fn open_register_interface_panel(
     let panel = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("register-interface", cx);
-            window.render_frame(cx);
+            fast_click(window, "register-interface", cx);
             shell.read(cx).register_interfaces[0].clone()
         })
         .unwrap();
@@ -147,14 +146,12 @@ fn register_interface_opens_from_toolbar_and_persists_in_layout(cx: &mut TestApp
         window.render_frame(cx);
         assert!(shell.read(cx).register_interfaces.is_empty());
 
-        window.click("register-interface", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-interface", cx);
         assert_eq!(shell.read(cx).register_interfaces.len(), 1);
         assert!(window.try_find("register-interface-panel").is_some());
 
         // Clicking the toolbar button again focuses the existing singleton tab.
-        window.click("register-interface", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-interface", cx);
         assert_eq!(shell.read(cx).register_interfaces.len(), 1);
 
         // Layout capture includes SavedTab::RegisterInterface.
@@ -346,8 +343,7 @@ fn register_interface_animated_visibility_slides_horizontally_and_unmounts_when_
             );
 
             // Hide configuration: stays mounted initially while beginning to slide out horizontally.
-            window.click("register-toggle-config", cx);
-            window.render_frame(cx);
+            fast_click(window, "register-toggle-config", cx);
             assert!(
                 window
                     .try_find(("register-row-config-visibility", 0usize))
@@ -391,8 +387,8 @@ fn register_interface_animated_visibility_slides_horizontally_and_unmounts_when_
 
         // Show Labels, re-show Config, and enable Watch & Graph: all mount immediately
         // and slide open smoothly (not snapping from 0 to full).
-        window.click("register-toggle-labels", cx);
-        window.click("register-toggle-config", cx);
+        fast_click(window, "register-toggle-labels", cx);
+        fast_click(window, "register-toggle-config", cx);
         panel.update(cx, |panel, cx| {
             panel.toggle_watch(0, cx);
             panel.toggle_graph(0, cx);
@@ -529,8 +525,7 @@ fn register_address_input_defaults_empty_without_error_state(cx: &mut TestAppCon
         assert_eq!(window.find("register-add-address").disabled(), Some(true));
 
         // Switching radix while empty preserves the empty non-error state.
-        window.click("register-address-radix", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-address-radix", cx);
         window.click(
             window
                 .find_by_label("h  Hex")
@@ -698,8 +693,7 @@ fn register_value_and_address_inputs_use_embedded_radix_dropdowns(cx: &mut TestA
         assert_eq!(panel.read(cx).rows[0].value_state.radix, Radix::Decimal);
 
         // Switch row 0 to Binary via the embedded radix dropdown.
-        window.click("register-row-0-radix", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-row-0-radix", cx);
         window.click(
             window
                 .find_by_label("b  Binary")
@@ -720,8 +714,7 @@ fn register_value_and_address_inputs_use_embedded_radix_dropdowns(cx: &mut TestA
         assert!(window.try_find("popup-menu").is_none());
 
         // Switch row 0 to Hex via the embedded radix dropdown.
-        window.click("register-row-0-radix", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-row-0-radix", cx);
         window.click(
             window
                 .find_by_label("h  Hex")
@@ -1032,8 +1025,7 @@ fn register_rows_and_toolbar_scroll_horizontally_without_wrapping(cx: &mut TestA
     let (narrow_window, narrow_shell) = workspace_with_width(cx, 700.);
     cx.update_window(narrow_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("register-interface", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-interface", cx);
 
         let panel = narrow_shell.read(cx).register_interfaces[0].clone();
         let device_bottom = f32::from(window.find("register-device-selector").bounds().bottom());
@@ -1103,15 +1095,12 @@ fn register_interface_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut 
                 .expect("test project should have a target board");
             BoardConnections::set_boards_for_test(&[project_board], cx);
             window.render_frame(cx);
-            window.click("register-interface", cx);
-            window.render_frame(cx);
+            fast_click(window, "register-interface", cx);
 
             // Board dropdown auto-populates from BoardConnections and has no Refresh item.
-            window.click("register-device-selector", cx);
-            window.render_frame(cx);
+            fast_click(window, "register-device-selector", cx);
             assert!(window.try_find_by_label("Refresh").is_none());
-            window.click("register-device-selector", cx);
-            window.render_frame(cx);
+            fast_click(window, "register-device-selector", cx);
 
             let panel = shell.read(cx).register_interfaces[0].clone();
             panel.update(cx, |panel, cx| {
@@ -1186,8 +1175,7 @@ fn register_interface_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut 
     // 2. Device disappears during EraseFlash load: reconnect reports clean error status.
     device_available.set(false);
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("erase", cx);
-        window.render_frame(cx);
+        fast_click(window, "erase", cx);
         assert!(!panel.read(cx).is_connected());
         assert_eq!(panel.read(cx).status(), "Paused during FPGA load…");
     })
@@ -1220,8 +1208,7 @@ fn register_interface_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut 
         assert!(panel.read(cx).is_connected());
 
         let reconnect_before = window.find("register-auto-reconnect-toggle").bounds();
-        window.click("register-auto-reconnect-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-auto-reconnect-toggle", cx);
         assert!(!panel.read(cx).auto_reconnect_on_load());
         let reconnect_after = window.find("register-auto-reconnect-toggle");
         assert_eq!(reconnect_after.checked(), Some(false));
@@ -1278,21 +1265,19 @@ fn register_interface_auto_saves_reloads_and_imports_project_register_maps(
                     .is_none()
             );
 
-            window.click("register-interface", cx);
-            window.render_frame(cx);
+            fast_click(window, "register-interface", cx);
             let panel = shell.read(cx).register_interfaces[0].clone();
 
             // Add registers and edit labels, radix, signedness, fractional bits, watch/graph/bits
             // flags, and row ordering; every edit should auto-save to `workspace.json`.
-            window.click("register-toggle-labels", cx);
+            fast_click(window, "register-toggle-labels", cx);
             panel.update(cx, |panel, cx| {
                 panel.add_register(0, window, cx);
                 panel.add_register(4, window, cx);
             });
             window.render_frame(cx);
 
-            window.click("register-row-0-radix", cx);
-            window.render_frame(cx);
+            fast_click(window, "register-row-0-radix", cx);
             window.click(
                 window
                     .find_by_label("h  Hex")
@@ -1303,7 +1288,7 @@ fn register_interface_auto_saves_reloads_and_imports_project_register_maps(
                 cx,
             );
             window.render_frame(cx);
-            window.click(("register-signed", 4usize), cx);
+            fast_click(window, ("register-signed", 4usize), cx);
             let (label0, label1, frac1) = {
                 let state = panel.read(cx);
                 (
@@ -1362,8 +1347,7 @@ fn register_interface_auto_saves_reloads_and_imports_project_register_maps(
         window.render_frame(cx);
         assert!(shell.read(cx).register_interfaces.is_empty());
 
-        window.click("register-interface", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-interface", cx);
         let reloaded = shell.read(cx).register_interfaces[0].clone();
         {
             let state = reloaded.read(cx);
@@ -1438,8 +1422,7 @@ fn register_interface_bitfield_strip_toggles_bits_and_writes_to_device(cx: &mut 
         window.render_frame(cx);
 
         // Switch row 0 to Hex and verify the bitfield strip starts collapsed.
-        window.click("register-row-0-radix", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-row-0-radix", cx);
         window.click(
             window
                 .find_by_label("h  Hex")
@@ -1457,8 +1440,7 @@ fn register_interface_bitfield_strip_toggles_bits_and_writes_to_device(cx: &mut 
         );
 
         // Expand the 32-bit bitfield strip by clicking the row's Bits toggle button.
-        window.click(("register-bits", 0usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("register-bits", 0usize), cx);
         assert!(
             window
                 .try_find(("register-row-bits-visibility", 0usize))
@@ -1483,8 +1465,7 @@ fn register_interface_bitfield_strip_toggles_bits_and_writes_to_device(cx: &mut 
         assert_eq!(window.find("register-bit-0-31").checked(), Some(false));
 
         // Clicking bit 0 flips LSB and writes 0x00000001 to the connected mock device.
-        window.click("register-bit-0-0", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-bit-0-0", cx);
         panel.update(cx, |panel, cx| panel.step_test_device(cx));
         window.render_frame(cx);
 
@@ -1494,8 +1475,7 @@ fn register_interface_bitfield_strip_toggles_bits_and_writes_to_device(cx: &mut 
         assert_eq!(window.find("register-bit-0-0").checked(), Some(true));
 
         // Clicking bit 31 sets MSB and writes 0x80000001 to the mock device.
-        window.click("register-bit-0-31", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-bit-0-31", cx);
         panel.update(cx, |panel, cx| panel.step_test_device(cx));
         window.render_frame(cx);
 
@@ -1512,8 +1492,7 @@ fn register_interface_bitfield_strip_toggles_bits_and_writes_to_device(cx: &mut 
         assert_eq!(window.find("register-bit-0-31").checked(), Some(true));
 
         // Clicking bit 0 again clears it and writes 0x80000000.
-        window.click("register-bit-0-0", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-bit-0-0", cx);
         panel.update(cx, |panel, cx| panel.step_test_device(cx));
         window.render_frame(cx);
 
@@ -1527,8 +1506,7 @@ fn register_interface_bitfield_strip_toggles_bits_and_writes_to_device(cx: &mut 
         // When disconnected, flipping bits still updates the local formatted value without writing.
         panel.update(cx, |panel, cx| panel.disconnect(cx));
         window.render_frame(cx);
-        window.click("register-bit-0-4", cx);
-        window.render_frame(cx);
+        fast_click(window, "register-bit-0-4", cx);
 
         let local_next = 0x8000_0010u32 as i32;
         assert_eq!(panel.read(cx).rows[0].value_state.value, local_next);

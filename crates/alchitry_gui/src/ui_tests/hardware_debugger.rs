@@ -17,7 +17,7 @@ use crate::{
         board_connections::BoardConnections,
         settings::{SavedPane, SavedTab},
     },
-    ui_tests::support::{open_project_for_ui_test, project, workspace},
+    ui_tests::support::{fast_click, fast_press, open_project_for_ui_test, project, workspace},
 };
 
 #[gpui_kit::test]
@@ -35,14 +35,12 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(!shell.read(cx).shared.hardware_debugger_enabled.get());
 
             // Clicking the toolbar button opens the singleton Hardware Debugger tab.
-            window.click("hardware-debugger", cx);
-            window.render_frame(cx);
+            fast_click(window, "hardware-debugger", cx);
             assert_eq!(shell.read(cx).hardware_debuggers.len(), 1);
             assert!(window.try_find("hardware-debugger-panel").is_some());
 
             // Clicking again focuses the existing singleton instead of opening duplicates.
-            window.click("hardware-debugger", cx);
-            window.render_frame(cx);
+            fast_click(window, "hardware-debugger", cx);
             assert_eq!(shell.read(cx).hardware_debuggers.len(), 1);
 
             // Layout capture includes SavedTab::HardwareDebugger.
@@ -72,10 +70,9 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(window.try_find("dbg-include-in-build").is_some());
 
             // Select RAM depth from the single-select dropdown.
-            window.click("dbg-ram-depth-picker", cx);
-            window.render_frame(cx);
+            fast_click(window, "dbg-ram-depth-picker", cx);
             let ram_item = window.find_by_label("2048 words");
-            window.click(ram_item.path().last().unwrap().clone(), cx);
+            fast_click(window, ram_item.path().last().unwrap().clone(), cx);
             layout
         })
         .unwrap();
@@ -87,34 +84,28 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(window.try_find("popup-menu").is_none());
 
             // Rich searchable Clock picker popover lists detected clocks and 1-bit design signals.
-            window.click("dbg-clock-picker", cx);
-            window.render_frame(cx);
+            fast_click(window, "dbg-clock-picker", cx);
             assert!(window.try_find("dbg-clock-popover").is_some());
             assert!(window.try_find("dbg-clock-search").is_some());
             assert!(window.try_find(("dbg-clock-option", 0usize)).is_some());
-            window.click(("dbg-clock-option", 0usize), cx);
-            window.render_frame(cx);
+            fast_click(window, ("dbg-clock-option", 0usize), cx);
             assert!(window.try_find("dbg-clock-popover").is_none());
 
             // Select Balanced profile via the MultiSlider.
-            window.click("dbg-prof-balanced", cx);
-            window.render_frame(cx);
+            fast_click(window, "dbg-prof-balanced", cx);
             assert!(window.try_find(("dbg-tree-node", 0usize)).is_some());
             assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());
 
             // Clicking the top-level module node collapses and re-expands it cleanly.
-            window.click(("dbg-tree-node", 0usize), cx);
-            window.render_frame(cx);
+            fast_click(window, ("dbg-tree-node", 0usize), cx);
             assert!(window.try_find(("dbg-signal-row", 0usize)).is_none());
 
-            window.click(("dbg-tree-node", 0usize), cx);
-            window.render_frame(cx);
+            fast_click(window, ("dbg-tree-node", 0usize), cx);
             assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());
 
             // Checking a signal adds it to Selected Probes, enables debugger builds, and highlights
             // the main toolbar debug icon. Radix controls must NOT appear in Probe Setup.
-            window.click(("dbg-signal-check", 0usize), cx);
-            window.render_frame(cx);
+            fast_click(window, ("dbg-signal-check", 0usize), cx);
             assert!(shell.read(cx).shared.hardware_debugger_enabled.get());
             assert!(window.try_find(("dbg-cfg-radix", 0usize)).is_none());
             let saved_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
@@ -125,25 +116,21 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert_eq!(saved_cfg.domains[0].signals.len(), 1);
 
             // Toggling Include in Build off updates both debug.json and toolbar highlight state.
-            window.click("dbg-include-in-build", cx);
-            window.render_frame(cx);
+            fast_click(window, "dbg-include-in-build", cx);
             assert!(!shell.read(cx).shared.hardware_debugger_enabled.get());
             let disabled_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert!(!disabled_cfg.enabled);
 
             // Re-enable Include in Build.
-            window.click("dbg-include-in-build", cx);
-            window.render_frame(cx);
+            fast_click(window, "dbg-include-in-build", cx);
             assert!(shell.read(cx).shared.hardware_debugger_enabled.get());
 
             // Unchecking removes the probe cleanly, and checking again re-adds it.
-            window.click(("dbg-signal-check", 0usize), cx);
-            window.render_frame(cx);
+            fast_click(window, ("dbg-signal-check", 0usize), cx);
             let unchecked_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert!(unchecked_cfg.domains[0].signals.is_empty());
 
-            window.click(("dbg-signal-check", 0usize), cx);
-            window.render_frame(cx);
+            fast_click(window, ("dbg-signal-check", 0usize), cx);
             let rechecked_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert_eq!(rechecked_cfg.domains[0].signals.len(), 1);
 
@@ -221,8 +208,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                 setup_include_bounds.right() <= setup_tab_bounds.left(),
                 "Include in Build toggle should sit to the left of the Probe Setup/Capture slider"
             );
-            window.click("dbg-tab-capture", cx);
-            window.render_frame(cx);
+            fast_click(window, "dbg-tab-capture", cx);
             let capture_toolbar_bounds = window.find("hardware-debugger-toolbar").bounds();
             let capture_toolbar_height = f32::from(capture_toolbar_bounds.size.height);
             assert!(
@@ -289,8 +275,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                     && scaled_picker_bounds.bottom() <= scaled_capture_bounds.bottom(),
                 "toolbar must scale with rem_size so controls do not clip at 1.25x"
             );
-            window.click("dbg-tab-setup", cx);
-            window.render_frame(cx);
+            fast_click(window, "dbg-tab-setup", cx);
             let scaled_setup_height = f32::from(
                 window
                     .find("hardware-debugger-toolbar")
@@ -324,8 +309,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             // Restore default 1.0x UI scale and switch back to Capture tab.
             crate::theme::LabsTheme::dark().apply(cx);
             window.render_frame(cx);
-            window.click("dbg-tab-capture", cx);
-            window.render_frame(cx);
+            fast_click(window, "dbg-tab-capture", cx);
             assert!(
                 window
                     .within("hardware-debugger-toolbar")
@@ -361,12 +345,10 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("dbg-device-picker", cx);
-        window.render_frame(cx);
+        fast_click(window, "dbg-device-picker", cx);
         assert!(window.find_all_by_label("Alchitry Au · 1").len() >= 2);
         assert!(window.try_find_by_label("Refresh").is_none());
-        window.click("dbg-device-picker", cx);
-        window.render_frame(cx);
+        fast_click(window, "dbg-device-picker", cx);
 
         let panel = shell.read(cx).hardware_debuggers[0].clone();
         panel.update(cx, |panel, cx| {
@@ -570,25 +552,21 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
 
         // Radix dropdown uses "Dec" (not "Uint"/"Int"), with independent Signed (±) and Analog (∿) toggles.
         assert!(window.try_find(("dbg-radix", 1usize)).is_some());
-        window.click(("dbg-radix", 1usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("dbg-radix", 1usize), cx);
         let dec_item = window.find_by_label("Dec");
-        window.click(dec_item.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(window, dec_item.path().last().unwrap().clone(), cx);
         assert_eq!(panel.read(cx).state.rows[1].radix, ValueRadix::UnsignedDec);
         assert!(!panel.read(cx).state.rows[1].signed);
         assert!(!panel.read(cx).state.rows[1].analog);
 
-        window.click(("dbg-signed", 1usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("dbg-signed", 1usize), cx);
         assert!(panel.read(cx).state.rows[1].signed);
         assert_eq!(
             panel.read(cx).state.rows[1].effective_value_radix(),
             ValueRadix::SignedDec
         );
 
-        window.click(("dbg-analog", 1usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("dbg-analog", 1usize), cx);
         assert!(panel.read(cx).state.rows[1].analog);
         assert_eq!(
             panel.read(cx).state.rows[1].effective_value_radix(),
@@ -605,23 +583,20 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
         let bit0_id = 1u64 << 16;
         let bit7_id = (1u64 << 16) | 7;
         assert!(window.try_find(("dbg-bit-row", bit0_id)).is_none());
-        window.click(("dbg-trig", 1usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("dbg-trig", 1usize), cx);
         assert!(window.try_find(("dbg-bit-row", bit0_id)).is_some());
         assert!(window.try_find(("dbg-bit-row", bit7_id)).is_some());
 
         // Set per-bit trigger on `bus[0]` (DontCare -> Low -> High -> Rising) and verify hardware rules.
-        window.click(("dbg-bit-trig", bit0_id), cx);
-        window.click(("dbg-bit-trig", bit0_id), cx);
-        window.click(("dbg-bit-trig", bit0_id), cx);
-        window.render_frame(cx);
+        fast_click(window, ("dbg-bit-trig", bit0_id), cx);
+        fast_click(window, ("dbg-bit-trig", bit0_id), cx);
+        fast_click(window, ("dbg-bit-trig", bit0_id), cx);
         let rules = panel.read(cx).state.build_trigger_rules();
         assert_eq!(rules[1], TriggerRule::Rising); // bus.lsb == 1, bit 0 => hardware bit 1
         assert_eq!(rules[2], TriggerRule::DontCare);
 
         // Clicking an individual bit row selects that bit for edge navigation.
-        window.click(("dbg-bit-row", bit0_id), cx);
-        window.render_frame(cx);
+        fast_click(window, ("dbg-bit-row", bit0_id), cx);
         assert_eq!(
             panel.read(cx).selected_capture_row,
             Some(crate::panels::debugger::CaptureRowKey::Bit {
@@ -636,16 +611,13 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             cx.notify();
         });
         window.render_frame(cx);
-        window.click("dbg-wave-next-edge", cx);
-        window.render_frame(cx);
+        fast_click(window, "dbg-wave-next-edge", cx);
         assert_eq!(panel.read(cx).waveform_viewport.borrow().cursor_ps, Some(1));
-        window.click("dbg-wave-prev-edge", cx);
-        window.render_frame(cx);
+        fast_click(window, "dbg-wave-prev-edge", cx);
         assert_eq!(panel.read(cx).waveform_viewport.borrow().cursor_ps, Some(0));
 
         // Collapsing hides the bit rows again.
-        window.click(("dbg-row-expand", 1usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("dbg-row-expand", 1usize), cx);
         assert!(window.try_find(("dbg-bit-row", bit0_id)).is_none());
 
         // Reconnecting after a bitstream load must NOT panic with a re-entrant entity update.
@@ -718,8 +690,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
         assert!(!shell.read(cx).shared.hardware_debugger_enabled.get());
         // Focus the Hardware Debugger tab again (opening the new project activated its source tab)
         // and confirm it reset to Probe Setup rather than showing the old project's Capture view.
-        window.click("hardware-debugger", cx);
-        window.render_frame(cx);
+        fast_click(window, "hardware-debugger", cx);
         assert!(window.try_find("dbg-setup-signals-pane").is_some());
 
         // Close and restore layout preserves Hardware Debugger tab.
@@ -971,7 +942,7 @@ module alchitry_top (
         cx.update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let add_item = window.find_by_label("Add to Debugger");
-            window.click(add_item.path().last().unwrap().clone(), cx);
+            fast_click(window, add_item.path().last().unwrap().clone(), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -996,7 +967,7 @@ module alchitry_top (
             window.render_frame(cx);
             assert!(window.try_find_by_label("Add to Debugger").is_none());
             let remove_item = window.find_by_label("Remove from Debugger");
-            window.click(remove_item.path().last().unwrap().clone(), cx);
+            fast_click(window, remove_item.path().last().unwrap().clone(), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -1014,8 +985,7 @@ module alchitry_top (
             window.render_frame(cx);
             assert!(window.try_find_by_label("Add to Debugger").is_none());
             assert!(window.try_find_by_label("Remove from Debugger").is_none());
-            window.press("escape", cx);
-            window.render_frame(cx);
+            fast_press(window, "escape", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -1025,7 +995,7 @@ module alchitry_top (
         cx.update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let add_item = window.find_by_label("Add to Debugger");
-            window.click(add_item.path().last().unwrap().clone(), cx);
+            fast_click(window, add_item.path().last().unwrap().clone(), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -1046,8 +1016,7 @@ module alchitry_top (
 
         // Open the Hardware Debugger panel so subsequent editor actions also verify live sync.
         cx.update_window(window_handle.into(), |_, window, cx| {
-            window.click("hardware-debugger", cx);
-            window.render_frame(cx);
+            fast_click(window, "hardware-debugger", cx);
             assert_eq!(shell.read(cx).hardware_debuggers.len(), 1);
         })
         .unwrap();
@@ -1208,15 +1177,13 @@ fn hardware_debugger_warns_immediately_for_unknown_clock_timing(cx: &mut TestApp
 
         // Open Hardware Debugger (starts in Probe Setup with default `clk`, which is constrained
         // to 100 MHz in `alchitry.acf`).
-        window.click("hardware-debugger", cx);
-        window.render_frame(cx);
+        fast_click(window, "hardware-debugger", cx);
         assert!(window.try_find("dbg-clock-picker").is_some());
         assert!(window.try_find("dbg-setup-clock-freq-warning").is_none());
 
         // Opening the clock picker shows known frequency for `clk` and unknown-timing warning
         // indicators for unconstrained 1-bit signals (e.g. `ext_clk` at option index 1).
-        window.click("dbg-clock-picker", cx);
-        window.render_frame(cx);
+        fast_click(window, "dbg-clock-picker", cx);
         assert!(window.try_find("dbg-clock-popover").is_some());
         assert!(window.try_find(("dbg-clock-option-freq", 0usize)).is_some());
         assert!(
@@ -1233,16 +1200,13 @@ fn hardware_debugger_warns_immediately_for_unknown_clock_timing(cx: &mut TestApp
 
         // Selecting an unconstrained signal immediately shows the Probe Setup warning banner,
         // even before enabling Include in Build or building.
-        window.click(("dbg-clock-option", 1usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("dbg-clock-option", 1usize), cx);
         assert!(window.try_find("dbg-clock-popover").is_none());
         assert!(window.try_find("dbg-setup-clock-freq-warning").is_some());
 
         // Switching back to the ACF-constrained `clk` clears the warning immediately.
-        window.click("dbg-clock-picker", cx);
-        window.render_frame(cx);
-        window.click(("dbg-clock-option", 0usize), cx);
-        window.render_frame(cx);
+        fast_click(window, "dbg-clock-picker", cx);
+        fast_click(window, ("dbg-clock-option", 0usize), cx);
         assert!(window.try_find("dbg-setup-clock-freq-warning").is_none());
 
         // A PLL/generated clock shows the warning when no build timing report knows its period,

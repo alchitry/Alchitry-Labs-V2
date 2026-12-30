@@ -9,7 +9,9 @@ use gpui_kit::{
 
 use crate::workspace::{SplitEditorRight, WorkspaceShell};
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_press, open_project_for_ui_test, project, workspace,
+};
 
 fn numbered_lucid_source(module_name: &str, body_lines: usize) -> String {
     let mut source = format!("module {module_name} (\n    input clk,\n    output led[8]\n) {{\n");
@@ -199,7 +201,7 @@ fn mouse_back_and_forward_switch_tabs_and_restore_cursor_locations(cx: &mut Test
             shell.open_file(file_c, window, cx).unwrap();
         });
         window.render_frame(cx);
-        window.click(format!("editor-tab-{}", file_a.0), cx);
+        fast_click(window, format!("editor-tab-{}", file_a.0), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -218,7 +220,7 @@ fn mouse_back_and_forward_switch_tabs_and_restore_cursor_locations(cx: &mut Test
             );
 
             // Click tab B.
-            window.click(format!("editor-tab-{}", file_b.0), cx);
+            fast_click(window, format!("editor-tab-{}", file_b.0), cx);
             (editor_a, clicked_a)
         })
         .unwrap();
@@ -237,7 +239,7 @@ fn mouse_back_and_forward_switch_tabs_and_restore_cursor_locations(cx: &mut Test
             let clicked_b = click_editor_offset(window, &editor_b, target_b, cx);
 
             // Click tab C.
-            window.click(format!("editor-tab-{}", file_c.0), cx);
+            fast_click(window, format!("editor-tab-{}", file_c.0), cx);
             (editor_b, clicked_b)
         })
         .unwrap();
@@ -297,7 +299,7 @@ fn mouse_back_purges_closed_tab_from_navigation_history(cx: &mut TestAppContext)
             let _clicked_b = click_editor_offset(window, &editor_b, target_b, cx);
 
             // Switch back to file_a via tab click.
-            window.click(format!("editor-tab-{}", file_a.0), cx);
+            fast_click(window, format!("editor-tab-{}", file_a.0), cx);
             (editor_a, clicked_a1, panel_b)
         })
         .unwrap();
@@ -473,8 +475,7 @@ fn mouse_back_and_forward_include_non_editor_tabs_and_respect_command_palette(
 
         // Closing the command palette re-enables mouse navigation, walking Forward
         // through file_b -> Register Interface -> Serial Terminal.
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         press_mouse_navigate(window, NavigationDirection::Forward, pointer, cx);
         assert!(editor_b.focus_handle(cx).contains_focused(window, cx));
 
@@ -513,7 +514,7 @@ fn clicking_non_editor_tab_adds_to_backstack_and_closing_it_skips_cleanly(cx: &m
             let reg_panel = shell.read(cx).register_interfaces[0].clone();
             // Tab order is [file_a (0), Register Interface (1), file_b (2)].
             // Click file_a tab first.
-            window.click(format!("editor-tab-{}", file_a.0), cx);
+            fast_click(window, format!("editor-tab-{}", file_a.0), cx);
             (editor_a, reg_panel)
         })
         .unwrap();
@@ -547,7 +548,7 @@ fn clicking_non_editor_tab_adds_to_backstack_and_closing_it_skips_cleanly(cx: &m
                 .contains_focused(window, cx)
         );
         // Switch to file_b tab (index 2).
-        window.click(format!("editor-tab-{}", file_b.0), cx);
+        fast_click(window, format!("editor-tab-{}", file_b.0), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -739,7 +740,7 @@ fn ctrl_tab_switching_to_non_editor_tab_adds_to_backstack(cx: &mut TestAppContex
             window.render_frame(cx);
             let reg_panel = shell.read(cx).register_interfaces[0].clone();
             // Tab order is [file_a (0), Register Interface (1), file_b (2)].
-            window.click(format!("editor-tab-{}", file_a.0), cx);
+            fast_click(window, format!("editor-tab-{}", file_a.0), cx);
             (editor_a, reg_panel)
         })
         .unwrap();

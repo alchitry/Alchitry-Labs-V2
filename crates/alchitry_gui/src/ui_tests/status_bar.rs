@@ -19,7 +19,7 @@ use crate::{
     workspace::{WorkspaceShell, load_status::LoadUiState},
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, fast_click, open_project_for_ui_test, project, workspace};
 
 fn launch_flash_load_with_build_log(
     cx: &mut TestAppContext,
@@ -157,8 +157,7 @@ fn load_completion_collapses_popover_and_preserves_flash_id(cx: &mut TestAppCont
 
         // Re-opening the popover shows completion without Details or Serial Terminal buttons,
         // and preserves the read flash IDCODE on the Read flash ID step.
-        window.click("status-bar-load-pill", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-load-pill", cx);
         assert!(window.find("load-status-popover").visible());
         assert!(window.try_find("load-popover-details").is_none());
         assert!(window.try_find("load-popover-serial").is_none());
@@ -332,8 +331,7 @@ fn board_pill_explains_and_ignores_incompatible_boards_with_ip_cores(cx: &mut Te
         assert!(pill.bounds().bottom() <= status_bar.bottom());
 
         // Clicking opens the target board picker popup.
-        window.click("status-bar-board-pill", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-board-pill", cx);
         assert!(window.find("board-picker-popover").visible());
 
         // Disabled iCE40 board explains why it is incompatible and ignores clicks.
@@ -343,8 +341,7 @@ fn board_pill_explains_and_ignores_incompatible_boards_with_ip_cores(cx: &mut Te
             cu_label.contains("clk_wiz_0") && cu_label.contains("iCE40"),
             "unexpected disabled board label: {cu_label}"
         );
-        window.click("board-picker-option-cu-v2", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-picker-option-cu-v2", cx);
         assert_eq!(
             shell
                 .read(cx)
@@ -370,10 +367,8 @@ fn board_pill_switches_compatible_board_immediately(cx: &mut TestAppContext) {
             open_project_for_ui_test(shell, plain_project, window, cx);
         });
         window.render_frame(cx);
-        window.click("status-bar-board-pill", cx);
-        window.render_frame(cx);
-        window.click("board-picker-option-au-v2-35t", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-board-pill", cx);
+        fast_click(window, "board-picker-option-au-v2-35t", cx);
         assert!(window.try_find("board-picker-popover").is_none());
         assert_eq!(
             shell
@@ -462,13 +457,11 @@ fn backend_pill_disables_open_source_when_tools_missing(cx: &mut TestAppContext)
         assert!(pill.bounds().bottom() <= status_bar.bottom());
 
         // Without open source tools installed, Open Source is disabled with a clear reason.
-        window.click("status-bar-backend-pill", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-backend-pill", cx);
         assert!(window.find("backend-picker-popover").visible());
         let oss_option = window.find("backend-picker-option-open-source");
         assert!(oss_option.label().unwrap().contains("unavailable"));
-        window.click("backend-picker-option-open-source", cx);
-        window.render_frame(cx);
+        fast_click(window, "backend-picker-option-open-source", cx);
         assert!(
             !shell
                 .read(cx)
@@ -550,10 +543,8 @@ fn backend_pill_switches_artix7_and_ice40_backends_independently_and_persists(
         window.render_frame(cx);
 
         if artix7_supported {
-            window.click("status-bar-backend-pill", cx);
-            window.render_frame(cx);
-            window.click("backend-picker-option-open-source", cx);
-            window.render_frame(cx);
+            fast_click(window, "status-bar-backend-pill", cx);
+            fast_click(window, "backend-picker-option-open-source", cx);
 
             assert!(window.try_find("backend-picker-popover").is_none());
             assert_eq!(
@@ -568,19 +559,15 @@ fn backend_pill_switches_artix7_and_ice40_backends_independently_and_persists(
         }
 
         // Switching to a Cu (iCE40) board updates the pill to iCEcube2 and lets the user toggle it independently.
-        window.click("status-bar-board-pill", cx);
-        window.render_frame(cx);
-        window.click("board-picker-option-cu", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-board-pill", cx);
+        fast_click(window, "board-picker-option-cu", cx);
         assert_eq!(
             window.find("status-bar-backend-pill").label(),
             Some("Build backend: iCEcube2")
         );
 
-        window.click("status-bar-backend-pill", cx);
-        window.render_frame(cx);
-        window.click("backend-picker-option-open-source", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-backend-pill", cx);
+        fast_click(window, "backend-picker-option-open-source", cx);
         assert_eq!(
             window.find("status-bar-backend-pill").label(),
             Some("Build backend: Open Source")
@@ -592,10 +579,8 @@ fn backend_pill_switches_artix7_and_ice40_backends_independently_and_persists(
         );
 
         // Switching back to the vendor tool persists and updates the pill.
-        window.click("status-bar-backend-pill", cx);
-        window.render_frame(cx);
-        window.click("backend-picker-option-vendor", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-backend-pill", cx);
+        fast_click(window, "backend-picker-option-vendor", cx);
         assert_eq!(
             window.find("status-bar-backend-pill").label(),
             Some("Build backend: iCEcube2")
@@ -695,8 +680,7 @@ fn status_bar_diagnostics_pill_displays_counts_and_focuses_project_summary(
             "unexpected diagnostics pill label: {label}"
         );
 
-        window.click("status-bar-diagnostics-pill", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-diagnostics-pill", cx);
         assert!(window.find("project-summary").visible());
     })
     .unwrap();
@@ -713,9 +697,9 @@ fn status_bar_fps_indicator_is_opt_in_via_appearance_ui_options(cx: &mut TestApp
             window.try_find("frame-rate-indicator").is_none(),
             "FPS indicator must be hidden by default"
         );
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
+        fast_click(window, item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -727,8 +711,7 @@ fn status_bar_fps_indicator_is_opt_in_via_appearance_ui_options(cx: &mut TestApp
         window.render_frame(cx);
 
         // Theme page should no longer host the FPS toggle.
-        window.click("settings-section-theme", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-theme", cx);
         assert!(window.try_find("settings-show-fps").is_none());
 
         // Both Scroll Bars and UI Options live under Appearance, not Editor.
@@ -753,10 +736,9 @@ fn status_bar_fps_indicator_is_opt_in_via_appearance_ui_options(cx: &mut TestApp
             "Scroll Bars should appear above Editor group"
         );
 
-        window.click("settings-section-ui-options", cx);
-        window.render_frame(cx);
-        window.click("settings-show-fps", cx);
-        window.click("save-settings", cx);
+        fast_click(window, "settings-section-ui-options", cx);
+        fast_click(window, "settings-show-fps", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();

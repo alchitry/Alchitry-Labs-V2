@@ -8,9 +8,11 @@ use gpui_kit::{
     test::{TestQueryExt, TestWindowExt},
 };
 
-use crate::services::{document::ExternalFileState, project::ProjectSession};
+use crate::services::document::ExternalFileState;
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_input, fast_press, open_project_for_ui_test, project, workspace,
+};
 
 fn blinker_project() -> (TestDirectory, PathBuf) {
     let directory = TestDirectory::new();
@@ -19,14 +21,14 @@ fn blinker_project() -> (TestDirectory, PathBuf) {
         .into_iter()
         .find(|template| template.id == "Lucid/Blinker Demo/Blinker Demo.alp")
         .unwrap();
-    let session = ProjectSession::create(
-        &template,
+    let path = alchitry_library::create_project(
+        &template.id,
         "Blinker Harness",
         template.compatible_boards[0],
         directory.0.join("project"),
     )
     .unwrap();
-    (directory, session.info.path.clone())
+    (directory, path)
 }
 
 #[gpui_kit::test]
@@ -173,7 +175,7 @@ fn clean_open_file_prompts_and_reloads_from_disk_preserving_cursor_and_updating_
     // Choose "Reload from Disk".
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -260,7 +262,7 @@ fn clean_open_file_prompts_and_keep_editor_changes_overwrites_disk(cx: &mut Test
         .expect("external-change confirmation should open for clean open file");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -348,7 +350,7 @@ fn keeping_editor_changes_overwrites_external_changes_from_confirmation(cx: &mut
         .expect("external-change confirmation should open");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -438,7 +440,7 @@ fn external_change_dialog_only_prompts_for_open_files_while_reloading_closed_fil
         .expect("external-change confirmation should open for open file");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -526,7 +528,7 @@ fn deferred_external_change_prompts_once_dialog_is_unblocked(cx: &mut TestAppCon
         .expect("dialog should open once modal blocker clears");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -608,7 +610,11 @@ fn deleted_open_file_shows_banner_with_restore_from_editor_and_remove_from_proje
                 .any(|p| p.file == top_file && p.message.contains("deleted on disk")),
             "missing file should appear as a problem in Project Summary"
         );
-        window.click(format!("editor-banner-restore-deleted-{}", top_file.0), cx);
+        fast_click(
+            window,
+            format!("editor-banner-restore-deleted-{}", top_file.0),
+            cx,
+        );
     })
     .unwrap();
     cx.run_until_parked();
@@ -666,7 +672,11 @@ fn deleted_open_file_shows_banner_with_restore_from_editor_and_remove_from_proje
                 .try_find(format!("editor-external-banner-{}", blinker_file.0))
                 .is_some()
         );
-        window.click(format!("editor-banner-close-tab-{}", blinker_file.0), cx);
+        fast_click(
+            window,
+            format!("editor-banner-close-tab-{}", blinker_file.0),
+            cx,
+        );
     })
     .unwrap();
     cx.run_until_parked();
@@ -854,7 +864,7 @@ fn external_project_file_change_with_modified_open_file_still_prompts_for_open_f
     // Reload from disk via confirmation dialog.
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1185,7 +1195,7 @@ fn closed_deleted_files_are_marked_missing_and_can_be_opened_to_restore_or_promp
         .expect("window close should open missing-file dialog for closed deleted file");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-cancel", cx);
+        fast_click(window, "choice-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1219,7 +1229,7 @@ fn closed_deleted_files_are_marked_missing_and_can_be_opened_to_restore_or_promp
         .expect("window close should prompt again for closed deleted file");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-primary", cx);
+        fast_click(window, "choice-primary", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1303,7 +1313,7 @@ fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestApp
             window.find("choice-primary").bounds().right() <= viewport.width,
             "Primary button must not be clipped off the right edge"
         );
-        window.click("choice-cancel", cx);
+        fast_click(window, "choice-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1348,7 +1358,7 @@ fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestApp
     cx.run_until_parked();
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-primary", cx);
+        fast_click(window, "choice-primary", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1393,7 +1403,7 @@ fn closing_deleted_open_tab_prompts_to_restore_remove_or_cancel(cx: &mut TestApp
     cx.run_until_parked();
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-secondary", cx);
+        fast_click(window, "choice-secondary", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1523,7 +1533,7 @@ fn closing_open_tab_with_unresolved_external_modification_prompts_keep_reload_or
         .expect("closing unresolved modified tab should prompt");
     cx.update_window(close_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-cancel", cx);
+        fast_click(window, "choice-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1551,7 +1561,7 @@ fn closing_open_tab_with_unresolved_external_modification_prompts_keep_reload_or
         .expect("closing unresolved modified tab should prompt again");
     cx.update_window(close_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-primary", cx);
+        fast_click(window, "choice-primary", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1592,7 +1602,7 @@ fn closing_open_tab_with_unresolved_external_modification_prompts_keep_reload_or
         .expect("closing a tab modified on disk before poll should prompt");
     cx.update_window(close_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-secondary", cx);
+        fast_click(window, "choice-secondary", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1680,7 +1690,7 @@ fn closing_window_prompts_for_deleted_and_modified_files_in_sequence(cx: &mut Te
         .expect("window close should prompt for deleted file");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-cancel", cx);
+        fast_click(window, "choice-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1702,7 +1712,7 @@ fn closing_window_prompts_for_deleted_and_modified_files_in_sequence(cx: &mut Te
         .expect("window close should prompt for deleted file");
     cx.update_window(deleted_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-secondary", cx);
+        fast_click(window, "choice-secondary", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1712,7 +1722,7 @@ fn closing_window_prompts_for_deleted_and_modified_files_in_sequence(cx: &mut Te
         .expect("window close should chain to modified open file prompt");
     cx.update_window(modified_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("choice-primary", cx);
+        fast_click(window, "choice-primary", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1771,10 +1781,10 @@ fn editing_read_only_component_offers_local_copy_and_replaces_read_only_version(
         "ctrl-f"
     };
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.press("right", cx);
-        window.press(find_shortcut, cx);
-        window.input("reset", cx);
-        window.press("escape", cx);
+        fast_press(window, "right", cx);
+        fast_press(window, find_shortcut, cx);
+        fast_input(window, "reset", cx);
+        fast_press(window, "escape", cx);
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
     })
@@ -1787,7 +1797,7 @@ fn editing_read_only_component_offers_local_copy_and_replaces_read_only_version(
 
     // Typing into the read-only component opens the read-only dialog offering a local copy.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.input("x", cx);
+        fast_input(window, "x", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1801,7 +1811,7 @@ fn editing_read_only_component_offers_local_copy_and_replaces_read_only_version(
         assert!(window.try_find("confirmation-cancel").is_some());
         assert!(window.try_find("confirmation-confirm").is_some());
         assert!(window.try_find_by_label("Make Local Copy").is_some());
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1827,7 +1837,7 @@ fn editing_read_only_component_offers_local_copy_and_replaces_read_only_version(
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press("backspace", cx);
+        fast_press(window, "backspace", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1837,7 +1847,7 @@ fn editing_read_only_component_offers_local_copy_and_replaces_read_only_version(
         .expect("read-only dialog should open on Backspace");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1886,7 +1896,7 @@ fn editing_read_only_component_offers_local_copy_and_replaces_read_only_version(
             };
             window.focus(&editor.focus_handle(cx), cx);
             window.render_frame(cx);
-            window.input("//", cx);
+            fast_input(window, "//", cx);
             editor
         })
         .unwrap();
@@ -1940,7 +1950,7 @@ fn editing_read_only_constraint_component_creates_local_constraint_copy(cx: &mut
         .unwrap();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.press("enter", cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1951,7 +1961,7 @@ fn editing_read_only_constraint_component_creates_local_constraint_copy(cx: &mut
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("confirmation-cancel").is_some());
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -2030,7 +2040,7 @@ fn editing_non_component_read_only_file_shows_info_dialog_without_copy_offer(
         .unwrap();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.input("a", cx);
+        fast_input(window, "a", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -2047,7 +2057,7 @@ fn editing_non_component_read_only_file_shows_info_dialog_without_copy_offer(
         );
         assert!(window.try_find("confirmation-confirm").is_some());
         assert!(window.try_find_by_label("OK").is_some());
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -2111,7 +2121,7 @@ fn read_only_component_copy_reports_error_when_target_file_already_exists(cx: &m
         .expect("format on read-only component should open read-only dialog");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -2128,7 +2138,7 @@ fn read_only_component_copy_reports_error_when_target_file_already_exists(cx: &m
         window.render_frame(cx);
         assert!(window.try_find("confirmation-cancel").is_none());
         assert!(window.try_find_by_label("OK").is_some());
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();

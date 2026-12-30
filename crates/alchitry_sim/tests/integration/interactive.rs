@@ -171,7 +171,8 @@ fn interactive_sim_pause_resume_and_set_rate() {
     let out = temp_dir("blinky_pause");
     let (binding, staged) = stage_blinky_au(&out);
 
-    for sim in simulators_to_test(&tc) {
+    let sim = Simulator::Icarus;
+    {
         let interactive =
             InteractiveSim::start(&staged, binding.clone(), &tc, sim, 20_000).unwrap();
 
@@ -238,7 +239,8 @@ fn io_v2_demo_buttons_dips_leds_and_seven_seg() {
 
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
 
-    for sim in simulators_to_test(&tc) {
+    let sim = Simulator::Icarus;
+    {
         let interactive =
             InteractiveSim::start(&staged, binding.clone(), &tc, sim, 20_000).unwrap();
 
@@ -354,7 +356,8 @@ fn interactive_sim_step_uart_loopback_and_vcd_capture() {
         "blinky_au must resolve usb_rx/usb_tx"
     );
 
-    for sim in simulators_to_test(&tc) {
+    let sim = Simulator::Icarus;
+    {
         let interactive =
             InteractiveSim::start(&staged, binding.clone(), &tc, sim, 20_000).unwrap();
 

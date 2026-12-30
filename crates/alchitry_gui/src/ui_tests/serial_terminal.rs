@@ -19,7 +19,9 @@ use crate::{
     },
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_input, fast_press, open_project_for_ui_test, project, workspace,
+};
 
 fn mod_key(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -38,8 +40,7 @@ fn serial_terminal_opens_from_toolbar_focuses_singleton_and_persists_in_layout(
         window.render_frame(cx);
         assert!(shell.read(cx).serial_terminals.is_empty());
 
-        window.click("serial-terminal", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-terminal", cx);
         assert_eq!(shell.read(cx).serial_terminals.len(), 1);
         assert!(window.try_find("serial-terminal-text").is_some());
         assert!(window.try_find("serial-device-selector").is_some());
@@ -48,8 +49,7 @@ fn serial_terminal_opens_from_toolbar_focuses_singleton_and_persists_in_layout(
         assert!(window.try_find("serial-send-button").is_none());
 
         // Clicking the toolbar button again focuses the existing singleton tab.
-        window.click("serial-terminal", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-terminal", cx);
         assert_eq!(shell.read(cx).serial_terminals.len(), 1);
 
         // Layout capture includes SavedTab::SerialTerminal.
@@ -87,8 +87,7 @@ fn serial_terminal_connect_without_board_stays_disconnected(cx: &mut TestAppCont
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("serial-terminal", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-terminal", cx);
         assert_eq!(shell.read(cx).serial_terminals.len(), 1);
 
         assert_eq!(
@@ -98,8 +97,7 @@ fn serial_terminal_connect_without_board_stays_disconnected(cx: &mut TestAppCont
         assert_ne!(window.find("serial-device-selector").disabled(), Some(true));
 
         // Attempting to connect with no selected board keeps the terminal disconnected.
-        window.click("serial-connect-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-connect-toggle", cx);
         assert_eq!(
             window.find("serial-connect-toggle").label(),
             Some("Connect")
@@ -116,8 +114,7 @@ fn serial_terminal_search_bar_is_find_only_and_clear_action_clears_output(cx: &m
     let editor = cx
         .update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("serial-terminal", cx);
-            window.render_frame(cx);
+            fast_click(window, "serial-terminal", cx);
             let panel = shell.read(cx).serial_terminals[0].clone();
             let editor = panel.read(cx).editor.clone();
             editor.update(cx, |state, cx| {
@@ -140,24 +137,20 @@ fn serial_terminal_search_bar_is_find_only_and_clear_action_clears_output(cx: &m
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
         let before = editor.read(cx).value().to_string();
-        window.input("ignored", cx);
-        window.render_frame(cx);
+        fast_input(window, "ignored", cx);
         assert_eq!(editor.read(cx).value().as_ref(), before);
 
         // Open search bar with Ctrl/Cmd+F: find-only mode hides replace toggle.
-        window.press(&mod_key("f"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("f"), cx);
         assert!(window.try_find("search-panel").is_some());
         assert!(window.try_find("search-replace-mode").is_none());
 
         // Replace shortcut must not open replace controls on read-only terminal output.
         let replace_shortcut = mod_key("r");
-        window.press(&replace_shortcut, cx);
-        window.render_frame(cx);
+        fast_press(window, &replace_shortcut, cx);
         assert!(window.try_find("search-replace-input").is_none());
 
-        window.input("packet", cx);
-        window.render_frame(cx);
+        fast_input(window, "packet", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -165,8 +158,7 @@ fn serial_terminal_search_bar_is_find_only_and_clear_action_clears_output(cx: &m
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("search-match-count").is_some());
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         assert!(window.try_find("search-panel").is_none());
 
         // Dispatch ClearSerialTerminal on the focused terminal editor.
@@ -189,8 +181,7 @@ fn serial_terminal_switches_display_modes_timestamps_and_autoscroll(cx: &mut Tes
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("serial-terminal", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-terminal", cx);
 
         let panel = shell.read(cx).serial_terminals[0].clone();
         let editor = panel.read(cx).editor.clone();
@@ -206,14 +197,12 @@ fn serial_terminal_switches_display_modes_timestamps_and_autoscroll(cx: &mut Tes
         assert_eq!(editor.read(cx).value().as_ref(), "Hi!\n");
 
         // Switch to Hex mode.
-        window.click("serial-mode-hex", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-mode-hex", cx);
         assert_eq!(panel.read(cx).display_mode(), DisplayMode::Hex);
         assert_eq!(editor.read(cx).value().as_ref(), "48 69 21 0A");
 
         // Switch to Hex + ASCII mode.
-        window.click("serial-mode-hex-ascii", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-mode-hex-ascii", cx);
         assert_eq!(panel.read(cx).display_mode(), DisplayMode::HexAscii);
         assert_eq!(
             editor.read(cx).value().as_ref(),
@@ -221,23 +210,20 @@ fn serial_terminal_switches_display_modes_timestamps_and_autoscroll(cx: &mut Tes
         );
 
         // Enable timestamps and verify formatting across Hex+ASCII, Hex, and ASCII modes.
-        window.click("serial-timestamps-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-timestamps-toggle", cx);
         assert!(panel.read(cx).show_timestamps());
         assert_eq!(
             editor.read(cx).value().as_ref(),
             "[12:34:56.789] 00000000  48 69 21 0A                                       |Hi!.|"
         );
 
-        window.click("serial-mode-hex", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-mode-hex", cx);
         assert_eq!(
             editor.read(cx).value().as_ref(),
             "[12:34:56.789] 48 69 21 0A"
         );
 
-        window.click("serial-mode-ascii", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-mode-ascii", cx);
         assert_eq!(editor.read(cx).value().as_ref(), "[12:34:56.789] Hi!\n");
 
         // Auto-Scroll is active and highlighted by default, and clicking toggles its highlight
@@ -247,15 +233,13 @@ fn serial_terminal_switches_display_modes_timestamps_and_autoscroll(cx: &mut Tes
         assert_eq!(autoscroll.label(), Some("Auto-Scroll"));
         assert_eq!(autoscroll.checked(), Some(true));
 
-        window.click("serial-autoscroll-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-autoscroll-toggle", cx);
         assert!(!panel.read(cx).auto_scroll());
         let autoscroll = window.find("serial-autoscroll-toggle");
         assert_eq!(autoscroll.label(), Some("Auto-Scroll"));
         assert_eq!(autoscroll.checked(), Some(false));
 
-        window.click("serial-autoscroll-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-autoscroll-toggle", cx);
         assert!(panel.read(cx).auto_scroll());
         let autoscroll = window.find("serial-autoscroll-toggle");
         assert_eq!(autoscroll.label(), Some("Auto-Scroll"));
@@ -274,8 +258,7 @@ fn serial_terminal_direct_typing_and_local_echo(cx: &mut TestAppContext) {
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("serial-terminal", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-terminal", cx);
 
         let panel = shell.read(cx).serial_terminals[0].clone();
         let editor = panel.read(cx).editor.clone();
@@ -304,9 +287,8 @@ fn serial_terminal_direct_typing_and_local_echo(cx: &mut TestAppContext) {
         assert!(!panel.read(cx).local_echo());
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press("a", cx);
-        window.press("enter", cx);
-        window.render_frame(cx);
+        fast_press(window, "a", cx);
+        fast_press(window, "enter", cx);
 
         let rx = sent_rx.borrow().clone().unwrap();
         assert_eq!(rx.try_recv().unwrap(), b"a");
@@ -314,16 +296,14 @@ fn serial_terminal_direct_typing_and_local_echo(cx: &mut TestAppContext) {
         assert_eq!(editor.read(cx).value().as_ref(), "");
 
         // Turn on Local Echo: typed characters and Enter are sent and echoed locally.
-        window.click("serial-local-echo-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-local-echo-toggle", cx);
         assert!(panel.read(cx).local_echo());
 
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press("h", cx);
-        window.press("i", cx);
-        window.press("enter", cx);
-        window.render_frame(cx);
+        fast_press(window, "h", cx);
+        fast_press(window, "i", cx);
+        fast_press(window, "enter", cx);
 
         assert_eq!(rx.try_recv().unwrap(), b"h");
         assert_eq!(rx.try_recv().unwrap(), b"i");
@@ -342,8 +322,7 @@ fn serial_terminal_clear_and_export_log_buttons_work(cx: &mut TestAppContext) {
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("serial-terminal", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-terminal", cx);
 
         let panel = shell.read(cx).serial_terminals[0].clone();
         let editor = panel.read(cx).editor.clone();
@@ -354,12 +333,10 @@ fn serial_terminal_clear_and_export_log_buttons_work(cx: &mut TestAppContext) {
         window.render_frame(cx);
 
         // Switch to Hex mode before exporting so export reflects the active format.
-        window.click("serial-mode-hex", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-mode-hex", cx);
         assert_eq!(editor.read(cx).value().as_ref(), "4F 4B 0A");
 
-        window.click("serial-export-button", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-export-button", cx);
         let written = fs::read_to_string(&export_path).expect("exported log file should exist");
         assert_eq!(written, "4F 4B 0A");
         assert!(
@@ -372,8 +349,7 @@ fn serial_terminal_clear_and_export_log_buttons_work(cx: &mut TestAppContext) {
         );
 
         // Clicking Clear empties the terminal output.
-        window.click("serial-clear-button", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-clear-button", cx);
         assert_eq!(editor.read(cx).value().as_ref(), "");
     })
     .unwrap();
@@ -414,15 +390,12 @@ fn serial_terminal_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut Tes
                 .expect("test project should have a target board");
             BoardConnections::set_boards_for_test(&[project_board], cx);
             window.render_frame(cx);
-            window.click("serial-terminal", cx);
-            window.render_frame(cx);
+            fast_click(window, "serial-terminal", cx);
 
             // Board dropdown auto-populates from BoardConnections and has no Refresh item.
-            window.click("serial-device-selector", cx);
-            window.render_frame(cx);
+            fast_click(window, "serial-device-selector", cx);
             assert!(window.try_find_by_label("Refresh").is_none());
-            window.click("serial-device-selector", cx);
-            window.render_frame(cx);
+            fast_click(window, "serial-device-selector", cx);
 
             let panel = shell.read(cx).serial_terminals[0].clone();
             panel.update(cx, |panel, cx| {
@@ -486,8 +459,7 @@ fn serial_terminal_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut Tes
     // 2. Device disappears during EraseFlash load: reconnect reports clean error status.
     device_available.set(false);
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("erase", cx);
-        window.render_frame(cx);
+        fast_click(window, "erase", cx);
         assert!(!panel.read(cx).is_connected());
         assert_eq!(panel.read(cx).status_text(), "Paused during FPGA load…");
     })
@@ -519,8 +491,7 @@ fn serial_terminal_auto_disconnects_and_reconnects_around_fpga_load(cx: &mut Tes
         window.render_frame(cx);
         assert!(panel.read(cx).is_connected());
 
-        window.click("serial-auto-reconnect-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-auto-reconnect-toggle", cx);
         assert!(!panel.read(cx).auto_reconnect_on_load());
 
         shell.update(cx, |shell, cx| {
@@ -550,8 +521,7 @@ fn serial_terminal_toggle_buttons_keep_constant_width(cx: &mut TestAppContext) {
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("serial-terminal", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-terminal", cx);
 
         for id in [
             "serial-auto-reconnect-toggle",
@@ -560,8 +530,7 @@ fn serial_terminal_toggle_buttons_keep_constant_width(cx: &mut TestAppContext) {
             "serial-autoscroll-toggle",
         ] {
             let before = window.find(id).bounds();
-            window.click(id, cx);
-            window.render_frame(cx);
+            fast_click(window, id, cx);
             let after_toggle = window.find(id).bounds();
             assert_eq!(
                 before.size.width, after_toggle.size.width,
@@ -574,8 +543,7 @@ fn serial_terminal_toggle_buttons_keep_constant_width(cx: &mut TestAppContext) {
                 before.size, after_toggle.size
             );
 
-            window.click(id, cx);
-            window.render_frame(cx);
+            fast_click(window, id, cx);
             let after_restore = window.find(id).bounds();
             assert_eq!(
                 before.size.width, after_restore.size.width,
@@ -588,8 +556,7 @@ fn serial_terminal_toggle_buttons_keep_constant_width(cx: &mut TestAppContext) {
         let hex_before = window.find("serial-mode-hex").bounds();
         let hex_ascii_before = window.find("serial-mode-hex-ascii").bounds();
 
-        window.click("serial-mode-hex", cx);
-        window.render_frame(cx);
+        fast_click(window, "serial-mode-hex", cx);
 
         assert_eq!(
             window.find("serial-mode-ascii").bounds().size,

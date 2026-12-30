@@ -98,7 +98,7 @@ impl XilinxJtag {
         self.jtag.navigate_to_state(JtagState::RunTestIdle)?;
         self.set_ir(Instruction::Jprogram)?;
         self.set_ir(Instruction::IscNoop)?;
-        std::thread::sleep(Duration::from_millis(100));
+        self.jtag.ftdi().sleep(Duration::from_millis(100));
         self.jtag.send_clocks(10_000)?;
         self.jtag
             .shift_ir_with_check_hex(6, "14", Some("11"), Some("31"))?;
@@ -143,7 +143,7 @@ impl XilinxJtag {
                     "Timed out waiting for flash erase".into(),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(100));
+            self.jtag.ftdi().sleep(Duration::from_millis(100));
         }
         Ok(())
     }
@@ -157,7 +157,7 @@ impl XilinxJtag {
         self.jtag.set_freq(1_500_000.0)?;
         self.set_ir(Instruction::User1)?;
         self.jtag.shift_dr(1, &[0x01], None, |_| {})?;
-        std::thread::sleep(Duration::from_millis(100));
+        self.jtag.ftdi().sleep(Duration::from_millis(100));
         self.wait_while_busy()
     }
 
@@ -198,7 +198,7 @@ impl XilinxJtag {
         self.set_ir(Instruction::User3)?;
         self.jtag
             .shift_dr(16, &[sectors as u8, (sectors >> 8) as u8], None, |_| {})?;
-        std::thread::sleep(Duration::from_millis(100));
+        self.jtag.ftdi().sleep(Duration::from_millis(100));
         self.wait_while_busy()
     }
     fn write_raw_bin(&mut self, bin_data: &[u8], flash: bool) -> Result<()> {
@@ -249,9 +249,9 @@ impl XilinxJtag {
             }
             Log::stage(LoadStage::ResettingFpga);
             Log::println("Resetting FPGA...");
-            std::thread::sleep(Duration::from_millis(1000));
+            self.jtag.ftdi().sleep(Duration::from_millis(1000));
             self.jtag.reset_state()?;
-            std::thread::sleep(Duration::from_millis(100));
+            self.jtag.ftdi().sleep(Duration::from_millis(100));
             self.set_ir(Instruction::Jprogram)?;
         } else {
             Log::stage(LoadStage::LoadingRam {

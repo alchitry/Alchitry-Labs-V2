@@ -9,7 +9,7 @@ use gpui_kit::{
 
 use crate::services::settings::{ScrollbarStyle, SettingsStore};
 
-use super::support::{open_project_for_ui_test, project, workspace};
+use super::support::{fast_click, open_project_for_ui_test, project, workspace};
 
 #[gpui_kit::test]
 fn editor_and_console_smooth_scroll_on_wheel_input(cx: &mut TestAppContext) {
@@ -318,15 +318,14 @@ fn minimaps_render_by_default_scroll_and_persist_minimal_style(cx: &mut TestAppC
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         let before = editor.read(cx).scroll_y_f64();
-        window.click("editor-minimap", cx);
-        window.render_frame(cx);
+        fast_click(window, "editor-minimap", cx);
         assert!(
             editor.read(cx).scroll_y_f64() < before,
             "clicking the editor minimap should move the editor viewport"
         );
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
+        fast_click(window, item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -336,8 +335,7 @@ fn minimaps_render_by_default_scroll_and_persist_minimal_style(cx: &mut TestAppC
         .expect("settings dialog should open");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-scrollbars", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-scrollbars", cx);
         assert!(
             window
                 .try_find("settings-editor-scrollbar-minimap")
@@ -348,9 +346,9 @@ fn minimaps_render_by_default_scroll_and_persist_minimal_style(cx: &mut TestAppC
                 .try_find("settings-build-log-scrollbar-minimap")
                 .is_some()
         );
-        window.click("settings-editor-scrollbar-minimal", cx);
-        window.click("settings-build-log-scrollbar-minimal", cx);
-        window.click("save-settings", cx);
+        fast_click(window, "settings-editor-scrollbar-minimal", cx);
+        fast_click(window, "settings-build-log-scrollbar-minimal", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();

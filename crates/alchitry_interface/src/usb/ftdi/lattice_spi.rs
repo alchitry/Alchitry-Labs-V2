@@ -280,7 +280,7 @@ impl LatticeSpi {
                     "Timed out waiting for Lattice SPI flash ready".into(),
                 ));
             }
-            std::thread::sleep(Duration::from_millis(1));
+            self.mpsse.ftdi().sleep(Duration::from_millis(1));
         }
         Ok(())
     }
@@ -288,7 +288,7 @@ impl LatticeSpi {
     pub fn erase_4k_sectors(&mut self, sectors: usize) -> Result<()> {
         Log::println("Resetting...");
         self.flash_chip_deselect()?;
-        std::thread::sleep(Duration::from_millis(250));
+        self.mpsse.ftdi().sleep(Duration::from_millis(250));
         self.flash_reset()?;
         self.flash_power_up()?;
         let chip = self.flash_read_id()?;
@@ -309,7 +309,7 @@ impl LatticeSpi {
         Log::println("Resetting...");
         self.flash_power_down()?;
         self.flash_release_reset()?;
-        std::thread::sleep(Duration::from_millis(250));
+        self.mpsse.ftdi().sleep(Duration::from_millis(250));
         Log::success("Done.");
         Ok(())
     }
@@ -320,7 +320,7 @@ impl BoardLoader for LatticeSpi {
         Log::stage(LoadStage::ReadingFlashId);
         Log::println("Resetting...");
         self.flash_chip_deselect()?;
-        std::thread::sleep(Duration::from_millis(250));
+        self.mpsse.ftdi().sleep(Duration::from_millis(250));
         self.flash_reset()?;
         self.flash_power_up()?;
         let chip = self.flash_read_id()?;
@@ -340,7 +340,7 @@ impl BoardLoader for LatticeSpi {
         Log::stage(LoadStage::ResettingFpga);
         self.flash_power_down()?;
         self.flash_release_reset()?;
-        std::thread::sleep(Duration::from_millis(250));
+        self.mpsse.ftdi().sleep(Duration::from_millis(250));
         Log::success("Done.");
         Ok(())
     }
@@ -371,7 +371,7 @@ impl BoardLoader for LatticeSpi {
         Log::stage(LoadStage::ReadingFlashId);
         Log::println("Resetting...");
         self.flash_chip_deselect()?;
-        std::thread::sleep(Duration::from_millis(250));
+        self.mpsse.ftdi().sleep(Duration::from_millis(250));
         self.flash_reset()?;
         self.flash_power_up()?;
         let chip = self.flash_read_id()?;
@@ -416,7 +416,7 @@ impl BoardLoader for LatticeSpi {
                 let offset = idx * 256;
                 self.flash_write_enable()?;
                 self.flash_prog(offset as u32, chunk)?;
-                std::thread::sleep(chip.page_program_time());
+                self.mpsse.ftdi().sleep(chip.page_program_time());
                 bar.step_by(chunk.len() as u64);
             }
             Ok(())
@@ -426,7 +426,7 @@ impl BoardLoader for LatticeSpi {
         Log::println("Resetting...");
         self.flash_power_down()?;
         self.flash_release_reset()?;
-        std::thread::sleep(Duration::from_millis(250));
+        self.mpsse.ftdi().sleep(Duration::from_millis(250));
         Log::success("Done.");
         Ok(())
     }

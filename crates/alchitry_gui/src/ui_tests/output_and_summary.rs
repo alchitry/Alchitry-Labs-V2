@@ -16,7 +16,9 @@ use crate::{
     workspace::{BuildState, WorkspaceShell},
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_input, fast_press, open_project_for_ui_test, project, workspace,
+};
 
 fn mod_key(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -104,8 +106,7 @@ fn output_panel_is_readonly_and_supports_wheel_scroll_and_clipboard_copy(cx: &mu
         // The build log shows only job output, not the status line.
         assert!(before.starts_with("line 00:"));
         assert!(!before.contains("Build complete"));
-        window.input("should-not-edit", cx);
-        window.render_frame(cx);
+        fast_input(window, "should-not-edit", cx);
         assert_eq!(output_editor.read(cx).value().as_ref(), before);
 
         // Populating job output while at the bottom tails to the end; reset to top to test scrolling down.
@@ -137,15 +138,15 @@ fn output_panel_is_readonly_and_supports_wheel_scroll_and_clipboard_copy(cx: &mu
             state.set_selected_range(needle_start..needle_end, cx);
         });
         window.render_frame(cx);
-        window.press(&mod_key("c"), cx);
+        fast_press(window, &mod_key("c"), cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("line 05: needle match".to_owned())
         );
 
         // Select All + Copy copies the full output text.
-        window.press(&mod_key("a"), cx);
-        window.press(&mod_key("c"), cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_press(window, &mod_key("c"), cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some(output_editor.read(cx).value().to_string())
@@ -225,17 +226,16 @@ fn output_panel_search_finds_navigates_and_disables_replace_mode(cx: &mut TestAp
         let focus_handle = output_editor.focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
-        window.press(&mod_key("f"), cx);
+        fast_press(window, &mod_key("f"), cx);
         assert!(search_bar.read(cx).is_open());
         assert!(!search_bar.read(cx).replace_mode());
 
         // Replace shortcut must not enable replace mode on read-only output.
         let replace_shortcut = mod_key("r");
-        window.press(&replace_shortcut, cx);
+        fast_press(window, &replace_shortcut, cx);
         assert!(!search_bar.read(cx).replace_mode());
 
-        window.input("needle", cx);
-        window.render_frame(cx);
+        fast_input(window, "needle", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -248,20 +248,19 @@ fn output_panel_search_finds_navigates_and_disables_replace_mode(cx: &mut TestAp
         assert_eq!(search_bar.read(cx).current_match_index(), 0);
 
         // Pressing Enter jumps to the second match on line 60 and scrolls down to it.
-        window.press("enter", cx);
+        fast_press(window, "enter", cx);
         assert_eq!(search_bar.read(cx).current_match_index(), 1);
         assert!(output_editor.read(cx).scroll_y_f64() < -100.0);
 
-        window.press("escape", cx);
+        fast_press(window, "escape", cx);
         assert!(!search_bar.read(cx).is_open());
 
         // Escape while focus is in the output editor also closes its open search bar.
-        window.press(&mod_key("f"), cx);
+        fast_press(window, &mod_key("f"), cx);
         assert!(search_bar.read(cx).is_open());
         window.focus(&output_editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         assert!(!search_bar.read(cx).is_open());
     })
     .unwrap();
@@ -480,7 +479,7 @@ fn project_summary_lists_sorted_problems_and_navigates_on_click(cx: &mut TestApp
             "first problem row is outside the viewport: {:?}",
             problem_row.bounds()
         );
-        window.click(("summary-problem", 0usize), cx);
+        fast_click(window, ("summary-problem", 0usize), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -720,7 +719,7 @@ fn project_summary_simulation_status_click_opens_simulation_panel(cx: &mut TestA
 
         let sim_status = window.find("summary-simulation-status");
         assert_eq!(sim_status.label(), Some("Simulation · 1 passed"));
-        window.click("summary-simulation-status", cx);
+        fast_click(window, "summary-simulation-status", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1049,8 +1048,7 @@ fn output_panel_filters_by_severity_copies_and_clears_while_preserving_raw_log(
         );
 
         // Filter to Warnings+ (preserves full raw job_output).
-        window.click("output-filter-warnings", cx);
-        window.render_frame(cx);
+        fast_click(window, "output-filter-warnings", cx);
         let warnings_text = output_editor.read(cx).value().to_string();
         assert_eq!(
             warnings_text,
@@ -1059,29 +1057,25 @@ fn output_panel_filters_by_severity_copies_and_clears_while_preserving_raw_log(
         assert_eq!(shell.read(cx).shared.job_output.borrow().len(), 4);
 
         // Copy Log copies the filtered view to clipboard.
-        window.click("output-copy-log", cx);
-        window.render_frame(cx);
+        fast_click(window, "output-copy-log", cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some(warnings_text)
         );
 
         // Filter to Errors only.
-        window.click("output-filter-errors", cx);
-        window.render_frame(cx);
+        fast_click(window, "output-filter-errors", cx);
         assert_eq!(
             output_editor.read(cx).value().as_ref(),
             "ERROR: syntax error in top module"
         );
 
         // Switching back to All restores all 4 lines.
-        window.click("output-filter-all", cx);
-        window.render_frame(cx);
+        fast_click(window, "output-filter-all", cx);
         assert_eq!(output_editor.read(cx).value().lines().count(), 4);
 
         // Clear empties both raw job_output and editor view.
-        window.click("output-clear-log", cx);
-        window.render_frame(cx);
+        fast_click(window, "output-clear-log", cx);
         assert!(shell.read(cx).shared.job_output.borrow().is_empty());
         assert_eq!(output_editor.read(cx).value().as_ref(), "");
     })
@@ -1172,8 +1166,7 @@ fn project_summary_filters_problems_and_displays_enriched_timing(cx: &mut TestAp
         assert!(total >= 2, "expected both error and warning diagnostics");
 
         // Filter to Errors only.
-        window.click("summary-filter-errors", cx);
-        window.render_frame(cx);
+        fast_click(window, "summary-filter-errors", cx);
         let filtered_errors = summary.read(cx).filtered_problems(cx);
         assert!(!filtered_errors.is_empty());
         assert!(
@@ -1189,8 +1182,7 @@ fn project_summary_filters_problems_and_displays_enriched_timing(cx: &mut TestAp
         );
 
         // Filter to Warnings only.
-        window.click("summary-filter-warnings", cx);
-        window.render_frame(cx);
+        fast_click(window, "summary-filter-warnings", cx);
         let filtered_warnings = summary.read(cx).filtered_problems(cx);
         assert!(!filtered_warnings.is_empty());
         assert!(
@@ -1200,8 +1192,7 @@ fn project_summary_filters_problems_and_displays_enriched_timing(cx: &mut TestAp
         );
 
         // Restore All and filter by text query.
-        window.click("summary-filter-all", cx);
-        window.render_frame(cx);
+        fast_click(window, "summary-filter-all", cx);
         let filter_input = summary.read(cx).filter_input.clone();
         filter_input.update(cx, |input, cx| {
             input.set_value("warn_sig", window, cx);

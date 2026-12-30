@@ -1,9 +1,10 @@
-use std::{fs, path::PathBuf};
+use std::fs;
 
 use alchitry_library::ComponentLibrary;
 use alchitry_project::Workspace;
-use alchitry_sim::{SimOptions, Simulator, TestStatus, Trace, run_sv_bench, stage};
-use alchitry_toolchain::{CxxStatus, Toolchain};
+use alchitry_sim::stage;
+
+use super::{run_debugger_bench, temp_dir};
 
 fn encode_balanced_cfg_for_test(rules_3bit: &[u8], enable_mask: &[bool]) -> Vec<u8> {
     let w = enable_mask.len();
@@ -46,35 +47,6 @@ fn encode_balanced_cfg_for_test(rules_3bit: &[u8], enable_mask: &[bool]) -> Vec<
         }
     }
     out
-}
-
-fn toolchain() -> Option<Toolchain> {
-    match Toolchain::locate() {
-        Ok(toolchain) => Some(toolchain),
-        Err(error) if std::env::var_os("ALCHITRY_REQUIRE_TOOLCHAIN").is_some() => {
-            panic!("required toolchain is missing: {}", error.hint)
-        }
-        Err(_) => None,
-    }
-}
-
-fn workspace_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = workspace_root()
-        .join("target")
-        .join("debugger-sim-tests")
-        .join(format!("{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
 }
 
 const DBG_BALANCED_TOP_LUC: &str = r#"
@@ -472,105 +444,13 @@ fn dbg_core_balanced_compaction_pow2_and_rle_pass_simulation() {
     let tb_path = out.join("dbg_balanced_tb.sv");
     fs::write(&tb_path, build_balanced_tb(&cfg_2bit, &cfg_1bit)).unwrap();
 
-    if let Some(toolchain) = toolchain() {
-        let mut simulators = vec![Simulator::Icarus];
-        if matches!(toolchain.cxx, CxxStatus::Available { .. }) {
-            simulators.push(Simulator::Verilator);
-        }
-        for sim in simulators {
-            let opts = SimOptions {
-                out_dir: out.join(format!("{sim:?}")),
-                simulator: Some(sim),
-                trace: Trace::None,
-                jobs: 2,
-                ..SimOptions::default()
-            };
-            let report = run_sv_bench(&staged, &tb_path, &toolchain, &opts);
-            assert_eq!(
-                report.status,
-                TestStatus::Passed,
-                "Simulator {sim:?} failed: {:?}\n{}",
-                report.message,
-                report.output
-            );
-            assert!(report.output.contains("ALL DEBUGGER BALANCED TESTS PASSED"));
-        }
-    } else {
-        let sv_files = staged.sources.clone();
-        if let Ok(iverilog_out) = std::process::Command::new("iverilog")
-            .arg("-g2012")
-            .arg("-s")
-            .arg("dbg_balanced_tb")
-            .arg("-o")
-            .arg(out.join("dbg_balanced_tb.vvp"))
-            .args(&sv_files)
-            .arg(&tb_path)
-            .output()
-        {
-            assert!(
-                iverilog_out.status.success(),
-                "iverilog failed:\n{}\n{}",
-                String::from_utf8_lossy(&iverilog_out.stdout),
-                String::from_utf8_lossy(&iverilog_out.stderr)
-            );
-            let vvp_out = std::process::Command::new("vvp")
-                .arg(out.join("dbg_balanced_tb.vvp"))
-                .output()
-                .expect("failed to execute vvp");
-            let stdout = String::from_utf8_lossy(&vvp_out.stdout);
-            let stderr = String::from_utf8_lossy(&vvp_out.stderr);
-            assert!(
-                vvp_out.status.success()
-                    && !stdout.contains("ERROR")
-                    && !stderr.contains("ERROR")
-                    && stdout.contains("ALL DEBUGGER BALANCED TESTS PASSED"),
-                "iverilog simulation failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-        }
-
-        if let Ok(verilator_out) = std::process::Command::new("verilator")
-            .arg("--binary")
-            .arg("--timing")
-            .arg("--build-jobs")
-            .arg("2")
-            .arg("-Wno-WIDTHEXPAND")
-            .arg("-Wno-WIDTHTRUNC")
-            .arg("-Wno-UNUSEDSIGNAL")
-            .arg("-Wno-UNUSEDPARAM")
-            .arg("-Wno-BLKSEQ")
-            .arg("-Wno-UNOPTFLAT")
-            .arg("-Wno-TIMESCALEMOD")
-            .arg("-Wno-CASEINCOMPLETE")
-            .arg("-Wno-CMPCONST")
-            .arg("-Wno-ALWCOMBORDER")
-            .arg("--top-module")
-            .arg("dbg_balanced_tb")
-            .arg("-Mdir")
-            .arg(out.join("verilator_obj"))
-            .args(&sv_files)
-            .arg(&tb_path)
-            .output()
-        {
-            assert!(
-                verilator_out.status.success(),
-                "verilator build failed:\n{}\n{}",
-                String::from_utf8_lossy(&verilator_out.stdout),
-                String::from_utf8_lossy(&verilator_out.stderr)
-            );
-            let sim_out = std::process::Command::new(out.join("verilator_obj/Vdbg_balanced_tb"))
-                .output()
-                .expect("failed to execute Verilator binary");
-            let stdout = String::from_utf8_lossy(&sim_out.stdout);
-            let stderr = String::from_utf8_lossy(&sim_out.stderr);
-            assert!(
-                sim_out.status.success()
-                    && !stdout.contains("%Error")
-                    && !stderr.contains("%Error")
-                    && stdout.contains("ALL DEBUGGER BALANCED TESTS PASSED"),
-                "verilator simulation failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
-            );
-        }
-    }
+    run_debugger_bench(
+        &out,
+        &staged,
+        &tb_path,
+        "dbg_balanced_tb",
+        "ALL DEBUGGER BALANCED TESTS PASSED",
+    );
 
     let _ = fs::remove_dir_all(out);
 }

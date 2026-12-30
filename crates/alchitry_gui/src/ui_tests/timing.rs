@@ -19,7 +19,7 @@ use crate::{
     workspace::BuildState,
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, fast_click, open_project_for_ui_test, project, workspace};
 
 fn settle_fit_dialog(cx: &mut TestAppContext, dialog: gpui_kit::AnyWindowHandle) {
     cx.update_window(dialog, |_, window, cx| {
@@ -164,23 +164,18 @@ fn status_bar_timing_pill_and_timing_panel_show_marginal_warning_and_vivado_butt
         assert!(pill_label.contains("Marginal"), "{pill_label}");
 
         // Clicking the status bar timing pill opens TimingPanel.
-        window.click("status-bar-timing-pill", cx);
-        window.render_frame(cx);
+        fast_click(window, "status-bar-timing-pill", cx);
         assert!(window.try_find("timing-analyzer-panel").is_some());
         assert!(window.try_find("timing-marginal-warning-banner").is_some());
         assert!(window.try_find("timing-open-in-vivado").is_some());
         assert!(window.try_find("timing-retry-nextpnr-seed").is_none());
 
         // Switch through tabs cleanly.
-        window.click("timing-tab-paths", cx);
-        window.render_frame(cx);
-        window.click("timing-highlight-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "timing-tab-paths", cx);
+        fast_click(window, "timing-highlight-toggle", cx);
 
-        window.click("timing-tab-hotspots", cx);
-        window.render_frame(cx);
-        window.click("timing-tab-history", cx);
-        window.render_frame(cx);
+        fast_click(window, "timing-tab-hotspots", cx);
+        fast_click(window, "timing-tab-history", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -236,7 +231,7 @@ fn failed_timing_load_dialog_prompts_remembers_and_respects_settings(cx: &mut Te
 
     // 1. Default Ask mode opens FailedTimingDialog; Cancel with Remember checked does NOT persist.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("load-ram", cx);
+        fast_click(window, "load-ram", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -249,9 +244,8 @@ fn failed_timing_load_dialog_prompts_remembers_and_respects_settings(cx: &mut Te
         window.render_frame(cx);
         assert!(window.try_find("failed-timing-message").is_some());
         assert!(window.try_find("failed-timing-details").is_some());
-        window.click("failed-timing-remember", cx);
-        window.render_frame(cx);
-        window.click("failed-timing-cancel", cx);
+        fast_click(window, "failed-timing-remember", cx);
+        fast_click(window, "failed-timing-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -268,7 +262,7 @@ fn failed_timing_load_dialog_prompts_remembers_and_respects_settings(cx: &mut Te
 
     // 2. Load Anyway + Remember persists FailedTimingLoadBehavior::Load and starts load.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("load-ram", cx);
+        fast_click(window, "load-ram", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -279,9 +273,8 @@ fn failed_timing_load_dialog_prompts_remembers_and_respects_settings(cx: &mut Te
     settle_fit_dialog(cx, dialog);
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("failed-timing-remember", cx);
-        window.render_frame(cx);
-        window.click("failed-timing-load-anyway", cx);
+        fast_click(window, "failed-timing-remember", cx);
+        fast_click(window, "failed-timing-load-anyway", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -312,8 +305,7 @@ fn failed_timing_load_dialog_prompts_remembers_and_respects_settings(cx: &mut Te
                 .set_failed_timing_load_behavior(FailedTimingLoadBehavior::Block)
                 .unwrap();
         });
-        window.click("load-ram", cx);
-        window.render_frame(cx);
+        fast_click(window, "load-ram", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -345,16 +337,13 @@ fn settings_persists_timing_preferences_and_vivado_dcp_toggle(cx: &mut TestAppCo
         .expect("settings dialog should open");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-vivado", cx);
-        window.render_frame(cx);
-        window.click("settings-vivado-always-save-dcp", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-vivado", cx);
+        fast_click(window, "settings-vivado-always-save-dcp", cx);
 
-        window.click("settings-section-timing", cx);
-        window.render_frame(cx);
-        window.click("settings-failed-timing-block", cx);
-        window.click("settings-timing-strategy-high-effort", cx);
-        window.click("save-settings", cx);
+        fast_click(window, "settings-section-timing", cx);
+        fast_click(window, "settings-failed-timing-block", cx);
+        fast_click(window, "settings-timing-strategy-high-effort", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -449,10 +438,8 @@ fn editor_highlights_track_filtered_selection_ignore_unlocated_hops_and_clear_on
             shell.open_timing_panel(window, cx);
         });
         window.render_frame(cx);
-        window.click("timing-tab-paths", cx);
-        window.render_frame(cx);
-        window.click("timing-highlight-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "timing-tab-paths", cx);
+        fast_click(window, "timing-highlight-toggle", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -467,8 +454,7 @@ fn editor_highlights_track_filtered_selection_ignore_unlocated_hops_and_clear_on
 
     // Filtering to Hold paths must update the editor highlight to Path #2 (the visible path).
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("timing-filter-hold", cx);
-        window.render_frame(cx);
+        fast_click(window, "timing-filter-hold", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -560,7 +546,7 @@ fn unconstrained_combinational_build_does_not_trigger_failed_timing_load_dialog(
             pill_label.contains("Unconstrained"),
             "expected 'Unconstrained' in status bar pill, got: {pill_label}"
         );
-        window.click("load-ram", cx);
+        fast_click(window, "load-ram", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -631,8 +617,7 @@ fn timing_panel_toggles_clock_relationships_and_applies_cdc_quick_fix(cx: &mut T
         assert_eq!(badge_before, "Timed");
 
         // Click Async in the Clock Relationships selector.
-        window.click("timing-clock-rel-async-0", cx);
-        window.render_frame(cx);
+        fast_click(window, "timing-clock-rel-async-0", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -655,8 +640,7 @@ fn timing_panel_toggles_clock_relationships_and_applies_cdc_quick_fix(cx: &mut T
         assert!(has_clock_group, "expected clock_group async written to ACF");
 
         // Switch back to Timed.
-        window.click("timing-clock-rel-timed-0", cx);
-        window.render_frame(cx);
+        fast_click(window, "timing-clock-rel-timed-0", cx);
     })
     .unwrap();
     cx.run_until_parked();

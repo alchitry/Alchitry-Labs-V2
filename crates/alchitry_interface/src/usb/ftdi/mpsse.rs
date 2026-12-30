@@ -31,7 +31,7 @@ impl Mpsse {
         self.ftdi.set_latency_timer(16)?;
         self.ftdi.set_bit_mode(0, BitMode::Reset)?;
         self.ftdi.set_bit_mode(0, BitMode::Mpsse)?;
-        std::thread::sleep(Duration::from_millis(100));
+        self.ftdi.sleep(Duration::from_millis(100));
         if !self.sync_mpsse()? {
             return Err(InterfaceError::Mpsse("failed to sync with MPSSE".into()));
         }
@@ -40,7 +40,7 @@ impl Mpsse {
 
     fn sync_mpsse(&mut self) -> Result<bool> {
         self.ftdi.write_data(&[0xAA])?;
-        std::thread::sleep(Duration::from_millis(1000));
+        self.ftdi.sleep(Duration::from_millis(1000));
         let mut data = [0u8; 8];
         let mut read = 0usize;
         let start = Instant::now();
@@ -50,7 +50,7 @@ impl Mpsse {
                 if start.elapsed() > Duration::from_secs(5) {
                     return Ok(false);
                 }
-                std::thread::sleep(Duration::from_millis(1));
+                self.ftdi.sleep(Duration::from_millis(1));
             }
         }
         for i in 0..read.saturating_sub(1) {
@@ -131,6 +131,7 @@ mod tests {
         fn program_eeprom(&mut self, _: &str) -> Result<()> {
             Ok(())
         }
+        fn sleep(&self, _: std::time::Duration) {}
     }
 
     #[test]

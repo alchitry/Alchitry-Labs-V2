@@ -153,6 +153,16 @@ pub fn lucid_completions(
     file: SourceFile,
     offset: TextSize,
 ) -> Vec<LucidCompletion> {
+    lucid_completions_with_extra_modules(db, project, file, offset, &[])
+}
+
+pub fn lucid_completions_with_extra_modules(
+    db: &dyn Db,
+    project: Project,
+    file: SourceFile,
+    offset: TextSize,
+    extra_modules: &[String],
+) -> Vec<LucidCompletion> {
     let text = file.text(db);
     let cursor = (u32::from(offset) as usize).min(text.len());
     if !text.is_char_boundary(cursor) {
@@ -224,11 +234,26 @@ pub fn lucid_completions(
     let mut candidates = Vec::new();
     let mut modules = Vec::new();
     if context == Context::Body {
+        let existing: std::collections::HashSet<&str> = index
+            .modules
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
         modules.extend(index.modules.iter().map(|(name, _)| LucidCompletion {
             label: name.clone(),
             kind: LucidCompletionKind::Module,
             detail: Some("Module".to_owned()),
         }));
+        modules.extend(
+            extra_modules
+                .iter()
+                .filter(|name| !existing.contains(name.as_str()))
+                .map(|name| LucidCompletion {
+                    label: name.clone(),
+                    kind: LucidCompletionKind::Module,
+                    detail: Some("Module".to_owned()),
+                }),
+        );
     } else if context == Context::HlsStart {
         for (name, module_ref) in &index.modules {
             if let ModuleRef::Lucid(module_id) = module_ref

@@ -22,7 +22,7 @@ use crate::{
     workspace::LaunchConfig,
 };
 
-use super::support::{TestDirectory, workspace};
+use super::support::{TestDirectory, fast_click, workspace};
 
 fn loader_window(
     cx: &mut TestAppContext,
@@ -149,14 +149,14 @@ fn labs_main_menu_places_switch_to_loader_last_and_opens_loader(cx: &mut TestApp
 
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let settings_item = window.find_by_label("Settings…");
         let loader_item = window.find_by_label("Switch to Alchitry Loader");
         assert!(
             loader_item.bounds().top() > settings_item.bounds().bottom(),
             "Switch to Alchitry Loader should appear after Settings… as the last option in the main menu"
         );
-        window.click(loader_item.path().last().unwrap().clone(), cx);
+        fast_click(window, loader_item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -205,7 +205,7 @@ fn loader_has_no_serial_terminal_button_and_switches_back_to_labs(cx: &mut TestA
         assert!(window.try_find("loader-open-settings").is_some());
         assert!(window.try_find("loader-progress-panel").is_some());
 
-        window.click("loader-switch-to-labs", cx);
+        fast_click(window, "loader-switch-to-labs", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -289,8 +289,7 @@ fn loader_board_section_is_single_line_and_auto_refreshes_without_refresh_ui(
         assert_ne!(window.find("loader-erase-flash").disabled(), Some(true));
 
         // Opening the board dropdown must not contain any Rescan/Refresh item.
-        window.click("loader-board-selector", cx);
-        window.render_frame(cx);
+        fast_click(window, "loader-board-selector", cx);
         assert!(window.find_all_by_label("Alchitry Au V2 35T").len() >= 2);
         assert!(window.try_find_by_label("Rescan USB").is_none());
         assert!(window.try_find_by_label("Refresh").is_none());
@@ -306,7 +305,7 @@ fn loader_settings_button_opens_shared_settings_window_at_labs_size_and_applies_
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("alchitry-logo-badge").is_none());
-        window.click("loader-open-settings", cx);
+        fast_click(window, "loader-open-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -319,10 +318,9 @@ fn loader_settings_button_opens_shared_settings_window_at_labs_size_and_applies_
         .update_window(dialog_window, |_, window, cx| {
             window.render_frame(cx);
             let bounds = window.bounds().size;
-            window.click("settings-section-theme", cx);
-            window.render_frame(cx);
-            window.click("settings-theme-light", cx);
-            window.click("save-settings", cx);
+            fast_click(window, "settings-section-theme", cx);
+            fast_click(window, "settings-theme-light", cx);
+            fast_click(window, "save-settings", cx);
             bounds
         })
         .unwrap();
@@ -435,8 +433,7 @@ fn loader_validates_and_loads_bit_files_with_board_checks(cx: &mut TestAppContex
         );
 
         // Program RAM works with the valid .bit file.
-        window.click("loader-program-ram", cx);
-        window.render_frame(cx);
+        fast_click(window, "loader-program-ram", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -682,8 +679,7 @@ fn loader_recent_chips_and_progress_panel_keep_constant_height_during_load(
             window.render_frame(cx);
 
             // Click second recent chip and verify bin input updates.
-            window.click(("loader-recent-chip", 1usize), cx);
-            window.render_frame(cx);
+            fast_click(window, ("loader-recent-chip", 1usize), cx);
             assert_eq!(
                 loader.read(cx).bin_input.read(cx).value().as_str(),
                 bin_b.to_string_lossy().as_ref()
@@ -691,8 +687,7 @@ fn loader_recent_chips_and_progress_panel_keep_constant_height_during_load(
 
             let bounds = window.find("loader-progress-panel").bounds();
             // Start Program Flash.
-            window.click("loader-program-flash", cx);
-            window.render_frame(cx);
+            fast_click(window, "loader-program-flash", cx);
             bounds
         })
         .unwrap();

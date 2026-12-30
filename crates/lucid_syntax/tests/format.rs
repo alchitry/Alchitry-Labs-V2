@@ -234,23 +234,40 @@ fn returns_malformed_source_unchanged() {
 #[test]
 fn corpus_formatting_is_idempotent_and_preserves_non_trivia_tokens() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let corpora = [manifest.join("../alchitry_library/library")];
-    for file in corpora.iter().flat_map(|corpus| luc_files(corpus)) {
-        let input = fs::read_to_string(&file).unwrap();
-        let formatted = format(&input);
-        assert_eq!(
-            tokens_without_trivia(&formatted),
-            tokens_without_trivia(&input),
-            "{}",
-            file.display()
-        );
-        assert_eq!(
-            format(&formatted),
-            formatted,
-            "formatter is not idempotent for {}",
-            file.display()
-        );
-    }
+    let files = luc_files(&manifest.join("../alchitry_library/library"));
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(files.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let files = &files;
+            let next = &next;
+            scope.spawn(move || {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(file) = files.get(idx) else {
+                        break;
+                    };
+                    let input = fs::read_to_string(file).unwrap();
+                    let formatted = format(&input);
+                    assert_eq!(
+                        tokens_without_trivia(&formatted),
+                        tokens_without_trivia(&input),
+                        "{}",
+                        file.display()
+                    );
+                    assert_eq!(
+                        format(&formatted),
+                        formatted,
+                        "formatter is not idempotent for {}",
+                        file.display()
+                    );
+                }
+            });
+        }
+    });
 }
 
 #[test]

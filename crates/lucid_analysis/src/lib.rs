@@ -23,6 +23,7 @@ pub use check::{
 };
 pub use completion::{
     LucidCompletion, LucidCompletionKind, completion_match_score, lucid_completions,
+    lucid_completions_with_extra_modules,
 };
 pub use db::{
     AnalysisDatabase, Db, Direction, ExternalModule, GlobalId, ModuleId, ModuleInterface,

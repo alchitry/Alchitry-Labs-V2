@@ -508,7 +508,7 @@ fn python_tests_report_errored_when_verilator_cxx_missing() {
 }
 
 #[test]
-fn python_tests_run_with_verilator_cli_override_and_write_fst() {
+fn python_tests_run_with_verilator_cli_override_decorator_and_write_fst() {
     let Some(toolchain) = toolchain() else {
         return;
     };
@@ -519,14 +519,19 @@ fn python_tests_run_with_verilator_cli_override_and_write_fst() {
     }
 
     let (mut workspace, project_dir) = load_io_v2_demo();
-    let out = temp_dir("verilator cli override");
+    let out = temp_dir("verilator python");
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
     let counter_test = project_dir.join("tests/test_counter.py");
+    let shared_run_dir = out.join("verilator_shared");
 
+    let jobs = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
     let cli_opts = SimOptions {
-        out_dir: out.join("verilator_cli"),
+        out_dir: shared_run_dir.clone(),
         simulator: Some(Simulator::Verilator),
         trace: Trace::Fst,
+        jobs,
         ..SimOptions::default()
     };
     let reports = run_python_tests(
@@ -553,24 +558,8 @@ fn python_tests_run_with_verilator_cli_override_and_write_fst() {
         "verilator FST waveform missing: {reports:#?}"
     );
 
-    let _ = fs::remove_dir_all(out);
-}
-
-#[test]
-fn python_tests_honor_per_test_verilator_decorator() {
-    let Some(toolchain) = toolchain() else {
-        return;
-    };
-    if toolchain.platform.platform == Platform::WindowsX64
-        || !matches!(toolchain.cxx, CxxStatus::Available { .. })
-    {
-        return;
-    }
-
-    let (mut workspace, _) = load_io_v2_demo();
-    let out = temp_dir("verilator decorator");
-    let staged = stage(&mut workspace, out.join("staged")).unwrap();
-
+    // Reuse the same build cache dir to verify the per-test decorator selects Verilator
+    // without compiling a second identical C++ model.
     let per_test_file = out.join("test_verilator_decorator.py");
     fs::write(
         &per_test_file,
@@ -592,7 +581,9 @@ async def verilator_target_passes(dut):
     )
     .unwrap();
     let default_opts = SimOptions {
-        out_dir: out.join("verilator_dec"),
+        out_dir: shared_run_dir,
+        trace: Trace::Fst,
+        jobs,
         ..SimOptions::default()
     };
     let dec_reports = run_python_tests(

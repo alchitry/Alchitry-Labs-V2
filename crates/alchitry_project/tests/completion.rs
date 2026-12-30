@@ -502,3 +502,25 @@ fn non_completable_languages_offer_no_keywords() {
     assert!(workspace.completions(alp, TextSize::from(6)).is_empty());
     assert!(workspace.completions(xci, TextSize::from(6)).is_empty());
 }
+
+#[test]
+fn lucid_body_completes_unreferenced_fpga_primitives_without_polluting_expressions() {
+    let text = "module top (input clk, output led) {\n    OBUF\n    always {\n        led = OBUF\n    }\n}\n";
+    let mut workspace = Workspace::new();
+    workspace.set_board(Some(alchitry_boards::Board::Au));
+    let file = workspace
+        .upsert_file("top.luc", text, FileRole::Source)
+        .unwrap();
+
+    let body_completions = completions_at(&mut workspace, file, cursor(text, "    OBUF", 8));
+    assert!(
+        contains_kind(&body_completions, "OBUFDS", CompletionKind::Module),
+        "expected unreferenced OBUFDS primitive in Lucid module body completions, got: {body_completions:?}"
+    );
+
+    let expr_completions = completions_at(&mut workspace, file, cursor(text, "led = OBUF", 10));
+    assert!(
+        !has(&expr_completions, "OBUFDS"),
+        "primitive modules must not pollute always-block expression completions: {expr_completions:?}"
+    );
+}

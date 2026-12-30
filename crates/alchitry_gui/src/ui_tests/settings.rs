@@ -24,7 +24,9 @@ use crate::{
     workspace::WorkspaceShell,
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_input, fast_press, open_project_for_ui_test, project, workspace,
+};
 
 fn mod_key(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -86,10 +88,24 @@ fn open_settings_dialog(
     shell: &Entity<WorkspaceShell>,
 ) -> AnyWindowHandle {
     cx.update_window(main_window.into(), |_, window, cx| {
+        shell.update(cx, |shell, _| {
+            if shell.toolchain_stores_override.is_none() {
+                let root = std::env::temp_dir().join("alchitry-gui-settings-empty-stores");
+                shell.toolchain_stores_override = Some(Stores {
+                    oss_cad_user: Store::at(root.join("oss-cad"), InstallKind::User),
+                    oss_cad_dev: Store::at(root.join("oss-cad-dev"), InstallKind::Dev),
+                    openxc7_user: OpenXc7Store::at(root.join("openxc7"), InstallKind::User),
+                    openxc7_dev: OpenXc7Store::at(root.join("openxc7-dev"), InstallKind::Dev),
+                    ty_user: TyStore::at(root.join("ty")),
+                    git_user: GitStore::at(root.join("git")),
+                    use_host_env: false,
+                });
+            }
+        });
         window.render_frame(cx);
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
+        fast_click(window, item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -139,10 +155,10 @@ fn settings_theme_section_switches_to_light_theme_and_persists(cx: &mut TestAppC
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         assert!(window.try_find_by_label("Light Theme").is_none());
         let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
+        fast_click(window, item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -152,12 +168,11 @@ fn settings_theme_section_switches_to_light_theme_and_persists(cx: &mut TestAppC
         .expect("settings dialog should open");
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-theme", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-theme", cx);
         assert!(window.try_find("settings-theme-dark").is_some());
         assert!(window.try_find("settings-theme-light").is_some());
-        window.click("settings-theme-light", cx);
-        window.click("save-settings", cx);
+        fast_click(window, "settings-theme-light", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -201,7 +216,7 @@ fn settings_dialog_opens_centered_and_blocks_main_window(cx: &mut TestAppContext
     assert_eq!(dialog_bounds.center(), main_bounds.center());
 
     cx.update_window(dialog_window, |_, window, cx| {
-        window.click("cancel-settings", cx);
+        fast_click(window, "cancel-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -264,11 +279,10 @@ fn settings_validates_and_persists_vivado_icecube_and_license_paths(cx: &mut Tes
     let dialog_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-vivado", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-vivado", cx);
 
         // Invalid path shows a validation error and leaves the dialog open.
-        window.click("settings-vivado-input", cx);
+        fast_click(window, "settings-vivado-input", cx);
         window.input(
             directory
                 .0
@@ -278,28 +292,26 @@ fn settings_validates_and_persists_vivado_icecube_and_license_paths(cx: &mut Tes
             cx,
         );
         window.render_frame(cx);
-        window.click("save-settings", cx);
-        window.render_frame(cx);
+        fast_click(window, "save-settings", cx);
         assert!(window.try_find("settings-form").is_some());
 
         // Correct the Vivado path and configure iCEcube2 and its license.
-        window.click("settings-vivado-clear", cx);
-        window.click("settings-vivado-input", cx);
-        window.input(vivado_dir.to_string_lossy().as_ref(), cx);
-        window.click("settings-section-icecube", cx);
-        window.click("settings-icecube-input", cx);
-        window.input(icecube_dir.to_string_lossy().as_ref(), cx);
-        window.click("settings-icecube-license-input", cx);
-        window.input(license.to_string_lossy().as_ref(), cx);
-        window.click("settings-section-open-source", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-vivado-clear", cx);
+        fast_click(window, "settings-vivado-input", cx);
+        fast_input(window, vivado_dir.to_string_lossy().as_ref(), cx);
+        fast_click(window, "settings-section-icecube", cx);
+        fast_click(window, "settings-icecube-input", cx);
+        fast_input(window, icecube_dir.to_string_lossy().as_ref(), cx);
+        fast_click(window, "settings-icecube-license-input", cx);
+        fast_input(window, license.to_string_lossy().as_ref(), cx);
+        fast_click(window, "settings-section-open-source", cx);
         assert!(window.try_find("settings-cu-open-source-build").is_none());
         assert!(
             window
                 .try_find("settings-au-pt-open-source-build")
                 .is_none()
         );
-        window.click("save-settings", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -332,18 +344,16 @@ fn settings_persists_line_wrap_and_stale_build_behavior(cx: &mut TestAppContext)
     let dialog_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-line-wrap", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-line-wrap", cx);
         assert!(window.try_find("settings-editor-line-wrap").is_some());
-        window.click("settings-editor-line-wrap", cx);
+        fast_click(window, "settings-editor-line-wrap", cx);
 
-        window.click("settings-section-stale-build", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-stale-build", cx);
         assert!(window.try_find("settings-stale-build-ask").is_some());
         assert!(window.try_find("settings-stale-build-rebuild").is_some());
         assert!(window.try_find("settings-stale-build-skip").is_some());
-        window.click("settings-stale-build-rebuild", cx);
-        window.click("save-settings", cx);
+        fast_click(window, "settings-stale-build-rebuild", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -379,17 +389,16 @@ fn settings_repopulates_saved_paths_and_cancel_discards_clear(cx: &mut TestAppCo
     let reopened_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(reopened_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-vivado", cx);
-        window.render_frame(cx);
-        window.click("settings-vivado-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.press(&mod_key("c"), cx);
+        fast_click(window, "settings-section-vivado", cx);
+        fast_click(window, "settings-vivado-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_press(window, &mod_key("c"), cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some(vivado_dir.to_string_lossy().into_owned())
         );
-        window.click("settings-vivado-clear", cx);
-        window.click("cancel-settings", cx);
+        fast_click(window, "settings-vivado-clear", cx);
+        fast_click(window, "cancel-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -443,8 +452,7 @@ fn settings_window_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
     let (initial_top, target_scroll) = cx
         .update_window(settings_window, |_, window, cx| {
             window.render_frame(cx);
-            window.click("settings-section-shortcuts", cx);
-            window.render_frame(cx);
+            fast_click(window, "settings-section-shortcuts", cx);
 
             let region = window.find("settings-scroll-region").bounds();
             let form = window.find("settings-form").bounds();
@@ -582,8 +590,7 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
 
     cx.update_window(settings_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-open-source", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-open-source", cx);
 
         assert!(window.try_find("settings-toolchain-oss-cad-card").is_some());
         assert!(window.try_find("settings-toolchain-openxc7-card").is_some());
@@ -632,7 +639,7 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
         assert!(window.try_find("settings-toolchain-update-all").is_some());
 
         // Activate the newer OSS CAD download via its individual Use button.
-        window.click("settings-toolchain-oss-cad-use-oss-new", cx);
+        fast_click(window, "settings-toolchain-oss-cad-use-oss-new", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -642,7 +649,7 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
     // Clicking Remove shows a confirmation dialog; cancelling keeps the install untouched.
     cx.update_window(settings_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-toolchain-ty-remove-1.0.0", cx);
+        fast_click(window, "settings-toolchain-ty-remove-1.0.0", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -651,7 +658,7 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
         .expect("toolchain removal confirmation dialog should open");
     cx.update_window(confirm_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -661,7 +668,7 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
     // Confirming removes the older Ty download independently.
     cx.update_window(settings_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-toolchain-ty-remove-1.0.0", cx);
+        fast_click(window, "settings-toolchain-ty-remove-1.0.0", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -670,7 +677,7 @@ fn open_source_toolchain_settings_manage_each_download_individually(cx: &mut Tes
         .expect("toolchain removal confirmation dialog should reopen");
     cx.update_window(confirm_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -716,14 +723,13 @@ fn last_user_oss_cad_install_can_be_removed(cx: &mut TestAppContext) {
 
     cx.update_window(user_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-open-source", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-open-source", cx);
         assert!(
             window
                 .try_find("settings-toolchain-oss-cad-source-oss-only")
                 .is_none()
         );
-        window.click("settings-toolchain-oss-cad-remove-oss-only", cx);
+        fast_click(window, "settings-toolchain-oss-cad-remove-oss-only", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -733,7 +739,7 @@ fn last_user_oss_cad_install_can_be_removed(cx: &mut TestAppContext) {
         .expect("OSS CAD removal confirmation dialog should open");
     cx.update_window(confirm_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -775,8 +781,7 @@ fn dev_oss_cad_install_shows_source_tag_and_hides_remove(cx: &mut TestAppContext
 
     cx.update_window(dev_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-open-source", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-open-source", cx);
         assert_eq!(
             window
                 .find("settings-toolchain-oss-cad-source-oss-dev")
@@ -811,10 +816,9 @@ fn user_library_setting_validates_and_persists_folder_path(cx: &mut TestAppConte
     let settings_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-user-library", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-user-library", cx);
 
-        window.click("settings-user-library-input", cx);
+        fast_click(window, "settings-user-library-input", cx);
         window.input(
             directory
                 .0
@@ -824,18 +828,16 @@ fn user_library_setting_validates_and_persists_folder_path(cx: &mut TestAppConte
             cx,
         );
         window.render_frame(cx);
-        window.click("save-settings", cx);
-        window.render_frame(cx);
+        fast_click(window, "save-settings", cx);
         assert!(
             window.try_find("settings-form").is_some(),
             "invalid user library folder must keep settings open"
         );
 
-        window.click("settings-user-library-clear", cx);
-        window.click("settings-user-library-input", cx);
-        window.input(user_lib.to_string_lossy().as_ref(), cx);
-        window.render_frame(cx);
-        window.click("save-settings", cx);
+        fast_click(window, "settings-user-library-clear", cx);
+        fast_click(window, "settings-user-library-input", cx);
+        fast_input(window, user_lib.to_string_lossy().as_ref(), cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -878,9 +880,8 @@ fn component_library_badges_user_components_and_adds_them_to_project(cx: &mut Te
         .expect("component library dialog should open");
     cx.update_window(library_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("category:Custom", cx);
-        window.click("category:Conditioning", cx);
-        window.render_frame(cx);
+        fast_click(window, "category:Custom", cx);
+        fast_click(window, "category:Conditioning", cx);
     })
     .unwrap();
     cx.executor()
@@ -893,8 +894,7 @@ fn component_library_badges_user_components_and_adds_them_to_project(cx: &mut Te
         let user_row = window.find("component-Custom/user_pulse.luc");
         assert_eq!(user_row.label(), Some("User Pulse (User Library)"));
 
-        window.click("component-Custom/user_pulse.luc", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-Custom/user_pulse.luc", cx);
         assert_eq!(
             window.find("component-source-badge").label(),
             Some("User Library")
@@ -905,8 +905,7 @@ fn component_library_badges_user_components_and_adds_them_to_project(cx: &mut Te
             builtin_row.label(),
             Some("Reset Conditioner (Built-in Library)")
         );
-        window.click("component-Conditioning/reset_conditioner.luc", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-Conditioning/reset_conditioner.luc", cx);
         assert_eq!(
             window.find("component-source-badge").label(),
             Some("Built-in Library")
@@ -921,7 +920,7 @@ fn component_library_badges_user_components_and_adds_them_to_project(cx: &mut Te
             cx,
         );
         window.render_frame(cx);
-        window.click("add-components", cx);
+        fast_click(window, "add-components", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -983,17 +982,14 @@ fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut Te
         window.render_frame(cx);
 
         // Configure UI Scale to 125%.
-        window.click("settings-section-ui-scale", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-ui-scale", cx);
         assert!(window.try_find("settings-ui-scale-slider").is_some());
         assert!(window.try_find("settings-ui-scale-input").is_some());
         assert!(window.try_find("settings-ui-scale-preview").is_some());
-        window.click(("settings-ui-scale-preset", 125_usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("settings-ui-scale-preset", 125_usize), cx);
 
         // Configure Editor Text Size to 16 px.
-        window.click("settings-section-editor-text-size", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-editor-text-size", cx);
         assert!(
             window
                 .try_find("settings-editor-font-size-slider")
@@ -1005,10 +1001,9 @@ fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut Te
                 .try_find("settings-editor-font-size-preview")
                 .is_some()
         );
-        window.click(("settings-editor-font-size-preset", 16_usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("settings-editor-font-size-preset", 16_usize), cx);
 
-        window.click("save-settings", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1030,16 +1025,12 @@ fn ui_scale_and_editor_text_size_settings_apply_validate_and_persist(cx: &mut Te
     let settings_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-ui-scale", cx);
-        window.render_frame(cx);
-        window.click("settings-ui-scale-reset", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-ui-scale", cx);
+        fast_click(window, "settings-ui-scale-reset", cx);
 
-        window.click("settings-section-editor-text-size", cx);
-        window.render_frame(cx);
-        window.click(("settings-editor-font-size-preset", 24_usize), cx);
-        window.render_frame(cx);
-        window.click("save-settings", cx);
+        fast_click(window, "settings-section-editor-text-size", cx);
+        fast_click(window, ("settings-editor-font-size-preset", 24_usize), cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1074,32 +1065,25 @@ fn settings_rejects_out_of_range_ui_scale_and_editor_text_size(cx: &mut TestAppC
         window.render_frame(cx);
 
         // Out-of-range UI scale (500%) keeps the dialog open and rejects save.
-        window.click("settings-section-ui-scale", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-ui-scale", cx);
         let scale_input = window.find_by_label("UI scale percentage");
-        window.click(scale_input.path().last().unwrap().clone(), cx);
-        window.press(&mod_key("a"), cx);
-        window.input("500", cx);
-        window.render_frame(cx);
-        window.click("save-settings", cx);
-        window.render_frame(cx);
+        fast_click(window, scale_input.path().last().unwrap().clone(), cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "500", cx);
+        fast_click(window, "save-settings", cx);
         assert!(
             window.try_find("settings-form").is_some(),
             "out-of-range UI scale must keep settings dialog open"
         );
 
         // Fix UI scale back to 100%, then enter out-of-range editor text size (99 px).
-        window.click("settings-ui-scale-reset", cx);
-        window.render_frame(cx);
-        window.click("settings-section-editor-text-size", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-ui-scale-reset", cx);
+        fast_click(window, "settings-section-editor-text-size", cx);
         let font_input = window.find_by_label("Editor text size in pixels");
-        window.click(font_input.path().last().unwrap().clone(), cx);
-        window.press(&mod_key("a"), cx);
-        window.input("99", cx);
-        window.render_frame(cx);
-        window.click("save-settings", cx);
-        window.render_frame(cx);
+        fast_click(window, font_input.path().last().unwrap().clone(), cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "99", cx);
+        fast_click(window, "save-settings", cx);
         assert!(
             window.try_find("settings-form").is_some(),
             "out-of-range editor text size must keep settings dialog open"
@@ -1147,9 +1131,8 @@ fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAp
         assert!(window.try_find("telemetry-consent-analytics").is_some());
         assert!(window.try_find("telemetry-consent-crashes").is_some());
         // Uncheck crash reports, keep analytics enabled, and allow selected.
-        window.click("telemetry-consent-crashes", cx);
-        window.render_frame(cx);
-        window.click("telemetry-consent-allow", cx);
+        fast_click(window, "telemetry-consent-crashes", cx);
+        fast_click(window, "telemetry-consent-allow", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1163,14 +1146,12 @@ fn telemetry_consent_dialog_and_privacy_settings_persist_choices(cx: &mut TestAp
     let settings_window = open_settings_dialog(cx, main_window, &shell);
     cx.update_window(settings_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-telemetry", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-telemetry", cx);
         assert!(window.try_find("settings-send-analytics").is_some());
         assert!(window.try_find("settings-send-crash-reports").is_some());
-        window.click("settings-send-analytics", cx);
-        window.click("settings-send-crash-reports", cx);
-        window.render_frame(cx);
-        window.click("save-settings", cx);
+        fast_click(window, "settings-send-analytics", cx);
+        fast_click(window, "settings-send-crash-reports", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1228,8 +1209,7 @@ fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(cx: &m
 
     cx.update_window(settings_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-bitstream", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-bitstream", cx);
         assert!(window.try_find("settings-bitstream-xdc-editor").is_some());
         assert!(window.try_find("settings-bitstream-reset").is_some());
 
@@ -1241,7 +1221,7 @@ fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(cx: &m
 
         editor.update(cx, |state, cx| state.set_value(custom_xdc, window, cx));
         window.render_frame(cx);
-        window.click("save-settings", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1266,8 +1246,7 @@ fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(cx: &m
 
     cx.update_window(settings_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-bitstream", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-bitstream", cx);
 
         let editor = settings_view
             .read(cx)
@@ -1275,11 +1254,10 @@ fn vivado_bitstream_xdc_editor_persists_custom_text_and_resets_to_default(cx: &m
             .expect("Au project should reload bitstream XDC editor");
         assert_eq!(editor.read(cx).value().as_ref(), custom_xdc);
 
-        window.click("settings-bitstream-reset", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-bitstream-reset", cx);
         assert_eq!(editor.read(cx).value().as_ref(), default_xdc);
 
-        window.click("save-settings", cx);
+        fast_click(window, "save-settings", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1309,8 +1287,7 @@ fn vivado_bitstream_xdc_section_hides_editor_for_ice40_and_when_no_project_open(
     let no_proj_view = no_proj_view.unwrap();
     cx.update_window(no_proj_settings.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-bitstream", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-bitstream", cx);
         assert!(no_proj_view.read(cx).bitstream_editor().is_none());
         assert!(window.try_find("settings-bitstream-xdc-editor").is_none());
         assert!(window.try_find("settings-bitstream-reset").is_none());
@@ -1354,8 +1331,7 @@ fn vivado_bitstream_xdc_section_hides_editor_for_ice40_and_when_no_project_open(
     let cu_view = cu_view.unwrap();
     cx.update_window(cu_settings.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-bitstream", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-bitstream", cx);
         assert!(cu_view.read(cx).bitstream_editor().is_none());
         assert!(window.try_find("settings-bitstream-xdc-editor").is_none());
         assert!(window.try_find("settings-bitstream-reset").is_none());

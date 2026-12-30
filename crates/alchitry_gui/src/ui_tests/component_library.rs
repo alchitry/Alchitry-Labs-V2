@@ -10,7 +10,9 @@ use crate::{
     windows::component_library::ComponentLibraryWindow,
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_input, open_project_for_ui_test, project, workspace,
+};
 
 fn advance_tree_animation(cx: &mut TestAppContext, dialog_window: gpui_kit::AnyWindowHandle) {
     cx.executor().advance_clock(Duration::from_millis(500));
@@ -48,8 +50,7 @@ fn component_library_search_filters_auto_expands_and_preserves_checked_selection
         assert!(window.try_find("component-library-search-input").is_some());
         assert!(window.try_find("component-library-match-count").is_none());
 
-        window.input("uart", cx);
-        window.render_frame(cx);
+        fast_input(window, "uart", cx);
 
         let match_count = window
             .find("component-library-match-count")
@@ -100,14 +101,12 @@ fn component_library_search_filters_auto_expands_and_preserves_checked_selection
         assert_ne!(window.find("add-components").disabled(), Some(true));
 
         // Search for an unmatched query -> friendly empty state + 0 matches.
-        window.click("component-library-search-clear", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-library-search-clear", cx);
         assert!(window.try_find("component-library-match-count").is_none());
         // Checked selection must still be preserved after clearing search.
         assert_ne!(window.find("add-components").disabled(), Some(true));
 
-        window.input("zzz_no_such_component", cx);
-        window.render_frame(cx);
+        fast_input(window, "zzz_no_such_component", cx);
         assert_eq!(
             window.find("component-library-empty-state").label(),
             Some("No matching components")
@@ -120,12 +119,10 @@ fn component_library_search_filters_auto_expands_and_preserves_checked_selection
         );
 
         // Clear via the empty-state Clear Search button, then search for Simple RAM.
-        window.click("component-library-empty-clear", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-library-empty-clear", cx);
         assert!(window.try_find("component-library-empty-state").is_none());
 
-        window.input("simple_ram.v", cx);
-        window.render_frame(cx);
+        fast_input(window, "simple_ram.v", cx);
     })
     .unwrap();
     advance_tree_animation(cx, library_window);
@@ -141,7 +138,7 @@ fn component_library_search_filters_auto_expands_and_preserves_checked_selection
             cx,
         );
         window.render_frame(cx);
-        window.click("add-components", cx);
+        fast_click(window, "add-components", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -211,16 +208,14 @@ fn component_library_overview_tables_and_source_preview(cx: &mut TestAppContext)
 
     cx.update_window(library_window, |_, window, cx| {
         window.render_frame(cx);
-        window.input("uart_tx", cx);
-        window.render_frame(cx);
+        fast_input(window, "uart_tx", cx);
     })
     .unwrap();
     advance_tree_animation(cx, library_window);
 
     // Select UART TX and verify Overview tab omits instantiation section and shows '-' for test-only (~) params.
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-Interfaces/uart_tx.luc", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-Interfaces/uart_tx.luc", cx);
 
         assert_eq!(
             window.find("component-source-badge").label(),
@@ -235,8 +230,7 @@ fn component_library_overview_tables_and_source_preview(cx: &mut TestAppContext)
         assert_eq!(window.find("component-param-default-1").label(), Some("-"));
 
         // Switch to Source tab and verify syntax-highlighted read-only preview loads uart_tx.
-        window.click("component-tab-source", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-tab-source", cx);
         assert!(window.try_find("component-source-preview").is_some());
     })
     .unwrap();
@@ -251,18 +245,15 @@ fn component_library_overview_tables_and_source_preview(cx: &mut TestAppContext)
 
     // Switch to button_conditioner to verify mixed test-only (~) and real (=) defaults.
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-tab-overview", cx);
-        window.click("component-library-search-clear", cx);
-        window.render_frame(cx);
-        window.input("button_conditioner", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-tab-overview", cx);
+        fast_click(window, "component-library-search-clear", cx);
+        fast_input(window, "button_conditioner", cx);
     })
     .unwrap();
     advance_tree_animation(cx, library_window);
 
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-Conditioning/button_conditioner.luc", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-Conditioning/button_conditioner.luc", cx);
 
         assert_eq!(window.find("component-param-default-0").label(), Some("-"));
         assert_eq!(window.find("component-param-default-1").label(), Some("20"));
@@ -272,17 +263,14 @@ fn component_library_overview_tables_and_source_preview(cx: &mut TestAppContext)
 
     // Switch to hdmi_decoder (long parameter constraint) and verify the parameter table scrolls horizontally.
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-library-search-clear", cx);
-        window.render_frame(cx);
-        window.input("hdmi_decoder", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-library-search-clear", cx);
+        fast_input(window, "hdmi_decoder", cx);
     })
     .unwrap();
     advance_tree_animation(cx, library_window);
 
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-Video/hdmi_decoder.luc", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-Video/hdmi_decoder.luc", cx);
         assert_eq!(window.find("component-param-default-0").label(), Some("-"));
         assert_eq!(window.find("component-param-default-1").label(), Some("-"));
         assert_eq!(
@@ -312,18 +300,15 @@ fn component_library_overview_tables_and_source_preview(cx: &mut TestAppContext)
 
     // Switch to a Verilog component (simple_ram.v), verify scroll resets and source + overview work.
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-tab-source", cx);
-        window.click("component-library-search-clear", cx);
-        window.render_frame(cx);
-        window.input("simple_ram.v", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-tab-source", cx);
+        fast_click(window, "component-library-search-clear", cx);
+        fast_input(window, "simple_ram.v", cx);
     })
     .unwrap();
     advance_tree_animation(cx, library_window);
 
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-Memory/simple_ram.v", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-Memory/simple_ram.v", cx);
         assert_eq!(
             window.find("component-source-preview").label(),
             Some("Source preview: Memory/simple_ram.v")
@@ -345,8 +330,7 @@ fn component_library_overview_tables_and_source_preview(cx: &mut TestAppContext)
     });
 
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-tab-overview", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-tab-overview", cx);
         assert_eq!(window.find("component-param-default-0").label(), Some("1"));
         assert_eq!(window.find("component-param-default-1").label(), Some("1"));
         assert!(window.try_find("component-instantiation-preview").is_none());
@@ -408,15 +392,13 @@ fn component_library_tables_horizontally_scroll_long_parameter_and_port_values(
 
     cx.update_window(library_window, |_, window, cx| {
         window.render_frame(cx);
-        window.input("wide_table_component", cx);
-        window.render_frame(cx);
+        fast_input(window, "wide_table_component", cx);
     })
     .unwrap();
     advance_tree_animation(cx, library_window);
 
     cx.update_window(library_window, |_, window, cx| {
-        window.click("component-Custom/wide_table_component.luc", cx);
-        window.render_frame(cx);
+        fast_click(window, "component-Custom/wide_table_component.luc", cx);
         assert_eq!(window.find("component-param-default-0").label(), Some("-"));
         assert_eq!(
             window.find("component-param-default-1").label(),

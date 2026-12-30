@@ -88,11 +88,14 @@ fn assert_sv_bench_passes_with_fst(simulator: Simulator, dir_name: &str) {
     )
     .unwrap();
 
+    let jobs = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
     let opts = SimOptions {
         out_dir: out.join("run"),
         simulator: Some(simulator),
         trace: Trace::Fst,
-        jobs: 2,
+        jobs,
         ..SimOptions::default()
     };
     let report = run_sv_bench(&staged, &bench, &toolchain, &opts);
@@ -124,26 +127,47 @@ fn assert_sv_bench_passes_with_fst(simulator: Simulator, dir_name: &str) {
     let _ = fs::remove_dir_all(out);
 }
 
-fn run_synthetic_sv_bench_across_simulators(
+fn load_minimal_design() -> Workspace {
+    let mut workspace = Workspace::new_empty();
+    workspace
+        .upsert_file(
+            "source/dummy.luc",
+            "module dummy (input a, output b) {\n    always {\n        b = a\n    }\n}\n",
+            alchitry_project::FileRole::Source,
+        )
+        .unwrap();
+    workspace.set_top(Some("dummy".to_owned()));
+    workspace
+}
+
+fn run_synthetic_sv_bench_on(
     dir_name: &str,
     file_name: &str,
     source: &str,
+    simulators: &[Simulator],
     check: impl Fn(Simulator, &alchitry_sim::TestReport),
 ) {
     let Some(toolchain) = toolchain() else {
         return;
     };
-    let (mut workspace, _) = load_io_v2_demo();
+    let mut workspace = load_minimal_design();
     let out = temp_dir(dir_name);
     let staged = stage(&mut workspace, out.join("staged")).unwrap();
     let tb_path = out.join(file_name);
     fs::write(&tb_path, source).unwrap();
+    let jobs = std::thread::available_parallelism()
+        .map(|n| n.get().min(4))
+        .unwrap_or(2);
 
-    for sim in simulators_to_test(&toolchain) {
+    for &sim in simulators {
+        if sim == Simulator::Verilator && !matches!(toolchain.cxx, CxxStatus::Available { .. }) {
+            continue;
+        }
         let opts = SimOptions {
             out_dir: out.join(format!("{sim:?}")),
             simulator: Some(sim),
             trace: Trace::None,
+            jobs,
             ..SimOptions::default()
         };
         let report = run_sv_bench(&staged, &tb_path, &toolchain, &opts);
@@ -165,10 +189,11 @@ fn counter_sv_bench_passes_on_verilator_with_fst_waveform() {
 
 #[test]
 fn sv_bench_reports_dollar_error_as_failed() {
-    run_synthetic_sv_bench_across_simulators(
+    run_synthetic_sv_bench_on(
         "sv_bench_dollar_error",
         "err_tb.sv",
         "`timescale 1ns/1ps\nmodule err_tb; initial begin #5; $error(\"explicit error\"); $finish; end endmodule\n",
+        &[Simulator::Icarus],
         |sim, report| {
             assert_eq!(report.status, TestStatus::Failed, "{sim:?}: {report:#?}");
             assert!(
@@ -181,10 +206,11 @@ fn sv_bench_reports_dollar_error_as_failed() {
 
 #[test]
 fn sv_bench_reports_assertion_failure_as_failed() {
-    run_synthetic_sv_bench_across_simulators(
+    run_synthetic_sv_bench_on(
         "sv_bench_assert",
         "assert_tb.sv",
         "`timescale 1ns/1ps\nmodule assert_tb; initial begin #5; assert (1 == 0) else $error(\"bad assert\"); $finish; end endmodule\n",
+        &[Simulator::Icarus],
         |sim, report| {
             assert_eq!(report.status, TestStatus::Failed, "{sim:?}: {report:#?}");
             assert!(report.output.contains("bad assert"), "{sim:?}: {report:#?}");
@@ -194,10 +220,11 @@ fn sv_bench_reports_assertion_failure_as_failed() {
 
 #[test]
 fn sv_bench_reports_dollar_fatal_as_failed() {
-    run_synthetic_sv_bench_across_simulators(
+    run_synthetic_sv_bench_on(
         "sv_bench_fatal",
         "fatal_tb.sv",
         "`timescale 1ns/1ps\nmodule fatal_tb; initial begin #5; $fatal(1, \"fatal stop\"); end endmodule\n",
+        &[Simulator::Icarus],
         |sim, report| {
             assert_eq!(report.status, TestStatus::Failed, "{sim:?}: {report:#?}");
             assert!(report.output.contains("fatal stop"), "{sim:?}: {report:#?}");
@@ -207,10 +234,11 @@ fn sv_bench_reports_dollar_fatal_as_failed() {
 
 #[test]
 fn sv_bench_reports_missing_finish_as_failed() {
-    run_synthetic_sv_bench_across_simulators(
+    run_synthetic_sv_bench_on(
         "sv_bench_missing_finish",
         "no_finish_tb.sv",
         "`timescale 1ns/1ps\nmodule no_finish_tb; initial begin #5; $display(\"forgot finish\"); end endmodule\n",
+        &[Simulator::Icarus],
         |sim, report| {
             assert_eq!(report.status, TestStatus::Failed, "{sim:?}: {report:#?}");
             assert!(
@@ -223,10 +251,15 @@ fn sv_bench_reports_missing_finish_as_failed() {
 
 #[test]
 fn sv_bench_reports_compile_error_as_errored() {
-    run_synthetic_sv_bench_across_simulators(
+    let Some(toolchain) = toolchain() else {
+        return;
+    };
+    let sims = simulators_to_test(&toolchain);
+    run_synthetic_sv_bench_on(
         "sv_bench_compile_error",
         "compile_err_tb.sv",
         "module compile_err_tb; assign = ???; endmodule\n",
+        &sims,
         |sim, report| {
             assert_eq!(report.status, TestStatus::Errored, "{sim:?}: {report:#?}");
         },

@@ -345,6 +345,10 @@ impl ComponentLibrary {
 }
 
 pub fn list_templates() -> Result<Vec<Template>, TemplateError> {
+    static CACHED: std::sync::OnceLock<Vec<Template>> = std::sync::OnceLock::new();
+    if let Some(templates) = CACHED.get() {
+        return Ok(templates.clone());
+    }
     let mut files = Vec::new();
     collect_project_files(&PROJECTS, "", &mut files);
     let mut templates = files
@@ -358,6 +362,7 @@ pub fn list_templates() -> Result<Vec<Template>, TemplateError> {
             .then_with(|| left.name.cmp(&right.name))
             .then_with(|| left.id.cmp(&right.id))
     });
+    let _ = CACHED.set(templates.clone());
     Ok(templates)
 }
 

@@ -13,7 +13,9 @@ use crate::{
     workspace::{WorkspaceShell, actions::PreviewGeneratedSystemVerilog},
 };
 
-use super::support::{TestDirectory, has_split_axis, open_project_for_ui_test, workspace};
+use super::support::{
+    TestDirectory, fast_click, has_split_axis, open_project_for_ui_test, workspace,
+};
 
 fn wait_until(
     cx: &mut TestAppContext,
@@ -202,8 +204,7 @@ module alchitry_top (input clk, output led[8]) {
             header_scroll.set_offset(gpui_kit::point(-max_x, gpui_kit::px(0.0)));
             window.render_frame(cx);
         }
-        window.click("sv-preview-copy", cx);
-        window.render_frame(cx);
+        fast_click(window, "sv-preview-copy", cx);
     })
     .unwrap();
 
@@ -357,8 +358,7 @@ module helper (input a, output b) {
 
     // Disable Follow Active Lucid File, then switch back to alchitry_top.luc.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("sv-preview-follow-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "sv-preview-follow-toggle", cx);
         assert!(!sv_panel.read(cx).follow_active);
         shell.update(cx, |shell, cx| {
             shell.open_file(top_id, window, cx);
@@ -374,8 +374,7 @@ module helper (input a, output b) {
 
     // Re-enabling Follow Active Lucid File should immediately switch to the active Lucid file.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("sv-preview-follow-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "sv-preview-follow-toggle", cx);
         assert!(sv_panel.read(cx).follow_active);
     })
     .unwrap();
@@ -524,8 +523,7 @@ module beta (input x, output y) {
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         assert!(window.try_find("sv-preview-module-selector").is_some());
-        window.click(("sv-preview-module", 1usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("sv-preview-module", 1usize), cx);
     })
     .unwrap();
 
@@ -719,8 +717,7 @@ module mono_pad #(
         );
 
         // Clicking Reset restores default/test values and clears the error banner.
-        window.click("sv-preview-params-reset", cx);
-        window.render_frame(cx);
+        fast_click(window, "sv-preview-params-reset", cx);
     })
     .unwrap();
 

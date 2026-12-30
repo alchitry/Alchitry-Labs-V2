@@ -109,7 +109,7 @@ fn yosys_synth_check(files: &[lucid_sv::SvFile], top: &str, board: Board, tag: &
         alchitry_boards::FpgaFamily::Ice40 => (Profile::Ice40, format!("synth_ice40 -top {top}")),
         alchitry_boards::FpgaFamily::Artix7 => (
             Profile::Artix7,
-            format!("synth_xilinx -family xc7 -top {top}"),
+            format!("synth_xilinx -family xc7 -run begin:map_ffs -top {top}"),
         ),
     };
     let Some(mut yosys) = tool_command(Tool::Yosys, profile, "yosys") else {
@@ -133,6 +133,35 @@ fn yosys_synth_check(files: &[lucid_sv::SvFile], top: &str, board: Board, tag: &
     assert!(
         out.status.success(),
         "yosys {synth_cmd} failed for {tag}:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn yosys_elab_check(files: &[lucid_sv::SvFile], top: &str, tag: &str) {
+    let Some(mut yosys) = tool_command(Tool::Yosys, Profile::Ice40, "yosys") else {
+        return;
+    };
+    let dir = TempDir::new(tag);
+    let mut read_cmds = Vec::new();
+    for file in files {
+        let path = dir.0.join(&file.name);
+        fs::write(&path, &file.text).unwrap();
+        let normalized = path.to_string_lossy().replace('\\', "/");
+        read_cmds.push(format!("read_verilog -sv \"{normalized}\""));
+    }
+    let script = format!(
+        "{}; hierarchy -check -top {top}; proc; check",
+        read_cmds.join("; ")
+    );
+    let out = yosys
+        .arg("-q")
+        .arg("-p")
+        .arg(&script)
+        .output()
+        .expect("yosys must be available");
+    assert!(
+        out.status.success(),
+        "yosys elab check failed for {tag}:\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
 }
@@ -214,22 +243,7 @@ const FIR_FILTER_SRC: &str = r#"hls module hls_fir_filter #(
 
 #[test]
 fn hls_reg_init_sequencer_and_kernels_simulate_and_synth_on_cu_and_au() {
-    // 1. Simulate and synthesize `hls_reg_init_sequencer` on both Cu and Au.
-    for board in [Board::Cu, Board::Au] {
-        let mut ws = Workspace::new_empty();
-        ws.set_board(Some(board));
-        ws.set_top(Some("hls_reg_init_sequencer".to_owned()));
-        ws.upsert_file(
-            "source/hls_reg_init_sequencer.luc",
-            REG_INIT_SEQUENCER_SRC,
-            FileRole::Source,
-        )
-        .unwrap();
-        assert_no_errors(&mut ws);
-        let tr = ws.translate();
-        assert!(tr.diagnostics.is_empty(), "{:#?}", tr.diagnostics);
-
-        let tb = r#"`timescale 1ns/1ps
+    let tb = r#"`timescale 1ns/1ps
 module tb;
     logic clk = 0;
     logic rst = 1;
@@ -305,35 +319,59 @@ module tb;
     end
 endmodule
 "#;
-        simulate_sv(&tr.files, tb, "reg-init-seq");
-        yosys_synth_check(&tr.files, "hls_reg_init_sequencer", board, "reg-init-synth");
-    }
 
-    // 2. Verify `hls_dot_product` and `hls_fir_filter` schedule at II = 1 and synthesize cleanly.
-    for (src, top_name) in [
-        (DOT_PRODUCT_SRC, "hls_dot_product"),
-        (FIR_FILTER_SRC, "hls_fir_filter"),
-    ] {
+    // 1. Simulate and synthesize `hls_reg_init_sequencer` on both Cu and Au in parallel.
+    std::thread::scope(|scope| {
         for board in [Board::Cu, Board::Au] {
-            let mut ws = Workspace::new_empty();
-            ws.set_board(Some(board));
-            ws.set_top(Some(top_name.to_owned()));
-            let file_id = ws
-                .upsert_file(format!("source/{top_name}.luc"), src, FileRole::Source)
+            scope.spawn(move || {
+                let mut ws = Workspace::new_empty();
+                ws.set_board(Some(board));
+                ws.set_top(Some("hls_reg_init_sequencer".to_owned()));
+                ws.upsert_file(
+                    "source/hls_reg_init_sequencer.luc",
+                    REG_INIT_SEQUENCER_SRC,
+                    FileRole::Source,
+                )
                 .unwrap();
-            assert_no_errors(&mut ws);
-
-            let hints = ws.inlay_hints(file_id, None);
-            assert!(
-                hints.iter().any(|h| h.label.contains("pipelined: II = 1")),
-                "expected II=1 inlay hint for {top_name} on {board}, got: {hints:#?}"
-            );
-
-            let tr = ws.translate();
-            assert!(tr.diagnostics.is_empty(), "{:#?}", tr.diagnostics);
-            yosys_synth_check(&tr.files, top_name, board, top_name);
+                assert_no_errors(&mut ws);
+                let tr = ws.translate();
+                assert!(tr.diagnostics.is_empty(), "{:#?}", tr.diagnostics);
+                simulate_sv(&tr.files, tb, "reg-init-seq");
+                yosys_synth_check(&tr.files, "hls_reg_init_sequencer", board, "reg-init-synth");
+            });
         }
-    }
+
+        // 2. Verify `hls_dot_product` and `hls_fir_filter` schedule at II = 1 and elaborate cleanly.
+        //    (Cu `synth_ice40` and Au `synth_xilinx -run begin:map_ffs` are covered in
+        //    `hls_e2e::end_to_end` and `hls_e2e::phase2_pipelining`, with full Xilinx `abc9`
+        //    techmapping verified on GCD and `mac_pipe`.)
+        for (src, top_name) in [
+            (DOT_PRODUCT_SRC, "hls_dot_product"),
+            (FIR_FILTER_SRC, "hls_fir_filter"),
+        ] {
+            scope.spawn(move || {
+                for board in [Board::Cu, Board::Au] {
+                    let mut ws = Workspace::new_empty();
+                    ws.set_board(Some(board));
+                    ws.set_top(Some(top_name.to_owned()));
+                    let file_id = ws
+                        .upsert_file(format!("source/{top_name}.luc"), src, FileRole::Source)
+                        .unwrap();
+                    assert_no_errors(&mut ws);
+
+                    let hints = ws.inlay_hints(file_id, None);
+                    assert!(
+                        hints.iter().any(|h| h.label.contains("pipelined: II = 1")),
+                        "expected II=1 inlay hint for {top_name} on {board}, got: {hints:#?}"
+                    );
+
+                    let tr = ws.translate();
+                    assert!(tr.diagnostics.is_empty(), "{:#?}", tr.diagnostics);
+                    yosys_elab_check(&tr.files, top_name, top_name);
+                }
+            });
+        }
+    });
 }
 
 #[test]

@@ -16,7 +16,8 @@ use gpui_kit::{
 use crate::workspace::WorkspaceShell;
 
 use super::support::{
-    TestDirectory, open_project_for_ui_test, project, tab_group_panels, workspace,
+    TestDirectory, fast_click, fast_input, fast_press, open_project_for_ui_test, project,
+    tab_group_panels, workspace,
 };
 
 fn mod_key(key: &str) -> String {
@@ -55,9 +56,9 @@ fn open_fitted_new_project_dialog(
     });
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let item = window.find_by_label("New Project");
-        window.click(item.path().last().unwrap().clone(), cx);
+        fast_click(window, item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -132,10 +133,10 @@ fn new_file_dialog_creates_file_opens_tab_and_preserves_dirty_buffers(cx: &mut T
 
     cx.update_window(file_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("new-file-name-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("created_module", cx);
-        window.click("create-project-file", cx);
+        fast_click(window, "new-file-name-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "created_module", cx);
+        fast_click(window, "create-project-file", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -235,20 +236,19 @@ fn new_file_dialog_rejects_duplicate_file_name_without_closing(cx: &mut TestAppC
     fit_dialog_window(cx, duplicate_dialog);
     cx.update_window(duplicate_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("new-file-name-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("wrapper", cx);
+        fast_click(window, "new-file-name-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "wrapper", cx);
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(duplicate_dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("new-file-error").is_some());
-        window.click("create-project-file", cx);
-        window.render_frame(cx);
+        fast_click(window, "create-project-file", cx);
         assert!(window.try_find("new-file-error").is_some());
         assert!(window.try_find("title-bar").is_some());
-        window.click("cancel-create-file", cx);
+        fast_click(window, "cancel-create-file", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -280,7 +280,7 @@ fn module_testbench_creation_uses_the_module_name_and_generated_template(cx: &mu
         .expect("module testbench dialog should open");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("create-project-file", cx);
+        fast_click(window, "create-project-file", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -307,7 +307,7 @@ fn module_testbench_creation_uses_the_module_name_and_generated_template(cx: &mu
         .expect("SV module testbench dialog should open");
     cx.update_window(sv_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("create-project-file", cx);
+        fast_click(window, "create-project-file", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -353,7 +353,7 @@ fn module_testbench_creation_uses_the_module_name_and_generated_template(cx: &mu
                 "{testbenches:?}"
             );
         }
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         assert!(
             window
                 .try_find_by_label("New SystemVerilog Testbench")
@@ -403,12 +403,11 @@ fn new_lucid_file_dialog_supports_module_hls_module_and_hls_pipeline_templates(
         cx.update_window(dialog, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("new-lucid-template-selector").is_some());
-            window.click(button_id, cx);
-            window.render_frame(cx);
-            window.click("new-file-name-input", cx);
-            window.press(&mod_key("a"), cx);
-            window.input(file_name, cx);
-            window.click("create-project-file", cx);
+            fast_click(window, button_id, cx);
+            fast_click(window, "new-file-name-input", cx);
+            fast_press(window, &mod_key("a"), cx);
+            fast_input(window, file_name, cx);
+            fast_click(window, "create-project-file", cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -471,17 +470,16 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     for name in ["Counter", "_counter"] {
         cx.update_window(dialog, |_, window, cx| {
             window.render_frame(cx);
-            window.click("new-file-name-input", cx);
-            window.press(&mod_key("a"), cx);
-            window.input(name, cx);
+            fast_click(window, "new-file-name-input", cx);
+            fast_press(window, &mod_key("a"), cx);
+            fast_input(window, name, cx);
         })
         .unwrap();
         cx.run_until_parked();
         cx.update_window(dialog, |_, window, cx| {
             window.render_frame(cx);
             assert!(window.try_find("new-file-error").is_some());
-            window.click("create-project-file", cx);
-            window.render_frame(cx);
+            fast_click(window, "create-project-file", cx);
             assert!(window.try_find("new-file-error").is_some());
             // The dialog is sized up front to fit the error above the buttons.
             assert_eq!(window.bounds().size, fitted_size);
@@ -493,8 +491,8 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     }
     // Editing the name clears the error.
     cx.update_window(dialog, |_, window, cx| {
-        window.press(&mod_key("a"), cx);
-        window.input("valid_name", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "valid_name", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -505,18 +503,17 @@ fn new_file_dialog_rejects_invalid_lucid_module_names(cx: &mut TestAppContext) {
     .unwrap();
     // The module name must also be unique across the project's source files.
     cx.update_window(dialog, |_, window, cx| {
-        window.press(&mod_key("a"), cx);
-        window.input("unique_module", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "unique_module", cx);
     })
     .unwrap();
     cx.run_until_parked();
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("new-file-error").is_some());
-        window.click("create-project-file", cx);
-        window.render_frame(cx);
+        fast_click(window, "create-project-file", cx);
         assert!(window.try_find("new-file-error").is_some());
-        window.click("cancel-create-file", cx);
+        fast_click(window, "cancel-create-file", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -579,8 +576,7 @@ fn new_project_dialog_fits_content_and_filters_templates_by_board(cx: &mut TestA
 
         let templates = shell.read(cx).templates.clone();
         for (board_index, board) in BOARD_DISPLAY_ORDER.into_iter().enumerate() {
-            window.click(format!("new-project-board-{board_index}"), cx);
-            window.render_frame(cx);
+            fast_click(window, format!("new-project-board-{board_index}"), cx);
             for (template_index, template) in templates.iter().enumerate() {
                 assert_eq!(
                     window
@@ -625,14 +621,13 @@ fn new_project_dialog_validates_name_conflicts_and_workspace_path(cx: &mut TestA
 
     cx.update_window(project_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("new-project-workspace-input", cx);
-        window.press(&mod_key("a"), cx);
+        fast_click(window, "new-project-workspace-input", cx);
+        fast_press(window, &mod_key("a"), cx);
         let workspace_text = validation_workspace.0.display().to_string();
-        window.input(&workspace_text, cx);
-        window.click("new-project-name-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.press("backspace", cx);
-        window.render_frame(cx);
+        fast_input(window, &workspace_text, cx);
+        fast_click(window, "new-project-name-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_press(window, "backspace", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -640,16 +635,15 @@ fn new_project_dialog_validates_name_conflicts_and_workspace_path(cx: &mut TestA
         window.render_frame(cx);
         assert!(window.try_find_by_label("Enter a project name.").is_some());
         assert_eq!(window.find("create-project").disabled(), Some(true));
-        window.click("create-project", cx);
-        window.render_frame(cx);
+        fast_click(window, "create-project", cx);
         assert!(window.try_find("new-project-name-error").is_some());
         assert!(window.try_find("new-project-error").is_none());
     })
     .unwrap();
     cx.update_window(project_dialog, |_, window, cx| {
-        window.click("new-project-name-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("Existing Project", cx);
+        fast_click(window, "new-project-name-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "Existing Project", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -665,9 +659,9 @@ fn new_project_dialog_validates_name_conflicts_and_workspace_path(cx: &mut TestA
     })
     .unwrap();
     cx.update_window(project_dialog, |_, window, cx| {
-        window.click("new-project-name-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("Sample Project", cx);
+        fast_click(window, "new-project-name-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "Sample Project", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -675,11 +669,10 @@ fn new_project_dialog_validates_name_conflicts_and_workspace_path(cx: &mut TestA
         window.render_frame(cx);
         assert!(window.try_find("new-project-name-error").is_none());
         assert_ne!(window.find("create-project").disabled(), Some(true));
-        window.click("new-project-workspace-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.press("backspace", cx);
-        window.click("create-project", cx);
-        window.render_frame(cx);
+        fast_click(window, "new-project-workspace-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_press(window, "backspace", cx);
+        fast_click(window, "create-project", cx);
         assert!(
             window
                 .try_find_by_label("Choose a workspace folder first.")
@@ -757,7 +750,7 @@ fn new_project_dialog_resizes_template_list_and_wraps_boards_when_narrow(cx: &mu
         for id in ["choose-destination", "cancel-create", "create-project"] {
             assert!(window.find(id).bounds().right() <= viewport_width);
         }
-        window.click("cancel-create", cx);
+        fast_click(window, "cancel-create", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -825,7 +818,7 @@ fn artix7_project_supports_xdc_constraints_and_blocks_ice40_boards(cx: &mut Test
                 .project_board_incompatibility_reason(Board::AuV2T35)
                 .is_none()
         );
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         assert!(window.try_find_by_label("New XDC File").is_some());
         assert!(window.try_find_by_label("New PCF File").is_none());
         assert!(window.try_find_by_label("New SDC File").is_none());
@@ -915,7 +908,7 @@ fn ice40_project_supports_pcf_and_sdc_constraints_and_blocks_artix7_boards(
                 .project_board_incompatibility_reason(Board::CuV2)
                 .is_none()
         );
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         assert!(window.try_find_by_label("New PCF File").is_some());
         assert!(window.try_find_by_label("New SDC File").is_some());
         assert!(window.try_find_by_label("New XDC File").is_none());
@@ -1101,7 +1094,7 @@ fn import_conflict_prompts_and_replace_overwrites_file_and_clears_its_dirty_over
         .expect("conflict confirmation dialog should open");
     cx.update_window(cancel_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1130,7 +1123,7 @@ fn import_conflict_prompts_and_replace_overwrites_file_and_clears_its_dirty_over
         .expect("replace confirmation dialog should open");
     cx.update_window(replace_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1199,7 +1192,7 @@ fn import_rejects_unsupported_or_incompatible_files_and_reports_skipped_items(
     cx.update_window(error_dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("confirmation-message").is_some());
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1224,7 +1217,7 @@ fn import_rejects_unsupported_or_incompatible_files_and_reports_skipped_items(
         .expect("skipped files info dialog should open");
     cx.update_window(skipped_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1264,7 +1257,7 @@ fn project_panel_context_menus_expose_import_actions(cx: &mut TestAppContext) {
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find_by_label("Import Source Files…").is_some());
-        window.press("escape", cx);
+        fast_press(window, "escape", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1282,7 +1275,7 @@ fn project_panel_context_menus_expose_import_actions(cx: &mut TestAppContext) {
                 .try_find_by_label("Import Constraint Files…")
                 .is_some()
         );
-        window.press("escape", cx);
+        fast_press(window, "escape", cx);
     })
     .unwrap();
     cx.run_until_parked();

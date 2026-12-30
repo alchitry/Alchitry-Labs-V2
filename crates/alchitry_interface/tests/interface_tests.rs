@@ -249,6 +249,8 @@ impl Ftdi for MockFtdi {
     fn program_eeprom(&mut self, _data: &str) -> Result<()> {
         Ok(())
     }
+
+    fn sleep(&self, _duration: std::time::Duration) {}
 }
 
 #[test]

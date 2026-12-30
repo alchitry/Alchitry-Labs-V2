@@ -13,7 +13,9 @@ use gpui_kit::{
 
 use crate::{ui::EditorSearchBar, workspace::WorkspaceShell};
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_input, fast_press, open_project_for_ui_test, project, workspace,
+};
 
 fn mod_key(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -73,8 +75,7 @@ fn open_search_bar_with_source(
                 .clone();
             window.focus(&editor.focus_handle(cx), cx);
             window.render_frame(cx);
-            window.press(&mod_key("f"), cx);
-            window.render_frame(cx);
+            fast_press(window, &mod_key("f"), cx);
             search_bar
         })
         .unwrap();
@@ -266,12 +267,11 @@ fn editor_format_document_shortcut_formats_and_supports_undo(cx: &mut TestAppCon
         let focus_handle = editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
-        window.press(&mod_key("a"), cx);
+        fast_press(window, &mod_key("a"), cx);
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
             "module alchitry_top (input clk) {\nalways {\nsig x\nx=clk\n}\n}\n".to_owned(),
         ));
-        window.press(&mod_key("v"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("v"), cx);
         assert!(
             editor.read(cx).value().contains("\nx=clk\n"),
             "expected unformatted paste to apply, got:\n{}",
@@ -285,7 +285,7 @@ fn editor_format_document_shortcut_formats_and_supports_undo(cx: &mut TestAppCon
         let focus_handle = editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
-        window.press(&mod_key("alt-l"), cx);
+        fast_press(window, &mod_key("alt-l"), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -300,8 +300,7 @@ fn editor_format_document_shortcut_formats_and_supports_undo(cx: &mut TestAppCon
         let focus_handle = editor.read(cx).focus_handle(cx);
         window.focus(&focus_handle, cx);
         window.render_frame(cx);
-        window.press(&mod_key("z"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("z"), cx);
         let undone = editor.read(cx).value().to_string();
         assert!(
             undone.contains("\nx=clk\n"),
@@ -415,8 +414,7 @@ fn editor_search_bar_filters_with_case_whole_word_and_regex_toggles(cx: &mut Tes
         assert!(word_btn.bounds().size.width >= px(24.));
         assert!(regex_btn.bounds().size.width >= px(24.));
 
-        window.input("foo", cx);
-        window.render_frame(cx);
+        fast_input(window, "foo", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -426,25 +424,21 @@ fn editor_search_bar_filters_with_case_whole_word_and_regex_toggles(cx: &mut Tes
         assert_eq!(search_bar.read(cx).match_count(), 3);
 
         // Toggle Match Case: only lowercase `foo` and `foo_bar`.
-        window.click("search-case-sensitive", cx);
-        window.render_frame(cx);
+        fast_click(window, "search-case-sensitive", cx);
         assert!(search_bar.read(cx).is_case_sensitive());
         assert_eq!(search_bar.read(cx).match_count(), 2);
 
         // Toggle Match Whole Word: only standalone `foo`.
-        window.click("search-whole-word", cx);
-        window.render_frame(cx);
+        fast_click(window, "search-whole-word", cx);
         assert!(search_bar.read(cx).is_whole_word());
         assert_eq!(search_bar.read(cx).match_count(), 1);
 
         // Toggle Regex and match hex literals `8h([0-9A-F]{2})`.
-        window.click("search-whole-word", cx);
-        window.click("search-regex", cx);
-        window.render_frame(cx);
+        fast_click(window, "search-whole-word", cx);
+        fast_click(window, "search-regex", cx);
         assert!(search_bar.read(cx).is_regex());
-        window.press(&mod_key("f"), cx);
-        window.input(r"8h([0-9A-F]{2})", cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("f"), cx);
+        fast_input(window, r"8h([0-9A-F]{2})", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -462,28 +456,23 @@ fn editor_search_bar_replace_all_expands_regex_capture_groups(cx: &mut TestAppCo
         open_search_bar_with_source(cx, SEARCH_FIXTURE);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("search-regex", cx);
-        window.render_frame(cx);
-        window.press(&mod_key("f"), cx);
-        window.input(r"8h([0-9A-F]{2})", cx);
-        window.render_frame(cx);
+        fast_click(window, "search-regex", cx);
+        fast_press(window, &mod_key("f"), cx);
+        fast_input(window, r"8h([0-9A-F]{2})", cx);
     })
     .unwrap();
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         assert_eq!(search_bar.read(cx).match_count(), 3);
-        window.click("search-replace-mode", cx);
-        window.render_frame(cx);
-        window.input("16h00$1", cx);
-        window.render_frame(cx);
+        fast_click(window, "search-replace-mode", cx);
+        fast_input(window, "16h00$1", cx);
     })
     .unwrap();
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("search-replace-all", cx);
-        window.render_frame(cx);
+        fast_click(window, "search-replace-all", cx);
         let updated = editor.read(cx).value().to_string();
         assert!(updated.contains("sig foo = 16h0001;"));
         assert!(updated.contains("sig FOO = 16h0002;"));
@@ -500,11 +489,9 @@ fn editor_search_bar_reports_invalid_regex_and_escape_restores_editor_focus(
         open_search_bar_with_source(cx, SEARCH_FIXTURE);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("search-regex", cx);
-        window.render_frame(cx);
-        window.press(&mod_key("f"), cx);
-        window.input("[unclosed", cx);
-        window.render_frame(cx);
+        fast_click(window, "search-regex", cx);
+        fast_press(window, &mod_key("f"), cx);
+        fast_input(window, "[unclosed", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -514,8 +501,7 @@ fn editor_search_bar_reports_invalid_regex_and_escape_restores_editor_focus(
         assert!(search_bar.read(cx).regex_error().is_some());
 
         // Escape closes the search bar and returns focus to the editor.
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         assert!(!search_bar.read(cx).is_open());
         assert!(editor.focus_handle(cx).is_focused(window));
     })
@@ -539,8 +525,7 @@ fn editor_toggle_line_comment_single_line_advances_cursor_and_supports_undo(
         });
         window.render_frame(cx);
 
-        window.press(&mod_key("/"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("/"), cx);
 
         let after_first = editor.read(cx).value().to_string();
         assert_eq!(
@@ -551,8 +536,7 @@ fn editor_toggle_line_comment_single_line_advances_cursor_and_supports_undo(
         assert_eq!(editor.read(cx).selected_range(), sig_b_offset..sig_b_offset);
 
         // Pressing again comments `sig b` and moves the cursor down to `sig c`.
-        window.press(&mod_key("/"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("/"), cx);
 
         let after_second = editor.read(cx).value().to_string();
         assert_eq!(
@@ -563,12 +547,10 @@ fn editor_toggle_line_comment_single_line_advances_cursor_and_supports_undo(
         assert_eq!(editor.read(cx).selected_range(), sig_c_offset..sig_c_offset);
 
         // Each comment action is its own undo step.
-        window.press(&mod_key("z"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("z"), cx);
         assert_eq!(editor.read(cx).value().to_string(), after_first);
 
-        window.press(&mod_key("z"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("z"), cx);
         assert_eq!(editor.read(cx).value().to_string(), source);
     })
     .unwrap();
@@ -592,8 +574,7 @@ fn editor_toggle_line_comment_multi_line_selection_preserves_selection_and_caret
         });
         window.render_frame(cx);
 
-        window.press(&mod_key("/"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("/"), cx);
 
         let commented = editor.read(cx).value().to_string();
         assert_eq!(
@@ -614,16 +595,14 @@ fn editor_toggle_line_comment_multi_line_selection_preserves_selection_and_caret
         );
 
         // Pressing Ctrl+/ again immediately uncomments without re-selecting and restores selection.
-        window.press(&mod_key("/"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("/"), cx);
 
         assert_eq!(editor.read(cx).value().to_string(), source);
         assert_eq!(editor.read(cx).selected_range(), sel_start..sel_end);
         assert_eq!(editor.read(cx).cursor_position().line, 3);
 
         // Undo reverts back to the commented state.
-        window.press(&mod_key("z"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("z"), cx);
         assert_eq!(editor.read(cx).value().to_string(), commented);
     })
     .unwrap();
@@ -636,8 +615,7 @@ fn editor_toggle_line_comment_ignores_search_bar_focus(cx: &mut TestAppContext) 
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         assert!(search_bar.read(cx).is_open());
-        window.press(&mod_key("/"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("/"), cx);
         assert_eq!(editor.read(cx).value().to_string(), SEARCH_FIXTURE);
     })
     .unwrap();
@@ -654,8 +632,7 @@ fn editor_escape_closes_search_bar_when_editor_is_focused(cx: &mut TestAppContex
         assert!(search_bar.read(cx).is_open());
         assert!(editor.focus_handle(cx).is_focused(window));
 
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         assert!(
             !search_bar.read(cx).is_open(),
             "Escape while editor is focused should close the search bar"
@@ -680,8 +657,7 @@ fn editor_replace_shortcut_opens_and_keeps_replace_mode_across_presets(cx: &mut 
         // Empty query + closed bar: JetBrains Ctrl/Cmd+R opens both Search and Replace rows.
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press(&mod_key("r"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("r"), cx);
         assert!(search_bar.read(cx).is_open());
         assert!(
             search_bar.read(cx).replace_mode(),
@@ -730,27 +706,23 @@ fn editor_replace_shortcut_opens_and_keeps_replace_mode_across_presets(cx: &mut 
         );
 
         // Pressing Replace again while focused inside the search bar must keep replace mode open.
-        window.press(&mod_key("r"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("r"), cx);
         assert!(search_bar.read(cx).is_open());
         assert!(search_bar.read(cx).replace_mode());
         assert!(window.try_find("search-replace-input").is_some());
 
         // Close and reopen Replace with text selected: query populates and replace input receives focus.
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         let foo_start = editor.read(cx).value().find("foo").unwrap();
         editor.update(cx, |state, cx| {
             state.set_selected_range(foo_start..foo_start + 3, cx);
         });
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press(&mod_key("r"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("r"), cx);
         assert!(search_bar.read(cx).replace_mode());
         assert_eq!(search_bar.read(cx).query(cx), "foo");
-        window.input("baz", cx);
-        window.render_frame(cx);
+        fast_input(window, "baz", cx);
         assert_eq!(
             search_bar.read(cx).query(cx),
             "foo",
@@ -758,8 +730,7 @@ fn editor_replace_shortcut_opens_and_keeps_replace_mode_across_presets(cx: &mut 
         );
 
         // Switching to VS Code preset rebinds Replace (Ctrl+H / Cmd+Alt+F).
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         crate::workspace::shortcuts::apply_keybindings(
             crate::services::settings::KeymapPreset::VsCode,
             &std::collections::BTreeMap::new(),
@@ -772,8 +743,7 @@ fn editor_replace_shortcut_opens_and_keeps_replace_mode_across_presets(cx: &mut 
         };
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press(vscode_replace, cx);
-        window.render_frame(cx);
+        fast_press(window, vscode_replace, cx);
         assert!(search_bar.read(cx).is_open());
         assert!(search_bar.read(cx).replace_mode());
         assert!(window.try_find("search-replace-input").is_some());

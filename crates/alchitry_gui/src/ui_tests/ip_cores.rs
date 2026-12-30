@@ -15,7 +15,7 @@ use crate::{
     workspace::WorkspaceShell,
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, workspace};
+use super::support::{TestDirectory, fast_click, open_project_for_ui_test, workspace};
 
 type RecordedIpRegenerations =
     Rc<RefCell<Vec<(Board, Vec<PathBuf>, async_channel::Sender<JobEvent>)>>>;
@@ -535,7 +535,7 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
             assert_eq!(problem.regenerate_ip_core.as_deref(), Some("clk_wiz_0"));
 
             // Clicking the error opens an Alchitry confirmation dialog.
-            window.click(("summary-problem", index), cx);
+            fast_click(window, ("summary-problem", index), cx);
             (index, xci_path)
         })
         .unwrap();
@@ -546,7 +546,7 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
         .expect("clicking IP core mismatch error should open an Alchitry dialog");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -562,7 +562,7 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
             shell.launch_job(regen_job, "Regenerating IP core clk_wiz_0", window, cx);
         });
         window.render_frame(cx);
-        window.click(("summary-problem", problem_index), cx);
+        fast_click(window, ("summary-problem", problem_index), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -585,7 +585,7 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
     // Clicking the error again opens the dialog, and confirming launches regeneration.
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click(("summary-problem", problem_index), cx);
+        fast_click(window, ("summary-problem", problem_index), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -595,7 +595,7 @@ fn ip_core_part_mismatch_is_error_on_xci_and_prompts_regeneration_when_not_regen
         .expect("dialog should open again once regeneration finishes");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -627,9 +627,8 @@ fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &m
         setup_au_project_with_ip_core(cx);
 
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("status-bar-board-pill", cx);
-        window.render_frame(cx);
-        window.click("board-picker-option-au-v2-35t", cx);
+        fast_click(window, "status-bar-board-pill", cx);
+        fast_click(window, "board-picker-option-au-v2-35t", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -640,7 +639,7 @@ fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &m
         .expect("board change with IP cores should open an Alchitry confirmation dialog");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -663,9 +662,8 @@ fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &m
     // Confirming applies the new board and launches IP core regeneration.
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("status-bar-board-pill", cx);
-        window.render_frame(cx);
-        window.click("board-picker-option-au-v2-35t", cx);
+        fast_click(window, "status-bar-board-pill", cx);
+        fast_click(window, "board-picker-option-au-v2-35t", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -674,7 +672,7 @@ fn board_change_with_ip_cores_prompts_confirmation_for_cancel_and_confirm(cx: &m
         .expect("board change confirmation should re-open");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -731,7 +729,7 @@ fn delete_ip_core_prompts_confirmation_for_cancel_and_confirm(cx: &mut TestAppCo
         .expect("IP core deletion should open an Alchitry confirmation dialog");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -750,7 +748,7 @@ fn delete_ip_core_prompts_confirmation_for_cancel_and_confirm(cx: &mut TestAppCo
         .expect("IP core deletion confirmation should re-open");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();

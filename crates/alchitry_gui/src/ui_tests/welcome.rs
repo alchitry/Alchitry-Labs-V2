@@ -10,17 +10,14 @@ use gpui_kit::{
 };
 
 use crate::{
-    services::{
-        project::ProjectSession,
-        settings::{KeymapPreset, RecentProject, SettingsStore, ToolSettings},
-    },
+    services::settings::{KeymapPreset, RecentProject, SettingsStore, ToolSettings},
     workspace::{
         WorkspaceShell,
         shortcuts::{effective_keystrokes, shortcut_by_id},
     },
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, workspace};
+use super::support::{TestDirectory, fast_click, open_project_for_ui_test, workspace};
 
 fn create_named_project(name: &str, folder: &str) -> (TestDirectory, PathBuf, String) {
     let directory = TestDirectory::new();
@@ -30,12 +27,10 @@ fn create_named_project(name: &str, folder: &str) -> (TestDirectory, PathBuf, St
         .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
         .unwrap();
     let board = template.compatible_boards[0];
-    let session = ProjectSession::create(&template, name, board, directory.0.join(folder)).unwrap();
-    (
-        directory,
-        session.info.path.clone(),
-        board.name().to_owned(),
-    )
+    let path =
+        alchitry_library::create_project(&template.id, name, board, directory.0.join(folder))
+            .unwrap();
+    (directory, path, board.name().to_owned())
 }
 
 fn workspace_with_settings(
@@ -110,7 +105,7 @@ fn welcome_screen_renders_actions_shortcuts_and_opens_new_project_dialog(cx: &mu
         window.render_frame(cx);
 
         // Clicking New Project opens the New Project dialog.
-        window.click("welcome-new-project", cx);
+        fast_click(window, "welcome-new-project", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -119,7 +114,7 @@ fn welcome_screen_renders_actions_shortcuts_and_opens_new_project_dialog(cx: &mu
         .update(|cx| shell.read(cx).dialog_window)
         .expect("clicking New Project on Welcome screen should open dialog");
     cx.update_window(dialog, |_, window, cx| {
-        window.click("close-window", cx);
+        fast_click(window, "close-window", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -148,7 +143,7 @@ fn welcome_screen_shows_project_quick_actions_when_no_tabs_are_open(cx: &mut Tes
             window.render_frame(cx);
             assert_eq!(shell.read(cx).editor_panels.len(), 1);
             let panel_id = shell.read(cx).editor_panels[0].panel.entity_id().as_u64();
-            window.click(("close-tab", panel_id), cx);
+            fast_click(window, ("close-tab", panel_id), cx);
             top_file
         })
         .unwrap();
@@ -163,7 +158,7 @@ fn welcome_screen_shows_project_quick_actions_when_no_tabs_are_open(cx: &mut Tes
         assert!(window.find("welcome-component-library").visible());
 
         // Clicking Open Top Module opens the top module in an editor tab.
-        window.click("welcome-open-top-module", cx);
+        fast_click(window, "welcome-open-top-module", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -175,14 +170,14 @@ fn welcome_screen_shows_project_quick_actions_when_no_tabs_are_open(cx: &mut Tes
 
         // Close tab again to test Component Library quick action.
         let panel_id = shell.read(cx).editor_panels[0].panel.entity_id().as_u64();
-        window.click(("close-tab", panel_id), cx);
+        fast_click(window, ("close-tab", panel_id), cx);
     })
     .unwrap();
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("welcome-component-library", cx);
+        fast_click(window, "welcome-component-library", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -191,7 +186,7 @@ fn welcome_screen_shows_project_quick_actions_when_no_tabs_are_open(cx: &mut Tes
         .update(|cx| shell.read(cx).dialog_window)
         .expect("clicking Component Library on Welcome screen should open dialog");
     cx.update_window(dialog, |_, window, cx| {
-        window.click("close-window", cx);
+        fast_click(window, "close-window", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -236,7 +231,7 @@ fn welcome_screen_opens_removes_and_handles_missing_recent_projects(cx: &mut Tes
         assert!(window.find("welcome-recent-project-2").visible());
 
         // Clicking a missing recent project shows an inline missing notice and status message.
-        window.click("welcome-recent-project-0", cx);
+        fast_click(window, "welcome-recent-project-0", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -255,7 +250,7 @@ fn welcome_screen_opens_removes_and_handles_missing_recent_projects(cx: &mut Tes
         );
 
         // Removing the missing entry from the inline notice drops it cleanly.
-        window.click("welcome-missing-remove", cx);
+        fast_click(window, "welcome-missing-remove", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -266,7 +261,7 @@ fn welcome_screen_opens_removes_and_handles_missing_recent_projects(cx: &mut Tes
         assert!(window.try_find("welcome-missing-project-notice").is_none());
 
         // Removing Beta via the row's remove button removes it without opening a project.
-        window.click("welcome-recent-remove-1", cx);
+        fast_click(window, "welcome-recent-remove-1", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -279,7 +274,7 @@ fn welcome_screen_opens_removes_and_handles_missing_recent_projects(cx: &mut Tes
         assert!(shell.read(cx).shared.session.borrow().is_none());
 
         // Clicking Alpha opens it.
-        window.click("welcome-recent-project-0", cx);
+        fast_click(window, "welcome-recent-project-0", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -322,10 +317,9 @@ fn application_menu_open_recent_submenu_opens_and_clears_recent_projects(cx: &mu
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let open_recent = window.find_by_label("Open Recent");
-        window.click(open_recent.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(window, open_recent.path().last().unwrap().clone(), cx);
         let first_item = window.find_by_label(&expected_first_label);
         window
             .within("submenu")
@@ -345,10 +339,9 @@ fn application_menu_open_recent_submenu_opens_and_clears_recent_projects(cx: &mu
         }
 
         // Open the submenu again and clear recent projects.
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let open_recent = window.find_by_label("Open Recent");
-        window.click(open_recent.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(window, open_recent.path().last().unwrap().clone(), cx);
         let clear_item = window.find_by_label("Clear Recent Projects");
         window
             .within("submenu")
@@ -362,10 +355,9 @@ fn application_menu_open_recent_submenu_opens_and_clears_recent_projects(cx: &mu
         assert!(shell.read(cx).settings_store.recent_projects().is_empty());
 
         // Re-opening Open Recent now displays the empty placeholder item.
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let open_recent = window.find_by_label("Open Recent");
-        window.click(open_recent.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(window, open_recent.path().last().unwrap().clone(), cx);
         assert!(window.try_find_by_label("No Recent Projects").is_some());
     })
     .unwrap();

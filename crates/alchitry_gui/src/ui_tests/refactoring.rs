@@ -14,7 +14,7 @@ use crate::{
     workspace::{WorkspaceShell, shortcuts::apply_keybindings},
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, workspace};
+use super::support::{TestDirectory, fast_click, fast_press, open_project_for_ui_test, workspace};
 
 const CHILD_SOURCE: &str = "module child (\n    input din,\n    output dout\n) {\n    always {\n        dout = din\n    }\n}\n";
 
@@ -110,7 +110,7 @@ fn find_references_groups_by_file_and_navigates_on_click_and_keyboard(cx: &mut T
             state.set_selected_range(dout_offset..dout_offset, cx);
         });
         window.render_frame(cx);
-        window.press("alt-f7", cx);
+        fast_press(window, "alt-f7", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -136,8 +136,7 @@ fn find_references_groups_by_file_and_navigates_on_click_and_keyboard(cx: &mut T
         );
 
         // Click the declaration entry in closed `child.luc` to jump directly there.
-        window.click(("reference-item", child_decl_idx), cx);
-        window.render_frame(cx);
+        fast_click(window, ("reference-item", child_decl_idx), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -163,7 +162,7 @@ fn find_references_groups_by_file_and_navigates_on_click_and_keyboard(cx: &mut T
 
     // Re-open references in child.luc and verify keyboard navigation + Escape dismissal.
     cx.update_window(fixture.window_handle.into(), |_, window, cx| {
-        window.press("alt-f7", cx);
+        fast_press(window, "alt-f7", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -177,8 +176,7 @@ fn find_references_groups_by_file_and_navigates_on_click_and_keyboard(cx: &mut T
             .as_ref()
             .unwrap()
             .selected_index;
-        window.press("down", cx);
-        window.render_frame(cx);
+        fast_press(window, "down", cx);
         let after_idx = fixture
             .shell
             .read(cx)
@@ -188,8 +186,7 @@ fn find_references_groups_by_file_and_navigates_on_click_and_keyboard(cx: &mut T
             .selected_index;
         assert_ne!(before_idx, after_idx);
 
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         assert!(fixture.shell.read(cx).references_overlay.is_none());
         assert!(window.try_find("references-overlay").is_none());
     })
@@ -211,7 +208,7 @@ fn vscode_preset_shortcuts_and_context_menu_expose_rename_and_find_references(
             state.set_selected_range(my_sig_offset..my_sig_offset, cx);
         });
         window.render_frame(cx);
-        window.press("f2", cx);
+        fast_press(window, "f2", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -222,11 +219,10 @@ fn vscode_preset_shortcuts_and_context_menu_expose_rename_and_find_references(
         assert!(fixture.top_panel.read(cx).rename_session().is_some());
         assert!(window.try_find("rename-symbol-popover").is_some());
 
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         assert!(fixture.top_panel.read(cx).rename_session().is_none());
 
-        window.press("shift-f12", cx);
+        fast_press(window, "shift-f12", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -243,8 +239,7 @@ fn vscode_preset_shortcuts_and_context_menu_expose_rename_and_find_references(
                 .symbol_name,
             "my_sig"
         );
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
     })
     .unwrap();
 
@@ -278,7 +273,7 @@ fn vscode_preset_shortcuts_and_context_menu_expose_rename_and_find_references(
             window.render_frame(cx);
             assert!(window.try_find_by_label("Rename Symbol…").is_some());
             let find_refs = window.find_by_label("Find All References");
-            window.click(find_refs.path().last().unwrap().clone(), cx);
+            fast_click(window, find_refs.path().last().unwrap().clone(), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -295,8 +290,7 @@ fn vscode_preset_shortcuts_and_context_menu_expose_rename_and_find_references(
                     .symbol_name,
                 "my_sig"
             );
-            window.press("escape", cx);
-            window.render_frame(cx);
+            fast_press(window, "escape", cx);
         })
         .unwrap();
     }
@@ -331,7 +325,7 @@ fn cross_file_rename_updates_open_and_closed_files_and_triggers_autosave(cx: &mu
             state.set_selected_range(dout_offset..dout_offset, cx);
         });
         window.render_frame(cx);
-        window.press("shift-f6", cx);
+        fast_press(window, "shift-f6", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -348,7 +342,7 @@ fn cross_file_rename_updates_open_and_closed_files_and_triggers_autosave(cx: &mu
         rename_input.update(cx, |input, cx| {
             input.set_value("result_out", window, cx);
         });
-        window.press("enter", cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
     cx.run_until_parked();

@@ -9,7 +9,8 @@ use gpui_kit::{
 use crate::ui::svg_image::{SvgSource, device_size_for_test, raster_cache_contains};
 
 use super::support::{
-    open_project_for_ui_test, project, workspace, workspace_at_width, workspace_with_width,
+    fast_click, open_project_for_ui_test, project, workspace, workspace_at_width,
+    workspace_with_width,
 };
 
 #[gpui_kit::test]
@@ -95,9 +96,9 @@ fn dialog_titlebar_close_button_matches_main_window(cx: &mut TestAppContext) {
     let (main_window, shell) = workspace(cx);
     cx.update_window(main_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let item = window.find_by_label("Settings…");
-        window.click(item.path().last().unwrap().clone(), cx);
+        fast_click(window, item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -136,7 +137,7 @@ fn dialog_titlebar_close_button_matches_main_window(cx: &mut TestAppContext) {
     assert_eq!(dialog_titlebar_height, main_titlebar_height);
 
     cx.update_window(dialog_window, |_, window, cx| {
-        window.click("close-window", cx);
+        fast_click(window, "close-window", cx);
     })
     .unwrap();
     cx.run_until_parked();

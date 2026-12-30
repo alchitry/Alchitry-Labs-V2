@@ -8,7 +8,9 @@ use gpui_kit::{
 
 use crate::workspace::WorkspaceShell;
 
-use super::support::{TestDirectory, double_click, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, double_click, fast_click, open_project_for_ui_test, project, workspace,
+};
 
 fn open_project_with_helper_file(
     cx: &mut TestAppContext,
@@ -189,8 +191,7 @@ fn project_panel_smooth_scrolls_on_wheel_input(cx: &mut TestAppContext) {
                 button_bounds.bottom() <= panel_bounds.bottom() + px(1.),
                 "expected bottom project file to scroll into view: button={button_bounds:?}, panel={panel_bounds:?}"
             );
-            window.click(button_id.clone(), cx);
-            window.render_frame(cx);
+            fast_click(window, button_id.clone(), cx);
             assert_ne!(
                 *shell.read(cx).shared.active_file.borrow(),
                 Some(last_file_id),
@@ -335,8 +336,7 @@ fn project_tree_components_start_collapsed_and_folder_animates_collapse_expand(
                 .bounds()
                 .size
                 .height;
-            window.click("project-folder-group:Sources", cx);
-            window.render_frame(cx);
+            fast_click(window, "project-folder-group:Sources", cx);
             assert!(
                 shell
                     .read(cx)
@@ -392,8 +392,7 @@ fn project_tree_components_start_collapsed_and_folder_animates_collapse_expand(
                 .is_none(),
             "children should unmount after the collapse settles"
         );
-        window.click("project-folder-group:Sources", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-folder-group:Sources", cx);
         assert!(
             window
                 .try_find(format!("project-file-{}", helper_id.0))
@@ -416,8 +415,7 @@ fn project_tree_reduced_motion_collapses_folders_immediately(cx: &mut TestAppCon
                 .try_find(format!("project-file-{}", helper_id.0))
                 .is_some()
         );
-        window.click("project-folder-group:Sources", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-folder-group:Sources", cx);
         assert!(
             window
                 .try_find(format!("project-file-{}", helper_id.0))
@@ -534,8 +532,7 @@ fn project_tree_nested_expansion_keeps_parent_stationary_and_uses_full_width(
                 .origin
                 .y;
             let sources_width = window.find("tree-reveal-group:Sources").bounds().size.width;
-            window.click("project-folder-group:Sources/Components", cx);
-            window.render_frame(cx);
+            fast_click(window, "project-folder-group:Sources/Components", cx);
             (sources_y, sources_width)
         })
         .unwrap();
@@ -584,7 +581,7 @@ fn delete_project_file_uses_alchitry_confirmation_dialog(cx: &mut TestAppContext
         .expect("delete file confirmation dialog should open");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -604,7 +601,7 @@ fn delete_project_file_uses_alchitry_confirmation_dialog(cx: &mut TestAppContext
         .expect("delete file confirmation dialog should re-open");
     cx.update_window(dialog_window, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -657,8 +654,7 @@ fn project_tree_constraint_components_omit_redundant_constraints_folder(cx: &mut
             "component constraint should be hidden while Constraints/Components is collapsed"
         );
 
-        window.click("project-folder-group:Constraints/Components", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-folder-group:Constraints/Components", cx);
 
         assert!(
             window
@@ -757,8 +753,7 @@ fn project_panel_switches_files_and_hierarchy_and_opens_module_definitions(
             drop(docs);
 
             // Switch to Hierarchy mode
-            window.click("project-mode-hierarchy", cx);
-            window.render_frame(cx);
+            fast_click(window, "project-mode-hierarchy", cx);
             assert_eq!(
                 shell.read(cx).project_panel.read(cx).mode(),
                 SidebarMode::Hierarchy
@@ -789,8 +784,7 @@ fn project_panel_switches_files_and_hierarchy_and_opens_module_definitions(
                     .try_find("hierarchy-node-unreferenced/orphan")
                     .is_none()
             );
-            window.click("hierarchy-group-unreferenced", cx);
-            window.render_frame(cx);
+            fast_click(window, "hierarchy-group-unreferenced", cx);
             assert!(
                 window
                     .try_find("hierarchy-node-unreferenced/orphan")
@@ -799,8 +793,7 @@ fn project_panel_switches_files_and_hierarchy_and_opens_module_definitions(
 
             // Single-clicking a hierarchy node selects it without opening its file;
             // double-clicking opens its module definition file.
-            window.click("hierarchy-node-alchitry_top/ctr", cx);
-            window.render_frame(cx);
+            fast_click(window, "hierarchy-node-alchitry_top/ctr", cx);
             assert_ne!(
                 *shell.read(cx).shared.active_file.borrow(),
                 Some(counter_id),
@@ -846,8 +839,7 @@ fn project_panel_switches_files_and_hierarchy_and_opens_module_definitions(
         );
 
         // Switch back to Files mode
-        window.click("project-mode-files", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-mode-files", cx);
         assert_eq!(
             shell.read(cx).project_panel.read(cx).mode(),
             SidebarMode::Files
@@ -914,8 +906,7 @@ fn hierarchy_tree_aligns_sibling_leaf_and_parent_badges_and_labels(cx: &mut Test
         window.render_frame(cx);
         window.render_frame(cx);
 
-        window.click("project-mode-hierarchy", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-mode-hierarchy", cx);
 
         // Non-top hierarchy branches start collapsed by default.
         assert!(

@@ -38,3 +38,27 @@ ureq = { version = "3.6.0", features = ["json"] }
 url = "2.5.9"
 zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+# Optimize hot third-party UI layout, text shaping, and HDL parsing dependencies in
+# dev/test builds so `cargo test --workspace` and `cargo run` are fast without
+# slowing down incremental builds of workspace crates.
+[profile.dev.package.astli]
+opt-level = 2
+[profile.dev.package.cosmic-text]
+opt-level = 2
+[profile.dev.package.gpui]
+opt-level = 2
+[profile.dev.package.gpui-base]
+opt-level = 2
+[profile.dev.package.gpui-kit]
+opt-level = 2
+[profile.dev.package.harfrust]
+opt-level = 2
+[profile.dev.package.rowan]
+opt-level = 2
+[profile.dev.package.salsa]
+opt-level = 2
+[profile.dev.package.swash]
+opt-level = 2
+[profile.dev.package.taffy]
+opt-level = 2

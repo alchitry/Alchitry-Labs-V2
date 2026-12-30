@@ -112,6 +112,9 @@ pub struct Workspace {
     next_file_id: u32,
     sv_input_revision: u64,
     cached_sv_input_revision: Option<u64>,
+    lucid_input_revision: u64,
+    cached_lucid_primitives_revision: Option<u64>,
+    cached_loaded_primitives: HashSet<String>,
     sv_analysis_revision: u64,
     synced_externals_revision: Option<u64>,
     cached_externals: Vec<ExternalModule>,
@@ -162,6 +165,9 @@ impl Workspace {
             next_file_id: 0,
             sv_input_revision: 0,
             cached_sv_input_revision: None,
+            lucid_input_revision: 0,
+            cached_lucid_primitives_revision: None,
+            cached_loaded_primitives: HashSet::new(),
             sv_analysis_revision: 0,
             synced_externals_revision: None,
             cached_externals: Vec::new(),
@@ -216,6 +222,7 @@ impl Workspace {
                 self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
                 if language == Language::Lucid {
                     self.sync_lucid_file_lists();
+                    self.lucid_input_revision = self.lucid_input_revision.wrapping_add(1);
                 }
                 if affects_sv {
                     self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
@@ -247,6 +254,7 @@ impl Workspace {
         self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
         if language == Language::Lucid {
             self.sync_lucid_file_lists();
+            self.lucid_input_revision = self.lucid_input_revision.wrapping_add(1);
         }
         if is_sv_language(language) || role == FileRole::Test {
             self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
@@ -264,6 +272,7 @@ impl Workspace {
             self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
             if file.language == Language::Lucid {
                 self.sync_lucid_file_lists();
+                self.lucid_input_revision = self.lucid_input_revision.wrapping_add(1);
             }
             if let Some(info) = self.project_info.as_mut() {
                 info.files.retain(|entry| entry.id != file.id);
@@ -296,6 +305,7 @@ impl Workspace {
     pub fn set_top(&mut self, top: Option<String>) {
         self.top_override = top;
         self.apply_effective_top();
+        self.lucid_input_revision = self.lucid_input_revision.wrapping_add(1);
         self.hls_input_revision = self.hls_input_revision.wrapping_add(1);
     }
 
@@ -334,6 +344,14 @@ impl Workspace {
     }
 
     pub fn sv_module_names(&mut self, file: FileId) -> Vec<String> {
+        if let Some(entry) = self.file(file)
+            && entry.role == FileRole::Primitive
+        {
+            let cached = cached_primitive_stub_file(&entry.path, &entry.text);
+            let mut names: Vec<String> = cached.index.modules.keys().cloned().collect();
+            names.sort();
+            return names;
+        }
         self.refresh_sv_analysis();
         self.cached_sv_analysis
             .modules
@@ -825,10 +843,103 @@ impl Workspace {
         Some(self.constraint_top_ports(&interface))
     }
 
+    pub(crate) fn primitive_module_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for file in self.files.values().filter(|file| {
+            file.language == Language::SystemVerilog && file.role == FileRole::Primitive
+        }) {
+            let cached = cached_primitive_stub_file(file.path.as_path(), file.text.as_str());
+            names.extend(cached.index.modules.keys().cloned());
+        }
+        names
+    }
+
+    fn collect_primitive_files(&self) -> Vec<(FileId, Arc<CachedPrimitiveStubFile>)> {
+        let mut primitive_files: Vec<(FileId, Arc<CachedPrimitiveStubFile>)> = self
+            .files
+            .values()
+            .filter(|file| {
+                file.language == Language::SystemVerilog && file.role == FileRole::Primitive
+            })
+            .map(|file| {
+                (
+                    file.id,
+                    cached_primitive_stub_file(file.path.as_path(), file.text.as_str()),
+                )
+            })
+            .collect();
+        primitive_files.sort_by(|left, right| left.1.path.cmp(&right.1.path));
+        primitive_files
+    }
+
+    fn referenced_lucid_primitives(
+        &self,
+        primitive_files: &[(FileId, Arc<CachedPrimitiveStubFile>)],
+    ) -> HashSet<String> {
+        let mut referenced = HashSet::new();
+        if primitive_files.is_empty() {
+            return referenced;
+        }
+        let has_primitive = |name: &str| {
+            primitive_files
+                .iter()
+                .any(|(_, stub)| stub.index.modules.contains_key(name))
+        };
+        if let Some(top) = self.effective_top()
+            && has_primitive(top)
+        {
+            referenced.insert(top.to_owned());
+        }
+        for file in self
+            .files
+            .values()
+            .filter(|file| file.language == Language::Lucid && file.role != FileRole::Primitive)
+        {
+            let parsed = parse_file(&self.db, file.source);
+            for instance in parsed
+                .syntax_node()
+                .descendants()
+                .filter_map(lucid_syntax::ast::ModuleInst::cast)
+            {
+                if let Some(name) = instance.module_name() {
+                    let text = name.text();
+                    if has_primitive(&text) {
+                        referenced.insert(text);
+                    }
+                }
+            }
+        }
+        referenced
+    }
+
     pub(crate) fn refresh_sv_analysis(&mut self) {
-        if self.cached_sv_input_revision == Some(self.sv_input_revision) {
+        let sv_up_to_date = self.cached_sv_input_revision == Some(self.sv_input_revision);
+        let lucid_up_to_date =
+            self.cached_lucid_primitives_revision == Some(self.lucid_input_revision);
+        if sv_up_to_date && lucid_up_to_date {
             return;
         }
+
+        let primitive_files = self.collect_primitive_files();
+        let lucid_refs = self.referenced_lucid_primitives(&primitive_files);
+
+        if sv_up_to_date {
+            let mut missing: Vec<String> = lucid_refs
+                .iter()
+                .filter(|name| !self.cached_loaded_primitives.contains(name.as_str()))
+                .cloned()
+                .collect();
+            self.cached_lucid_primitives_revision = Some(self.lucid_input_revision);
+            if missing.is_empty() {
+                return;
+            }
+            missing.sort();
+            append_referenced_primitives(&mut self.cached_sv_analysis, &primitive_files, &missing);
+            self.cached_loaded_primitives.extend(missing);
+            self.sv_analysis_revision = self.sv_analysis_revision.wrapping_add(1);
+            return;
+        }
+
         let testbench_ids: HashSet<FileId> = self
             .files
             .values()
@@ -836,26 +947,20 @@ impl Workspace {
             .map(|file| file.id)
             .collect();
         let headers = self.sv_sources(Language::SystemVerilogHeader);
-        let mut primitive_refs: Vec<(FileId, &Path, &str)> = Vec::new();
         let mut user_sources: Vec<SvSource> = Vec::new();
-        for file in self
-            .files
-            .values()
-            .filter(|file| file.language == Language::SystemVerilog)
-        {
-            if file.role == FileRole::Primitive {
-                primitive_refs.push((file.id, file.path.as_path(), file.text.as_str()));
-            } else {
-                user_sources.push(SvSource {
-                    file: file.id,
-                    path: file.path.clone(),
-                    text: file.text.clone(),
-                });
-            }
+        for file in self.files.values().filter(|file| {
+            file.language == Language::SystemVerilog && file.role != FileRole::Primitive
+        }) {
+            user_sources.push(SvSource {
+                file: file.id,
+                path: file.path.clone(),
+                text: file.text.clone(),
+            });
         }
-        let primitive_ids: HashSet<FileId> = primitive_refs.iter().map(|(id, _, _)| *id).collect();
+        let primitive_ids: HashSet<FileId> = primitive_files.iter().map(|(id, _)| *id).collect();
+        let mut loaded_primitives = HashSet::new();
 
-        self.cached_sv_analysis = if primitive_refs.is_empty() {
+        self.cached_sv_analysis = if primitive_files.is_empty() {
             if user_sources.is_empty() && headers.is_empty() {
                 SvAnalysis::default()
             } else {
@@ -870,11 +975,15 @@ impl Workspace {
                 )
             }
         } else if user_sources.is_empty() && headers.is_empty() {
-            let (entry, sorted_primitives) = cached_primitive_sv_entry(&primitive_refs);
-            remap_sv_analysis(&entry.analysis, &sorted_primitives)
+            let mut analysis = SvAnalysis::default();
+            let mut names: Vec<String> = lucid_refs.into_iter().collect();
+            names.sort();
+            append_referenced_primitives(&mut analysis, &primitive_files, &names);
+            append_unindexed_primitives(&mut analysis, &primitive_files);
+            loaded_primitives.extend(names);
+            analysis
         } else {
-            let (entry, sorted_primitives) = cached_primitive_sv_entry(&primitive_refs);
-            let mut user_analysis = analyze(
+            let user_analysis = analyze(
                 &user_sources,
                 &headers,
                 &SvOptions {
@@ -883,26 +992,40 @@ impl Workspace {
                     ..SvOptions::default()
                 },
             );
-            let referenced_primitives: HashSet<&str> = user_analysis
+            let sv_referenced: HashSet<String> = user_analysis
                 .occurrences
                 .iter()
                 .filter_map(|occurrence| match &occurrence.key {
-                    SvSymbolKey::Module(name) if entry.module_names.contains(name.as_str()) => {
-                        Some(name.as_str())
+                    SvSymbolKey::Module(name)
+                        if primitive_files
+                            .iter()
+                            .any(|(_, stub)| stub.index.modules.contains_key(name.as_str())) =>
+                    {
+                        Some(name.clone())
                     }
                     _ => None,
                 })
                 .collect();
-            if referenced_primitives.is_empty() {
-                let remapped = remap_sv_analysis(&entry.analysis, &sorted_primitives);
-                user_analysis.modules.extend(remapped.modules);
-                user_analysis.occurrences.extend(remapped.occurrences);
+            let mut all_names: Vec<String> = sv_referenced
+                .iter()
+                .chain(&lucid_refs)
+                .cloned()
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            all_names.sort();
+
+            let has_unindexed = primitive_files
+                .iter()
+                .any(|(_, stub)| stub.index.modules.is_empty() && !stub.text.trim().is_empty());
+
+            let mut result = if sv_referenced.is_empty() && !has_unindexed {
                 user_analysis
-            } else if let Some(sliced_primitives) =
-                slice_primitive_sources(&sorted_primitives, &entry.indices, &referenced_primitives)
-            {
+            } else if !has_unindexed {
+                let sv_ref_strs: HashSet<&str> = sv_referenced.iter().map(String::as_str).collect();
+                let sliced = slice_primitive_files(&primitive_files, &sv_ref_strs);
                 let mut combined_sources = user_sources;
-                combined_sources.extend(sliced_primitives);
+                combined_sources.extend(sliced);
                 let mut combined = analyze(
                     &combined_sources,
                     &headers,
@@ -916,30 +1039,43 @@ impl Workspace {
                 combined
                     .modules
                     .retain(|module| !primitive_ids.contains(&module.file));
-                let remapped = remap_sv_analysis(&entry.analysis, &sorted_primitives);
-                combined.modules.extend(remapped.modules);
-                combined.occurrences.extend(remapped.occurrences);
+                combined
+                    .occurrences
+                    .retain(|occurrence| !primitive_ids.contains(&occurrence.file));
                 combined
             } else {
                 let mut all_sources = user_sources;
-                all_sources.extend(primitive_refs.iter().map(|(file, path, text)| SvSource {
+                all_sources.extend(primitive_files.iter().map(|(file, stub)| SvSource {
                     file: *file,
-                    path: path.to_path_buf(),
-                    text: (*text).to_owned(),
+                    path: stub.path.clone(),
+                    text: stub.text.clone(),
                 }));
-                analyze(
+                let mut combined = analyze(
                     &all_sources,
                     &headers,
                     &SvOptions {
                         lint: self.lint,
                         known_modules: Vec::new(),
-                        skip_diagnostics_files: primitive_ids,
+                        skip_diagnostics_files: primitive_ids.clone(),
                         testbench_files: testbench_ids,
                     },
-                )
-            }
+                );
+                combined
+                    .modules
+                    .retain(|module| !primitive_ids.contains(&module.file));
+                combined
+                    .occurrences
+                    .retain(|occurrence| !primitive_ids.contains(&occurrence.file));
+                append_unindexed_primitives(&mut combined, &primitive_files);
+                combined
+            };
+            append_referenced_primitives(&mut result, &primitive_files, &all_names);
+            loaded_primitives.extend(all_names);
+            result
         };
+        self.cached_loaded_primitives = loaded_primitives;
         self.cached_sv_input_revision = Some(self.sv_input_revision);
+        self.cached_lucid_primitives_revision = Some(self.lucid_input_revision);
         self.sv_analysis_revision = self.sv_analysis_revision.wrapping_add(1);
     }
 
@@ -1477,30 +1613,117 @@ struct PrimitiveStubIndex {
     modules: HashMap<String, Range<usize>>,
 }
 
-struct CachedPrimitiveEntry {
-    analysis: SvAnalysis,
-    module_names: HashSet<String>,
-    indices: Vec<PrimitiveStubIndex>,
+struct CachedPrimitiveStubFile {
+    path: PathBuf,
+    text: String,
+    index: PrimitiveStubIndex,
+    parsed_modules: Mutex<HashMap<String, Arc<SvAnalysis>>>,
+    full_analysis: OnceLock<Arc<SvAnalysis>>,
 }
 
-/// Warms the process-wide primitive stub SystemVerilog analysis cache for the
-/// bundled FPGA families. Safe to call from a background thread at startup.
+impl CachedPrimitiveStubFile {
+    fn module_analysis(&self, name: &str) -> Option<Arc<SvAnalysis>> {
+        if let Some(existing) = self
+            .parsed_modules
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(name)
+            .cloned()
+        {
+            return Some(existing);
+        }
+        let range = self.index.modules.get(name)?;
+        let mut snippet = String::with_capacity(self.index.preamble.len() + 1 + range.len());
+        snippet.push_str(&self.text[self.index.preamble.clone()]);
+        snippet.push('\n');
+        let snippet_module_start = snippet.len();
+        snippet.push_str(&self.text[range.clone()]);
+
+        let canonical = SvSource {
+            file: FileId(0),
+            path: self.path.clone(),
+            text: snippet,
+        };
+        let mut analysis = analyze(
+            &[canonical],
+            &[],
+            &SvOptions {
+                lint: false,
+                known_modules: Vec::new(),
+                skip_diagnostics_files: HashSet::from([FileId(0)]),
+                testbench_files: HashSet::new(),
+            },
+        );
+        for module in &mut analysis.modules {
+            module.name_range =
+                shift_text_range(module.name_range, snippet_module_start, range.start);
+        }
+        for occurrence in &mut analysis.occurrences {
+            occurrence.range =
+                shift_text_range(occurrence.range, snippet_module_start, range.start);
+            if let SvSymbolKey::Local(_, local_range) = &mut occurrence.key {
+                *local_range = shift_text_range(*local_range, snippet_module_start, range.start);
+            }
+        }
+        let arc = Arc::new(analysis);
+        let mut guard = self
+            .parsed_modules
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Some(Arc::clone(
+            guard
+                .entry(name.to_owned())
+                .or_insert_with(|| Arc::clone(&arc)),
+        ))
+    }
+
+    fn full_analysis(&self) -> Arc<SvAnalysis> {
+        Arc::clone(self.full_analysis.get_or_init(|| {
+            let canonical = SvSource {
+                file: FileId(0),
+                path: self.path.clone(),
+                text: self.text.clone(),
+            };
+            Arc::new(analyze(
+                &[canonical],
+                &[],
+                &SvOptions {
+                    lint: false,
+                    known_modules: Vec::new(),
+                    skip_diagnostics_files: HashSet::from([FileId(0)]),
+                    testbench_files: HashSet::new(),
+                },
+            ))
+        }))
+    }
+}
+
+fn shift_text_range(
+    range: TextRange,
+    snippet_module_start: usize,
+    orig_module_start: usize,
+) -> TextRange {
+    let start = u32::from(range.start()) as usize;
+    let end = u32::from(range.end()) as usize;
+    if start < snippet_module_start {
+        return range;
+    }
+    let new_start = orig_module_start + (start - snippet_module_start);
+    let new_end = orig_module_start + (end - snippet_module_start);
+    TextRange::new(
+        TextSize::from(new_start as u32),
+        TextSize::from(new_end as u32),
+    )
+}
+
+/// Warms the process-wide primitive stub index cache for the bundled FPGA
+/// families. Safe to call from a background thread at startup.
 pub fn warm_primitive_sv_cache() {
     let library = ComponentLibrary::default();
     for family in [FpgaFamily::Artix7, FpgaFamily::Ice40] {
-        let stubs = library.primitive_stubs(Some(family));
-        let refs: Vec<(FileId, &Path, &str)> = stubs
-            .iter()
-            .enumerate()
-            .map(|(index, stub)| {
-                (
-                    FileId(index as u32),
-                    Path::new(&stub.path),
-                    stub.text.as_str(),
-                )
-            })
-            .collect();
-        let _ = cached_primitive_sv_entry(&refs);
+        for stub in library.primitive_stubs(Some(family)) {
+            let _ = cached_primitive_stub_file(Path::new(&stub.path), stub.text.as_str());
+        }
     }
 }
 
@@ -1547,22 +1770,53 @@ fn index_primitive_stub(text: &str) -> PrimitiveStubIndex {
     }
 }
 
-fn slice_primitive_sources(
-    sorted_primitives: &[(FileId, &Path, &str)],
-    indices: &[PrimitiveStubIndex],
-    referenced: &HashSet<&str>,
-) -> Option<Vec<SvSource>> {
-    if sorted_primitives.len() != indices.len() {
-        return None;
+fn cached_primitive_stub_file(path: &Path, text: &str) -> Arc<CachedPrimitiveStubFile> {
+    static CACHE: LazyLock<Mutex<Vec<Arc<CachedPrimitiveStubFile>>>> =
+        LazyLock::new(|| Mutex::new(Vec::new()));
+
+    {
+        let guard = CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(existing) = guard
+            .iter()
+            .find(|entry| entry.path.as_path() == path && entry.text.as_str() == text)
+        {
+            return Arc::clone(existing);
+        }
     }
-    let mut covered: HashSet<&str> = HashSet::new();
+
+    let entry = Arc::new(CachedPrimitiveStubFile {
+        path: path.to_path_buf(),
+        text: text.to_owned(),
+        index: index_primitive_stub(text),
+        parsed_modules: Mutex::new(HashMap::new()),
+        full_analysis: OnceLock::new(),
+    });
+
+    let mut guard = CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(existing) = guard
+        .iter()
+        .find(|item| item.path.as_path() == path && item.text.as_str() == text)
+    {
+        return Arc::clone(existing);
+    }
+    guard.push(Arc::clone(&entry));
+    entry
+}
+
+fn slice_primitive_files(
+    primitive_files: &[(FileId, Arc<CachedPrimitiveStubFile>)],
+    referenced: &HashSet<&str>,
+) -> Vec<SvSource> {
     let mut sliced = Vec::new();
-    for ((file, path, text), index) in sorted_primitives.iter().zip(indices) {
+    for (file, stub) in primitive_files {
         let mut ranges: Vec<Range<usize>> = Vec::new();
         for &name in referenced {
-            if let Some(range) = index.modules.get(name) {
+            if let Some(range) = stub.index.modules.get(name) {
                 ranges.push(range.clone());
-                covered.insert(name);
             }
         }
         if ranges.is_empty() {
@@ -1570,118 +1824,62 @@ fn slice_primitive_sources(
         }
         ranges.sort_by_key(|range| range.start);
         let capacity =
-            index.preamble.len() + ranges.iter().map(|range| range.len() + 1).sum::<usize>();
+            stub.index.preamble.len() + ranges.iter().map(|range| range.len() + 1).sum::<usize>();
         let mut snippet = String::with_capacity(capacity);
-        snippet.push_str(&text[index.preamble.clone()]);
+        snippet.push_str(&stub.text[stub.index.preamble.clone()]);
         for range in ranges {
             snippet.push('\n');
-            snippet.push_str(&text[range]);
+            snippet.push_str(&stub.text[range]);
         }
         sliced.push(SvSource {
             file: *file,
-            path: path.to_path_buf(),
+            path: stub.path.clone(),
             text: snippet,
         });
     }
-    (covered.len() == referenced.len()).then_some(sliced)
+    sliced
 }
 
-fn cached_primitive_sv_entry<'a>(
-    primitive_refs: &[(FileId, &'a Path, &'a str)],
-) -> (Arc<CachedPrimitiveEntry>, Vec<(FileId, &'a Path, &'a str)>) {
-    type CacheSlot = Arc<OnceLock<Arc<CachedPrimitiveEntry>>>;
-    type PrimitiveSvCache = Vec<(Vec<(PathBuf, String)>, CacheSlot)>;
-    static CACHE: LazyLock<Mutex<PrimitiveSvCache>> = LazyLock::new(|| Mutex::new(Vec::new()));
-
-    let mut sorted: Vec<(FileId, &'a Path, &'a str)> = primitive_refs.to_vec();
-    sorted.sort_by(|left, right| left.1.cmp(right.1));
-
-    let slot = {
-        let mut guard = CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((_, existing)) = guard.iter().find(|(keys, _)| {
-            keys.len() == sorted.len()
-                && keys
-                    .iter()
-                    .zip(&sorted)
-                    .all(|((k_path, k_text), (_, path, text))| {
-                        k_path.as_path() == *path && k_text.as_str() == *text
-                    })
-        }) {
-            Arc::clone(existing)
-        } else {
-            let key: Vec<(PathBuf, String)> = sorted
-                .iter()
-                .map(|(_, path, text)| (path.to_path_buf(), (*text).to_owned()))
-                .collect();
-            let slot = Arc::new(OnceLock::new());
-            guard.push((key, Arc::clone(&slot)));
-            slot
+fn append_remapped_single_file(target: &mut SvAnalysis, analysis: &SvAnalysis, file_id: FileId) {
+    for module in &analysis.modules {
+        let mut remapped = module.clone();
+        remapped.file = file_id;
+        target.modules.push(remapped);
+    }
+    for occurrence in &analysis.occurrences {
+        let mut remapped = occurrence.clone();
+        remapped.file = file_id;
+        if let SvSymbolKey::Local(file, _) = &mut remapped.key {
+            *file = file_id;
         }
-    };
-
-    let entry = Arc::clone(slot.get_or_init(|| {
-        let canonical_sources: Vec<SvSource> = sorted
-            .iter()
-            .enumerate()
-            .map(|(index, (_, path, text))| SvSource {
-                file: FileId(index as u32),
-                path: path.to_path_buf(),
-                text: (*text).to_owned(),
-            })
-            .collect();
-        let skip_ids: HashSet<FileId> =
-            canonical_sources.iter().map(|source| source.file).collect();
-        let analysis = analyze(
-            &canonical_sources,
-            &[],
-            &SvOptions {
-                lint: false,
-                known_modules: Vec::new(),
-                skip_diagnostics_files: skip_ids,
-                testbench_files: HashSet::new(),
-            },
-        );
-        let module_names = analysis
-            .modules
-            .iter()
-            .map(|module| module.name.clone())
-            .collect();
-        let indices = sorted
-            .iter()
-            .map(|(_, _, text)| index_primitive_stub(text))
-            .collect();
-        Arc::new(CachedPrimitiveEntry {
-            analysis,
-            module_names,
-            indices,
-        })
-    }));
-
-    (entry, sorted)
+        target.occurrences.push(remapped);
+    }
 }
 
-fn remap_sv_analysis(
-    analysis: &SvAnalysis,
-    sorted_primitives: &[(FileId, &Path, &str)],
-) -> SvAnalysis {
-    let mut remapped = analysis.clone();
-    let remap = |file: FileId| -> FileId {
-        sorted_primitives
-            .get(file.0 as usize)
-            .map_or(file, |(id, _, _)| *id)
-    };
-    for module in &mut remapped.modules {
-        module.file = remap(module.file);
-    }
-    for occurrence in &mut remapped.occurrences {
-        occurrence.file = remap(occurrence.file);
-        if let SvSymbolKey::Local(file, _) = &mut occurrence.key {
-            *file = remap(*file);
+fn append_referenced_primitives(
+    target: &mut SvAnalysis,
+    primitive_files: &[(FileId, Arc<CachedPrimitiveStubFile>)],
+    names: &[String],
+) {
+    for name in names {
+        for (file_id, stub) in primitive_files {
+            if let Some(analysis) = stub.module_analysis(name) {
+                append_remapped_single_file(target, &analysis, *file_id);
+            }
         }
     }
-    remapped
+}
+
+fn append_unindexed_primitives(
+    target: &mut SvAnalysis,
+    primitive_files: &[(FileId, Arc<CachedPrimitiveStubFile>)],
+) {
+    for (file_id, stub) in primitive_files {
+        if stub.index.modules.is_empty() && !stub.text.trim().is_empty() {
+            let analysis = stub.full_analysis();
+            append_remapped_single_file(target, &analysis, *file_id);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1754,27 +1952,34 @@ mod tests {
 
         let mut first = Workspace::new();
         first.set_board(Some(Board::Au));
+        first.refresh_sv_analysis();
+        assert!(
+            first.cached_sv_analysis.modules.is_empty(),
+            "unreferenced primitives should not be eagerly parsed"
+        );
+        first
+            .upsert_file(
+                "source/top.luc",
+                "module top (input i, output p, output n) {\n    OBUFDS u_buf(.I(i))\n    always { p = u_buf.O; n = u_buf.OB }\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
         let first_stub_id = first
             .files()
             .find(|file| file.role == FileRole::Primitive)
             .unwrap()
             .id;
         first.refresh_sv_analysis();
-        assert!(!first.cached_sv_analysis.modules.is_empty());
-        assert!(
-            first
-                .cached_sv_analysis
-                .modules
-                .iter()
-                .all(|module| module.file == first_stub_id)
-        );
+        assert_eq!(first.cached_sv_analysis.modules.len(), 1);
+        assert_eq!(first.cached_sv_analysis.modules[0].name, "OBUFDS");
+        assert_eq!(first.cached_sv_analysis.modules[0].file, first_stub_id);
 
-        let mut second = Workspace::new();
+        let mut second = Workspace::new_empty();
         // Insert a Lucid file first so the primitive stub gets a different FileId.
         second
             .upsert_file(
                 "source/top.luc",
-                "module top () { always {} }\n",
+                "module top (input i, output p, output n) {\n    OBUFDS u_buf(.I(i))\n    always { p = u_buf.O; n = u_buf.OB }\n}\n",
                 FileRole::Source,
             )
             .unwrap();
@@ -1784,17 +1989,14 @@ mod tests {
             .find(|file| file.role == FileRole::Primitive)
             .unwrap()
             .id;
+        assert_ne!(first_stub_id, second_stub_id);
         second.refresh_sv_analysis();
+        assert_eq!(second.cached_sv_analysis.modules.len(), 1);
+        assert_eq!(second.cached_sv_analysis.modules[0].name, "OBUFDS");
+        assert_eq!(second.cached_sv_analysis.modules[0].file, second_stub_id);
         assert_eq!(
-            second.cached_sv_analysis.modules.len(),
-            first.cached_sv_analysis.modules.len()
-        );
-        assert!(
-            second
-                .cached_sv_analysis
-                .modules
-                .iter()
-                .all(|module| module.file == second_stub_id)
+            second.cached_sv_analysis.modules[0].name_range,
+            first.cached_sv_analysis.modules[0].name_range
         );
     }
 
@@ -1889,18 +2091,19 @@ mod tests {
 
         super::warm_primitive_sv_cache();
 
-        let mut workspace = Workspace::new_empty();
-        workspace.set_board(Some(super::Board::Au));
-        let sv_file = workspace
+        // Compare sliced analysis against full-file analysis on iCE40 stubs (fast).
+        let mut cu_ws = Workspace::new_empty();
+        cu_ws.set_board(Some(super::Board::Cu));
+        let cu_sv = cu_ws
             .upsert_file(
-                "rtl/diff_out.sv",
-                "module diff_out(input logic i, output logic p, output logic n);\n    OBUFDS u_buf(.I(i), .O(p), .OB(n));\n    OBUFDS u_bad(.I(i), .NO_SUCH_PORT(p));\nendmodule\n",
+                "rtl/io_buf.sv",
+                "module io_buf(inout wire pad, input logic out_v, output logic in_v);\n    SB_IO u_io(.PACKAGE_PIN(pad), .D_OUT_0(out_v), .D_IN_0(in_v));\n    SB_IO u_bad(.PACKAGE_PIN(pad), .NO_SUCH_PORT(out_v));\nendmodule\n",
                 FileRole::Source,
             )
             .unwrap();
-        workspace.refresh_sv_analysis();
+        cu_ws.refresh_sv_analysis();
 
-        let all_sources: Vec<SvSource> = workspace
+        let all_sources: Vec<SvSource> = cu_ws
             .files()
             .filter(|file| file.language == Language::SystemVerilog)
             .map(|file| SvSource {
@@ -1909,7 +2112,7 @@ mod tests {
                 text: file.text.clone(),
             })
             .collect();
-        let primitive_ids: HashSet<_> = workspace
+        let primitive_ids: HashSet<_> = cu_ws
             .files()
             .filter(|file| file.role == FileRole::Primitive)
             .map(|file| file.id)
@@ -1925,18 +2128,76 @@ mod tests {
             },
         );
 
-        let sliced = &workspace.cached_sv_analysis;
+        let sliced = &cu_ws.cached_sv_analysis;
         assert_eq!(sliced.diagnostics, full.diagnostics);
-        assert_eq!(sliced.occurrences, full.occurrences);
-        assert_eq!(sliced.modules.len(), full.modules.len());
         assert!(
             sliced
                 .diagnostics
                 .iter()
-                .any(|diag| diag.file == sv_file && diag.message.contains("NO_SUCH_PORT"))
+                .any(|diag| diag.file == cu_sv && diag.message.contains("NO_SUCH_PORT"))
         );
         assert!(
             sliced
+                .diagnostics
+                .iter()
+                .all(|diag| diag.code != "unknown-definition")
+        );
+        let full_sb_io = full
+            .modules
+            .iter()
+            .find(|m| m.name == "SB_IO")
+            .expect("SB_IO in full analysis");
+        let sliced_sb_io = sliced
+            .modules
+            .iter()
+            .find(|m| m.name == "SB_IO")
+            .expect("SB_IO in sliced analysis");
+        assert_eq!(sliced_sb_io, full_sb_io);
+        let full_user_occ: Vec<_> = full
+            .occurrences
+            .iter()
+            .filter(|o| o.file == cu_sv)
+            .collect();
+        let sliced_user_occ: Vec<_> = sliced
+            .occurrences
+            .iter()
+            .filter(|o| o.file == cu_sv)
+            .collect();
+        assert_eq!(sliced_user_occ, full_user_occ);
+
+        // Also verify Xilinx 7-series sliced analysis and exact name_range offset into stubs.v.
+        let mut au_ws = Workspace::new_empty();
+        au_ws.set_board(Some(super::Board::Au));
+        let au_sv = au_ws
+            .upsert_file(
+                "rtl/diff_out.sv",
+                "module diff_out(input logic i, output logic p, output logic n);\n    OBUFDS u_buf(.I(i), .O(p), .OB(n));\n    OBUFDS u_bad(.I(i), .NO_SUCH_PORT(p));\nendmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        au_ws.refresh_sv_analysis();
+        let au_stub = au_ws
+            .files()
+            .find(|file| file.role == FileRole::Primitive)
+            .unwrap();
+        let obufds = au_ws
+            .cached_sv_analysis
+            .modules
+            .iter()
+            .find(|m| m.name == "OBUFDS")
+            .expect("OBUFDS in sliced Au analysis");
+        let range = usize::from(obufds.name_range.start())..usize::from(obufds.name_range.end());
+        assert_eq!(&au_stub.text[range], "OBUFDS");
+        assert!(
+            au_ws
+                .cached_sv_analysis
+                .diagnostics
+                .iter()
+                .any(|diag| diag.file == au_sv && diag.message.contains("NO_SUCH_PORT"))
+        );
+        assert!(
+            au_ws
+                .cached_sv_analysis
                 .diagnostics
                 .iter()
                 .all(|diag| diag.code != "unknown-definition")

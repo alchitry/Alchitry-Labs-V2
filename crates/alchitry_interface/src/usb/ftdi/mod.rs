@@ -32,4 +32,8 @@ pub trait Ftdi: Send {
     fn usb_purge_buffers(&mut self) -> Result<()>;
     fn read_eeprom(&mut self) -> Result<String>;
     fn program_eeprom(&mut self, data: &str) -> Result<()>;
+
+    fn sleep(&self, duration: std::time::Duration) {
+        std::thread::sleep(duration);
+    }
 }

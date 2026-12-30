@@ -75,14 +75,14 @@ pub(super) fn project() -> (TestDirectory, PathBuf) {
         .into_iter()
         .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
         .unwrap();
-    let session = ProjectSession::create(
-        &template,
+    let path = alchitry_library::create_project(
+        &template.id,
         "Harness Project",
         template.compatible_boards[0],
         directory.0.join("project"),
     )
     .unwrap();
-    (directory, session.info.path.clone())
+    (directory, path)
 }
 
 pub(super) fn open_project_for_ui_test(
@@ -161,4 +161,171 @@ pub(super) fn double_click(
             cx,
         );
     }
+}
+
+/// Clicks an already-rendered element using a single trailing `render_frame`
+/// instead of the 4 intermediate frames performed by `gpui_kit`'s default `click`.
+#[allow(dead_code)]
+pub(super) fn fast_click(
+    window: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &mut gpui_kit::App,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let id = id.into();
+    let center = if let Some(found) = window.try_find(id.clone()) {
+        found.bounds().center()
+    } else {
+        window.render_frame(cx);
+        window.find(id).bounds().center()
+    };
+    let modifiers = window.modifiers();
+    window.dispatch_event(
+        gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseMoveEvent {
+            position: center,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: center,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: center,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+    window.render_frame(cx);
+}
+
+/// Dispatches a single keystroke and renders one frame afterward.
+#[allow(dead_code)]
+pub(super) fn fast_press(window: &mut gpui_kit::Window, key: &str, cx: &mut gpui_kit::App) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let key = gpui_kit::Keystroke::parse_with_os(key, cx.platform_info().os)
+        .unwrap_or_else(|error| panic!("invalid test keystroke: {error}"));
+    let key = if matches!(key.key.as_str(), "enter" | "tab") {
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::KeyDownEvent {
+                keystroke: key.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            }),
+            cx,
+        );
+        key
+    } else {
+        let key = key.with_simulated_ime();
+        window.dispatch_keystroke(key.clone(), cx);
+        key
+    };
+    window.dispatch_event(
+        gpui_kit::InputEvent::to_platform_input(gpui_kit::KeyUpEvent { keystroke: key }),
+        cx,
+    );
+    window.render_frame(cx);
+}
+
+/// Types text into the currently focused input via real GPUI keystrokes,
+/// rendering a single frame once all characters are dispatched.
+#[allow(dead_code)]
+pub(super) fn fast_input(window: &mut gpui_kit::Window, text: &str, cx: &mut gpui_kit::App) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let os = cx.platform_info().os;
+    for character in text.chars() {
+        let s = character.to_string();
+        let mut key = gpui_kit::Keystroke::parse_with_os(&s, os)
+            .expect("a Unicode character is a valid GPUI keystroke");
+        key.key_char = Some(s);
+        window.dispatch_keystroke(key, cx);
+    }
+    window.render_frame(cx);
+}
+
+/// Clicks an input, selects all, clears it, types `text`, and renders a single frame.
+#[allow(dead_code)]
+pub(super) fn fast_replace_input(
+    window: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    text: &str,
+    cx: &mut gpui_kit::App,
+) {
+    use gpui_kit::test::TestWindowExt as _;
+
+    let id = id.into();
+    let center = if let Some(found) = window.try_find(id.clone()) {
+        found.bounds().center()
+    } else {
+        window.render_frame(cx);
+        window.find(id).bounds().center()
+    };
+    let modifiers = window.modifiers();
+    window.dispatch_event(
+        gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseMoveEvent {
+            position: center,
+            pressed_button: None,
+            modifiers,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseDownEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: center,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        gpui_kit::InputEvent::to_platform_input(gpui_kit::MouseUpEvent {
+            button: gpui_kit::MouseButton::Left,
+            position: center,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
+
+    let os = cx.platform_info().os;
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
+    for key_str in [select_all, "backspace"] {
+        let key = gpui_kit::Keystroke::parse_with_os(key_str, os)
+            .unwrap_or_else(|error| panic!("invalid test keystroke: {error}"))
+            .with_simulated_ime();
+        window.dispatch_keystroke(key.clone(), cx);
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::KeyUpEvent { keystroke: key }),
+            cx,
+        );
+    }
+
+    for character in text.chars() {
+        let s = character.to_string();
+        let mut key = gpui_kit::Keystroke::parse_with_os(&s, os)
+            .expect("a Unicode character is a valid GPUI keystroke");
+        key.key_char = Some(s);
+        window.dispatch_keystroke(key, cx);
+    }
+    window.render_frame(cx);
 }

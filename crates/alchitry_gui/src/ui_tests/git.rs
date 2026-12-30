@@ -18,7 +18,9 @@ use crate::{
     windows::SettingsWindow,
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_input, open_project_for_ui_test, project, workspace,
+};
 
 fn configure_test_git_identity(repo_dir: &Path) {
     let binary = locate_git().expect("git must be installed in the test environment");
@@ -99,8 +101,7 @@ fn settings_toolchain_tab_shows_local_and_managed_git_installations(cx: &mut Tes
 
     cx.update_window(settings_window.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("settings-section-open-source", cx);
-        window.render_frame(cx);
+        fast_click(window, "settings-section-open-source", cx);
 
         assert_eq!(settings_view.read(cx).section_title(), "External Tools");
         assert!(window.try_find("settings-toolchain-git-card").is_some());
@@ -133,8 +134,7 @@ fn settings_toolchain_tab_shows_local_and_managed_git_installations(cx: &mut Tes
         });
         cx.update_window(host_window.into(), |_, window, cx| {
             window.render_frame(cx);
-            window.click("settings-section-open-source", cx);
-            window.render_frame(cx);
+            fast_click(window, "settings-section-open-source", cx);
 
             assert!(window.try_find("settings-toolchain-git-card").is_some());
             assert!(
@@ -191,7 +191,7 @@ fn new_project_dialog_git_checkbox_defaults_checked_and_disables_with_tooltip_wh
         assert!(checkbox.visible());
         assert_ne!(checkbox.disabled(), Some(true));
         assert_eq!(checkbox.checked(), Some(true));
-        window.click("create-project", cx);
+        fast_click(window, "create-project", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -242,13 +242,12 @@ fn new_project_dialog_git_checkbox_defaults_checked_and_disables_with_tooltip_wh
     fit_dialog_window(cx, unchecked_dialog);
     cx.update_window(unchecked_dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("new-project-create-git-repo", cx);
-        window.render_frame(cx);
+        fast_click(window, "new-project-create-git-repo", cx);
         assert_eq!(
             window.find("new-project-create-git-repo").checked(),
             Some(false)
         );
-        window.click("create-project", cx);
+        fast_click(window, "create-project", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -321,8 +320,7 @@ fn git_panel_init_diff_commit_branches_and_editor_gutter_bars(cx: &mut TestAppCo
         // Before init, the Git tab offers to initialize the repository.
         assert!(window.try_find("git-empty-no-repo").is_some());
         assert!(window.try_find("git-init-repo").is_some());
-        window.click("git-init-repo", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-init-repo", cx);
 
         assert!(project_dir.join(".git").exists());
         assert!(window.try_find("git-panel-root").is_some());
@@ -402,8 +400,7 @@ fn git_panel_init_diff_commit_branches_and_editor_gutter_bars(cx: &mut TestAppCo
         assert_eq!(shell.read(cx).git_panel.read(cx).diff_file_count(cx), 1);
 
         // Switch to Split diff mode and verify it renders cleanly.
-        window.click("git-diff-mode-split", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-diff-mode-split", cx);
 
         // Commit the modification on the initial branch via the Git panel UI controls.
         let initial_branch = shell
@@ -415,20 +412,16 @@ fn git_panel_init_diff_commit_branches_and_editor_gutter_bars(cx: &mut TestAppCo
             .branch
             .clone()
             .unwrap();
-        window.click("git-commit-input-wrap", cx);
-        window.input("Update led output", cx);
-        window.render_frame(cx);
-        window.click("git-commit-submit", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-commit-input-wrap", cx);
+        fast_input(window, "Update led output", cx);
+        fast_click(window, "git-commit-submit", cx);
         assert!(shell.read(cx).shared.git.borrow().snapshot.files.is_empty());
         assert!(editor_panel.read(cx).git_line_changes().is_empty());
 
         // Create a new branch via the Git tab UI.
-        window.click("git-new-branch-button", cx);
-        window.render_frame(cx);
-        window.input("feature-led", cx);
-        window.click("git-new-branch-confirm", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-new-branch-button", cx);
+        fast_input(window, "feature-led", cx);
+        fast_click(window, "git-new-branch-confirm", cx);
 
         assert_eq!(
             shell.read(cx).shared.git.borrow().snapshot.branch.as_deref(),
@@ -448,12 +441,10 @@ fn git_panel_init_diff_commit_branches_and_editor_gutter_bars(cx: &mut TestAppCo
         window.render_frame(cx);
 
         // Open the branch switcher and switch back to the initial branch.
-        window.click("git-branch-picker-button", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-branch-picker-button", cx);
         assert!(window.try_find("git-branch-menu").is_some());
         let target_branch_item = window.find_by_label(&initial_branch);
-        window.click(target_branch_item.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(window, target_branch_item.path().last().unwrap().clone(), cx);
 
         assert_eq!(
             shell.read(cx).shared.git.borrow().snapshot.branch.as_deref(),
@@ -505,8 +496,7 @@ fn git_panel_virtualizes_large_modified_file_list(cx: &mut TestAppContext) {
             });
         });
         window.render_frame(cx);
-        window.click("git-init-repo", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-init-repo", cx);
 
         let file_count = shell.read(cx).shared.git.borrow().snapshot.files.len();
         assert!(file_count >= 250, "expected >= 250 files, got {file_count}");
@@ -518,9 +508,8 @@ fn git_panel_virtualizes_large_modified_file_list(cx: &mut TestAppContext) {
 
         // Typing into commit message enables the Commit button without rendering all rows.
         assert_eq!(window.find("git-commit-submit").disabled(), Some(true));
-        window.click("git-commit-input-wrap", cx);
-        window.input("Initial import", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-commit-input-wrap", cx);
+        fast_input(window, "Initial import", cx);
         assert_ne!(window.find("git-commit-submit").disabled(), Some(true));
         let rendered_after_input = shell.read(cx).git_panel.read(cx).last_rendered_file_rows();
         assert!(
@@ -640,11 +629,13 @@ fn git_panel_branch_switch_error_opens_dialog_instead_of_toolbar_error(cx: &mut 
         window.render_frame(cx);
 
         // Attempt to switch to `other-branch` via the branch switcher UI.
-        window.click("git-branch-picker-button", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-branch-picker-button", cx);
         let target_branch_item = window.find_by_label("other-branch");
-        window.click(target_branch_item.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(
+            window,
+            target_branch_item.path().last().unwrap().clone(),
+            cx,
+        );
 
         // Error must not be crammed into the Git toolbar.
         assert!(window.try_find("git-error").is_none());
@@ -674,7 +665,7 @@ fn git_panel_branch_switch_error_opens_dialog_instead_of_toolbar_error(cx: &mut 
         assert!(window.try_find("confirmation-message").is_some());
         assert!(window.try_find("confirmation-cancel").is_none());
         assert!(window.try_find_by_label("OK").is_some());
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -759,8 +750,7 @@ fn git_panel_history_displays_commits_and_supports_revert_and_reset_rollback(
         assert!(window.try_find("git-tab-changes").is_some());
         assert!(window.try_find("git-tab-history").is_some());
 
-        window.click("git-tab-history", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-tab-history", cx);
 
         assert!(window.try_find("git-commit-list").is_some());
         assert!(window.try_find("git-commit-diff-viewer").is_some());
@@ -773,8 +763,7 @@ fn git_panel_history_displays_commits_and_supports_revert_and_reset_rollback(
         assert_eq!(window.find("git-commit-reset").disabled(), Some(true));
 
         // Select Commit v2 and verify selection and diff update.
-        window.click(("git-commit-row", 1usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("git-commit-row", 1usize), cx);
         assert_eq!(
             shell.read(cx).git_panel.read(cx).selected_commit_oid(),
             Some(v2_oid.as_str())
@@ -782,10 +771,8 @@ fn git_panel_history_displays_commits_and_supports_revert_and_reset_rollback(
         assert_ne!(window.find("git-commit-reset").disabled(), Some(true));
 
         // Select HEAD (v3) and click Revert to undo v3 via a new revert commit.
-        window.click(("git-commit-row", 0usize), cx);
-        window.render_frame(cx);
-        window.click("git-commit-revert", cx);
-        window.render_frame(cx);
+        fast_click(window, ("git-commit-row", 0usize), cx);
+        fast_click(window, "git-commit-revert", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -798,7 +785,7 @@ fn git_panel_history_displays_commits_and_supports_revert_and_reset_rollback(
     cx.update_window(revert_dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("confirmation-cancel").is_some());
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -827,14 +814,12 @@ fn git_panel_history_displays_commits_and_supports_revert_and_reset_rollback(
             .read(cx)
             .scroll_commit_list_to(px(-120.));
         window.render_frame(cx);
-        window.click(("git-commit-row", 3usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("git-commit-row", 3usize), cx);
         assert_eq!(
             shell.read(cx).git_panel.read(cx).selected_commit_oid(),
             Some(v1_oid.as_str())
         );
-        window.click("git-commit-reset", cx);
-        window.render_frame(cx);
+        fast_click(window, "git-commit-reset", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -847,7 +832,7 @@ fn git_panel_history_displays_commits_and_supports_revert_and_reset_rollback(
     cx.update_window(reset_dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("confirmation-cancel").is_some());
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();

@@ -6,7 +6,9 @@ use gpui_kit::{
 
 use crate::workspace::command_palette::PaletteMode;
 
-use super::support::{open_project_for_ui_test, project, workspace};
+use super::support::{
+    fast_click, fast_input, fast_press, open_project_for_ui_test, project, workspace,
+};
 
 fn mod_key(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -59,23 +61,19 @@ fn quick_open_fuzzy_filters_navigates_and_opens_selected_file(cx: &mut TestAppCo
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
 
-        window.press(&mod_key("p"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("p"), cx);
         let palette = shell.read(cx).command_palette.clone();
         assert!(palette.read(cx).is_open());
         assert_eq!(palette.read(cx).mode(cx), PaletteMode::QuickOpen);
         assert!(window.try_find("command-palette-modal").is_some());
 
         // Down/Up moves selection index cleanly.
-        window.press("down", cx);
-        window.render_frame(cx);
+        fast_press(window, "down", cx);
         assert_eq!(palette.read(cx).selected_index(), 1);
-        window.press("up", cx);
-        window.render_frame(cx);
+        fast_press(window, "up", cx);
         assert_eq!(palette.read(cx).selected_index(), 0);
 
-        window.input("hblk", cx);
-        window.render_frame(cx);
+        fast_input(window, "hblk", cx);
         assert_eq!(palette.read(cx).selected_index(), 0);
         let first_item = window.find(("command-palette-item", 0usize));
         assert!(
@@ -86,7 +84,7 @@ fn quick_open_fuzzy_filters_navigates_and_opens_selected_file(cx: &mut TestAppCo
             first_item.label()
         );
 
-        window.press("enter", cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -108,16 +106,13 @@ fn quick_open_fuzzy_filters_navigates_and_opens_selected_file(cx: &mut TestAppCo
         );
 
         // Escape dismisses Quick Open.
-        window.press(&mod_key("p"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("p"), cx);
         assert!(palette.read(cx).is_open());
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
         assert!(!palette.read(cx).is_open());
 
         // Backdrop click outside the modal dismisses Quick Open.
-        window.press(&mod_key("p"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("p"), cx);
         assert!(palette.read(cx).is_open());
         window.dispatch_event(
             gpui_kit::InputEvent::to_platform_input(MouseDownEvent {
@@ -159,13 +154,11 @@ fn command_palette_executes_actions_and_supports_gt_switch_from_quick_open(
         assert_eq!(shell.read(cx).editor_panels.len(), 1);
 
         // Open Quick Open and type `>` to switch into Command mode.
-        window.press(&mod_key("p"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("p"), cx);
         let palette = shell.read(cx).command_palette.clone();
         assert_eq!(palette.read(cx).mode(cx), PaletteMode::QuickOpen);
 
-        window.input(">Toggle Editor Line Wrap", cx);
-        window.render_frame(cx);
+        fast_input(window, ">Toggle Editor Line Wrap", cx);
         assert_eq!(palette.read(cx).mode(cx), PaletteMode::Commands);
         let item = window.find(("command-palette-item", 0usize));
         assert!(
@@ -175,7 +168,7 @@ fn command_palette_executes_actions_and_supports_gt_switch_from_quick_open(
             item.label()
         );
 
-        window.press("enter", cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -196,15 +189,13 @@ fn command_palette_executes_actions_and_supports_gt_switch_from_quick_open(
         window.focus(&editor.focus_handle(cx), cx);
         window.render_frame(cx);
 
-        window.press(&mod_key("shift-p"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("shift-p"), cx);
         let palette = shell.read(cx).command_palette.clone();
         assert!(palette.read(cx).is_open());
         assert_eq!(palette.read(cx).mode(cx), PaletteMode::Commands);
         assert_eq!(palette.read(cx).query(cx), ">");
 
-        window.input("Save All Files", cx);
-        window.render_frame(cx);
+        fast_input(window, "Save All Files", cx);
         let save_item = window.find(("command-palette-item", 0usize));
         assert!(
             save_item
@@ -215,10 +206,9 @@ fn command_palette_executes_actions_and_supports_gt_switch_from_quick_open(
         );
 
         // Switch query to Split Editor Right and activate.
-        window.press(&mod_key("a"), cx);
-        window.input(">Split Editor Right", cx);
-        window.render_frame(cx);
-        window.press("enter", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, ">Split Editor Right", cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -240,22 +230,27 @@ fn wait_for_project_search(
     window_handle: gpui_kit::WindowHandle<gpui_kit::base::Root>,
     search_panel: &gpui_kit::Entity<crate::panels::ProjectSearchPanel>,
 ) {
-    for _ in 0..40 {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    cx.run_until_parked();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        if cx.read(|cx| !search_panel.read(cx).is_searching()) {
+            cx.update_window(window_handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+            })
+            .unwrap();
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "project search did not finish in time"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(2));
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(25));
         cx.run_until_parked();
-        let done = cx
-            .update_window(window_handle.into(), |_, window, cx| {
-                window.render_frame(cx);
-                !search_panel.read(cx).is_searching()
-            })
-            .unwrap();
-        if done {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    panic!("project search did not finish in time");
 }
 
 #[gpui_kit::test]
@@ -345,12 +340,10 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
             // Open Find in Project via Cmd/Ctrl+Shift+F.
             window.focus(&top_editor.focus_handle(cx), cx);
             window.render_frame(cx);
-            window.press(&mod_key("shift-f"), cx);
-            window.render_frame(cx);
+            fast_press(window, &mod_key("shift-f"), cx);
             assert!(window.try_find("project-search-panel").is_some());
 
-            window.input("shared_bus_sig", cx);
-            window.render_frame(cx);
+            fast_input(window, "shared_bus_sig", cx);
             shell.read(cx).search_panel.clone()
         })
         .unwrap();
@@ -362,8 +355,7 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
         assert_eq!(search_panel.read(cx).results().files.len(), 2);
 
         // Toggle Case Sensitive -> excludes SHARED_BUS_SIG (3 matches left).
-        window.click("project-search-case-sensitive", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-search-case-sensitive", cx);
     })
     .unwrap();
     wait_for_project_search(cx, window_handle, &search_panel);
@@ -372,8 +364,7 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
         assert_eq!(search_panel.read(cx).results().total_matches, 3);
 
         // Toggle Whole Word -> excludes shared_bus_sig_ext (2 matches left: 1 in each file).
-        window.click("project-search-whole-word", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-search-whole-word", cx);
     })
     .unwrap();
     wait_for_project_search(cx, window_handle, &search_panel);
@@ -390,7 +381,7 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
             .flat_map(|group| group.matches.iter())
             .position(|matched| matched.file == helper_file)
             .expect("should find match in bus_helper.luc");
-        window.click(("project-search-match", helper_match_ix), cx);
+        fast_click(window, ("project-search-match", helper_match_ix), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -414,13 +405,11 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
         assert_eq!(helper_editor.read(cx).selected_text(), "shared_bus_sig");
 
         // Expand Replace row and run Replace All across both project files.
-        window.click("project-search-toggle-replace", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-search-toggle-replace", cx);
         assert!(shell.read(cx).search_panel.read(cx).is_replace_expanded());
 
-        window.input("renamed_bus_sig", cx);
-        window.render_frame(cx);
-        window.click("project-search-replace-all", cx);
+        fast_input(window, "renamed_bus_sig", cx);
+        fast_click(window, "project-search-replace-all", cx);
     })
     .unwrap();
     wait_for_project_search(cx, window_handle, &search_panel);
@@ -455,11 +444,10 @@ fn project_search_reflects_unsaved_edits_navigates_to_match_and_replaces_across_
         assert!(top_editor.read(cx).value().contains("renamed_bus_sig"));
 
         // Invalid regex displays an error cleanly.
-        window.click("project-search-regex", cx);
-        window.click("project-search-query-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("[unclosed", cx);
-        window.render_frame(cx);
+        fast_click(window, "project-search-regex", cx);
+        fast_click(window, "project-search-query-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "[unclosed", cx);
     })
     .unwrap();
     wait_for_project_search(cx, window_handle, &search_panel);
@@ -512,8 +500,7 @@ fn replace_in_project_shortcut_opens_replace_row_and_focuses_replace_with_select
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.focus(&top_editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press(&mod_key("shift-r"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("shift-r"), cx);
 
         assert!(window.try_find("project-search-panel").is_some());
         assert!(search_panel.read(cx).is_replace_expanded());
@@ -559,8 +546,7 @@ fn replace_in_project_shortcut_opens_replace_row_and_focuses_replace_with_select
             replace_input_bounds.center().y
         );
 
-        window.input("clk", cx);
-        window.render_frame(cx);
+        fast_input(window, "clk", cx);
         assert_eq!(search_panel.read(cx).query_input.read(cx).value(), "clk");
         assert_eq!(search_panel.read(cx).replace_input.read(cx).value(), "");
 
@@ -576,13 +562,11 @@ fn replace_in_project_shortcut_opens_replace_row_and_focuses_replace_with_select
         window.focus(&top_editor.focus_handle(cx), cx);
         window.render_frame(cx);
 
-        window.press(&mod_key("shift-r"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("shift-r"), cx);
         assert!(search_panel.read(cx).is_replace_expanded());
         assert_eq!(search_panel.read(cx).query_input.read(cx).value(), target);
 
-        window.input("custom_top", cx);
-        window.render_frame(cx);
+        fast_input(window, "custom_top", cx);
         assert_eq!(
             search_panel.read(cx).query_input.read(cx).value(),
             target,
@@ -594,8 +578,7 @@ fn replace_in_project_shortcut_opens_replace_row_and_focuses_replace_with_select
         );
 
         // Find in Project collapses replace mode back to find-only.
-        window.press(&mod_key("shift-f"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("shift-f"), cx);
         assert!(!search_panel.read(cx).is_replace_expanded());
         assert!(window.try_find("project-search-replace-input").is_none());
 
@@ -607,8 +590,7 @@ fn replace_in_project_shortcut_opens_replace_row_and_focuses_replace_with_select
         );
         window.focus(&top_editor.focus_handle(cx), cx);
         window.render_frame(cx);
-        window.press(&mod_key("shift-h"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("shift-h"), cx);
         assert!(search_panel.read(cx).is_replace_expanded());
         assert!(window.try_find("project-search-replace-input").is_some());
     })

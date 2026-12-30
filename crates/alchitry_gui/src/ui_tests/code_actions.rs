@@ -13,7 +13,7 @@ use crate::{
     workspace::{WorkspaceShell, actions::ShowCodeActions},
 };
 
-use super::support::{TestDirectory, project, workspace};
+use super::support::{TestDirectory, fast_click, fast_press, project, workspace};
 
 const MISSING_CLK_SOURCE: &str = "\
 module alchitry_top (input clk, input rst, output led[8]) {
@@ -138,7 +138,7 @@ fn keyboard_shortcut_opens_quick_fix_popover_navigates_and_applies_missing_clk(
         let focus = editor.focus_handle(cx);
         window.focus(&focus, cx);
         window.render_frame(cx);
-        window.press("alt-enter", cx);
+        fast_press(window, "alt-enter", cx);
     })
     .unwrap();
 
@@ -160,18 +160,17 @@ fn keyboard_shortcut_opens_quick_fix_popover_navigates_and_applies_missing_clk(
         let _ = window.find("code-actions-popover");
 
         // Navigate down then back up with arrow keys, then apply with Enter.
-        window.press("down", cx);
+        fast_press(window, "down", cx);
         assert_eq!(
             panel.read(cx).code_actions_menu().unwrap().selected_index,
             1
         );
-        window.press("up", cx);
+        fast_press(window, "up", cx);
         assert_eq!(
             panel.read(cx).code_actions_menu().unwrap().selected_index,
             0
         );
-        window.press("enter", cx);
-        window.render_frame(cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
 
@@ -223,8 +222,7 @@ fn escape_dismisses_code_actions_popover_without_modifying_buffer(cx: &mut TestA
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         let _ = window.find("code-actions-popover");
-        window.press("escape", cx);
-        window.render_frame(cx);
+        fast_press(window, "escape", cx);
     })
     .unwrap();
 
@@ -294,8 +292,7 @@ fn diagnostic_hover_popover_exposes_quick_fix_button_and_resolves_error(cx: &mut
             hover.quick_fixes[0].title,
             "Assign default value (0) to 'led'"
         );
-        window.click(("hover-quick-fix", 0usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("hover-quick-fix", 0usize), cx);
     })
     .unwrap();
 
@@ -344,7 +341,7 @@ fn gutter_has_no_code_actions_button_and_shortcut_inserts_fsm_branches(cx: &mut 
             window.try_find("code-actions-lightbulb").is_none(),
             "gutter button for code actions must not be rendered"
         );
-        window.press("alt-enter", cx);
+        fast_press(window, "alt-enter", cx);
     })
     .unwrap();
 
@@ -360,8 +357,7 @@ fn gutter_has_no_code_actions_button_and_shortcut_inserts_fsm_branches(cx: &mut 
                 .any(|title| title == "Add missing FSM/enum case branches"),
             "expected FSM case branch action, got: {titles:?}"
         );
-        window.click(("code-action-item", 0usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("code-action-item", 0usize), cx);
     })
     .unwrap();
 
@@ -417,7 +413,7 @@ fn right_click_menu_has_single_code_actions_entry_and_opens_popover(cx: &mut Tes
                 "expected redundant Quick Fix / Code Actions… entry to be absent"
             );
             let show_code_actions = window.find_by_label("Show Code Actions");
-            window.click(show_code_actions.path().last().unwrap().clone(), cx);
+            fast_click(window, show_code_actions.path().last().unwrap().clone(), cx);
         })
         .unwrap();
     }
@@ -474,7 +470,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
         let focus = editor.focus_handle(cx);
         window.focus(&focus, cx);
         window.render_frame(cx);
-        window.press("shift-f6", cx);
+        fast_press(window, "shift-f6", cx);
     })
     .unwrap();
 
@@ -493,7 +489,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
         rename_input.update(cx, |input, cx| {
             input.set_value("always", window, cx);
         });
-        window.press("enter", cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
 
@@ -507,7 +503,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
         rename_input.update(cx, |input, cx| {
             input.set_value("total", window, cx);
         });
-        window.press("enter", cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
 
@@ -532,7 +528,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
         let focus = editor.focus_handle(cx);
         window.focus(&focus, cx);
         window.render_frame(cx);
-        window.press("alt-enter", cx);
+        fast_press(window, "alt-enter", cx);
     })
     .unwrap();
 
@@ -546,8 +542,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
             .iter()
             .position(|title| title == "Rename module instance 'inst1'…")
             .expect("expected Rename module instance action in Alt+Enter menu");
-        window.click(("code-action-item", rename_idx), cx);
-        window.render_frame(cx);
+        fast_click(window, ("code-action-item", rename_idx), cx);
     })
     .unwrap();
 
@@ -568,7 +563,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
             btn_bounds.right() <= pop_bounds.right(),
             "Rename submit button must stay inside popover bounds: btn={btn_bounds:?}, pop={pop_bounds:?}"
         );
-        window.click("rename-symbol-submit", cx);
+        fast_click(window, "rename-symbol-submit", cx);
     })
     .unwrap();
 
@@ -591,7 +586,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
         let focus = editor.focus_handle(cx);
         window.focus(&focus, cx);
         window.render_frame(cx);
-        window.press("shift-f6", cx);
+        fast_press(window, "shift-f6", cx);
     })
     .unwrap();
 
@@ -606,7 +601,7 @@ fn rename_symbol_works_from_signal_usage_module_instance_and_port_sites(cx: &mut
         rename_input.update(cx, |input, cx| {
             input.set_value("data_out", window, cx);
         });
-        window.press("enter", cx);
+        fast_press(window, "enter", cx);
     })
     .unwrap();
 
@@ -658,7 +653,7 @@ module alchitry_top (input clk, output led) {
         let focus = editor.focus_handle(cx);
         window.focus(&focus, cx);
         window.render_frame(cx);
-        window.press("alt-enter", cx);
+        fast_press(window, "alt-enter", cx);
     })
     .unwrap();
 
@@ -675,8 +670,7 @@ module alchitry_top (input clk, output led) {
             .iter()
             .position(|title| title == "Add #[allow(unconnected(unused_out))]")
             .expect("expected Add #[allow(unconnected(unused_out))] action");
-        window.click(("code-action-item", idx), cx);
-        window.render_frame(cx);
+        fast_click(window, ("code-action-item", idx), cx);
     })
     .unwrap();
 
@@ -708,16 +702,14 @@ module alchitry_top (input clk, output led) {
         };
 
         // Undo removes only the annotation and restores the caret near the instance.
-        window.press(undo_key, cx);
-        window.render_frame(cx);
+        fast_press(window, undo_key, cx);
         let after_undo_text = editor.read(cx).value().to_string();
         assert_eq!(after_undo_text, source);
         let undo_cursor = editor.read(cx).cursor();
         assert_eq!(undo_cursor, inst_offset);
 
         // Redo re-inserts only the annotation and keeps caret & scroll near the edit (not EOF).
-        window.press(redo_key, cx);
-        window.render_frame(cx);
+        fast_press(window, redo_key, cx);
         let state = editor.read(cx);
         let after_redo_text = state.value().to_string();
         assert!(

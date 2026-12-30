@@ -45,9 +45,20 @@ fn merge_debugger_components_into_translation(
     external_instances: Vec<ExternalLucidInstance>,
     library: &ComponentLibrary,
 ) -> Result<(), String> {
-    let mut comp_ws = Workspace::new_empty();
-    comp_ws.set_board(Some(board));
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct DebugCompCacheKey {
+        family: FpgaFamily,
+        sources: Vec<(String, String)>,
+        external_instances: Vec<(String, Vec<(String, String)>)>,
+    }
+
+    static CACHE: OnceLock<Mutex<HashMap<DebugCompCacheKey, Vec<SvFile>>>> = OnceLock::new();
+
     let mut raw_verilog_files: Vec<(String, String)> = Vec::new();
+    let mut loaded_sources: Vec<(String, String)> = Vec::with_capacity(components.len());
 
     for &rel_path in components {
         let comp = library
@@ -61,35 +72,73 @@ fn merge_debugger_components_into_translation(
                 .to_owned();
             raw_verilog_files.push((file_name, comp.text.clone()));
         }
-        comp_ws
-            .upsert_file(&comp.path, comp.text, FileRole::Source)
-            .map_err(|e| format!("failed to load debugger component `{rel_path}`: {e}"))?;
+        loaded_sources.push((comp.path, comp.text));
     }
 
-    let diags = comp_ws.diagnostics();
-    if let Some(err) = diags.iter().find(|d| d.severity == Severity::Error) {
-        return Err(format!(
-            "debugger component analysis error [{}]: {}",
-            err.code, err.message
-        ));
-    }
-    let comp_tr = comp_ws.translate_with(&lucid_sv::TranslateOptions {
-        simulation: false,
-        external_instances,
-        ..Default::default()
-    });
-    if let Some(err) = comp_tr
-        .diagnostics
-        .iter()
-        .find(|d| d.severity == Severity::Error)
+    let cache_key = DebugCompCacheKey {
+        family: board.family(),
+        sources: loaded_sources.clone(),
+        external_instances: external_instances
+            .iter()
+            .map(|inst| {
+                let mut params: Vec<(String, String)> = inst
+                    .params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), format!("{v:?}")))
+                    .collect();
+                params.sort();
+                (inst.module.clone(), params)
+            })
+            .collect(),
+    };
+
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let comp_files = if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned()
     {
-        return Err(format!(
-            "debugger component translation error [{}]: {}",
-            err.code, err.message
-        ));
-    }
+        cached
+    } else {
+        let mut comp_ws = Workspace::new_empty();
+        comp_ws.set_board(Some(board));
+        for (path, text) in loaded_sources {
+            comp_ws
+                .upsert_file(&path, text, FileRole::Source)
+                .map_err(|e| format!("failed to load debugger component `{path}`: {e}"))?;
+        }
 
-    for comp_file in comp_tr.files {
+        let diags = comp_ws.diagnostics();
+        if let Some(err) = diags.iter().find(|d| d.severity == Severity::Error) {
+            return Err(format!(
+                "debugger component analysis error [{}]: {}",
+                err.code, err.message
+            ));
+        }
+        let comp_tr = comp_ws.translate_with(&lucid_sv::TranslateOptions {
+            simulation: false,
+            external_instances,
+            ..Default::default()
+        });
+        if let Some(err) = comp_tr
+            .diagnostics
+            .iter()
+            .find(|d| d.severity == Severity::Error)
+        {
+            return Err(format!(
+                "debugger component translation error [{}]: {}",
+                err.code, err.message
+            ));
+        }
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(cache_key, comp_tr.files.clone());
+        comp_tr.files
+    };
+
+    for comp_file in comp_files {
         if comp_file.name == "lucid_globals.sv" {
             if let Some(existing) = translation
                 .files

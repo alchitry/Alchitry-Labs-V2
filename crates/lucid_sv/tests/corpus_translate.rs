@@ -1,7 +1,9 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
+    ops::Range,
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 use alchitry_diagnostics::{FileId, Severity};
@@ -13,7 +15,7 @@ use lucid_analysis::{
     module_types_in, parse_file, project_index,
     value::{Bit, BitList, Value, Width},
 };
-use lucid_sv::Translation;
+use lucid_sv::{TranslateOptions, Translation};
 use sv_adapter::{
     SvAnalysis, SvBits, SvDirection, SvModule, SvOptions, SvSource, SvSymbolKey, SvType, analyze,
 };
@@ -29,6 +31,174 @@ struct ElaborationParity<'a> {
     sv_modules: &'a [SvModule],
     structs: &'a [lucid_analysis::value::StructType],
     checked: usize,
+}
+
+struct IndexedStubFile {
+    path: PathBuf,
+    text: String,
+    preamble: Range<usize>,
+    modules: HashMap<String, Range<usize>>,
+}
+
+struct CorpusStubs {
+    primitives: Vec<IndexedStubFile>,
+    vivado_ip_path: PathBuf,
+    vivado_ip_text: String,
+}
+
+fn index_stub_file(path: PathBuf) -> IndexedStubFile {
+    let text = fs::read_to_string(&path).unwrap();
+    let mut preamble_end = 0usize;
+    let mut saw_first_module = false;
+    let mut current: Option<(String, usize)> = None;
+    let mut modules = HashMap::new();
+    let mut offset = 0usize;
+
+    for raw_line in text.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+
+        if current.is_none() {
+            if let Some(rest) = line.strip_prefix("module ") {
+                let trimmed = rest.trim_start();
+                let name_len = trimmed
+                    .bytes()
+                    .take_while(|byte| {
+                        byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$'
+                    })
+                    .count();
+                if name_len > 0 {
+                    if !saw_first_module {
+                        preamble_end = line_start;
+                        saw_first_module = true;
+                    }
+                    current = Some((trimmed[..name_len].to_owned(), line_start));
+                }
+            }
+        } else if line.trim() == "endmodule"
+            && let Some((name, start)) = current.take()
+        {
+            modules.insert(name, start..offset);
+        }
+    }
+
+    IndexedStubFile {
+        path,
+        text,
+        preamble: 0..preamble_end,
+        modules,
+    }
+}
+
+fn corpus_stubs(library_root: &Path) -> &'static CorpusStubs {
+    static STUBS: OnceLock<CorpusStubs> = OnceLock::new();
+    STUBS.get_or_init(|| {
+        let vivado_ip_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../alchitry_project/test_data/externs/vivado_ip_stubs.sv");
+        let vivado_ip_text = fs::read_to_string(&vivado_ip_path).unwrap();
+        CorpusStubs {
+            primitives: vec![
+                index_stub_file(library_root.join("primitives/xilinx_7series/stubs.v")),
+                index_stub_file(library_root.join("primitives/ice40/stubs.v")),
+            ],
+            vivado_ip_path,
+            vivado_ip_text,
+        }
+    })
+}
+
+fn collect_referenced_primitive_names(
+    lucids: &[PathBuf],
+    sv_texts: &[(PathBuf, String)],
+    stubs: &CorpusStubs,
+) -> HashSet<String> {
+    let is_primitive = |name: &str| {
+        stubs
+            .primitives
+            .iter()
+            .any(|stub| stub.modules.contains_key(name))
+    };
+    let mut names = HashSet::new();
+    for path in lucids {
+        let text = fs::read_to_string(path).unwrap();
+        for instance in lucid_syntax::parse(&text)
+            .syntax_node()
+            .descendants()
+            .filter_map(lucid_syntax::ast::ModuleInst::cast)
+        {
+            if let Some(name) = instance.module_name() {
+                let text = name.text();
+                if is_primitive(&text) {
+                    names.insert(text);
+                }
+            }
+        }
+    }
+    if !sv_texts.is_empty() {
+        let sources: Vec<_> = sv_texts
+            .iter()
+            .enumerate()
+            .map(|(index, (path, text))| SvSource {
+                file: FileId(index as u32 + 1),
+                path: path.clone(),
+                text: text.clone(),
+            })
+            .collect();
+        let analysis = analyze(
+            &sources,
+            &[],
+            &SvOptions {
+                lint: false,
+                ..SvOptions::default()
+            },
+        );
+        for occurrence in &analysis.occurrences {
+            if let SvSymbolKey::Module(name) = &occurrence.key
+                && is_primitive(name)
+            {
+                names.insert(name.clone());
+            }
+        }
+    }
+    names
+}
+
+fn sliced_stub_sources(
+    stubs: &CorpusStubs,
+    referenced: &HashSet<String>,
+    first_id: u32,
+) -> Vec<SvSource> {
+    let mut sources = vec![SvSource {
+        file: FileId(first_id),
+        path: stubs.vivado_ip_path.clone(),
+        text: stubs.vivado_ip_text.clone(),
+    }];
+    let mut next_id = first_id + 1;
+    for stub in &stubs.primitives {
+        let mut ranges: Vec<Range<usize>> = referenced
+            .iter()
+            .filter_map(|name| stub.modules.get(name).cloned())
+            .collect();
+        if ranges.is_empty() {
+            continue;
+        }
+        ranges.sort_by_key(|range| range.start);
+        let capacity = stub.preamble.len() + ranges.iter().map(|r| r.len() + 1).sum::<usize>();
+        let mut snippet = String::with_capacity(capacity);
+        snippet.push_str(&stub.text[stub.preamble.clone()]);
+        for range in ranges {
+            snippet.push('\n');
+            snippet.push_str(&stub.text[range]);
+        }
+        sources.push(SvSource {
+            file: FileId(next_id),
+            path: stub.path.clone(),
+            text: snippet,
+        });
+        next_id += 1;
+    }
+    sources
 }
 
 fn collect_sources(root: &Path, output: &mut Vec<PathBuf>) {
@@ -48,10 +218,11 @@ fn collect_sources(root: &Path, output: &mut Vec<PathBuf>) {
     }
 }
 
-fn project_sources(
+fn project_sources_with(
     lucids: &[PathBuf],
     sv_modules: &[SvModule],
     top: Option<String>,
+    options: &TranslateOptions,
 ) -> CorpusProject {
     let db = AnalysisDatabase::default();
     let sources = lucids
@@ -71,7 +242,7 @@ fn project_sources(
         .map(|module| ExternalModule::new(&db, sv_interface(module), None))
         .collect();
     let project = Project::new(&db, sources, Vec::new(), externals, top);
-    let translation = lucid_sv::translate(&db, project);
+    let translation = lucid_sv::translate_with(&db, project, options);
     let errors: Vec<_> = translation
         .diagnostics
         .iter()
@@ -85,24 +256,46 @@ fn project_sources(
     }
 }
 
-fn interface_modules(systemverilog: &[PathBuf], library_root: &Path) -> Vec<SvModule> {
-    let mut paths = systemverilog.to_vec();
-    paths.extend([
-        library_root.join("primitives/xilinx_7series/stubs.v"),
-        library_root.join("primitives/ice40/stubs.v"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../alchitry_project/test_data/externs/vivado_ip_stubs.sv"),
-    ]);
-    let sources: Vec<_> = paths
+fn project_sources(
+    lucids: &[PathBuf],
+    sv_modules: &[SvModule],
+    top: Option<String>,
+) -> CorpusProject {
+    project_sources_with(lucids, sv_modules, top, &TranslateOptions::default())
+}
+
+fn interface_modules(
+    lucids: &[PathBuf],
+    systemverilog: &[PathBuf],
+    library_root: &Path,
+) -> (Vec<SvModule>, HashSet<String>) {
+    let stubs = corpus_stubs(library_root);
+    let sv_texts: Vec<_> = systemverilog
         .iter()
+        .map(|path| (path.clone(), fs::read_to_string(path).unwrap()))
+        .collect();
+    let referenced = collect_referenced_primitive_names(lucids, &sv_texts, stubs);
+    let mut sources: Vec<_> = sv_texts
+        .into_iter()
         .enumerate()
-        .map(|(index, path)| SvSource {
+        .map(|(index, (path, text))| SvSource {
             file: FileId(index as u32 + 1),
-            path: path.clone(),
-            text: fs::read_to_string(path).unwrap(),
+            path,
+            text,
         })
         .collect();
-    analyze(&sources, &[], &SvOptions::default()).modules
+    let next_id = sources.len() as u32 + 1;
+    sources.extend(sliced_stub_sources(stubs, &referenced, next_id));
+    let modules = analyze(
+        &sources,
+        &[],
+        &SvOptions {
+            lint: false,
+            ..SvOptions::default()
+        },
+    )
+    .modules;
+    (modules, referenced)
 }
 
 fn sv_interface(module: &SvModule) -> ModuleInterface {
@@ -168,15 +361,10 @@ fn assert_sv_reanalyzes_without_errors(
     generated: Vec<(String, String)>,
     original_sv: &[PathBuf],
     library_root: &Path,
+    referenced_primitives: &HashSet<String>,
 ) -> SvAnalysis {
-    let mut paths = original_sv.to_vec();
-    paths.extend([
-        library_root.join("primitives/xilinx_7series/stubs.v"),
-        library_root.join("primitives/ice40/stubs.v"),
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../alchitry_project/test_data/externs/vivado_ip_stubs.sv"),
-    ]);
-    let mut sources: Vec<_> = paths
+    let stubs = corpus_stubs(library_root);
+    let mut sources: Vec<_> = original_sv
         .iter()
         .enumerate()
         .map(|(index, path)| SvSource {
@@ -185,6 +373,10 @@ fn assert_sv_reanalyzes_without_errors(
             text: fs::read_to_string(path).unwrap(),
         })
         .collect();
+    let stub_start = sources.len() as u32 + 1;
+    let stub_sources = sliced_stub_sources(stubs, referenced_primitives, stub_start);
+    let skip_ids: HashSet<FileId> = stub_sources.iter().map(|s| s.file).collect();
+    sources.extend(stub_sources);
     let generated_id_start = sources.len() as u32 + 1;
     sources.extend(
         generated
@@ -197,7 +389,14 @@ fn assert_sv_reanalyzes_without_errors(
             }),
     );
 
-    let analysis = analyze(&sources, &[], &SvOptions::default());
+    let analysis = analyze(
+        &sources,
+        &[],
+        &SvOptions {
+            skip_diagnostics_files: skip_ids,
+            ..SvOptions::default()
+        },
+    );
     let errors: Vec<_> = analysis
         .diagnostics
         .iter()
@@ -530,10 +729,10 @@ fn component_library_translates_and_reanalyzes_without_errors() {
         })
         .cloned()
         .collect();
-    let external_modules = interface_modules(&systemverilog, &library_root);
+    let (external_modules, referenced) = interface_modules(&lucids, &systemverilog, &library_root);
     let corpus = project_sources(&lucids, &external_modules, None);
     let generated = generated_sources(&corpus.translation);
-    assert_sv_reanalyzes_without_errors(generated, &systemverilog, &library_root);
+    assert_sv_reanalyzes_without_errors(generated, &systemverilog, &library_root, &referenced);
 }
 
 struct ExampleProjectFiles {
@@ -543,16 +742,61 @@ struct ExampleProjectFiles {
     systemverilog: Vec<PathBuf>,
 }
 
+fn collect_alp_sources(
+    project_root: &Path,
+    components_root: &Path,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let alp_path = fs::read_dir(project_root)
+        .unwrap()
+        .map(Result::unwrap)
+        .map(|entry| entry.path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "alp"))
+        .unwrap_or_else(|| panic!("missing .alp file in {}", project_root.display()));
+    let alp: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&alp_path).unwrap()).unwrap();
+    let mut lucids = Vec::new();
+    let mut systemverilog = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(entries) = alp
+        .get("project")
+        .and_then(|p| p.get("sourceFiles"))
+        .and_then(|s| s.as_array())
+    {
+        for entry in entries {
+            let Some(file) = entry.get("file") else {
+                continue;
+            };
+            let Some(kind) = file.get("type").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(rel) = file.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let resolved = match kind {
+                "DiskFile" => project_root.join(rel),
+                "Component" => components_root.join(rel),
+                _ => continue,
+            };
+            if !seen.insert(resolved.clone()) {
+                continue;
+            }
+            match resolved.extension().and_then(|ext| ext.to_str()) {
+                Some("luc") => lucids.push(resolved),
+                Some("v" | "sv") => systemverilog.push(resolved),
+                _ => {}
+            }
+        }
+    }
+    lucids.sort();
+    systemverilog.sort();
+    (lucids, systemverilog)
+}
+
 fn collect_example_projects() -> Vec<ExampleProjectFiles> {
     let library_root =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library");
     let components = library_root.join("components");
-    let mut component_files = Vec::new();
-    collect_sources(&components, &mut component_files);
-    let component_names: HashSet<_> = component_files
-        .iter()
-        .filter_map(|path| path.file_name().map(|name| name.to_os_string()))
-        .collect();
     let projects_root = library_root.join("projects/Lucid");
     let mut projects: Vec<_> = fs::read_dir(&projects_root)
         .unwrap()
@@ -565,33 +809,7 @@ fn collect_example_projects() -> Vec<ExampleProjectFiles> {
     projects
         .into_iter()
         .map(|project_root| {
-            let source_root = project_root.join("source");
-            let mut project_files = Vec::new();
-            collect_sources(&source_root, &mut project_files);
-            let mut lucids = Vec::new();
-            let mut systemverilog = Vec::new();
-            for path in project_files {
-                let Some(name) = path.file_name() else {
-                    continue;
-                };
-                if component_names.contains(name) {
-                    continue;
-                }
-                match path.extension().and_then(|extension| extension.to_str()) {
-                    Some("luc") => lucids.push(path),
-                    Some("v" | "sv") => systemverilog.push(path),
-                    _ => {}
-                }
-            }
-            for path in &component_files {
-                match path.extension().and_then(|extension| extension.to_str()) {
-                    Some("luc") => lucids.push(path.clone()),
-                    Some("v" | "sv") => systemverilog.push(path.clone()),
-                    _ => {}
-                }
-            }
-            lucids.sort();
-            systemverilog.sort();
+            let (lucids, systemverilog) = collect_alp_sources(&project_root, &components);
             ExampleProjectFiles {
                 library_root: library_root.clone(),
                 project_root,
@@ -602,10 +820,39 @@ fn collect_example_projects() -> Vec<ExampleProjectFiles> {
         .collect()
 }
 
+fn run_parallel_examples<F: Fn(&ExampleProjectFiles) + Sync>(
+    examples: &[ExampleProjectFiles],
+    f: F,
+) {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .min(examples.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(example) = examples.get(idx) else {
+                        break;
+                    };
+                    f(example);
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn example_projects_translate_with_elaborated_parity() {
-    for example in collect_example_projects() {
-        let external_modules = interface_modules(&example.systemverilog, &example.library_root);
+    let examples = collect_example_projects();
+    run_parallel_examples(&examples, |example| {
+        let (external_modules, referenced) = interface_modules(
+            &example.lucids,
+            &example.systemverilog,
+            &example.library_root,
+        );
         let corpus = project_sources(
             &example.lucids,
             &external_modules,
@@ -622,43 +869,38 @@ fn example_projects_translate_with_elaborated_parity() {
             generated,
             &example.systemverilog,
             &example.library_root,
+            &referenced,
         );
         assert_elaborated_parity(&corpus, &sv);
-    }
+    });
 }
 
 #[test]
 fn example_projects_translate_for_simulation_and_compile_with_icarus() {
     let icarus = available_icarus();
-    for example in collect_example_projects() {
-        let external_modules = interface_modules(&example.systemverilog, &example.library_root);
-        let corpus = project_sources(
+    let examples = collect_example_projects();
+    let sim_options = TranslateOptions {
+        simulation: true,
+        ..Default::default()
+    };
+    run_parallel_examples(&examples, |example| {
+        let (external_modules, referenced) = interface_modules(
+            &example.lucids,
+            &example.systemverilog,
+            &example.library_root,
+        );
+        let corpus = project_sources_with(
             &example.lucids,
             &external_modules,
             Some("alchitry_top".to_owned()),
+            &sim_options,
         );
-        let simulation = lucid_sv::translate_with(
-            &corpus.db,
-            corpus.project,
-            &lucid_sv::TranslateOptions {
-                simulation: true,
-                ..Default::default()
-            },
-        );
-        let errors = simulation
-            .diagnostics
-            .iter()
-            .filter(|diagnostic| diagnostic.severity == Severity::Error)
-            .collect::<Vec<_>>();
-        assert!(
-            errors.is_empty(),
-            "simulation translator errors: {errors:#?}"
-        );
-        let generated = generated_sources(&simulation);
+        let generated = generated_sources(&corpus.translation);
         assert_sv_reanalyzes_without_errors(
             generated.clone(),
             &example.systemverilog,
             &example.library_root,
+            &referenced,
         );
         if let Some(toolchain) = &icarus {
             assert_icarus_compiles(
@@ -670,7 +912,17 @@ fn example_projects_translate_for_simulation_and_compile_with_icarus() {
                 toolchain,
             );
         }
-    }
+    });
+}
+
+fn slang_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        std::process::Command::new("slang")
+            .arg("--version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    })
 }
 
 /// Compiles the translated project with slang, when it is installed, as an independent check.
@@ -680,14 +932,7 @@ fn assert_slang_compiles(
     original_sv: &[PathBuf],
     library_root: &Path,
 ) {
-    let Ok(version) = std::process::Command::new("slang")
-        .arg("--version")
-        .output()
-    else {
-        eprintln!("slang is not installed; skipping the slang compile check");
-        return;
-    };
-    if !version.status.success() {
+    if !slang_available() {
         return;
     }
     let project = project_root
@@ -792,11 +1037,15 @@ fn assert_icarus_compiles(
             _ => None,
         }
     }));
+    let mut has_glbl = false;
     for (index, (name, text)) in ComponentLibrary::default()
         .primitive_models(None, &module_names)
         .into_iter()
         .enumerate()
     {
+        if name == "glbl.v" || name.ends_with("/glbl.v") {
+            has_glbl = true;
+        }
         let path = output_root.join(format!("primitive_{index}_{name}"));
         fs::write(&path, text).unwrap();
         sources.push(path);
@@ -808,9 +1057,11 @@ fn assert_icarus_compiles(
         .arg("-g2012")
         .arg("-i")
         .arg("-s")
-        .arg("alchitry_top")
-        .arg("-s")
-        .arg("glbl")
+        .arg("alchitry_top");
+    if has_glbl {
+        command.arg("-s").arg("glbl");
+    }
+    command
         .arg("-o")
         .arg(&executable)
         .arg("-I")

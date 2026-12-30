@@ -41,11 +41,13 @@ impl Workspace {
         };
         if source.language == Language::Lucid {
             let _ = self.diagnostics();
-            return lucid_analysis::lucid_completions(
+            let primitive_names = self.primitive_module_names();
+            return lucid_analysis::lucid_completions_with_extra_modules(
                 &self.db,
                 self.project,
                 source.source,
                 offset,
+                &primitive_names,
             )
             .into_iter()
             .map(|completion| WorkspaceCompletion {
@@ -193,6 +195,16 @@ impl Workspace {
             candidates
                 .entry(name)
                 .or_insert_with(|| (kind, detail.to_owned()));
+        }
+        if matches!(
+            source.language,
+            Language::SystemVerilog | Language::SystemVerilogHeader
+        ) {
+            for name in self.primitive_module_names() {
+                candidates
+                    .entry(name)
+                    .or_insert_with(|| (CompletionKind::Module, "Module".to_owned()));
+            }
         }
         let mut completions = candidates
             .into_iter()

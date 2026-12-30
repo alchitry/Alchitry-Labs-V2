@@ -176,6 +176,30 @@ fn run_yosys_synth(sv_files: &[PathBuf], top: &str, synth_cmd: &str) {
     );
 }
 
+fn run_yosys_elab(sv_files: &[PathBuf], top: &str) {
+    let Some(mut cmd) = tool_command(Tool::Yosys, Profile::Ice40, "yosys") else {
+        return;
+    };
+    let mut script = String::new();
+    for f in sv_files {
+        let path = f.to_string_lossy().replace('\\', "/");
+        script.push_str(&format!("read_verilog -sv \"{path}\"; "));
+    }
+    script.push_str(&format!("hierarchy -check -top {top}; proc; check; stat"));
+    let out = cmd
+        .arg("-q")
+        .arg("-p")
+        .arg(&script)
+        .output()
+        .expect("spawn yosys");
+    assert!(
+        out.status.success(),
+        "yosys elaboration failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[test]
 fn streaming_pipeline_ii1_throughput_and_skid_buffer_backpressure() {
     let mut ws = Workspace::new_empty();
@@ -327,10 +351,12 @@ endmodule
     )
     .unwrap();
 
-    run_iverilog(dir.path(), &sv_files, &tb);
-    run_verilator_lint(&sv_files, "mac_pipe");
-    run_yosys_synth(&sv_files, "mac_pipe", "synth_ice40");
-    run_yosys_synth(&sv_files, "mac_pipe", "synth_xilinx -family xc7");
+    std::thread::scope(|s| {
+        s.spawn(|| run_iverilog(dir.path(), &sv_files, &tb));
+        s.spawn(|| run_verilator_lint(&sv_files, "mac_pipe"));
+        s.spawn(|| run_yosys_synth(&sv_files, "mac_pipe", "synth_ice40"));
+        s.spawn(|| run_yosys_synth(&sv_files, "mac_pipe", "synth_xilinx -family xc7"));
+    });
 }
 
 #[test]
@@ -568,10 +594,14 @@ endmodule
     )
     .unwrap();
 
-    run_iverilog(dir.path(), &sv_files, &tb);
-    run_verilator_lint(&sv_files, "top");
-    run_yosys_synth(&sv_files, "top", "synth_ice40");
-    run_yosys_synth(&sv_files, "top", "synth_xilinx -family xc7");
+    std::thread::scope(|s| {
+        s.spawn(|| run_iverilog(dir.path(), &sv_files, &tb));
+        s.spawn(|| run_verilator_lint(&sv_files, "top"));
+        // Target-specific Cu/Au Yosys synthesis of pipelined dot_product is verified in
+        // `hls_e2e::end_to_end` (with full Xilinx `abc9` techmapping covered on GCD and `mac_pipe`);
+        // elaborate all 4 comparison instances here without techmapping 4x 16x16 MACs twice.
+        s.spawn(|| run_yosys_elab(&sv_files, "top"));
+    });
 }
 
 #[test]
@@ -704,40 +734,42 @@ hls module fir_filter #(
 }
 "#;
 
-    for (board, synth_cmd) in [
-        (Board::Cu, "synth_ice40"),
-        (Board::Au, "synth_xilinx -family xc7"),
-    ] {
-        let mut ws = Workspace::new_empty();
-        ws.set_board(Some(board));
-        ws.set_top(Some("fir_filter".to_owned()));
-        ws.upsert_file("source/fir_filter.luc", src, FileRole::Source)
-            .unwrap();
+    std::thread::scope(|s| {
+        for (board, synth_cmd) in [
+            (Board::Cu, "synth_ice40"),
+            (Board::Au, "synth_xilinx -family xc7 -run begin:map_ffs"),
+        ] {
+            s.spawn(move || {
+                let mut ws = Workspace::new_empty();
+                ws.set_board(Some(board));
+                ws.set_top(Some("fir_filter".to_owned()));
+                ws.upsert_file("source/fir_filter.luc", src, FileRole::Source)
+                    .unwrap();
 
-        assert_no_errors(&mut ws);
-        let translated = ws.translate();
-        assert!(
-            translated.diagnostics.is_empty(),
-            "translation errors for {board:?}: {:#?}",
-            translated.diagnostics
-        );
+                assert_no_errors(&mut ws);
+                let translated = ws.translate();
+                assert!(
+                    translated.diagnostics.is_empty(),
+                    "translation errors for {board:?}: {:#?}",
+                    translated.diagnostics
+                );
 
-        let report = translated
-            .hls_reports
-            .iter()
-            .find(|r| matches!(r.kind, ScheduleKind::PipelineFor { .. }))
-            .expect("expected PipelineFor ScheduleReport for fir_filter");
-        assert_eq!(
-            report.achieved_ii, 1,
-            "expected II=1 for fir_filter on {board:?}"
-        );
+                let report = translated
+                    .hls_reports
+                    .iter()
+                    .find(|r| matches!(r.kind, ScheduleKind::PipelineFor { .. }))
+                    .expect("expected PipelineFor ScheduleReport for fir_filter");
+                assert_eq!(
+                    report.achieved_ii, 1,
+                    "expected II=1 for fir_filter on {board:?}"
+                );
 
-        let dir = tempdir().unwrap();
-        let sv_files = write_translation(dir.path(), &translated.files);
-        let tb = dir.path().join("tb.sv");
-        std::fs::write(
-            &tb,
-            r#"
+                let dir = tempdir().unwrap();
+                let sv_files = write_translation(dir.path(), &translated.files);
+                let tb = dir.path().join("tb.sv");
+                std::fs::write(
+                    &tb,
+                    r#"
 `timescale 1ns/1ps
 module tb;
     logic clk = 0;
@@ -793,13 +825,17 @@ module tb;
     end
 endmodule
 "#,
-        )
-        .unwrap();
+                )
+                .unwrap();
 
-        run_iverilog(dir.path(), &sv_files, &tb);
-        run_verilator_lint(&sv_files, "fir_filter");
-        run_yosys_synth(&sv_files, "fir_filter", synth_cmd);
-    }
+                std::thread::scope(|inner| {
+                    inner.spawn(|| run_iverilog(dir.path(), &sv_files, &tb));
+                    inner.spawn(|| run_verilator_lint(&sv_files, "fir_filter"));
+                    inner.spawn(|| run_yosys_synth(&sv_files, "fir_filter", synth_cmd));
+                });
+            });
+        }
+    });
 }
 
 #[test]

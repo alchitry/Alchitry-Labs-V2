@@ -21,7 +21,9 @@ use crate::{
     workspace::WorkspaceShell,
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{
+    TestDirectory, fast_click, fast_input, fast_press, open_project_for_ui_test, project, workspace,
+};
 
 fn mod_key(key: &str) -> String {
     if cfg!(target_os = "macos") {
@@ -294,8 +296,7 @@ fn simulation_panel_scope_filter_and_console_timestamp_jump_cursor(cx: &mut Test
         panel.update(cx, |panel, cx| panel.select_test(0, cx));
         window.render_frame(cx);
 
-        window.click("sim-scope-internal", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-scope-internal", cx);
         assert_eq!(
             shell
                 .read(cx)
@@ -516,7 +517,7 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
                 state.set_selected_range(start..(start + "wide_console_segment_".len()), cx);
             });
             window.render_frame(cx);
-            window.press("secondary-c", cx);
+            fast_press(window, "secondary-c", cx);
             assert_eq!(
                 cx.read_from_clipboard().and_then(|item| item.text()),
                 Some("wide_console_segment_".to_owned()),
@@ -538,7 +539,7 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
             assert!(window.try_find_by_label("Copy").is_some());
             assert!(window.try_find_by_label("Select All").is_some());
             let wrap_item = window.find_by_label("Wrap Lines");
-            window.click(wrap_item.path().last().unwrap().clone(), cx);
+            fast_click(window, wrap_item.path().last().unwrap().clone(), cx);
         })
         .unwrap();
     }
@@ -595,7 +596,7 @@ fn simulation_console_scrolls_horizontally_and_toggles_line_wrap_via_context_men
         cx.update_window(window_handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let wrap_item = window.find_by_label("Wrap Lines");
-            window.click(wrap_item.path().last().unwrap().clone(), cx);
+            fast_click(window, wrap_item.path().last().unwrap().clone(), cx);
         })
         .unwrap();
         cx.run_until_parked();
@@ -639,7 +640,7 @@ fn simulation_panel_run_all_rerun_and_cancel_do_not_double_lease(cx: &mut TestAp
 
         // Clicking Re-run inside SimulationPanel must defer shell update so WorkspaceShell::notify_panels
         // does not panic with a double lease on SimulationPanel.
-        window.click("sim-panel-rerun", cx);
+        fast_click(window, "sim-panel-rerun", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -648,7 +649,7 @@ fn simulation_panel_run_all_rerun_and_cancel_do_not_double_lease(cx: &mut TestAp
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("sim-panel-cancel").is_some());
-        window.click("sim-panel-cancel", cx);
+        fast_click(window, "sim-panel-cancel", cx);
     })
     .unwrap();
     // Complete the cancelled job so the panel returns to idle before clicking Run All.
@@ -660,7 +661,7 @@ fn simulation_panel_run_all_rerun_and_cancel_do_not_double_lease(cx: &mut TestAp
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("sim-panel-run-all").is_some());
-        window.click("sim-panel-run-all", cx);
+        fast_click(window, "sim-panel-run-all", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -835,18 +836,15 @@ fn interactive_simulator_dispatches_reset_button_dip_and_transport_commands(
         }
 
         // Pause -> overlay appears; Resume -> overlay disappears; Restart -> sends Restart.
-        window.click("board-sim-pause", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-pause", cx);
         assert!(!panel.read(cx).is_running());
         assert!(window.try_find("board-sim-paused-overlay").is_some());
 
-        window.click("board-sim-play", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-play", cx);
         assert!(panel.read(cx).is_running());
         assert!(window.try_find("board-sim-paused-overlay").is_none());
 
-        window.click("board-sim-restart", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-restart", cx);
 
         let commands = panel.read(cx).sent_commands.borrow().clone();
         assert_eq!(
@@ -951,8 +949,7 @@ fn interactive_simulator_displays_crashed_overlay_and_recovers_on_restart(cx: &m
         assert!(window.try_find("board-sim-rate-readout").is_none());
         assert_eq!(window.find("board-sim-play").disabled(), Some(true));
 
-        window.click("board-sim-crash-restart", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-crash-restart", cx);
 
         assert!(panel.read(cx).is_running());
         assert!(window.try_find("board-sim-crashed-overlay").is_none());
@@ -974,10 +971,9 @@ fn interactive_simulator_clock_rate_input_dispatches_set_rate_and_validates(
     // Enter a new valid clock rate (25000 Hz) and verify SetRate is dispatched.
     cx.update_window(window_handle.into(), |_, window, cx| {
         assert!(window.try_find("board-sim-rate-input").is_some());
-        window.click("board-sim-rate-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("25000", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-rate-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "25000", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -991,10 +987,9 @@ fn interactive_simulator_clock_rate_input_dispatches_set_rate_and_validates(
         assert_ne!(window.find("board-sim-restart").disabled(), Some(true));
 
         // Enter an invalid rate ("0") and verify restart button becomes disabled without sending SetRate(0).
-        window.click("board-sim-rate-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("0", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-rate-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "0", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1090,18 +1085,14 @@ fn interactive_simulator_stepping_buttons_enable_when_paused_and_dispatch_step(
         assert_eq!(window.find("board-sim-step-100").disabled(), Some(true));
 
         // Pause -> stepping buttons become enabled and advance cycle count.
-        window.click("board-sim-pause", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-pause", cx);
         assert_ne!(window.find("board-sim-step-1").disabled(), Some(true));
         assert_ne!(window.find("board-sim-step-10").disabled(), Some(true));
         assert_ne!(window.find("board-sim-step-100").disabled(), Some(true));
 
-        window.click("board-sim-step-1", cx);
-        window.render_frame(cx);
-        window.click("board-sim-step-10", cx);
-        window.render_frame(cx);
-        window.click("board-sim-step-100", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-step-1", cx);
+        fast_click(window, "board-sim-step-10", cx);
+        fast_click(window, "board-sim-step-100", cx);
 
         assert_eq!(panel.read(cx).total_cycles(), 611);
         assert_eq!(
@@ -1208,8 +1199,7 @@ fn interactive_simulator_keyboard_controls_buttons_reset_pause_and_step(cx: &mut
 
         // Focusing the rate or capture-duration inputs suppresses board keyboard shortcuts.
         let count_before = panel.read(cx).sent_commands.borrow().len();
-        window.click("board-sim-rate-input", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-rate-input", cx);
         send_key(window, cx, "r", Some("r"), true);
         send_key(window, cx, "p", Some("p"), true);
         assert_eq!(
@@ -1218,11 +1208,9 @@ fn interactive_simulator_keyboard_controls_buttons_reset_pause_and_step(cx: &mut
             "keyboard bindings must not fire while the rate input is focused"
         );
 
-        window.click("board-sim-pause", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-pause", cx);
         let count_paused = panel.read(cx).sent_commands.borrow().len();
-        window.click("board-sim-capture-seconds-input", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-capture-seconds-input", cx);
         send_key(window, cx, ".", Some("."), true);
         send_key(window, cx, "r", Some("r"), true);
         send_key(window, cx, "p", Some("p"), true);
@@ -1283,8 +1271,7 @@ fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut T
         assert!(window.try_find("board-sim-uart-drawer").is_none());
 
         // Open Virtual UART pane: appears in a vertical split on the right of the board.
-        window.click("board-sim-uart-toggle", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-uart-toggle", cx);
         let stage_bounds = window.find("board-sim-stage").bounds();
         let uart_bounds = window.find("board-sim-uart-drawer").bounds();
         assert!(
@@ -1307,8 +1294,7 @@ fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut T
         assert_eq!(uart_editor.read(cx).value().as_ref(), "Boot OK\n");
 
         // Clear log clears both backing buffer and displayed terminal editor.
-        window.click("board-sim-uart-clear", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-uart-clear", cx);
         assert_eq!(panel.read(cx).uart_rx_text(), "");
         assert_eq!(uart_editor.read(cx).value().as_ref(), "");
 
@@ -1322,10 +1308,9 @@ fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut T
         assert_eq!(uart_editor.read(cx).value().as_ref(), "YO\n");
 
         // Configure divider to 50 cyc/bit.
-        window.click("board-sim-uart-cpb-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("50", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-uart-cpb-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "50", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1359,8 +1344,7 @@ fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut T
 
         // Paste text via Ctrl/Cmd+V queues normalized bytes directly to UART.
         cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("Justin\r\n".to_owned()));
-        window.press(&mod_key("v"), cx);
-        window.render_frame(cx);
+        fast_press(window, &mod_key("v"), cx);
 
         let commands = panel.read(cx).sent_commands.borrow().clone();
         assert_eq!(
@@ -1390,7 +1374,7 @@ fn interactive_simulator_virtual_uart_displays_rx_clears_and_sends_tx(cx: &mut T
             state.set_selected_range(0..2, cx);
         });
         window.render_frame(cx);
-        window.press(&mod_key("c"), cx);
+        fast_press(window, &mod_key("c"), cx);
         assert_eq!(
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("YO".to_owned())
@@ -1426,8 +1410,7 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         );
 
         // Default 1 s starts live duration capture, switches button to Stop Capture, and does not open SimulationPanel yet.
-        window.click("board-sim-capture-wave", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-capture-wave", cx);
 
         let commands = panel.read(cx).sent_commands.borrow().clone();
         assert_eq!(commands.len(), 1);
@@ -1468,8 +1451,7 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         assert_eq!(shell.read(cx).simulation_panels.len(), 0);
 
         // Clicking Stop Capture while active dispatches StopCapture.
-        window.click("board-sim-capture-wave", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-capture-wave", cx);
         assert_eq!(
             panel.read(cx).sent_commands.borrow().last(),
             Some(&SimCommand::StopCapture)
@@ -1496,18 +1478,16 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         assert_eq!(shell.read(cx).simulation_panels.len(), 0);
 
         // Enter a custom fractional duration (0.25 s) -> dispatches 250 ms live capture.
-        window.click("board-sim-capture-seconds-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("0.25", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-capture-seconds-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "0.25", cx);
     })
     .unwrap();
     cx.run_until_parked();
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("board-sim-capture-wave", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-capture-wave", cx);
 
         let commands = panel.read(cx).sent_commands.borrow().clone();
         assert_eq!(commands.len(), 3);
@@ -1520,15 +1500,13 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         ));
 
         // Reset capture #2 via Restart so controls re-enable on the same tab.
-        window.click("board-sim-restart", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-restart", cx);
         assert!(window.try_find_by_label("Capture Wave").is_some());
 
         // Invalid duration ("0") disables Capture Wave.
-        window.click("board-sim-capture-seconds-input", cx);
-        window.press(&mod_key("a"), cx);
-        window.input("0", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-capture-seconds-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "0", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1538,11 +1516,9 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         assert_eq!(window.find("board-sim-capture-wave").disabled(), Some(true));
 
         // Quick-select preset ("2 s") updates the input and re-enables Capture Wave.
-        window.click("board-sim-capture-presets", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-capture-presets", cx);
         let preset_item = window.find_by_label("2 s");
-        window.click(preset_item.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(window, preset_item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1561,12 +1537,10 @@ fn interactive_simulator_capture_wave_dispatches_command_and_opens_simulation_pa
         assert_ne!(window.find("board-sim-capture-wave").disabled(), Some(true));
 
         // Clicking Capture Wave while paused starts capture and automatically resumes simulation.
-        window.click("board-sim-pause", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-pause", cx);
         assert!(!panel.read(cx).is_running());
 
-        window.click("board-sim-capture-wave", cx);
-        window.render_frame(cx);
+        fast_click(window, "board-sim-capture-wave", cx);
         assert!(panel.read(cx).is_running());
 
         let commands = panel.read(cx).sent_commands.borrow().clone();
@@ -1842,8 +1816,7 @@ fn waveform_decodes_lucid_fsm_state_names_and_supports_raw_radix_override(cx: &m
 
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("sim-scope-internal", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-scope-internal", cx);
 
         let sim = shell.read(cx).shared.simulation.borrow();
         let wave = sim.selected_waveform().expect("loaded waveform").clone();
@@ -2032,8 +2005,7 @@ fn waveform_value_search_jumps_cursor_for_hex_bin_dec_and_fsm_state_names(cx: &m
             input.set_value("TX_BYTE", window, cx);
         });
         window.render_frame(cx);
-        window.click("sim-value-search-next", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(20_000)
@@ -2044,14 +2016,12 @@ fn waveform_value_search_jumps_cursor_for_hex_bin_dec_and_fsm_state_names(cx: &m
             input.set_value("IDLE", window, cx);
         });
         window.render_frame(cx);
-        window.click("sim-value-search-next", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(40_000)
         );
-        window.click("sim-value-search-prev", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-value-search-prev", cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(0)
@@ -2069,20 +2039,17 @@ fn waveform_value_search_jumps_cursor_for_hex_bin_dec_and_fsm_state_names(cx: &m
             input.set_value("0x1A", window, cx);
         });
         window.render_frame(cx);
-        window.click("sim-value-search-next", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(10_000)
         );
-        window.click("sim-value-search-next", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(30_000)
         );
-        window.click("sim-value-search-prev", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-value-search-prev", cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(10_000)
@@ -2093,8 +2060,7 @@ fn waveform_value_search_jumps_cursor_for_hex_bin_dec_and_fsm_state_names(cx: &m
             input.set_value("0b01000010", window, cx);
         });
         window.render_frame(cx);
-        window.click("sim-value-search-next", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(20_000)
@@ -2106,8 +2072,7 @@ fn waveform_value_search_jumps_cursor_for_hex_bin_dec_and_fsm_state_names(cx: &m
         });
         window.render_frame(cx);
         assert!(window.try_find("sim-value-search-status").is_some());
-        window.click("sim-value-search-next", cx);
-        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(20_000)
@@ -2218,8 +2183,7 @@ fn simulation_panel_expands_multibit_signal_into_individual_bits(cx: &mut TestAp
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
         // Select the Python test (3 Ports: clk 1b, rst 1b, value 4b).
-        window.click(("sim-test-row", 0usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("sim-test-row", 0usize), cx);
 
         // Ports group header is row 0; clk (1b) = row 1, rst (1b) = row 2, value (4b) = row 3.
         assert!(window.try_find(("sim-signal-expand", 1usize)).is_none());
@@ -2228,8 +2192,7 @@ fn simulation_panel_expands_multibit_signal_into_individual_bits(cx: &mut TestAp
         assert!(window.try_find(("sim-signal-row", 4usize)).is_none());
 
         // Clicking expand on `value` reveals its 4 individual bit rows (rows 4..=7).
-        window.click(("sim-signal-expand", 3usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("sim-signal-expand", 3usize), cx);
         assert!(
             shell
                 .read(cx)
@@ -2245,8 +2208,7 @@ fn simulation_panel_expands_multibit_signal_into_individual_bits(cx: &mut TestAp
         assert!(window.try_find(("sim-signal-row", 8usize)).is_none());
 
         // Clicking expand again collapses the bit rows.
-        window.click(("sim-signal-expand", 3usize), cx);
-        window.render_frame(cx);
+        fast_click(window, ("sim-signal-expand", 3usize), cx);
         assert!(window.try_find(("sim-signal-row", 4usize)).is_none());
     })
     .unwrap();

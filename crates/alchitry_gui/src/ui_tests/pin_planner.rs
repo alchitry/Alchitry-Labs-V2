@@ -13,11 +13,10 @@ use crate::{
         PinPlannerRedo, PinPlannerUndo,
         model::{PinBankKind, PinFilter, PinStatus, PortRowStatus, line_number_at},
     },
-    services::project::ProjectSession,
     theme::LabsTheme,
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, workspace};
+use super::support::{TestDirectory, fast_click, fast_input, open_project_for_ui_test, workspace};
 
 fn pin_planner_test_project() -> (TestDirectory, PathBuf, PathBuf) {
     let directory = TestDirectory::new();
@@ -26,14 +25,13 @@ fn pin_planner_test_project() -> (TestDirectory, PathBuf, PathBuf) {
         .into_iter()
         .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
         .unwrap();
-    let session = ProjectSession::create(
-        &template,
+    let project_path = alchitry_library::create_project(
+        &template.id,
         "Pin Planner Project",
         Board::AuV2T35,
         directory.0.join("project"),
     )
     .unwrap();
-    let project_path = session.info.path.clone();
     let project_root = project_path.parent().unwrap();
 
     // Extend top-level ports with an unassigned output and a conflicting output.
@@ -108,10 +106,9 @@ fn pin_planner_opens_shows_conflicts_assigns_on_map_and_clears_conflict(cx: &mut
 
     // Open the Pin Planner through the application menu.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("application-menu", cx);
+        fast_click(window, "application-menu", cx);
         let item = window.within("popup-menu").find_by_label("Pin Planner");
-        window.click(item.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(window, item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -190,16 +187,13 @@ fn pin_planner_opens_shows_conflicts_assigns_on_map_and_clears_conflict(cx: &mut
     // Filter to Unassigned and verify only extra_sig is visible, then click Pick on extra_sig
     // and click free pin A3 on the visual board map.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("pin-filter-unassigned", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-unassigned", cx);
         assert_eq!(planner.read(cx).filter, PinFilter::Unassigned);
 
-        window.click("pin-pick-map-extra_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-pick-map-extra_sig", cx);
         let _ = window.find("pin-planner-assign-banner");
 
-        window.click("pin-chip-A3", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-chip-A3", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -250,14 +244,11 @@ fn pin_planner_opens_shows_conflicts_assigns_on_map_and_clears_conflict(cx: &mut
     // Now filter to Conflicts, pick conflict_sig, and click free pin A4 on the board map
     // to resolve the conflict on LED0.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("pin-filter-conflicts", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-conflicts", cx);
         assert_eq!(planner.read(cx).filter, PinFilter::Conflicts);
 
-        window.click("pin-pick-map-conflict_sig", cx);
-        window.render_frame(cx);
-        window.click("pin-chip-A4", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-pick-map-conflict_sig", cx);
+        fast_click(window, "pin-chip-A4", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -323,10 +314,8 @@ fn pin_planner_jumps_to_acf_line_and_unassigns_writable_pin(cx: &mut TestAppCont
 
     // Jump from conflict_sig row directly to its line in custom.acf.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("pin-filter-conflicts", cx);
-        window.render_frame(cx);
-        window.click("pin-jump-acf-conflict_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-conflicts", cx);
+        fast_click(window, "pin-jump-acf-conflict_sig", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -356,8 +345,7 @@ fn pin_planner_jumps_to_acf_line_and_unassigns_writable_pin(cx: &mut TestAppCont
             shell.open_pin_planner(window, cx);
         });
         window.render_frame(cx);
-        window.click("pin-unassign-conflict_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-unassign-conflict_sig", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -401,14 +389,13 @@ fn pin_planner_handles_many_active_pins_with_virtualization_caching_and_readable
         .into_iter()
         .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
         .unwrap();
-    let session = ProjectSession::create(
-        &template,
+    let project_path = alchitry_library::create_project(
+        &template.id,
         "Heavy Pin Planner Project",
         Board::AuV2T35,
         directory.0.join("project"),
     )
     .unwrap();
-    let project_path = session.info.path.clone();
     let project_root = project_path.parent().unwrap();
 
     // Build a top module and writable ACF activating 140+ pins across Bank A, Bank B,
@@ -553,8 +540,7 @@ fn pin_planner_handles_many_active_pins_with_virtualization_caching_and_readable
             window.render_frame(cx);
             window.render_frame(cx);
             for pin_name in ["A3", "A4", "B3"] {
-                window.click(format!("pin-chip-{pin_name}"), cx);
-                window.render_frame(cx);
+                fast_click(window, format!("pin-chip-{pin_name}"), cx);
                 assert_eq!(planner.read(cx).selected_pin.as_deref(), Some(pin_name));
             }
             assert_eq!(
@@ -692,15 +678,12 @@ fn pin_planner_control_moves_inline_when_wide_and_undo_redo_works(cx: &mut TestA
         assert!(!planner.read(cx).can_undo());
         assert!(!planner.read(cx).can_redo());
         // Assign extra_sig -> A3 via Pick + board map click.
-        window.click("pin-filter-unassigned", cx);
-        window.render_frame(cx);
-        window.click("pin-pick-map-extra_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-unassigned", cx);
+        fast_click(window, "pin-pick-map-extra_sig", cx);
         assert!(planner.update(cx, |p, cx| p.scroll_map_to_bank(PinBankKind::HeaderA, cx)));
         window.render_frame(cx);
         window.render_frame(cx);
-        window.click("pin-chip-A3", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-chip-A3", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -745,8 +728,7 @@ fn pin_planner_control_moves_inline_when_wide_and_undo_redo_works(cx: &mut TestA
         );
 
         // Trigger Redo via header Redo button.
-        window.click("pin-planner-redo", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-planner-redo", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -764,10 +746,8 @@ fn pin_planner_control_moves_inline_when_wide_and_undo_redo_works(cx: &mut TestA
         assert!(!planner.read(cx).can_redo());
 
         // Now unassign conflict_sig, undo it, and redo it via keyboard actions.
-        window.click("pin-filter-conflicts", cx);
-        window.render_frame(cx);
-        window.click("pin-unassign-conflict_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-conflicts", cx);
+        fast_click(window, "pin-unassign-conflict_sig", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -863,10 +843,8 @@ fn pin_planner_undo_respects_search_focus_external_edits_and_narrow_preview_boun
 
     // Unassign conflict_sig so the Pin Planner undo stack has a recorded entry.
     cx.update_window(window_handle.into(), |_, window, cx| {
-        window.click("pin-filter-conflicts", cx);
-        window.render_frame(cx);
-        window.click("pin-unassign-conflict_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-conflicts", cx);
+        fast_click(window, "pin-unassign-conflict_sig", cx);
         window.render_frame(cx);
     })
     .unwrap();
@@ -925,8 +903,7 @@ fn pin_planner_undo_respects_search_focus_external_edits_and_narrow_preview_boun
         window.render_frame(cx);
 
         // Return focus to Pin Planner and trigger Undo.
-        window.click("pin-planner-board-preview", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-planner-board-preview", cx);
         assert!(
             !planner.read(cx).is_search_focused(window, cx),
             "clicking pin-planner-board-preview should blur search_input"
@@ -1121,8 +1098,7 @@ fn pin_planner_initial_width_caps_left_pane_medium_widgets_and_double_click_assi
         super::support::double_click(window, "pin-chip-A3", cx);
         window.render_frame(cx);
         assert!(window.try_find("pin-planner-pin-assign-menu").is_some());
-        window.click("pin-planner-board-badge", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-planner-board-badge", cx);
         assert!(
             window.try_find("pin-planner-pin-assign-menu").is_none(),
             "clicking outside should dismiss the pin assign menu"
@@ -1198,8 +1174,7 @@ fn pin_planner_right_pane_medium_actions_fit_without_clipping_at_1400px_and_scal
 
         // Assigned filter in the test project contains only read-only library constraints
         // (Jump-to-ACF icon only), so the Actions column should stay compact without blank bloat.
-        window.click("pin-filter-assigned", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-assigned", cx);
         let readonly_actions_bounds = window.find("pin-planner-table-header-actions").bounds();
 
         // Vertical scrollbar host must start strictly below the table header so it never
@@ -1213,28 +1188,24 @@ fn pin_planner_right_pane_medium_actions_fit_without_clipping_at_1400px_and_scal
 
         // Verify Unassigned filter actions (Pick / Pick… + Assign dropdown) fit within table
         // content without overflowing the right edge at 1.0x scale.
-        window.click("pin-filter-unassigned", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-unassigned", cx);
         let unassigned_content_1x = window.find("pin-planner-table-content").bounds();
         let assign_dropdown_1x = window.find("pin-dropdown-extra_sig").bounds();
         assert!(
             assign_dropdown_1x.right() <= unassigned_content_1x.right() + gpui_kit::px(1.0),
             "Unassigned Assign dropdown must fit within table content at 1.0x: content={unassigned_content_1x:?}, assign={assign_dropdown_1x:?}"
         );
-        window.click("pin-pick-map-extra_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-pick-map-extra_sig", cx);
         let assign_dropdown_picking_1x = window.find("pin-dropdown-extra_sig").bounds();
         assert!(
             assign_dropdown_picking_1x.right() <= unassigned_content_1x.right() + gpui_kit::px(1.0),
             "Unassigned Assign dropdown must fit while Pick… is active at 1.0x: content={unassigned_content_1x:?}, assign={assign_dropdown_picking_1x:?}"
         );
-        window.click("pin-pick-map-extra_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-pick-map-extra_sig", cx);
 
         // Switch to Conflicts so conflict_sig (writable assigned row: Pick, Jump-to-ACF, Unassign)
         // is visible at row 0.
-        window.click("pin-filter-conflicts", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-conflicts", cx);
 
         let writable_actions_bounds = window.find("pin-planner-table-header-actions").bounds();
         assert!(
@@ -1263,8 +1234,7 @@ fn pin_planner_right_pane_medium_actions_fit_without_clipping_at_1400px_and_scal
         );
 
         // Activate Pick mode ("Pick…") and verify the row still does not clip.
-        window.click("pin-pick-map-conflict_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-pick-map-conflict_sig", cx);
         let unassign_picking = window.find("pin-unassign-conflict_sig").bounds();
         assert!(
             unassign_picking.right() <= right_bounds.right() + gpui_kit::px(1.0),
@@ -1329,10 +1299,8 @@ fn pin_planner_right_pane_medium_actions_fit_without_clipping_at_1400px_and_scal
         );
 
         // Also check Unassigned (Pick… + Assign dropdown) fits within table content at 1.25x.
-        window.click("pin-filter-unassigned", cx);
-        window.render_frame(cx);
-        window.click("pin-pick-map-extra_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-unassigned", cx);
+        fast_click(window, "pin-pick-map-extra_sig", cx);
         let unassigned_content_scaled = window.find("pin-planner-table-content").bounds();
         let assign_dropdown_scaled = window.find("pin-dropdown-extra_sig").bounds();
         assert!(
@@ -1368,8 +1336,7 @@ fn pin_planner_toolbar_button_launches_pin_planner(cx: &mut TestAppContext) {
             "Pin Planner toolbar button should sit to the right of Component Library: component={component_bounds:?}, pin_planner={pin_planner_btn_bounds:?}"
         );
 
-        window.click("pin-planner", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-planner", cx);
         window.render_frame(cx);
 
         assert!(
@@ -1414,8 +1381,7 @@ fn pin_planner_status_tags_trigger_horizontal_scroll_without_clipping(cx: &mut T
         window
             .within("pin-planner-right-pane")
             .click("input-state", cx);
-        window.input("extra_sig", cx);
-        window.render_frame(cx);
+        fast_input(window, "extra_sig", cx);
         window.render_frame(cx);
 
         let table_section = window.find("pin-planner-table-section").bounds();
@@ -1467,14 +1433,13 @@ fn pin_planner_create_custom_acf_opens_new_file_instead_of_alchitry_acf(cx: &mut
         .into_iter()
         .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
         .unwrap();
-    let session = ProjectSession::create(
-        &template,
+    let project_path = alchitry_library::create_project(
+        &template.id,
         "Create Custom ACF Project",
         Board::AuV2T35,
         directory.0.join("project"),
     )
     .unwrap();
-    let project_path = session.info.path.clone();
 
     let (window_handle, shell) = workspace(cx);
     cx.update_window(window_handle.into(), |_, window, cx| {
@@ -1496,8 +1461,7 @@ fn pin_planner_create_custom_acf_opens_new_file_instead_of_alchitry_acf(cx: &mut
         window.render_frame(cx);
 
         // Click "Create custom.acf" in the Pin Planner header.
-        window.click("pin-planner-create-acf", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-planner-create-acf", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1555,14 +1519,13 @@ fn pin_planner_auto_create_custom_acf_on_assign_keeps_planner_focused_and_undo_w
         .into_iter()
         .find(|template| template.id == "Lucid/Base Project/Base Project.alp")
         .unwrap();
-    let session = ProjectSession::create(
-        &template,
+    let project_path = alchitry_library::create_project(
+        &template.id,
         "Auto Create ACF Focus Project",
         Board::AuV2T35,
         directory.0.join("project"),
     )
     .unwrap();
-    let project_path = session.info.path.clone();
     let project_root = project_path.parent().unwrap();
     fs::write(
         project_root.join("source/alchitry_top.luc"),
@@ -1605,15 +1568,12 @@ fn pin_planner_auto_create_custom_acf_on_assign_keeps_planner_focused_and_undo_w
             window.render_frame(cx);
 
             // Pick extra_sig and assign it to free pin A3 (auto-creating constraint/custom.acf).
-            window.click("pin-filter-unassigned", cx);
-            window.render_frame(cx);
-            window.click("pin-pick-map-extra_sig", cx);
-            window.render_frame(cx);
+            fast_click(window, "pin-filter-unassigned", cx);
+            fast_click(window, "pin-pick-map-extra_sig", cx);
             assert!(planner.update(cx, |p, cx| p.scroll_map_to_pin("A3", cx)));
             window.render_frame(cx);
             window.render_frame(cx);
-            window.click("pin-chip-A3", cx);
-            window.render_frame(cx);
+            fast_click(window, "pin-chip-A3", cx);
             planner
         })
         .unwrap();
@@ -1703,15 +1663,13 @@ fn pin_planner_target_acf_dropdown_selects_target_file_for_assignments(cx: &mut 
             window.find("pin-planner-target-acf").label(),
             Some("Target: custom.acf")
         );
-        window.click("pin-planner-target-acf", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-planner-target-acf", cx);
 
         let _ = window
             .within("popup-menu")
             .find_by_label("alchitry.acf (Read-only)");
         let second_item = window.within("popup-menu").find_by_label("io_pins.acf");
-        window.click(second_item.path().last().unwrap().clone(), cx);
-        window.render_frame(cx);
+        fast_click(window, second_item.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1723,15 +1681,12 @@ fn pin_planner_target_acf_dropdown_selects_target_file_for_assignments(cx: &mut 
             window.find("pin-planner-target-acf").label(),
             Some("Target: io_pins.acf")
         );
-        window.click("pin-filter-unassigned", cx);
-        window.render_frame(cx);
-        window.click("pin-pick-map-extra_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-unassigned", cx);
+        fast_click(window, "pin-pick-map-extra_sig", cx);
         assert!(planner.update(cx, |p, cx| p.scroll_map_to_pin("A3", cx)));
         window.render_frame(cx);
         window.render_frame(cx);
-        window.click("pin-chip-A3", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-chip-A3", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1740,15 +1695,12 @@ fn pin_planner_target_acf_dropdown_selects_target_file_for_assignments(cx: &mut 
     // custom.acf in place rather than duplicating it into io_pins.acf.
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("pin-filter-conflicts", cx);
-        window.render_frame(cx);
-        window.click("pin-pick-map-conflict_sig", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-filter-conflicts", cx);
+        fast_click(window, "pin-pick-map-conflict_sig", cx);
         assert!(planner.update(cx, |p, cx| p.scroll_map_to_pin("A4", cx)));
         window.render_frame(cx);
         window.render_frame(cx);
-        window.click("pin-chip-A4", cx);
-        window.render_frame(cx);
+        fast_click(window, "pin-chip-A4", cx);
     })
     .unwrap();
     cx.run_until_parked();

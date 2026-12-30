@@ -363,8 +363,10 @@ endmodule
 
     run_iverilog(dir.path(), &sv_files, &tb);
     run_verilator_lint(&sv_files, "top");
-    run_yosys_synth(&sv_files, "top", "synth_ice40");
-    run_yosys_synth(&sv_files, "top", "synth_xilinx -family xc7");
+    std::thread::scope(|scope| {
+        scope.spawn(|| run_yosys_synth(&sv_files, "top", "synth_ice40"));
+        scope.spawn(|| run_yosys_synth(&sv_files, "top", "synth_xilinx -family xc7"));
+    });
 }
 
 #[test]
@@ -394,41 +396,47 @@ STANDARD(LVCMOS33) {
 }
 "#;
 
-    for (board, expected_family, synth_cmd) in [
-        (Board::Cu, TargetFamily::Ice40, "synth_ice40"),
-        (Board::Au, TargetFamily::Artix7, "synth_xilinx -family xc7"),
-    ] {
-        let mut ws = Workspace::new_empty();
-        ws.set_board(Some(board));
-        ws.set_top(Some("dot_product".to_owned()));
-        ws.upsert_file("source/dot_product.luc", src, FileRole::Source)
-            .unwrap();
-        ws.upsert_file("constraint/clock.acf", acf, FileRole::Source)
-            .unwrap();
+    std::thread::scope(|scope| {
+        for (board, expected_family, synth_cmd) in [
+            (Board::Cu, TargetFamily::Ice40, "synth_ice40"),
+            (
+                Board::Au,
+                TargetFamily::Artix7,
+                "synth_xilinx -family xc7 -run begin:map_ffs",
+            ),
+        ] {
+            scope.spawn(move || {
+                let mut ws = Workspace::new_empty();
+                ws.set_board(Some(board));
+                ws.set_top(Some("dot_product".to_owned()));
+                ws.upsert_file("source/dot_product.luc", src, FileRole::Source)
+                    .unwrap();
+                ws.upsert_file("constraint/clock.acf", acf, FileRole::Source)
+                    .unwrap();
 
-        // Analyze so constraint cache is populated.
-        let _ = ws.diagnostics();
-        assert_eq!(ws.hls_target_family(), expected_family);
-        assert!(
-            ws.hls_clock_period_ns()
-                .is_some_and(|ns| (ns - 10.0).abs() < 1e-6),
-            "expected 10ns clock period from 100MHz .acf, got {:?}",
-            ws.hls_clock_period_ns()
-        );
+                // Analyze so constraint cache is populated.
+                let _ = ws.diagnostics();
+                assert_eq!(ws.hls_target_family(), expected_family);
+                assert!(
+                    ws.hls_clock_period_ns()
+                        .is_some_and(|ns| (ns - 10.0).abs() < 1e-6),
+                    "expected 10ns clock period from 100MHz .acf, got {:?}",
+                    ws.hls_clock_period_ns()
+                );
 
-        let translated = ws.translate();
-        assert!(
-            translated.diagnostics.is_empty(),
-            "translation errors for {board:?}: {:#?}",
-            translated.diagnostics
-        );
+                let translated = ws.translate();
+                assert!(
+                    translated.diagnostics.is_empty(),
+                    "translation errors for {board:?}: {:#?}",
+                    translated.diagnostics
+                );
 
-        let dir = tempdir().unwrap();
-        let sv_files = write_translation(dir.path(), &translated.files);
-        let tb = dir.path().join("tb.sv");
-        std::fs::write(
-            &tb,
-            r#"
+                let dir = tempdir().unwrap();
+                let sv_files = write_translation(dir.path(), &translated.files);
+                let tb = dir.path().join("tb.sv");
+                std::fs::write(
+                    &tb,
+                    r#"
 `timescale 1ns/1ps
 module tb;
     logic clk = 0;
@@ -486,13 +494,15 @@ module tb;
     end
 endmodule
 "#,
-        )
-        .unwrap();
+                )
+                .unwrap();
 
-        run_iverilog(dir.path(), &sv_files, &tb);
-        run_verilator_lint(&sv_files, "dot_product");
-        run_yosys_synth(&sv_files, "dot_product", synth_cmd);
-    }
+                run_iverilog(dir.path(), &sv_files, &tb);
+                run_verilator_lint(&sv_files, "dot_product");
+                run_yosys_synth(&sv_files, "dot_product", synth_cmd);
+            });
+        }
+    });
 }
 
 #[test]

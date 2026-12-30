@@ -26,7 +26,7 @@ use crate::{
     workspace::{BuildState, WorkspaceShell},
 };
 
-use super::support::{TestDirectory, open_project_for_ui_test, project, workspace};
+use super::support::{TestDirectory, fast_click, open_project_for_ui_test, project, workspace};
 
 #[gpui_kit::test]
 fn build_toolbar_button_is_replaced_by_cancel_while_a_job_runs(cx: &mut TestAppContext) {
@@ -109,8 +109,7 @@ fn application_menu_omits_board_selection(cx: &mut TestAppContext) {
             open_project_for_ui_test(shell, project_path, window, cx);
         });
         window.render_frame(cx);
-        window.click("application-menu", cx);
-        window.render_frame(cx);
+        fast_click(window, "application-menu", cx);
         assert!(window.try_find_by_label("New Project").is_some());
         assert!(window.try_find_by_label("Settings…").is_some());
         assert!(window.try_find_by_label("Board").is_none());
@@ -179,9 +178,9 @@ fn load_toolbar_buttons_disable_with_explanatory_tooltips_until_matching_board_c
                 btn.label()
             );
         }
-        window.click("load-flash", cx);
-        window.click("load-ram", cx);
-        window.click("erase", cx);
+        fast_click(window, "load-flash", cx);
+        fast_click(window, "load-ram", cx);
+        fast_click(window, "erase", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -257,8 +256,7 @@ fn component_library_toolbar_shows_vivado_options_only_for_artix_boards(cx: &mut
                 open_project_for_ui_test(shell, au_project, window, cx)
             });
             window.render_frame(cx);
-            window.click("component-library", cx);
-            window.render_frame(cx);
+            fast_click(window, "component-library", cx);
             window.find_all_by_label("Component Library").len() >= 2
                 && window.try_find_by_label("Vivado IP Catalog").is_some()
                 && window
@@ -277,7 +275,7 @@ fn component_library_toolbar_shows_vivado_options_only_for_artix_boards(cx: &mut
                 open_project_for_ui_test(shell, cu_project, window, cx)
             });
             window.render_frame(cx);
-            window.click("component-library", cx);
+            fast_click(window, "component-library", cx);
             cu_shell.read(cx).dialog_window_pending
         })
         .unwrap();
@@ -560,7 +558,7 @@ fn stale_bitstream_cancel_does_not_build_load_or_persist_remember(cx: &mut TestA
     let harness = setup_stale_bitstream_harness(cx);
 
     cx.update_window(harness.window_handle.into(), |_, window, cx| {
-        window.click("load-flash", cx);
+        fast_click(window, "load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -581,9 +579,8 @@ fn stale_bitstream_cancel_does_not_build_load_or_persist_remember(cx: &mut TestA
             remember_bounds.bottom() <= cancel_bounds.top(),
             "remember checkbox ({remember_bounds:?}) must not overlap footer ({cancel_bounds:?})"
         );
-        window.click("stale-build-remember", cx);
-        window.render_frame(cx);
-        window.click("stale-build-cancel", cx);
+        fast_click(window, "stale-build-remember", cx);
+        fast_click(window, "stale-build-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -607,7 +604,7 @@ fn stale_bitstream_skip_loads_without_remembering(cx: &mut TestAppContext) {
     let harness = setup_stale_bitstream_harness(cx);
 
     cx.update_window(harness.window_handle.into(), |_, window, cx| {
-        window.click("load-flash", cx);
+        fast_click(window, "load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -618,7 +615,7 @@ fn stale_bitstream_skip_loads_without_remembering(cx: &mut TestAppContext) {
     settle_fit_dialog(cx, dialog);
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("stale-build-skip", cx);
+        fast_click(window, "stale-build-skip", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -642,7 +639,7 @@ fn stale_bitstream_remember_rebuild_persists_builds_and_auto_loads(cx: &mut Test
     let harness = setup_stale_bitstream_harness(cx);
 
     cx.update_window(harness.window_handle.into(), |_, window, cx| {
-        window.click("load-ram", cx);
+        fast_click(window, "load-ram", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -653,9 +650,8 @@ fn stale_bitstream_remember_rebuild_persists_builds_and_auto_loads(cx: &mut Test
     settle_fit_dialog(cx, dialog);
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("stale-build-remember", cx);
-        window.render_frame(cx);
-        window.click("stale-build-rebuild", cx);
+        fast_click(window, "stale-build-remember", cx);
+        fast_click(window, "stale-build-rebuild", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -693,7 +689,7 @@ fn stale_bitstream_remember_rebuild_persists_builds_and_auto_loads(cx: &mut Test
     // Subsequent stale load with remembered "Rebuild" automatically builds without prompting.
     cx.update_window(harness.window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("load-flash", cx);
+        fast_click(window, "load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -706,7 +702,7 @@ fn stale_bitstream_remember_skip_loads_directly_without_prompting(cx: &mut TestA
     let harness = setup_stale_bitstream_harness(cx);
 
     cx.update_window(harness.window_handle.into(), |_, window, cx| {
-        window.click("load-flash", cx);
+        fast_click(window, "load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -717,9 +713,8 @@ fn stale_bitstream_remember_skip_loads_directly_without_prompting(cx: &mut TestA
     settle_fit_dialog(cx, dialog);
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("stale-build-remember", cx);
-        window.render_frame(cx);
-        window.click("stale-build-skip", cx);
+        fast_click(window, "stale-build-remember", cx);
+        fast_click(window, "stale-build-skip", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -742,7 +737,7 @@ fn stale_bitstream_remember_skip_loads_directly_without_prompting(cx: &mut TestA
     // Subsequent load skips the stale dialog and loads immediately.
     cx.update_window(harness.window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("load-flash", cx);
+        fast_click(window, "load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -771,7 +766,7 @@ fn fresh_missing_and_erase_loads_do_not_trigger_stale_prompt(cx: &mut TestAppCon
         });
         window.render_frame(cx);
         // Missing .bin: no stale dialog, proceeds straight to load job.
-        window.click("load-flash", cx);
+        fast_click(window, "load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -795,7 +790,7 @@ fn fresh_missing_and_erase_loads_do_not_trigger_stale_prompt(cx: &mut TestAppCon
     write_test_bin(&project_path, Board::Au, future_secs);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("load-flash", cx);
+        fast_click(window, "load-flash", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -814,7 +809,7 @@ fn fresh_missing_and_erase_loads_do_not_trigger_stale_prompt(cx: &mut TestAppCon
     write_test_bin(&project_path, Board::Au, 1_000_000_000);
     cx.update_window(window_handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("erase", cx);
+        fast_click(window, "erase", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -865,7 +860,7 @@ fn build_autosaves_dirty_documents_and_cancels_when_save_fails(cx: &mut TestAppC
             );
         });
         window.render_frame(cx);
-        window.click("build-project", cx);
+        fast_click(window, "build-project", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -904,7 +899,7 @@ fn build_autosaves_dirty_documents_and_cancels_when_save_fails(cx: &mut TestAppC
             );
         });
         window.render_frame(cx);
-        window.click("build-project", cx);
+        fast_click(window, "build-project", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -982,7 +977,7 @@ fn unsaved_changes_confirmation_dialog_supports_cancel_and_discard(cx: &mut Test
         .expect("unsaved changes confirmation dialog should open");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-cancel", cx);
+        fast_click(window, "confirmation-cancel", cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1033,7 +1028,7 @@ fn unsaved_changes_confirmation_dialog_supports_cancel_and_discard(cx: &mut Test
         .expect("unsaved changes confirmation dialog should reopen");
     cx.update_window(dialog, |_, window, cx| {
         window.render_frame(cx);
-        window.click("confirmation-confirm", cx);
+        fast_click(window, "confirmation-confirm", cx);
     })
     .unwrap();
     cx.run_until_parked();

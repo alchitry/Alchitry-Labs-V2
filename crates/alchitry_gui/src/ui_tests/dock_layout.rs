@@ -18,7 +18,8 @@ use crate::{
 };
 
 use super::support::{
-    double_click, has_split_axis, open_project_for_ui_test, project, tab_group_panels, workspace,
+    double_click, fast_click, fast_press, has_split_axis, open_project_for_ui_test, project,
+    tab_group_panels, workspace,
 };
 
 fn saved_tab_groups(pane: &SavedPane) -> Vec<Vec<PathBuf>> {
@@ -377,7 +378,7 @@ fn closing_all_file_tabs_restores_placeholder_and_reopening_replaces_it(cx: &mut
         assert_eq!(shell.read(cx).editor_panels.len(), 1);
         assert!(window.find(format!("editor-tab-{}", file.0)).visible());
         let panel_id = shell.read(cx).editor_panels[0].panel.entity_id().as_u64();
-        window.click(("close-tab", panel_id), cx);
+        fast_click(window, ("close-tab", panel_id), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -814,7 +815,7 @@ fn editor_tabs_switch_on_click_and_reorder_by_drag(cx: &mut TestAppContext) {
                 Some(second_file)
             );
 
-            window.click(format!("editor-tab-{}", first_file.0), cx);
+            fast_click(window, format!("editor-tab-{}", first_file.0), cx);
             (first_file, second_file, first_panel_id, second_panel_id)
         })
         .unwrap();
@@ -825,7 +826,7 @@ fn editor_tabs_switch_on_click_and_reorder_by_drag(cx: &mut TestAppContext) {
             *shell.read(cx).shared.active_file.borrow(),
             Some(first_file)
         );
-        window.click(format!("editor-tab-{}", second_file.0), cx);
+        fast_click(window, format!("editor-tab-{}", second_file.0), cx);
     })
     .unwrap();
     cx.run_until_parked();
@@ -1086,7 +1087,7 @@ fn tab_context_menu_close_actions_only_affect_target_tab_group(cx: &mut TestAppC
             find_popup_menu_item(window, "Close Tabs to the Right").disabled(),
             Some(true)
         );
-        window.press("escape", cx);
+        fast_press(window, "escape", cx);
     })
     .unwrap();
     cx.run_until_parked();
