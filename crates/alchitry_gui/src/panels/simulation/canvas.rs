@@ -1,4 +1,11 @@
-use std::{borrow::Cow, cell::RefCell, rc::Rc, sync::Arc};
+use std::{
+    borrow::Cow,
+    cell::RefCell,
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    rc::Rc,
+    sync::{Arc, Weak},
+};
 
 use alchitry_waveform::{
     BitState, EnumStateTable, LoadedWaveform, SignalRole, SignalValueKind, Transition, ValueRadix,
@@ -7,9 +14,123 @@ use alchitry_waveform::{
 use gpui_kit::{component::ActiveTheme, *};
 
 use crate::ui::waveform_graph::{
-    DragPanInteraction, paint_analog_step_segments, paint_time_ruler, paint_vertical_marker,
-    pick_tick_step_ps, shape_cached_label,
+    DragPanInteraction, normalize_y, paint_time_ruler, paint_vertical_marker, pick_tick_step_ps,
+    shape_cached_label,
 };
+
+const MAX_CACHED_WAVEFORM_ROWS: usize = 256;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct WaveformRowCacheKey {
+    signal_ptr: usize,
+    transitions_len: usize,
+    radix_key: u8,
+    signed: bool,
+    enum_table_ptr: usize,
+    analog_range_bits: Option<(u64, u64)>,
+    view_start_bits: u64,
+    view_end_bits: u64,
+    duration_ps: u64,
+    origin_x_bits: u32,
+    row_y_bits: u32,
+    width_bits: u32,
+    row_h_bits: u32,
+    color_bits: [u32; 4],
+    danger_bits: [u32; 4],
+    warning_bits: [u32; 4],
+    fg_bits: [u32; 4],
+    font_family_hash: u64,
+}
+
+#[derive(Clone)]
+struct CachedWaveformRow {
+    signal: Weak<WaveSignal>,
+    enum_table: Option<Weak<EnumStateTable>>,
+    quads: Vec<(Bounds<Pixels>, Hsla)>,
+    paths: Vec<(Path, Hsla)>,
+    labels: Vec<(f32, f32, ShapedLine)>,
+}
+
+impl CachedWaveformRow {
+    fn new(signal: &Arc<WaveSignal>, enum_table: Option<&Arc<EnumStateTable>>) -> Self {
+        Self {
+            signal: Arc::downgrade(signal),
+            enum_table: enum_table.map(Arc::downgrade),
+            quads: Vec::new(),
+            paths: Vec::new(),
+            labels: Vec::new(),
+        }
+    }
+
+    fn matches_identity(
+        &self,
+        signal: &Arc<WaveSignal>,
+        enum_table: Option<&Arc<EnumStateTable>>,
+    ) -> bool {
+        let signal_matches = self
+            .signal
+            .upgrade()
+            .is_some_and(|cached| Arc::ptr_eq(&cached, signal));
+        if !signal_matches {
+            return false;
+        }
+        match (&self.enum_table, enum_table) {
+            (None, None) => true,
+            (Some(weak), Some(expected)) => weak
+                .upgrade()
+                .is_some_and(|cached| Arc::ptr_eq(&cached, expected)),
+            _ => false,
+        }
+    }
+
+    fn paint(&self, window: &mut Window, cx: &mut App) {
+        for &(bounds, color) in &self.quads {
+            window.paint_quad(fill(bounds, color));
+        }
+        for (path, color) in &self.paths {
+            window.paint_path(path.clone(), *color);
+        }
+        for (center_x, text_y, shaped) in &self.labels {
+            let _ = shaped.paint(
+                point(px(*center_x), px(*text_y)),
+                px(14.0),
+                TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        }
+    }
+}
+
+thread_local! {
+    static WAVEFORM_ROW_CACHE: RefCell<HashMap<WaveformRowCacheKey, CachedWaveformRow>> =
+        RefCell::new(HashMap::new());
+}
+
+#[inline]
+fn radix_key(radix: ValueRadix) -> u8 {
+    match radix {
+        ValueRadix::Binary => 0,
+        ValueRadix::Hex => 1,
+        ValueRadix::UnsignedDec => 2,
+        ValueRadix::SignedDec => 3,
+        ValueRadix::Ascii => 4,
+        ValueRadix::Analog => 5,
+        ValueRadix::Enum => 6,
+    }
+}
+
+#[inline]
+fn hsla_bits(c: Hsla) -> [u32; 4] {
+    [c.h.to_bits(), c.s.to_bits(), c.l.to_bits(), c.a.to_bits()]
+}
+
+fn hash_font_family(family: &SharedString) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    family.hash(&mut hasher);
+    hasher.finish()
+}
 
 use super::state::{SimulationModel, VisibleRow, WaveformViewport};
 
@@ -273,7 +394,7 @@ impl Element for WaveformCanvas {
                         signal,
                         *radix,
                         signal.signed,
-                        enum_table.as_deref(),
+                        enum_table.as_ref(),
                         *numeric_range,
                         &viewport,
                         stroke_color,
@@ -667,10 +788,10 @@ fn paint_clock_gridlines(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_signal_row_with_palette(
     row_bounds: Bounds<Pixels>,
-    signal: &WaveSignal,
+    signal: &Arc<WaveSignal>,
     radix: ValueRadix,
     signed: bool,
-    enum_table: Option<&EnumStateTable>,
+    enum_table: Option<&Arc<EnumStateTable>>,
     cached_numeric_range: Option<(f64, f64)>,
     viewport: &WaveformViewport,
     color: Hsla,
@@ -680,6 +801,44 @@ pub(crate) fn paint_signal_row_with_palette(
     cx: &mut App,
 ) {
     if signal.transitions.is_empty() {
+        return;
+    }
+
+    let analog_range_bits = if radix == ValueRadix::Analog {
+        cached_numeric_range.map(|(lo, hi)| (lo.to_bits(), hi.to_bits()))
+    } else {
+        None
+    };
+    let cache_key = WaveformRowCacheKey {
+        signal_ptr: Arc::as_ptr(signal) as usize,
+        transitions_len: signal.transitions.len(),
+        radix_key: radix_key(radix),
+        signed,
+        enum_table_ptr: enum_table.map_or(0, |t| Arc::as_ptr(t) as usize),
+        analog_range_bits,
+        view_start_bits: viewport.view_start_ps.to_bits(),
+        view_end_bits: viewport.view_end_ps.to_bits(),
+        duration_ps: viewport.duration_ps,
+        origin_x_bits: f32::from(row_bounds.origin.x).to_bits(),
+        row_y_bits: f32::from(row_bounds.origin.y).to_bits(),
+        width_bits: f32::from(row_bounds.size.width).to_bits(),
+        row_h_bits: f32::from(row_bounds.size.height).to_bits(),
+        color_bits: hsla_bits(color),
+        danger_bits: hsla_bits(theme.danger),
+        warning_bits: hsla_bits(theme.warning),
+        fg_bits: hsla_bits(theme.foreground),
+        font_family_hash: hash_font_family(&mono_font.family),
+    };
+
+    let cached = WAVEFORM_ROW_CACHE.with(|cache| {
+        cache
+            .borrow()
+            .get(&cache_key)
+            .filter(|entry| entry.matches_identity(signal, enum_table))
+            .cloned()
+    });
+    if let Some(row) = cached {
+        row.paint(window, cx);
         return;
     }
 
@@ -704,19 +863,20 @@ pub(crate) fn paint_signal_row_with_palette(
     }
     let slice = &signal.transitions[start_idx..end_idx.max(start_idx + 1)];
 
+    let mut built = CachedWaveformRow::new(signal, enum_table);
     let render_as_enum_bus = radix == ValueRadix::Enum && enum_table.is_some();
     if signal.bits <= 1 && !render_as_enum_bus {
-        paint_single_bit_trace(
+        build_single_bit_trace(
             row_bounds,
             slice,
             signal.is_clock,
             viewport,
             color,
             theme,
-            window,
+            &mut built,
         );
     } else if radix == ValueRadix::Analog {
-        paint_analog_trace(
+        build_analog_trace(
             row_bounds,
             signal,
             slice,
@@ -725,14 +885,36 @@ pub(crate) fn paint_signal_row_with_palette(
             viewport,
             color,
             theme,
-            window,
+            &mut built,
         );
     } else {
-        paint_bus_trace(
-            row_bounds, slice, radix, signed, enum_table, viewport, color, mono_font, theme,
-            window, cx,
+        build_bus_trace(
+            row_bounds,
+            slice,
+            radix,
+            signed,
+            enum_table.map(Arc::as_ref),
+            viewport,
+            color,
+            mono_font,
+            theme,
+            window,
+            &mut built,
         );
     }
+
+    built.paint(window, cx);
+    WAVEFORM_ROW_CACHE.with(|cache| {
+        let mut map = cache.borrow_mut();
+        if map.len() >= MAX_CACHED_WAVEFORM_ROWS {
+            // Reclaim dropped waveforms first before falling back to a full clear.
+            map.retain(|_, entry| entry.signal.strong_count() > 0);
+            if map.len() >= MAX_CACHED_WAVEFORM_ROWS {
+                map.clear();
+            }
+        }
+        map.insert(cache_key, built);
+    });
 }
 
 fn segment_x_span(
@@ -783,10 +965,14 @@ fn advance_dense_burst(
             let rel_end = slice[j + 1..].partition_point(|t| t.time_ps <= bucket_end_ps);
             if rel_end >= 2 {
                 let last_in_bucket = j + rel_end;
-                let (_, bx1) = segment_x_span(slice, last_in_bucket, viewport, width_px);
-                band_end = band_end.max(bx1.min(bucket_end_x));
-                j = last_in_bucket;
-                continue;
+                let (bx0, _) = segment_x_span(slice, last_in_bucket, viewport, width_px);
+                // Guard against `x_to_time_ps` rounding up past `break_width_px`
+                // at high zoom (~1-3 px/ps) with same-timestamp transitions.
+                if bx0 - nx0 < break_width_px {
+                    band_end = band_end.max(bx0);
+                    j = last_in_bucket;
+                    continue;
+                }
             }
         }
         j += 1;
@@ -795,14 +981,14 @@ fn advance_dense_burst(
     (j, band_end)
 }
 
-fn paint_single_bit_trace(
+fn build_single_bit_trace(
     row_bounds: Bounds<Pixels>,
     slice: &[Transition],
     is_clock: bool,
     viewport: &WaveformViewport,
     color: Hsla,
     theme: WaveformPalette,
-    window: &mut Window,
+    out: &mut CachedWaveformRow,
 ) {
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
@@ -837,7 +1023,7 @@ fn paint_single_bit_trace(
             } else {
                 0.30
             };
-            window.paint_quad(fill(
+            out.quads.push((
                 Bounds::new(
                     point(px(origin_x + draw_x), px(y_hi)),
                     size(px(draw_w), px(y_lo - y_hi)),
@@ -874,7 +1060,7 @@ fn paint_single_bit_trace(
             }
             BitState::One => {
                 if !is_clock {
-                    window.paint_quad(fill(
+                    out.quads.push((
                         Bounds::new(
                             point(px(origin_x + x0), px(y_hi)),
                             size(px(x1 - x0), px(y_lo - y_hi)),
@@ -892,14 +1078,14 @@ fn paint_single_bit_trace(
                 prev_y = Some(y_hi);
             }
             BitState::X => {
-                window.paint_quad(fill(
+                out.quads.push((
                     Bounds::new(
                         point(px(origin_x + x0), px(y_hi)),
                         size(px(x1 - x0), px(y_lo - y_hi)),
                     ),
                     theme.danger.alpha(0.28),
                 ));
-                window.paint_quad(fill(
+                out.quads.push((
                     Bounds::new(
                         point(px(origin_x + x0), px(y_mid)),
                         size(px(x1 - x0), px(1.2)),
@@ -913,7 +1099,7 @@ fn paint_single_bit_trace(
                 let mut dash_x = x0;
                 while dash_x < x1 {
                     let dash_w = (x1 - dash_x).min(5.0);
-                    window.paint_quad(fill(
+                    out.quads.push((
                         Bounds::new(
                             point(px(origin_x + dash_x), px(y_mid)),
                             size(px(dash_w), px(1.2)),
@@ -929,7 +1115,7 @@ fn paint_single_bit_trace(
     }
 
     if has_stroke && let Ok(path) = stroke.build() {
-        window.paint_path(path, color);
+        out.paths.push((path, color));
     }
 }
 
@@ -958,7 +1144,7 @@ fn push_hex_capsule(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_bus_trace(
+fn build_bus_trace(
     row_bounds: Bounds<Pixels>,
     slice: &[Transition],
     radix: ValueRadix,
@@ -968,8 +1154,8 @@ fn paint_bus_trace(
     color: Hsla,
     mono_font: &Font,
     theme: WaveformPalette,
-    window: &mut Window,
-    cx: &mut App,
+    window: &Window,
+    out: &mut CachedWaveformRow,
 ) {
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
@@ -980,7 +1166,7 @@ fn paint_bus_trace(
     let y_mid = (y_top + y_bot) * 0.5;
 
     // Batch all bus capsule fills and outlines per row into at most 5 PathBuilders
-    // instead of building 2 separate lyon_path tessellations per segment.
+    // instead of building 2 separate path tessellations per segment.
     let mut fill_normal = PathBuilder::fill();
     let mut has_fill_normal = false;
     let mut fill_enum = PathBuilder::fill();
@@ -992,7 +1178,6 @@ fn paint_bus_trace(
     let mut outline_x = PathBuilder::stroke(px(1.2));
     let mut has_outline_x = false;
 
-    let mut labels: Vec<(f32, f32, ShapedLine)> = Vec::new();
     let normal_text_color = theme.foreground.alpha(0.92);
 
     let mut i = 0usize;
@@ -1019,7 +1204,7 @@ fn paint_bus_trace(
             let draw_x = band_start.min((width_px - draw_w).max(0.0));
             let band_color = if any_x { theme.danger } else { color };
             let alpha = if raw_w < 3.0 { 0.65 } else { 0.28 };
-            window.paint_quad(fill(
+            out.quads.push((
                 Bounds::new(
                     point(px(origin_x + draw_x), px(y_top)),
                     size(px(draw_w), px(y_bot - y_top)),
@@ -1039,7 +1224,7 @@ fn paint_bus_trace(
             let mut dash_x = x0;
             while dash_x < x1 {
                 let dash_w = (x1 - dash_x).min(5.0);
-                window.paint_quad(fill(
+                out.quads.push((
                     Bounds::new(
                         point(px(origin_x + dash_x), px(y_mid)),
                         size(px(dash_w), px(1.25)),
@@ -1137,7 +1322,7 @@ fn paint_bus_trace(
                 if text_w <= inner_w + 2.0 {
                     let center_x = left_x + slope + 3.0 + (inner_w - text_w) * 0.5;
                     let text_y = origin_y + (row_h - 14.0) * 0.5;
-                    labels.push((center_x, text_y, shaped));
+                    out.labels.push((center_x, text_y, shaped));
                 }
             }
         }
@@ -1146,35 +1331,24 @@ fn paint_bus_trace(
     }
 
     if has_fill_normal && let Ok(path) = fill_normal.build() {
-        window.paint_path(path, color.alpha(0.10));
+        out.paths.push((path, color.alpha(0.10)));
     }
     if has_fill_enum && let Ok(path) = fill_enum.build() {
-        window.paint_path(path, color.alpha(0.16));
+        out.paths.push((path, color.alpha(0.16)));
     }
     if has_fill_x && let Ok(path) = fill_x.build() {
-        window.paint_path(path, theme.danger.alpha(0.22));
+        out.paths.push((path, theme.danger.alpha(0.22)));
     }
     if has_outline_normal && let Ok(path) = outline_normal.build() {
-        window.paint_path(path, color.alpha(0.88));
+        out.paths.push((path, color.alpha(0.88)));
     }
     if has_outline_x && let Ok(path) = outline_x.build() {
-        window.paint_path(path, theme.danger.alpha(0.88));
-    }
-
-    for (center_x, text_y, shaped) in labels {
-        let _ = shaped.paint(
-            point(px(center_x), px(text_y)),
-            px(14.0),
-            TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+        out.paths.push((path, theme.danger.alpha(0.88)));
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_analog_trace(
+fn build_analog_trace(
     row_bounds: Bounds<Pixels>,
     signal: &WaveSignal,
     slice: &[Transition],
@@ -1183,7 +1357,7 @@ fn paint_analog_trace(
     viewport: &WaveformViewport,
     color: Hsla,
     theme: WaveformPalette,
-    window: &mut Window,
+    out: &mut CachedWaveformRow,
 ) {
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
@@ -1208,50 +1382,181 @@ fn paint_analog_trace(
             }
         })
         .unwrap_or((0.0, 1.0));
+
+    let mut stroke = PathBuilder::stroke(px(1.5));
+    let mut has_stroke = false;
+    let mut prev_y: Option<f32> = None;
+
     let max_segments = (width_px.ceil() as usize).saturating_mul(2).max(64);
     if slice.len() <= max_segments {
-        let segments = slice.iter().enumerate().map(|(i, transition)| {
+        for (i, transition) in slice.iter().enumerate() {
             let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
-            (x0, x1, transition.value.to_f64(signed))
-        });
-        paint_analog_step_segments(
-            origin_x,
-            y_top,
-            y_bot,
-            min_v,
-            max_v,
-            segments,
-            color,
-            theme.danger,
-            window,
-        );
+            if x1 <= x0 {
+                continue;
+            }
+            let Some(val) = transition.value.to_f64(signed) else {
+                out.quads.push((
+                    Bounds::new(
+                        point(px(origin_x + x0), px(y_top)),
+                        size(px(x1 - x0), px(y_bot - y_top)),
+                    ),
+                    theme.danger.alpha(0.24),
+                ));
+                prev_y = None;
+                continue;
+            };
+            let y = normalize_y(val, min_v, max_v, y_top, y_bot);
+            if y_bot > y {
+                out.quads.push((
+                    Bounds::new(
+                        point(px(origin_x + x0), px(y)),
+                        size(px(x1 - x0), px(y_bot - y)),
+                    ),
+                    color.alpha(0.12),
+                ));
+            }
+            if prev_y.is_some() {
+                stroke.line_to(point(px(origin_x + x0), px(y)));
+            } else {
+                stroke.move_to(point(px(origin_x + x0), px(y)));
+            }
+            stroke.line_to(point(px(origin_x + x1), px(y)));
+            has_stroke = true;
+            prev_y = Some(y);
+        }
     } else {
-        let cols = (width_px.ceil() as usize).clamp(32, 4096);
-        let mut downsampled = Vec::with_capacity(cols);
+        // Compute per-pixel column min/max envelope (exact for <= 64 transitions/col,
+        // bounded 64-point stride + endpoints on ultra-dense columns) so zoomed-out
+        // traces preserve signal swings and spikes cleanly in bounded CPU time.
+        let cols = (width_px.ceil() as usize).max(32);
+        let mut cur_idx = 0usize;
         for col in 0..cols {
             let x0 = col as f32;
             let x1 = ((col + 1) as f32).min(width_px);
             if x1 <= x0 {
                 break;
             }
-            let t_mid = viewport.x_to_time_ps((x0 + x1) * 0.5, width_px);
-            let idx = slice
-                .partition_point(|t| t.time_ps <= t_mid)
-                .saturating_sub(1);
-            let val = slice.get(idx).and_then(|t| t.value.to_f64(signed));
-            downsampled.push((x0, x1, val));
+            let t0 = viewport.x_to_time_ps(x0, width_px);
+            let t1 = viewport.x_to_time_ps(x1, width_px);
+            while cur_idx + 1 < slice.len() && slice[cur_idx + 1].time_ps <= t0 {
+                cur_idx += 1;
+            }
+            let mut end_idx = cur_idx + 1;
+            if end_idx < slice.len() && slice[end_idx].time_ps < t1 {
+                let rel = slice[end_idx..].partition_point(|t| t.time_ps < t1);
+                end_idx += rel;
+            }
+            let col_slice = &slice[cur_idx..end_idx.min(slice.len())];
+            let (col_min, col_max, col_first, col_last, any_invalid) =
+                summarize_analog_column(col_slice, signed);
+            cur_idx = end_idx.saturating_sub(1);
+
+            if any_invalid {
+                out.quads.push((
+                    Bounds::new(
+                        point(px(origin_x + x0), px(y_top)),
+                        size(px(x1 - x0), px(y_bot - y_top)),
+                    ),
+                    theme.danger.alpha(0.24),
+                ));
+                prev_y = None;
+                continue;
+            }
+            let (Some(v_min), Some(v_max), Some(v_first), Some(v_last)) =
+                (col_min, col_max, col_first, col_last)
+            else {
+                prev_y = None;
+                continue;
+            };
+            let y_top_val = normalize_y(v_max, min_v, max_v, y_top, y_bot);
+            let y_bot_val = normalize_y(v_min, min_v, max_v, y_top, y_bot);
+            let y_first = normalize_y(v_first, min_v, max_v, y_top, y_bot);
+            let y_last = normalize_y(v_last, min_v, max_v, y_top, y_bot);
+
+            if y_bot > y_top_val {
+                out.quads.push((
+                    Bounds::new(
+                        point(px(origin_x + x0), px(y_top_val)),
+                        size(px(x1 - x0), px(y_bot - y_top_val)),
+                    ),
+                    color.alpha(0.12),
+                ));
+            }
+            if (y_bot_val - y_top_val) > 1.5 {
+                out.quads.push((
+                    Bounds::new(
+                        point(px(origin_x + x0), px(y_top_val)),
+                        size(px((x1 - x0).max(1.2)), px(y_bot_val - y_top_val)),
+                    ),
+                    color.alpha(0.45),
+                ));
+            }
+            if prev_y.is_some() {
+                stroke.line_to(point(px(origin_x + x0), px(y_first)));
+            } else {
+                stroke.move_to(point(px(origin_x + x0), px(y_first)));
+            }
+            if (y_bot_val - y_top_val) > 0.5 {
+                let x_mid = (x0 + x1) * 0.5;
+                stroke.line_to(point(px(origin_x + x_mid), px(y_top_val)));
+                stroke.line_to(point(px(origin_x + x_mid), px(y_bot_val)));
+            }
+            stroke.line_to(point(px(origin_x + x1), px(y_last)));
+            has_stroke = true;
+            prev_y = Some(y_last);
         }
-        paint_analog_step_segments(
-            origin_x,
-            y_top,
-            y_bot,
-            min_v,
-            max_v,
-            downsampled,
-            color,
-            theme.danger,
-            window,
-        );
+    }
+
+    if has_stroke && let Ok(path) = stroke.build() {
+        out.paths.push((path, color));
+    }
+}
+
+fn summarize_analog_column(
+    col_slice: &[Transition],
+    signed: bool,
+) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, bool) {
+    let mut min_v = f64::INFINITY;
+    let mut max_v = f64::NEG_INFINITY;
+    let mut first_v = None;
+    let mut last_v = None;
+    let mut any_invalid = false;
+    // Sample up to 64 evenly distributed points plus exact endpoints if a single
+    // pixel column contains thousands of transitions.
+    let len = col_slice.len();
+    let step = if len <= 64 { 1 } else { (len / 64).max(1) };
+    let mut i = 0;
+    while i < len {
+        match col_slice[i].value.to_f64(signed) {
+            Some(v) => {
+                if first_v.is_none() {
+                    first_v = Some(v);
+                }
+                last_v = Some(v);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            None => any_invalid = true,
+        }
+        i += step;
+    }
+    if len > 0 && !(len - 1).is_multiple_of(step) {
+        match col_slice[len - 1].value.to_f64(signed) {
+            Some(v) => {
+                if first_v.is_none() {
+                    first_v = Some(v);
+                }
+                last_v = Some(v);
+                min_v = min_v.min(v);
+                max_v = max_v.max(v);
+            }
+            None => any_invalid = true,
+        }
+    }
+    if min_v <= max_v {
+        (Some(min_v), Some(max_v), first_v, last_v, any_invalid)
+    } else {
+        (None, None, None, None, any_invalid)
     }
 }
 
@@ -1274,12 +1579,100 @@ fn elide_monospace(text: &str, max_width_px: f32, char_width_px: f32) -> Cow<'_,
 
 #[cfg(test)]
 mod tests {
-    use super::elide_monospace;
+    use alchitry_waveform::{BitState, SignalValueKind, Transition};
+
+    use super::{
+        WaveformViewport, advance_dense_burst, elide_monospace, segment_x_span,
+        summarize_analog_column,
+    };
 
     #[test]
     fn elides_narrow_bus_labels_cleanly() {
         assert_eq!(elide_monospace("0x5A", 40.0, 7.0), "0x5A");
         assert_eq!(elide_monospace("0xDEADBEEF", 36.0, 7.0), "0xDE…");
         assert_eq!(elide_monospace("0xDEADBEEF", 10.0, 7.0), "");
+    }
+
+    #[test]
+    fn advance_dense_burst_does_not_overlap_following_wide_segment() {
+        // 10 dense transitions within 1.5px, followed by a wide segment starting at x = 1.5px
+        // (ending at x = 20px), followed by more transitions so the jump branch triggers.
+        let mut slice = Vec::new();
+        for i in 0..10u64 {
+            slice.push(Transition {
+                time_ps: i * 15,
+                value: SignalValueKind::Bit(if i % 2 == 0 {
+                    BitState::Zero
+                } else {
+                    BitState::One
+                }),
+            });
+        }
+        // Wide segment starting at t = 150ps (x = 1.5px) and ending at t = 2000ps (x = 20px)
+        slice.push(Transition {
+            time_ps: 150,
+            value: SignalValueKind::Bit(BitState::One),
+        });
+        for k in 0..10u64 {
+            slice.push(Transition {
+                time_ps: 2000 + k * 100,
+                value: SignalValueKind::Bit(BitState::Zero),
+            });
+        }
+        let vp = WaveformViewport {
+            duration_ps: 10_000,
+            view_start_ps: 0.0,
+            view_end_ps: 10_000.0,
+            ..Default::default()
+        };
+        let width_px = 100.0;
+
+        let (_, initial_end_x) = segment_x_span(&slice, 0, &vp, width_px);
+        let (next_idx, band_end) =
+            advance_dense_burst(&slice, 1, initial_end_x, 5.0, &vp, width_px);
+        assert_eq!(next_idx, 10, "should stop at the wide segment index");
+        let (wide_x0, _) = segment_x_span(&slice, 10, &vp, width_px);
+        assert!(
+            band_end <= wide_x0 + 1e-4,
+            "dense band end ({band_end}) must not overlap wide segment start ({wide_x0})"
+        );
+    }
+
+    #[test]
+    fn summarize_analog_column_preserves_narrow_spikes_and_invalid_states() {
+        let transitions = vec![
+            Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bits("00000000".to_owned()),
+            },
+            Transition {
+                time_ps: 1,
+                value: SignalValueKind::Bits("11111111".to_owned()),
+            },
+            Transition {
+                time_ps: 2,
+                value: SignalValueKind::Bits("00000000".to_owned()),
+            },
+        ];
+        let (min_v, max_v, first_v, last_v, any_invalid) =
+            summarize_analog_column(&transitions, false);
+        assert_eq!(min_v, Some(0.0));
+        assert_eq!(max_v, Some(255.0));
+        assert_eq!(first_v, Some(0.0));
+        assert_eq!(last_v, Some(0.0));
+        assert!(!any_invalid);
+
+        let with_x = vec![
+            Transition {
+                time_ps: 0,
+                value: SignalValueKind::Bits("00000001".to_owned()),
+            },
+            Transition {
+                time_ps: 1,
+                value: SignalValueKind::Bits("0000xxxx".to_owned()),
+            },
+        ];
+        let (_, _, _, _, any_invalid_x) = summarize_analog_column(&with_x, false);
+        assert!(any_invalid_x);
     }
 }

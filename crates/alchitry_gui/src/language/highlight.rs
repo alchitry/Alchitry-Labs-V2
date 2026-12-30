@@ -9,7 +9,8 @@ use gpui_kit::{
 };
 
 use super::folding::{
-    acf_fold_ranges, lucid_fold_ranges, python_fold_ranges, sv_fold_ranges, tcl_fold_ranges,
+    LucidFoldTracker, acf_fold_ranges, lucid_fold_ranges, python_fold_ranges, sv_fold_ranges,
+    tcl_fold_ranges,
 };
 
 #[derive(Clone)]
@@ -17,6 +18,7 @@ pub(super) struct AlchitryHighlighter {
     pub(super) language: SharedString,
     pub(super) source: String,
     pub(super) tokens: Vec<(ByteRange<usize>, &'static str)>,
+    pub(super) cached_folds: Option<Vec<FoldRange>>,
 }
 
 pub(crate) fn highlighter_factory() -> InputHighlighterFactory {
@@ -30,6 +32,7 @@ pub(crate) fn highlighter_factory() -> InputHighlighterFactory {
                 language: SharedString::from(language),
                 source: String::new(),
                 tokens: Vec::new(),
+                cached_folds: None,
             }) as Box<dyn InputHighlighter>
         })
     })
@@ -104,6 +107,43 @@ fn styles_from_tokens(
     styles
 }
 
+fn rope_matches_str(rope: &Rope, expected: &str) -> bool {
+    if rope.len() != expected.len() {
+        return false;
+    }
+    let mut offset = 0usize;
+    let bytes = expected.as_bytes();
+    for chunk in rope.chunks() {
+        let chunk_bytes = chunk.as_bytes();
+        let end = offset + chunk_bytes.len();
+        if end > bytes.len() || &bytes[offset..end] != chunk_bytes {
+            return false;
+        }
+        offset = end;
+    }
+    offset == bytes.len()
+}
+
+fn lucid_tokens_and_folds_fast(
+    text: &str,
+) -> (Vec<(ByteRange<usize>, &'static str)>, Vec<FoldRange>) {
+    let mut offset = 0usize;
+    let lexed = lucid_syntax::lex(text);
+    let mut tokens = Vec::with_capacity(lexed.len() / 2);
+    let mut fold_tracker = LucidFoldTracker::new();
+    for token in lexed {
+        let start = offset;
+        offset += u32::from(token.len) as usize;
+        if start < offset {
+            fold_tracker.feed(token.kind, &text[start..offset]);
+            if let Some(kind) = lucid_regular_token_kind(token.kind) {
+                tokens.push((start..offset, kind));
+            }
+        }
+    }
+    (tokens, fold_tracker.finish())
+}
+
 impl InputHighlighter for AlchitryHighlighter {
     fn language(&self) -> SharedString {
         self.language.clone()
@@ -118,7 +158,17 @@ impl InputHighlighter for AlchitryHighlighter {
         _: &mut Context<EditorState>,
     ) {
         self.source = text.to_string();
-        self.tokens = tokens_for_language(self.language.as_ref(), &self.source);
+        if self.language.as_ref() == "lucid"
+            && !self.source.contains("hls")
+            && !self.source.contains("#[")
+        {
+            let (tokens, folds) = lucid_tokens_and_folds_fast(&self.source);
+            self.tokens = tokens;
+            self.cached_folds = Some(folds);
+        } else {
+            self.tokens = tokens_for_language(self.language.as_ref(), &self.source);
+            self.cached_folds = None;
+        }
     }
 
     fn styles(
@@ -130,13 +180,23 @@ impl InputHighlighter for AlchitryHighlighter {
     }
 
     fn fold_ranges(&self, text: &Rope) -> Vec<FoldRange> {
-        let source = text.to_string();
+        let matches_source = rope_matches_str(text, &self.source);
+        if matches_source && let Some(cached) = &self.cached_folds {
+            return cached.clone();
+        }
+        let owned;
+        let source = if matches_source {
+            self.source.as_str()
+        } else {
+            owned = text.to_string();
+            owned.as_str()
+        };
         match self.language.as_ref() {
-            "lucid" => lucid_fold_ranges(&source),
-            "acf" => acf_fold_ranges(&source),
-            "xdc" | "sdc" => tcl_fold_ranges(&source),
-            "verilog" | "systemverilog" => sv_fold_ranges(&source),
-            "python" => python_fold_ranges(&source),
+            "lucid" => lucid_fold_ranges(source),
+            "acf" => acf_fold_ranges(source),
+            "xdc" | "sdc" => tcl_fold_ranges(source),
+            "verilog" | "systemverilog" => sv_fold_ranges(source),
+            "python" => python_fold_ranges(source),
             _ => Vec::new(),
         }
     }

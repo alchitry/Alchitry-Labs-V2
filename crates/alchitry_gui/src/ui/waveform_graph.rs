@@ -312,65 +312,6 @@ pub(crate) fn paint_vertical_marker(
     }
 }
 
-/// Paints a step-wise analog waveform trace (used for simulation analog signals).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn paint_analog_step_segments(
-    origin_x: f32,
-    y_top: f32,
-    y_bot: f32,
-    min_v: f64,
-    max_v: f64,
-    segments: impl IntoIterator<Item = (f32, f32, Option<f64>)>,
-    color: Hsla,
-    invalid_color: Hsla,
-    window: &mut Window,
-) {
-    let mut stroke = PathBuilder::stroke(px(1.5));
-    let mut has_stroke = false;
-    let mut prev_y: Option<f32> = None;
-
-    for (x0, x1, value) in segments {
-        if x1 <= x0 {
-            continue;
-        }
-        let Some(val) = value else {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(origin_x + x0), px(y_top)),
-                    size(px(x1 - x0), px(y_bot - y_top)),
-                ),
-                invalid_color.alpha(0.24),
-            ));
-            prev_y = None;
-            continue;
-        };
-        let y = normalize_y(val, min_v, max_v, y_top, y_bot);
-
-        // Subtle fill under analog step curve
-        if y_bot > y {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(px(origin_x + x0), px(y)),
-                    size(px(x1 - x0), px(y_bot - y)),
-                ),
-                color.alpha(0.12),
-            ));
-        }
-        if prev_y.is_some() {
-            stroke.line_to(point(px(origin_x + x0), px(y)));
-        } else {
-            stroke.move_to(point(px(origin_x + x0), px(y)));
-        }
-        stroke.line_to(point(px(origin_x + x1), px(y)));
-        has_stroke = true;
-        prev_y = Some(y);
-    }
-
-    if has_stroke && let Ok(path) = stroke.build() {
-        window.paint_path(path, color);
-    }
-}
-
 /// Builds the filled area and stroke `Path`s for a continuous analog polyline
 /// (`points.len() >= 2`) so callers can cache and replay `Path`s (O(1) `Arc` clone)
 /// across hover/cursor frames when the data and viewport have not changed.
@@ -395,11 +336,20 @@ pub(crate) fn build_analog_polyline_paths(
         let first_y = normalize_y(first_v, min_v, max_v, y_top, y_bot);
         area.move_to(point(px(origin_x + first_x), px(y_bot)));
         area.line_to(point(px(origin_x + first_x), px(first_y)));
-        for &(x, val) in &points[1..] {
-            let y = normalize_y(val, min_v, max_v, y_top, y_bot);
-            area.line_to(point(px(origin_x + x), px(y)));
+        // For dense polylines, simplify the soft translucent area-fill silhouette
+        // to >= 4px horizontal steps so GPUI's winding-number binner tessellates
+        // ~4x fewer edges while staying visually indistinguishable under the stroke.
+        let min_fill_dx = if points.len() > 160 { 4.0 } else { 0.0 };
+        let mut last_fill_x = first_x;
+        let last_idx = points.len() - 1;
+        for (idx, &(x, val)) in points.iter().enumerate().skip(1) {
+            if idx == last_idx || (x - last_fill_x) >= min_fill_dx {
+                let y = normalize_y(val, min_v, max_v, y_top, y_bot);
+                area.line_to(point(px(origin_x + x), px(y)));
+                last_fill_x = x;
+            }
         }
-        let (last_x, _) = points[points.len() - 1];
+        let (last_x, _) = points[last_idx];
         area.line_to(point(px(origin_x + last_x), px(y_bot)));
         area.close();
         area.build().ok()
@@ -408,14 +358,35 @@ pub(crate) fn build_analog_polyline_paths(
     };
 
     let mut stroke = PathBuilder::stroke(px(stroke_width));
-    for (idx, &(x, val)) in points.iter().enumerate() {
+    let (x0, v0) = points[0];
+    let mut prev_emitted = (x0, normalize_y(v0, min_v, max_v, y_top, y_bot));
+    stroke.move_to(point(px(origin_x + prev_emitted.0), px(prev_emitted.1)));
+    let mut pending: Option<(f32, f32)> = None;
+    for &(x, val) in &points[1..] {
         let y = normalize_y(val, min_v, max_v, y_top, y_bot);
-        let pt = point(px(origin_x + x), px(y));
-        if idx == 0 {
-            stroke.move_to(pt);
-        } else {
-            stroke.line_to(pt);
+        if let Some((px1, py1)) = pending {
+            // Drop intermediate collinear points within 0.25 px vertical deviation
+            // across short horizontal spans (<= 16 px) to reduce path-binner load
+            // without visibly altering smooth curves or sharp spikes.
+            let dx = x - prev_emitted.0;
+            let is_collinear = if dx > 1e-4 && dx <= 16.0 {
+                let t = (px1 - prev_emitted.0) / dx;
+                let expected_y = prev_emitted.1 + (y - prev_emitted.1) * t;
+                (py1 - expected_y).abs() <= 0.25
+            } else if dx.abs() <= 1e-4 {
+                (py1 - prev_emitted.1).abs() <= 0.25 && (y - prev_emitted.1).abs() <= 0.25
+            } else {
+                false
+            };
+            if !is_collinear {
+                stroke.line_to(point(px(origin_x + px1), px(py1)));
+                prev_emitted = (px1, py1);
+            }
         }
+        pending = Some((x, y));
+    }
+    if let Some((px_last, py_last)) = pending {
+        stroke.line_to(point(px(origin_x + px_last), px(py_last)));
     }
     let stroke_path = stroke.build().ok();
     (fill_path, stroke_path)

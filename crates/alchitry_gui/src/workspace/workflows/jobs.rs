@@ -793,7 +793,7 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        *self.shared.job_output.borrow_mut() = Vec::new();
+        self.shared.clear_job_output();
         *self.shared.status.borrow_mut() = title.to_owned();
         self.active_job_is_build = matches!(
             self.shared.last_build.borrow().as_ref(),
@@ -1131,12 +1131,7 @@ impl WorkspaceShell {
     }
 
     fn append_job_output(&mut self, output: &str) {
-        let mut lines = self.shared.job_output.borrow_mut();
-        lines.extend(output.lines().map(str::to_owned));
-        if lines.len() > 2_000 {
-            let excess = lines.len() - 2_000;
-            lines.drain(0..excess);
-        }
+        self.shared.append_job_output(output, 2_000);
     }
 }
 

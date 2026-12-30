@@ -224,6 +224,8 @@ impl WorkspaceShell {
             hierarchy_revision: Rc::new(Cell::new(0)),
             status: Rc::new(RefCell::new("Ready".to_owned())),
             job_output: Rc::new(RefCell::new(Vec::new())),
+            job_output_revision: Rc::new(Cell::new(0)),
+            job_output_reset_revision: Rc::new(Cell::new(0)),
             last_build: Rc::new(RefCell::new(None)),
             timing_highlight: Rc::new(RefCell::new(None)),
             simulation: Rc::new(RefCell::new(SimulationModel::default())),
@@ -548,45 +550,39 @@ impl WorkspaceShell {
                     cx.background_executor()
                         .timer(Duration::from_millis(1500))
                         .await;
-                    let targets = window_handle
-                        .update(cx, |_, _, cx| {
-                            weak_shell
-                                .update(cx, |shell, _| {
-                                    if shell.dialog_modal_blocked() {
-                                        return None;
-                                    }
-                                    let project_target =
-                                        shell.shared.session.borrow().as_ref().map(|session| {
-                                            (
-                                                session.info.path.clone(),
-                                                shell.project_file_fingerprint.clone(),
-                                            )
-                                        })?;
-                                    let doc_targets = shell
-                                        .shared
-                                        .documents
-                                        .borrow()
-                                        .iter()
-                                        .filter(|doc| !doc.read_only)
-                                        .map(|doc| {
-                                            (
-                                                doc.path.clone(),
-                                                doc.disk_fingerprint().cloned(),
-                                                doc.external_state,
-                                            )
-                                        })
-                                        .collect::<Vec<_>>();
-                                    Some((project_target, doc_targets))
+                    let targets = window_handle.update(cx, |_, _, cx| {
+                        weak_shell.update(cx, |shell, _| {
+                            if shell.dialog_modal_blocked() {
+                                return None;
+                            }
+                            let project_target =
+                                shell.shared.session.borrow().as_ref().map(|session| {
+                                    (
+                                        session.info.path.clone(),
+                                        shell.project_file_fingerprint.clone(),
+                                    )
+                                })?;
+                            let doc_targets = shell
+                                .shared
+                                .documents
+                                .borrow()
+                                .iter()
+                                .filter(|doc| !doc.read_only)
+                                .map(|doc| {
+                                    (
+                                        doc.path.clone(),
+                                        doc.disk_fingerprint().cloned(),
+                                        doc.external_state,
+                                    )
                                 })
-                                .ok()
-                                .flatten()
+                                .collect::<Vec<_>>();
+                            Some((project_target, doc_targets))
                         })
-                        .ok();
-                    let Some(targets) = targets else {
-                        break;
-                    };
-                    let Some(((project_path, project_fp), doc_targets)) = targets else {
-                        continue;
+                    });
+                    let ((project_path, project_fp), doc_targets) = match targets {
+                        Ok(Ok(Some(targets))) => targets,
+                        Ok(Ok(None)) => continue,
+                        Ok(Err(_)) | Err(_) => break,
                     };
                     let any_changed = cx
                         .background_executor()

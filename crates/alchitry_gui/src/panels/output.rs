@@ -189,7 +189,10 @@ pub(crate) struct OutputPanel {
     severity_filter: LogSeverityFilter,
     last_filter: LogSeverityFilter,
     synced_raw_len: usize,
-    synced_checkpoints: Vec<(usize, u64)>,
+    synced_output_revision: u64,
+    synced_reset_revision: u64,
+    #[cfg(test)]
+    synced_test_raw_snapshot: Vec<String>,
     cached_warning_count: usize,
     cached_error_count: usize,
     cached_highest_stage: Option<BuildStage>,
@@ -256,7 +259,10 @@ impl OutputPanel {
             severity_filter: LogSeverityFilter::All,
             last_filter: LogSeverityFilter::All,
             synced_raw_len: 0,
-            synced_checkpoints: Vec::new(),
+            synced_output_revision: 0,
+            synced_reset_revision: 0,
+            #[cfg(test)]
+            synced_test_raw_snapshot: Vec::new(),
             cached_warning_count: 0,
             cached_error_count: 0,
             cached_highest_stage: None,
@@ -280,7 +286,7 @@ impl OutputPanel {
     }
 
     pub(crate) fn clear_log(&mut self, cx: &mut Context<Self>) {
-        self.shared.job_output.borrow_mut().clear();
+        self.shared.clear_job_output();
         cx.notify();
     }
 
@@ -410,15 +416,35 @@ impl OutputPanel {
             && self.last_documents_count == documents_count
             && self.last_generation == generation;
 
+        let output_revision = self.shared.job_output_revision.get();
+        let reset_revision = self.shared.job_output_reset_revision.get();
         let raw_len = self.shared.job_output.borrow().len();
-        let prefix_matches = {
-            let raw_lines = self.shared.job_output.borrow();
-            raw_lines.len() >= self.synced_raw_len
-                && checkpoints_match(&raw_lines, &self.synced_checkpoints)
+
+        let (revision_unchanged, prefix_intact) = {
+            let rev_same = output_revision == self.synced_output_revision;
+            let reset_same = reset_revision == self.synced_reset_revision;
+            #[cfg(not(test))]
+            {
+                (rev_same, reset_same && raw_len >= self.synced_raw_len)
+            }
+            #[cfg(test)]
+            {
+                // In tests, helpers may mutate `shared.job_output` directly without bumping
+                // `job_output_revision`; fall back to exact prefix check only when revision did
+                // not advance.
+                if !rev_same {
+                    (false, reset_same && raw_len >= self.synced_raw_len)
+                } else {
+                    let raw_lines = self.shared.job_output.borrow();
+                    let intact = raw_lines.len() >= self.synced_raw_len
+                        && raw_lines[..self.synced_raw_len] == self.synced_test_raw_snapshot[..];
+                    (intact && raw_lines.len() == self.synced_raw_len, intact)
+                }
+            }
         };
 
         // O(1) idle fast path: raw log unchanged since last sync.
-        if meta_unchanged && raw_len == self.synced_raw_len && prefix_matches {
+        if meta_unchanged && revision_unchanged && raw_len == self.synced_raw_len {
             return;
         }
 
@@ -426,7 +452,7 @@ impl OutputPanel {
         if meta_unchanged
             && self.synced_raw_len > 0
             && raw_len > self.synced_raw_len
-            && prefix_matches
+            && prefix_intact
         {
             let mut appended_text = String::new();
             let base_offset = self.last_job_text.len();
@@ -453,9 +479,13 @@ impl OutputPanel {
                     &mut links,
                     &mut minimap_spans,
                 );
+                #[cfg(test)]
+                self.synced_test_raw_snapshot
+                    .extend_from_slice(&raw_lines[self.synced_raw_len..]);
                 self.synced_raw_len = raw_lines.len();
-                self.synced_checkpoints = build_checkpoints(&raw_lines);
             }
+            self.synced_output_revision = output_revision;
+            self.synced_reset_revision = reset_revision;
             self.cached_warning_count = warning_count;
             self.cached_error_count = error_count;
             self.cached_highest_stage = highest_stage;
@@ -568,8 +598,13 @@ impl OutputPanel {
                 &mut minimap_spans,
             );
             self.synced_raw_len = raw_lines.len();
-            self.synced_checkpoints = build_checkpoints(&raw_lines);
+            #[cfg(test)]
+            {
+                self.synced_test_raw_snapshot = raw_lines.clone();
+            }
         }
+        self.synced_output_revision = output_revision;
+        self.synced_reset_revision = reset_revision;
         self.cached_warning_count = warning_count;
         self.cached_error_count = error_count;
         self.cached_highest_stage = highest_stage;
@@ -1105,42 +1140,6 @@ impl Render for OutputPanel {
             .child(self.search_bar.clone())
             .child(output_row)
     }
-}
-
-fn hash_line(line: &str) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for &byte in line.as_bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
-    hash
-}
-
-fn build_checkpoints(lines: &[String]) -> Vec<(usize, u64)> {
-    let len = lines.len();
-    if len == 0 {
-        return Vec::new();
-    }
-    if len <= 16 {
-        return lines
-            .iter()
-            .enumerate()
-            .map(|(i, line)| (i, hash_line(line)))
-            .collect();
-    }
-    let indices = [0, len / 4, len / 2, (len * 3) / 4, len - 1];
-    indices
-        .into_iter()
-        .map(|i| (i, hash_line(&lines[i])))
-        .collect()
-}
-
-fn checkpoints_match(lines: &[String], checkpoints: &[(usize, u64)]) -> bool {
-    checkpoints.iter().all(|&(idx, expected)| {
-        lines
-            .get(idx)
-            .is_some_and(|line| hash_line(line) == expected)
-    })
 }
 
 #[cfg(test)]

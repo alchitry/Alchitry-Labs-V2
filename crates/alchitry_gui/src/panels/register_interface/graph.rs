@@ -16,6 +16,91 @@ const GRAPH_RULER_HEIGHT_PX: f32 = 20.0;
 const GRAPH_VERTICAL_PAD_PX: f32 = 12.0;
 const MAX_POINTS_PER_SERIES: usize = 250_000;
 const MAX_CACHED_GRAPHS: usize = 32;
+const GRAPH_CHUNK_SIZE: usize = 16;
+
+#[derive(Clone, Copy, Debug)]
+struct GraphChunkSummary {
+    min_signed_rel: u16,
+    max_signed_rel: u16,
+    min_signed_raw: i32,
+    max_signed_raw: i32,
+    min_unsigned_rel: u16,
+    max_unsigned_rel: u16,
+    min_unsigned_raw: i32,
+    max_unsigned_raw: i32,
+}
+
+impl GraphChunkSummary {
+    #[inline]
+    fn from_first(raw: i32) -> Self {
+        Self {
+            min_signed_rel: 0,
+            max_signed_rel: 0,
+            min_signed_raw: raw,
+            max_signed_raw: raw,
+            min_unsigned_rel: 0,
+            max_unsigned_rel: 0,
+            min_unsigned_raw: raw,
+            max_unsigned_raw: raw,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, rel: u16, raw: i32) {
+        if raw < self.min_signed_raw {
+            self.min_signed_raw = raw;
+            self.min_signed_rel = rel;
+        }
+        if raw > self.max_signed_raw {
+            self.max_signed_raw = raw;
+            self.max_signed_rel = rel;
+        }
+        if (raw as u32) < (self.min_unsigned_raw as u32) {
+            self.min_unsigned_raw = raw;
+            self.min_unsigned_rel = rel;
+        }
+        if (raw as u32) > (self.max_unsigned_raw as u32) {
+            self.max_unsigned_raw = raw;
+            self.max_unsigned_rel = rel;
+        }
+    }
+
+    #[inline]
+    fn min_entry(&self, signed: bool) -> (usize, i32) {
+        if signed {
+            (usize::from(self.min_signed_rel), self.min_signed_raw)
+        } else {
+            (usize::from(self.min_unsigned_rel), self.min_unsigned_raw)
+        }
+    }
+
+    #[inline]
+    fn max_entry(&self, signed: bool) -> (usize, i32) {
+        if signed {
+            (usize::from(self.max_signed_rel), self.max_signed_raw)
+        } else {
+            (usize::from(self.max_unsigned_rel), self.max_unsigned_raw)
+        }
+    }
+}
+
+#[inline]
+fn raw_lt(a: i32, b: i32, signed: bool) -> bool {
+    if signed {
+        a < b
+    } else {
+        (a as u32) < (b as u32)
+    }
+}
+
+#[inline]
+fn raw_gt(a: i32, b: i32, signed: bool) -> bool {
+    if signed {
+        a > b
+    } else {
+        (a as u32) > (b as u32)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GraphPathCacheKey {
@@ -59,19 +144,64 @@ pub(crate) struct GraphPoint {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RealtimeGraphData {
     points: Vec<GraphPoint>,
+    /// Fixed-size (`GRAPH_CHUNK_SIZE`) min/max summaries aligned with `points`
+    /// so zoomed-out range scans and downsampling skip entire chunks in O(1).
+    chunks: Vec<GraphChunkSummary>,
 }
 
 impl RealtimeGraphData {
     pub(crate) fn push(&mut self, time_s: f64, raw_value: i32) {
         if self.points.len() >= MAX_POINTS_PER_SERIES {
-            let trim = MAX_POINTS_PER_SERIES / 10;
+            let trim_chunks = (MAX_POINTS_PER_SERIES / 10) / GRAPH_CHUNK_SIZE;
+            let trim = trim_chunks * GRAPH_CHUNK_SIZE;
             self.points.drain(..trim);
+            self.chunks.drain(..trim_chunks);
         }
+        let idx = self.points.len();
         self.points.push(GraphPoint { time_s, raw_value });
+        let rel = (idx % GRAPH_CHUNK_SIZE) as u16;
+        if rel == 0 {
+            self.chunks.push(GraphChunkSummary::from_first(raw_value));
+        } else if let Some(chunk) = self.chunks.last_mut() {
+            chunk.update(rel, raw_value);
+        }
     }
 
     pub(crate) fn clear(&mut self) {
         self.points.clear();
+        self.chunks.clear();
+    }
+
+    fn visible_raw_extrema(&self, first_idx: usize, last_idx: usize, signed: bool) -> (i32, i32) {
+        let first_raw = self.points[first_idx].raw_value;
+        let mut min_raw = first_raw;
+        let mut max_raw = first_raw;
+        let mut idx = first_idx;
+        let end = last_idx + 1;
+        while idx < end {
+            if idx.is_multiple_of(GRAPH_CHUNK_SIZE) && idx + GRAPH_CHUNK_SIZE <= end {
+                let chunk = &self.chunks[idx / GRAPH_CHUNK_SIZE];
+                let (_, cmin) = chunk.min_entry(signed);
+                let (_, cmax) = chunk.max_entry(signed);
+                if raw_lt(cmin, min_raw, signed) {
+                    min_raw = cmin;
+                }
+                if raw_gt(cmax, max_raw, signed) {
+                    max_raw = cmax;
+                }
+                idx += GRAPH_CHUNK_SIZE;
+            } else {
+                let raw = self.points[idx].raw_value;
+                if raw_lt(raw, min_raw, signed) {
+                    min_raw = raw;
+                }
+                if raw_gt(raw, max_raw, signed) {
+                    max_raw = raw;
+                }
+                idx += 1;
+            }
+        }
+        (min_raw, max_raw)
     }
 
     pub(crate) fn points(&self) -> &[GraphPoint] {
@@ -323,6 +453,24 @@ impl Element for RealtimeGraphCanvas {
             return;
         }
 
+        let data = self.data.borrow();
+        let points = data.points();
+        {
+            let mut link = self.link.borrow_mut();
+            if let (Some(first), Some(last)) = (points.first(), points.last()) {
+                link.update_data_range(self.address, first.time_s, last.time_s, width_px);
+            } else {
+                link.viewport_width = width_px;
+                link.remove_data_range(self.address);
+            }
+        }
+
+        // Skip all ruler, gridline, chunk-scan, path-tessellation, and label work
+        // for graphs currently scrolled outside the visible viewport mask.
+        if !bounds.intersects(&window.content_mask().bounds) {
+            return;
+        }
+
         let (bg, muted, border, primary, foreground, popover, is_dark, mono_font) = {
             let t = cx.theme();
             (
@@ -362,18 +510,6 @@ impl Element for RealtimeGraphCanvas {
             ),
             border.alpha(0.6),
         ));
-
-        let data = self.data.borrow();
-        let points = data.points();
-        {
-            let mut link = self.link.borrow_mut();
-            if let (Some(first), Some(last)) = (points.first(), points.last()) {
-                link.update_data_range(self.address, first.time_s, last.time_s, width_px);
-            } else {
-                link.viewport_width = width_px;
-                link.remove_data_range(self.address);
-            }
-        }
 
         let (x_offset, x_scale, cursor_x, cursor_graph_x) = {
             let link = self.link.borrow();
@@ -470,87 +606,106 @@ impl Element for RealtimeGraphCanvas {
                 let entry = if let Some(hit) = cached {
                     hit
                 } else {
-                    let visible = &points[first_idx..=last_idx];
-                    let mut min_v = f64::INFINITY;
-                    let mut max_v = f64::NEG_INFINITY;
-                    let mut min_raw: Option<i32> = None;
-                    let mut max_raw: Option<i32> = None;
+                    let visible_len = last_idx - first_idx + 1;
+                    let (min_raw_val, max_raw_val) =
+                        data.visible_raw_extrema(first_idx, last_idx, self.signed);
+                    let min_v = raw_to_f64(min_raw_val, self.fractional_bits, self.signed);
+                    let max_v = raw_to_f64(max_raw_val, self.fractional_bits, self.signed);
+                    let min_raw = Some(min_raw_val);
+                    let max_raw = Some(max_raw_val);
 
                     // When thousands of samples project onto the same screen columns,
-                    // collapse into 2px chronological min/max envelope buckets so
-                    // lyon path tessellation stays <= ~width_px vertices total.
+                    // collapse into 2px chronological min/max envelope buckets using
+                    // integer-only comparisons + 16-point chunk skipping so path
+                    // tessellation stays bounded and scanning 15k-250k points is O(width).
                     let max_direct_points = (width_px.ceil() as usize).max(128);
-                    let screen_points = if visible.len() <= max_direct_points {
-                        let mut out = Vec::with_capacity(visible.len());
-                        for pt in visible {
+                    let y_span_v = (max_v - min_v).abs();
+                    let y_height_px = f64::from((y_bot - y_top).max(1.0));
+                    let flat_bucket_eps_v = if y_span_v > f64::EPSILON {
+                        (0.75 / y_height_px) * y_span_v
+                    } else {
+                        0.0
+                    };
+                    let screen_points = if visible_len <= max_direct_points {
+                        let mut out = Vec::with_capacity(visible_len);
+                        for pt in &points[first_idx..=last_idx] {
                             let y_val = raw_to_f64(pt.raw_value, self.fractional_bits, self.signed);
-                            if y_val < min_v {
-                                min_v = y_val;
-                                min_raw = Some(pt.raw_value);
-                            }
-                            if y_val > max_v {
-                                max_v = y_val;
-                                max_raw = Some(pt.raw_value);
-                            }
                             let sx = ((pt.time_s - x_offset) * x_scale) as f32;
                             out.push((sx, y_val));
                         }
                         out
                     } else {
-                        let mut out = Vec::with_capacity(max_direct_points + 4);
-                        let mut cur_bucket: Option<i64> = None;
-                        let mut b_min: (usize, f32, f64) = (0, 0.0, f64::INFINITY);
-                        let mut b_max: (usize, f32, f64) = (0, 0.0, f64::NEG_INFINITY);
-                        let mut b_count = 0usize;
+                        let bucket_px = 2.0_f64;
+                        let bucket_dt = bucket_px / x_scale;
+                        let signed = self.signed;
+                        let frac_bits = self.fractional_bits;
+                        let mut out = Vec::with_capacity((width_px.ceil() as usize).max(128));
+                        let mut idx = first_idx;
+                        let end = last_idx + 1;
 
-                        let flush_bucket =
-                            |out: &mut Vec<(f32, f64)>,
-                             count: usize,
-                             cmin: (usize, f32, f64),
-                             cmax: (usize, f32, f64)| {
-                                if count == 0 {
-                                    return;
-                                }
-                                if cmin.0 == cmax.0 || cmin.2 == cmax.2 {
-                                    out.push((cmin.1, cmin.2));
-                                } else if cmin.0 < cmax.0 {
-                                    out.push((cmin.1, cmin.2));
-                                    out.push((cmax.1, cmax.2));
+                        while idx < end {
+                            let start_t = points[idx].time_s;
+                            let bucket_idx = ((start_t - x_offset) / bucket_dt).floor();
+                            let bucket_end_t = x_offset + (bucket_idx + 1.0) * bucket_dt;
+
+                            let mut b_min_idx = idx;
+                            let mut b_min_raw = points[idx].raw_value;
+                            let mut b_max_idx = idx;
+                            let mut b_max_raw = b_min_raw;
+                            idx += 1;
+
+                            while idx < end && points[idx].time_s < bucket_end_t {
+                                if idx.is_multiple_of(GRAPH_CHUNK_SIZE)
+                                    && idx + GRAPH_CHUNK_SIZE <= end
+                                    && points[idx + GRAPH_CHUNK_SIZE - 1].time_s < bucket_end_t
+                                {
+                                    let chunk = &data.chunks[idx / GRAPH_CHUNK_SIZE];
+                                    let (cmin_rel, cmin_raw) = chunk.min_entry(signed);
+                                    let (cmax_rel, cmax_raw) = chunk.max_entry(signed);
+                                    if raw_lt(cmin_raw, b_min_raw, signed) {
+                                        b_min_raw = cmin_raw;
+                                        b_min_idx = idx + cmin_rel;
+                                    }
+                                    if raw_gt(cmax_raw, b_max_raw, signed) {
+                                        b_max_raw = cmax_raw;
+                                        b_max_idx = idx + cmax_rel;
+                                    }
+                                    idx += GRAPH_CHUNK_SIZE;
                                 } else {
-                                    out.push((cmax.1, cmax.2));
-                                    out.push((cmin.1, cmin.2));
+                                    let raw = points[idx].raw_value;
+                                    if raw_lt(raw, b_min_raw, signed) {
+                                        b_min_raw = raw;
+                                        b_min_idx = idx;
+                                    }
+                                    if raw_gt(raw, b_max_raw, signed) {
+                                        b_max_raw = raw;
+                                        b_max_idx = idx;
+                                    }
+                                    idx += 1;
                                 }
-                            };
+                            }
 
-                        for (i, pt) in visible.iter().enumerate() {
-                            let y_val = raw_to_f64(pt.raw_value, self.fractional_bits, self.signed);
-                            if y_val < min_v {
-                                min_v = y_val;
-                                min_raw = Some(pt.raw_value);
-                            }
-                            if y_val > max_v {
-                                max_v = y_val;
-                                max_raw = Some(pt.raw_value);
-                            }
-                            let sx = ((pt.time_s - x_offset) * x_scale) as f32;
-                            let bucket = (f64::from(sx) * 0.5).floor() as i64;
-                            if cur_bucket == Some(bucket) {
-                                if y_val < b_min.2 {
-                                    b_min = (i, sx, y_val);
-                                }
-                                if y_val > b_max.2 {
-                                    b_max = (i, sx, y_val);
-                                }
-                                b_count += 1;
+                            let min_y = raw_to_f64(b_min_raw, frac_bits, signed);
+                            let max_y = raw_to_f64(b_max_raw, frac_bits, signed);
+                            if b_min_idx == b_max_idx || (max_y - min_y) <= flat_bucket_eps_v {
+                                let sx = ((points[b_min_idx].time_s - x_offset) * x_scale) as f32;
+                                out.push((sx, (min_y + max_y) * 0.5));
+                            } else if b_min_idx < b_max_idx {
+                                let min_sx =
+                                    ((points[b_min_idx].time_s - x_offset) * x_scale) as f32;
+                                let max_sx =
+                                    ((points[b_max_idx].time_s - x_offset) * x_scale) as f32;
+                                out.push((min_sx, min_y));
+                                out.push((max_sx, max_y));
                             } else {
-                                flush_bucket(&mut out, b_count, b_min, b_max);
-                                cur_bucket = Some(bucket);
-                                b_min = (i, sx, y_val);
-                                b_max = (i, sx, y_val);
-                                b_count = 1;
+                                let max_sx =
+                                    ((points[b_max_idx].time_s - x_offset) * x_scale) as f32;
+                                let min_sx =
+                                    ((points[b_min_idx].time_s - x_offset) * x_scale) as f32;
+                                out.push((max_sx, max_y));
+                                out.push((min_sx, min_y));
                             }
                         }
-                        flush_bucket(&mut out, b_count, b_min, b_max);
                         out
                     };
 
@@ -1035,5 +1190,68 @@ mod tests {
         assert_eq!(format_time_seconds(3.456), "3.46s");
         assert_eq!(format_time_seconds(42.34), "42.3s");
         assert_eq!(format_time_seconds(125.6), "126s");
+    }
+
+    #[test]
+    fn chunk_summaries_match_exact_signed_and_unsigned_extrema() {
+        let mut data = RealtimeGraphData::default();
+        let values = [10, -50, 200, 0, -1, 42, 1000, -999];
+        for i in 0..100 {
+            let raw = values[i % values.len()] + (i as i32 * 3);
+            data.push(i as f64 * 0.01, raw);
+        }
+        // Check a subrange that starts and ends mid-chunk and spans multiple full chunks.
+        for &(first, last) in &[(0, 99), (5, 73), (16, 47), (17, 17)] {
+            let (s_min, s_max) = data.visible_raw_extrema(first, last, true);
+            let exp_s_min = data.points()[first..=last]
+                .iter()
+                .map(|p| p.raw_value)
+                .min()
+                .unwrap();
+            let exp_s_max = data.points()[first..=last]
+                .iter()
+                .map(|p| p.raw_value)
+                .max()
+                .unwrap();
+            assert_eq!((s_min, s_max), (exp_s_min, exp_s_max));
+
+            let (u_min, u_max) = data.visible_raw_extrema(first, last, false);
+            let exp_u_min = data.points()[first..=last]
+                .iter()
+                .map(|p| p.raw_value as u32)
+                .min()
+                .unwrap() as i32;
+            let exp_u_max = data.points()[first..=last]
+                .iter()
+                .map(|p| p.raw_value as u32)
+                .max()
+                .unwrap() as i32;
+            assert_eq!((u_min, u_max), (exp_u_min, exp_u_max));
+        }
+    }
+
+    #[test]
+    fn chunk_summaries_remain_aligned_after_series_trim() {
+        let mut data = RealtimeGraphData::default();
+        for i in 0..super::MAX_POINTS_PER_SERIES + 37 {
+            let raw = if i == super::MAX_POINTS_PER_SERIES + 12 {
+                -77_777
+            } else if i == super::MAX_POINTS_PER_SERIES + 20 {
+                88_888
+            } else {
+                (i as i32 % 500) - 250
+            };
+            data.push(i as f64 * 0.001, raw);
+        }
+        let last = data.points().len() - 1;
+        assert_eq!(
+            data.chunks.len(),
+            data.points().len().div_ceil(super::GRAPH_CHUNK_SIZE)
+        );
+        let (min_s, max_s) = data.visible_raw_extrema(0, last, true);
+        assert_eq!((min_s, max_s), (-77_777, 88_888));
+        let tail_start = last - 50;
+        let (tail_min, tail_max) = data.visible_raw_extrema(tail_start, last, true);
+        assert_eq!((tail_min, tail_max), (-77_777, 88_888));
     }
 }

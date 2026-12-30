@@ -264,11 +264,19 @@ impl MinimapState {
         }
 
         let pixel_width = (width * scale_factor).round().max(1.0) as u32;
+        // When `use_display_map` is false, `MinimapSource` is temporarily behind an in-flight
+        // debounced edit refresh; ignore `display_map_version` and reuse existing tiles for the
+        // same `source.revision` and viewport geometry until the refreshed source arrives.
+        let effective_dm_version = if use_display_map {
+            display_map_version
+        } else {
+            0
+        };
         let rows_key = MinimapRowsKey {
             revision: source.revision,
             foreground: hsla_bits(source.foreground),
             use_display_map,
-            display_map_version,
+            display_map_version: effective_dm_version,
             display_row_count: row_count,
         };
         let tile_key = MinimapTileCacheKey {
@@ -279,7 +287,18 @@ impl MinimapState {
             char_advance_bits: char_advance.to_bits(),
             scroll_x_bits: scroll_x.to_bits(),
         };
-        if self.cached_tile_key != Some(tile_key) {
+        let reuse_stale_source_tiles = !use_display_map
+            && !self.tiles.is_empty()
+            && self.cached_tile_key.is_some_and(|prev| {
+                prev.rows_key.revision == tile_key.rows_key.revision
+                    && prev.rows_key.foreground == tile_key.rows_key.foreground
+                    && prev.pixel_width == tile_key.pixel_width
+                    && prev.scale_factor_bits == tile_key.scale_factor_bits
+                    && prev.line_px_bits == tile_key.line_px_bits
+                    && prev.char_advance_bits == tile_key.char_advance_bits
+                    && prev.scroll_x_bits == tile_key.scroll_x_bits
+            });
+        if !reuse_stale_source_tiles && self.cached_tile_key != Some(tile_key) {
             self.clear_tiles(evicted);
             self.cached_tile_key = Some(tile_key);
         }

@@ -318,7 +318,7 @@ fn perf_bench_output_panel_5000_lines(cx: &mut TestAppContext) {
                     _ => format!("INFO: [Vivado 12-0000] Processing LUT/FF placement iteration {i}"),
                 })
                 .collect();
-            *shell.shared.job_output.borrow_mut() = lines;
+            shell.shared.replace_job_output(lines);
             shell.output_panel.update(cx, |_, cx| cx.notify());
             shell.output_panel.clone()
         });
@@ -338,13 +338,9 @@ fn perf_bench_output_panel_5000_lines(cx: &mut TestAppContext) {
         // 2. Streaming append (10 new lines arriving each frame during a build)
         let stream_stats = measure_frames(window, cx, 3, 30, |i, _, cx| {
             shell.update(cx, |shell, cx| {
-                let mut out = shell.shared.job_output.borrow_mut();
-                for j in 0..10 {
-                    out.push(format!(
-                        "INFO: [Vivado 12-3200] Streaming batch {i} line {j}"
-                    ));
-                }
-                drop(out);
+                shell.shared.push_job_output_lines((0..10).map(|j| {
+                    format!("INFO: [Vivado 12-3200] Streaming batch {i} line {j}")
+                }));
                 shell.output_panel.update(cx, |_, cx| cx.notify());
             });
         });
