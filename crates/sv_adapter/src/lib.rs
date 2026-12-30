@@ -1,11 +1,31 @@
 mod discover;
+mod instrument;
+mod probe;
+mod signals;
 mod structure;
 
 pub use discover::{
     LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvLucidInstantiation, SvRootOverride,
     discover_lucid_instantiations,
 };
+pub use instrument::{
+    StagedSvFile, SvInstrumentPlanSpec, SvInstrumentationPlan, SvResolvedSignal, SvTapRequest,
+    SvTopGlueContext, apply_sv_instrumentation, plan_sv_instrumentation,
+};
+pub use probe::{SvLocalProbeKind, SvProbeHit, SvProbeSite, resolve_sv_probe_at_offset};
+pub use signals::{
+    SvElaboratedChild, SvElaboratedModule, SvElaborationSession, SvSignalInfo, SvSignalKind,
+    extract_sv_module_signals,
+};
 pub use structure::{SvInstanceSummary, SvModuleSummary, extract_module_summaries};
+
+/// Returns all module names declared in `text` via `astli` syntax parsing.
+pub fn extract_module_names(path: &Path, text: &str) -> Vec<String> {
+    extract_module_summaries(path, text)
+        .into_iter()
+        .map(|m| m.name)
+        .collect()
+}
 
 use std::{
     collections::{HashMap, HashSet},
@@ -61,6 +81,7 @@ pub struct SvAnalysis {
     pub diagnostics: Vec<Diagnostic>,
     pub modules: Vec<SvModule>,
     pub occurrences: Vec<SvOccurrence>,
+    pub probe_sites: Vec<SvProbeSite>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -142,6 +163,7 @@ pub fn analyze(sources: &[SvSource], headers: &[SvSource], options: &SvOptions) 
                 )],
                 modules: Vec::new(),
                 occurrences: Vec::new(),
+                probe_sites: Vec::new(),
             }
         }
     }
@@ -280,6 +302,14 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
         &source_by_path,
         &text_by_path,
     );
+    let probe_sites = probe::extract_probe_sites(
+        &design,
+        session.origins(),
+        &adapter_file_ids,
+        &options.skip_diagnostics_files,
+        &source_by_path,
+        &text_by_path,
+    );
 
     if options.lint {
         let mut config = Config::default();
@@ -324,6 +354,7 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
         diagnostics,
         modules,
         occurrences,
+        probe_sites,
     }
 }
 

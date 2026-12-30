@@ -730,7 +730,7 @@ impl Workspace {
         lucid_sv::translate_with(&self.db, self.project, &resolved_options)
     }
 
-    fn lucid_stub_specs(&self) -> Vec<LucidStubSpec> {
+    pub(crate) fn lucid_stub_specs(&self) -> Vec<LucidStubSpec> {
         let index = project_index(&self.db, self.project);
         let extern_files = self.project.extern_files(&self.db);
         let mut specs = Vec::new();
@@ -1554,7 +1554,7 @@ fn unknown_width(ty: &SvType) -> Width {
     }
 }
 
-fn sv_bits_to_lucid_param(value: &SvBits) -> Value {
+pub(crate) fn sv_bits_to_lucid_param(value: &SvBits) -> Value {
     let raw = BitList::new(
         value
             .bits
@@ -1577,7 +1577,7 @@ fn sv_bits_to_lucid_param(value: &SvBits) -> Value {
     Value::Bits(raw)
 }
 
-fn lucid_value_to_sv_literal(value: &Value) -> Option<String> {
+pub(crate) fn lucid_value_to_sv_literal(value: &Value) -> Option<String> {
     match value {
         Value::Bits(bits) => {
             if bits.bits.is_empty() {

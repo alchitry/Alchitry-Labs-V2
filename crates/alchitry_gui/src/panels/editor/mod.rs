@@ -1413,7 +1413,10 @@ impl Render for EditorTabPanel {
                                         find_module_declaration(&shared_for_context_menu, name)
                                             .is_some()
                                     });
-                                let debugger_probe = (is_lucid && !is_testbench)
+                                let debugger_probe = (matches!(
+                                    doc_language,
+                                    Language::Lucid | Language::SystemVerilog
+                                ) && !is_testbench)
                                     .then(|| {
                                         let hierarchy = shared_for_context_menu.hierarchy.borrow();
                                         let documents = shared_for_context_menu.documents.borrow();

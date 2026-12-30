@@ -263,6 +263,7 @@ dependencies = [
  "lucid_sv",
  "serde",
  "serde_json",
+ "sv_adapter",
 ]
 
 [[package]]

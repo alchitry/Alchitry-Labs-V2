@@ -28,7 +28,9 @@ pub use debug_config::{
     DebugConfig, DebugManifest, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice,
     DebugTransportChoice, ManifestSignal, ResolvedDebugProfile,
 };
-pub use hierarchy::{DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode};
+pub use hierarchy::{
+    DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode, HierarchySignal,
+};
 pub use hls_schedule::{WorkspaceInlayHint, format_schedule_markdown};
 pub use hover::{HoverDeclaration, WorkspaceHover};
 pub use lucid_sv::{PreviewModule, PreviewParam, PreviewTranslation};
@@ -42,6 +44,10 @@ pub use project_ops::{
     sync_project_ip_cores, upgrade_project, upgrade_project_and_read,
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
+pub use sv_adapter::{
+    SvLocalProbeKind, SvProbeHit, SvProbeSite, SvSignalInfo, SvSignalKind,
+    extract_sv_module_signals, resolve_sv_probe_at_offset,
+};
 pub use symbols::{SymbolKey, SymbolOccurrence};
 pub use testbench::{
     ModuleDeclaration, ModuleParameter, ModulePort, PortDirection, module_declarations,

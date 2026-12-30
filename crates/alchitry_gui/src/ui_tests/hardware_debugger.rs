@@ -1307,3 +1307,207 @@ fn hardware_debugger_warns_immediately_for_unknown_clock_timing(cx: &mut TestApp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn hardware_debugger_systemverilog_signal_tree_clock_picker_and_editor_context_menu(
+    cx: &mut TestAppContext,
+) {
+    use std::fs;
+
+    use crate::ui_tests::support::TestDirectory;
+
+    const SUB_SV: &str = "\
+module sub_sv #(
+    parameter int W = 8
+) (
+    input  logic         clk,
+    output logic [W-1:0] y
+);
+    logic [W-1:0] inner_cnt;
+    always_ff @(posedge clk) begin
+        inner_cnt <= inner_cnt + 1'b1;
+    end
+    assign y = inner_cnt;
+endmodule
+";
+    const TOP_SV: &str = "\
+module alchitry_top (
+    input  logic       clk,
+    output logic [7:0] led
+);
+    logic [7:0] bus_a;
+    logic [7:0] bus_b;
+    sub_sv #(.W(8)) u_a (.clk(clk), .y(bus_a));
+    sub_sv #(.W(8)) u_b (.clk(clk), .y(bus_b));
+    assign led = bus_a ^ bus_b;
+endmodule
+";
+
+    let directory = TestDirectory::new();
+    let source_dir = directory.0.join("source");
+    fs::create_dir_all(&source_dir).unwrap();
+    fs::write(source_dir.join("alchitry_top.sv"), TOP_SV).unwrap();
+    fs::write(source_dir.join("sub_sv.sv"), SUB_SV).unwrap();
+    let alp_path = directory.0.join("SvDbgProj.alp");
+    fs::write(
+        &alp_path,
+        serde_json::json!({
+            "project": {
+                "type": "V1.3",
+                "board": "Alchitry Au",
+                "projectName": "SvDbgProj",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.sv" }, "top": true },
+                    { "file": { "type": "DiskFile", "path": "source/sub_sv.sv" }, "top": false }
+                ],
+                "constraintFiles": []
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (top_file, sub_file) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, alp_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            let docs = shell.read(cx).shared.documents.borrow();
+            let top = docs
+                .iter()
+                .find(|d| d.path.ends_with("alchitry_top.sv"))
+                .unwrap()
+                .id;
+            let sub = docs
+                .iter()
+                .find(|d| d.path.ends_with("sub_sv.sv"))
+                .unwrap()
+                .id;
+            (top, sub)
+        })
+        .unwrap();
+
+    // Open Hardware Debugger panel and verify SV signals & SV 1-bit clock appear in Probe Setup.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        fast_click(window, "hardware-debugger", cx);
+        assert!(window.try_find("hardware-debugger-panel").is_some());
+        assert!(window.try_find(("dbg-tree-node", 0usize)).is_some());
+        assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());
+
+        // Clock picker exposes 1-bit SV `clk`.
+        fast_click(window, "dbg-clock-picker", cx);
+        assert!(window.try_find("dbg-clock-popover").is_some());
+        assert!(window.try_find(("dbg-clock-option", 0usize)).is_some());
+        fast_click(window, ("dbg-clock-option", 0usize), cx);
+        assert!(window.try_find("dbg-clock-popover").is_none());
+    })
+    .unwrap();
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        use gpui_kit::{MouseButton, test::TestEventExt};
+
+        let right_click_at = |file: alchitry_diagnostics::FileId,
+                              needle: &str,
+                              within: usize,
+                              cx: &mut TestAppContext| {
+            let point = cx
+                .update_window(window_handle.into(), |_, window, cx| {
+                    shell.update(cx, |shell, cx| {
+                        shell.open_file(file, window, cx);
+                    });
+                    window.render_frame(cx);
+                    let editor = shell
+                        .read(cx)
+                        .editor_panels
+                        .iter()
+                        .find(|entry| entry.panel.read(cx).file == file)
+                        .unwrap()
+                        .panel
+                        .read(cx)
+                        .editor
+                        .clone();
+                    let text = editor.read(cx).value().to_string();
+                    let offset = text.find(needle).expect("needle in editor") + within;
+                    let range = offset..(offset + 1);
+                    editor
+                        .read(cx)
+                        .range_to_bounds(&range)
+                        .expect("signal bounds visible")
+                        .center()
+                })
+                .unwrap();
+
+            cx.update_window(window_handle.into(), |_, window, cx| {
+                window.pointer_move(point, None, cx);
+                window.pointer_down(point, MouseButton::Right, cx);
+                window.pointer_up(point, MouseButton::Right, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        };
+
+        // 1. Right-click SV signal `bus_a` in `alchitry_top.sv` -> "Add to Debugger".
+        right_click_at(top_file, "assign led = bus_a", 14, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let add_item = window.find_by_label("Add to Debugger");
+            fast_click(window, add_item.path().last().unwrap().clone(), cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+            assert_eq!(
+                cfg.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["bus_a"]
+            );
+        })
+        .unwrap();
+
+        // 2. Right-click multi-instance SV signal `inner_cnt` in `sub_sv.sv` -> submenu with both instances.
+        right_click_at(sub_file, "assign y = inner_cnt", 12, cx);
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let submenu_trigger = window.find_by_label("Add to Debugger");
+            window.pointer_move(submenu_trigger.bounds().center(), None, cx);
+            window.render_frame(cx);
+            assert!(window.try_find_by_label("Select All (2)").is_some());
+            assert!(window.try_find_by_label("u_a.inner_cnt").is_some());
+            assert!(window.try_find_by_label("u_b.inner_cnt").is_some());
+            let center = window.find_by_label("Select All (2)").bounds().center();
+            window.pointer_move(center, None, cx);
+            window.pointer_down(center, MouseButton::Left, cx);
+            window.pointer_up(center, MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let cfg = DebugConfig::load_sidecar(&alp_path).expect("debug.json saved");
+            assert_eq!(
+                cfg.domains[0]
+                    .signals
+                    .iter()
+                    .map(|s| s.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["bus_a", "u_a.inner_cnt", "u_b.inner_cnt"]
+            );
+        })
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let _ = (top_file, sub_file);
+    }
+}

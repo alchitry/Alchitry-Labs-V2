@@ -12,7 +12,16 @@ use alchitry_project::{
 };
 use lucid_sv::{
     DebugInstrumentSpec, InstrumentProfile, InstrumentTransport, InstrumentedResult, TappedSignal,
-    Translation, generate_vivado_debugger_xdc, instrument_translation,
+    Translation,
+    debug_instrument::{
+        debugger_external_instances, recommended_cfg_fifo_depth, required_debugger_components,
+        resolve_sv_signal_in_module_with_sv,
+    },
+    generate_vivado_debugger_xdc,
+};
+use sv_adapter::{
+    StagedSvFile, SvInstrumentPlanSpec, SvSource, SvTapRequest, SvTopGlueContext,
+    apply_sv_instrumentation, extract_module_names, plan_sv_instrumentation,
 };
 
 /// File name of the build-time debugger manifest written into the build directory.
@@ -33,19 +42,17 @@ pub struct StagedDebugArtifacts {
 use alchitry_diagnostics::Severity;
 use alchitry_library::ComponentLibrary;
 use alchitry_project::{CONSTRAINT_DIR, FileRole, Workspace};
-use lucid_sv::{
-    ExternalLucidInstance, SvFile,
-    debug_instrument::{debugger_external_instances, required_debugger_components},
-};
+use lucid_sv::{ExternalLucidInstance, SvFile};
 
 fn merge_debugger_components_into_translation(
     translation: &mut Translation,
+    staged_sv_files: &[StagedSvFile],
     board: Board,
     components: &[&str],
     external_instances: Vec<ExternalLucidInstance>,
     library: &ComponentLibrary,
 ) -> Result<(), String> {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, OnceLock};
 
     #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -161,21 +168,21 @@ fn merge_debugger_components_into_translation(
         }
     }
 
+    let mut existing_modules: HashSet<String> = HashSet::new();
+    for f in &translation.files {
+        existing_modules.extend(extract_module_names(Path::new(&f.name), &f.text));
+    }
+    for f in staged_sv_files {
+        existing_modules.extend(extract_module_names(&f.path, &f.text));
+    }
+
     for (file_name, text) in raw_verilog_files {
-        let stem = Path::new(&file_name)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&file_name);
-        let mod_space = format!("module {stem} ");
-        let mod_hash = format!("module {stem}#");
-        let mod_paren = format!("module {stem}(");
-        let already_present = translation.files.iter().any(|f| {
-            f.name == file_name
-                || f.text.contains(&mod_space)
-                || f.text.contains(&mod_hash)
-                || f.text.contains(&mod_paren)
-        });
+        let comp_mods = extract_module_names(Path::new(&file_name), &text);
+        let already_present = translation.files.iter().any(|f| f.name == file_name)
+            || staged_sv_files.iter().any(|f| f.staged_name == file_name)
+            || (!comp_mods.is_empty() && comp_mods.iter().all(|m| existing_modules.contains(m)));
         if !already_present {
+            existing_modules.extend(comp_mods);
             translation.files.push(SvFile {
                 name: file_name,
                 text,
@@ -317,9 +324,9 @@ pub fn resolve_clock_freq_from_timing(
 
 /// Builds a [`DebugManifest`] from a project's [`DebugConfig`] and [`Board`],
 /// translates and merges the required built-in debugger RTL components, applies
-/// the `lucid_sv` signal-bubbling & top-level wrapper pass, and writes
-/// `debug_manifest.json` (plus `constraint/alchitry_debugger.xdc` on Artix-7
-/// JTAG builds) into `build_dir`.
+/// the unified AST-based SV/Lucid signal-bubbling & top-level wrapper pass, and
+/// writes `debug_manifest.json` (plus `constraint/alchitry_debugger.xdc` on
+/// Artix-7 JTAG builds) into `build_dir`.
 pub fn stage_debug_instrumentation(
     translation: &mut Translation,
     top_module: &str,
@@ -328,8 +335,11 @@ pub fn stage_debug_instrumentation(
     build_dir: &Path,
 ) -> Result<Option<StagedDebugArtifacts>, String> {
     let fallback_freq_hz = config.domains.first().and_then(|d| d.clock_freq_hz);
+    let mut extra_sv = Vec::new();
     stage_debug_instrumentation_with_library(
         translation,
+        &mut extra_sv,
+        &[],
         top_module,
         board,
         config,
@@ -339,8 +349,11 @@ pub fn stage_debug_instrumentation(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stage_debug_instrumentation_with_library(
     translation: &mut Translation,
+    staged_sv_files: &mut [StagedSvFile],
+    staged_sv_headers: &[SvSource],
     top_module: &str,
     board: Board,
     config: &DebugConfig,
@@ -367,21 +380,74 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         ));
     }
 
+    // Build unified staged SV pool: [0..user_sv_len) are user/library SV files,
+    // [user_sv_len..) are Lucid-generated SV files from `translation.files`.
+    let user_sv_len = staged_sv_files.len();
+    let mut unified_files: Vec<StagedSvFile> =
+        Vec::with_capacity(user_sv_len + translation.files.len());
+    unified_files.extend(staged_sv_files.iter().cloned());
+    for tr_file in &translation.files {
+        unified_files.push(StagedSvFile {
+            staged_name: tr_file.name.clone(),
+            path: PathBuf::from(&tr_file.name),
+            text: tr_file.text.clone(),
+        });
+    }
+
+    // Map Lucid/HLS module local names via `translation.name_map`, leaving native SV modules untouched.
+    let lucid_mods: std::collections::HashSet<&str> = translation
+        .name_map
+        .modules
+        .iter()
+        .map(|m| m.sv_module.as_str())
+        .collect();
+    let lucid_resolver = |sv_module: &str, local_path: &str| -> Option<String> {
+        if !lucid_mods.contains(sv_module) {
+            return None;
+        }
+        Some(resolve_sv_signal_in_module_with_sv(
+            &translation.name_map,
+            sv_module,
+            None,
+            local_path,
+        ))
+    };
+
+    let plan_spec = SvInstrumentPlanSpec {
+        top_module: top_module.to_owned(),
+        clock_path: domain.clock.clone(),
+        reset_path: domain.reset.clone(),
+        signals: domain
+            .signals
+            .iter()
+            .map(|sig| SvTapRequest {
+                path: sig.path.clone(),
+                explicit_width: sig.width,
+            })
+            .collect(),
+    };
+
+    let plan = plan_sv_instrumentation(
+        &unified_files,
+        staged_sv_headers,
+        &plan_spec,
+        &lucid_resolver,
+    )?;
+
     let mut manifest_signals = Vec::with_capacity(domain.signals.len());
     let mut tapped_signals = Vec::with_capacity(domain.signals.len());
     let mut lsb = 0u32;
-    for sig in &domain.signals {
-        let inferred = sig.width.or_else(|| {
-            translation
-                .name_map
-                .infer_signal_width(top_module, &sig.path)
-        });
-        let width = inferred.unwrap_or(1).max(1);
+    for (sig, resolved) in domain.signals.iter().zip(&plan.resolved_signals) {
+        let width = resolved.width.max(1);
+        let radix = sig
+            .radix
+            .clone()
+            .or_else(|| resolved.signed.then(|| "signed".to_owned()));
         manifest_signals.push(ManifestSignal {
             lucid_path: sig.path.clone(),
             lsb,
             width,
-            radix: sig.radix.clone(),
+            radix,
         });
         tapped_signals.push(TappedSignal {
             lucid_path: sig.path.clone(),
@@ -464,18 +530,6 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         DebugTransportChoice::Auto | DebugTransportChoice::Jtag => InstrumentTransport::Jtag {
             chain: config.jtag_chain.clamp(1, 4),
         },
-        DebugTransportChoice::Uart => {
-            let clk_freq_hz = clock_freq_hz.ok_or_else(|| {
-                format!(
-                    "UART hardware debugger transport requires a known clock frequency for `{}`; constrain the clock in ACF",
-                    domain.clock
-                )
-            })?;
-            InstrumentTransport::Uart {
-                clk_freq_hz,
-                baud: 1_000_000,
-            }
-        }
         DebugTransportChoice::Spi => InstrumentTransport::Spi,
         DebugTransportChoice::Ft => InstrumentTransport::Ft,
     };
@@ -498,13 +552,101 @@ pub(crate) fn stage_debug_instrumentation_with_library(
     let external_instances = debugger_external_instances(&spec, probe_width, capture_width);
     merge_debugger_components_into_translation(
         translation,
+        staged_sv_files,
         board,
         &required,
         external_instances,
         library,
     )?;
 
-    let instrumented = instrument_translation(translation, &spec)?;
+    let has_dbg_globals = translation
+        .files
+        .iter()
+        .any(|f| f.name == "lucid_globals.sv" && f.text.contains("T_DbgDefs_reg_req"));
+
+    let build_top_glue = |ctx: &SvTopGlueContext<'_>| -> Result<String, String> {
+        let bus_expr = if probe_width > raw_total {
+            let pad = probe_width - raw_total;
+            if ctx.bus_expr.starts_with('{') && ctx.bus_expr.ends_with('}') {
+                format!("{{{pad}'d0, {}}}", &ctx.bus_expr[1..ctx.bus_expr.len() - 1])
+            } else {
+                format!("{{{pad}'d0, {}}}", ctx.bus_expr)
+            }
+        } else {
+            ctx.bus_expr.to_owned()
+        };
+
+        let hash_lo = (schema_hash & 0xFFFF_FFFF) as u32;
+        let hash_hi = ((schema_hash >> 32) & 0xFFFF_FFFF) as u32;
+        let clk_sv = ctx.clk_sv;
+        let rst_sv = ctx.rst_sv;
+
+        let core_inst = match inst_profile {
+            InstrumentProfile::Simple => format!(
+                "    dbg_core_simple #(\n        .PROBE_WIDTH({probe_width}),\n        .RAM_DEPTH({ram_depth}),\n        .SCHEMA_HASH_LO(32'h{hash_lo:08X}),\n        .SCHEMA_HASH_HI(32'h{hash_hi:08X})\n    ) __alchitry_dbg_core (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .data(__alchitry_dbg_bus),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
+            ),
+            InstrumentProfile::Balanced => format!(
+                "    dbg_core_balanced #(\n        .PROBE_WIDTH({probe_width}),\n        .RAM_DEPTH({ram_depth}),\n        .TAG_WIDTH({}),\n        .SCHEMA_HASH_LO(32'h{hash_lo:08X}),\n        .SCHEMA_HASH_HI(32'h{hash_hi:08X})\n    ) __alchitry_dbg_core (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .data(__alchitry_dbg_bus),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n",
+                ram_width.saturating_sub(probe_width).clamp(4, 16)
+            ),
+            InstrumentProfile::Full => format!(
+                "    dbg_core_full #(\n        .PROBE_WIDTH({probe_width}),\n        .CAPTURE_WIDTH({capture_width}),\n        .RAM_WIDTH({ram_width}),\n        .RAM_DEPTH({ram_depth}),\n        .PAGE_WORDS({page_words}),\n        .SCHEMA_HASH_LO(32'h{hash_lo:08X}),\n        .SCHEMA_HASH_HI(32'h{hash_hi:08X})\n    ) __alchitry_dbg_core (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .data(__alchitry_dbg_bus),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
+            ),
+        };
+
+        let cfg_fifo_depth = recommended_cfg_fifo_depth(inst_profile, probe_width);
+        let transport_inst = match inst_transport {
+            InstrumentTransport::Jtag { chain } => format!(
+                "    dbg_transport_jtag #(\n        .JTAG_CHAIN({chain}),\n        .CFG_FIFO_DEPTH({cfg_fifo_depth})\n    ) __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
+            ),
+            InstrumentTransport::Spi => format!(
+                "    dbg_transport_spi __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .sck(dbg_sck),\n        .mosi(dbg_mosi),\n        .miso(dbg_miso),\n        .cs_n(dbg_cs_n),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
+            ),
+            InstrumentTransport::Ft => format!(
+                "    dbg_transport_ft __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .ft_rxf_n(ft_rxf_n),\n        .ft_txe_n(ft_txe_n),\n        .ft_rd_n(ft_rd_n),\n        .ft_wr_n(ft_wr_n),\n        .ft_data_in(ft_data_in),\n        .ft_data_out(ft_data_out),\n        .ft_oe(ft_oe),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
+            ),
+        };
+
+        let (t_req, t_resp, t_cfg, t_stream) = if has_dbg_globals && !ctx.top_is_dot_v {
+            (
+                "lucid_globals::T_DbgDefs_reg_req",
+                "lucid_globals::T_DbgDefs_reg_resp",
+                "lucid_globals::T_DbgDefs_cfg_shift",
+                "lucid_globals::T_DbgDefs_stream_out",
+            )
+        } else {
+            ("wire [41:0]", "wire [32:0]", "wire [1:0]", "wire [52:0]")
+        };
+
+        Ok(format!(
+            "\n    // --- Alchitry In-Chip Hardware Debugger Auto-Instrumentation ---\n    wire [{probe_width}-1:0] __alchitry_dbg_bus;\n    assign __alchitry_dbg_bus = {bus_expr};\n    {t_req} __alchitry_dbg_reg_req;\n    {t_resp} __alchitry_dbg_reg_resp;\n    {t_cfg} __alchitry_dbg_cfg_shift;\n    {t_stream} __alchitry_dbg_stream_out;\n    wire __alchitry_dbg_stream_ready;\n{core_inst}{transport_inst}"
+        ))
+    };
+
+    apply_sv_instrumentation(&mut unified_files, &plan, &build_top_glue)?;
+
+    // Write mutated texts back to `staged_sv_files` and `translation.files`.
+    for (dst, src) in staged_sv_files
+        .iter_mut()
+        .zip(unified_files.iter().take(user_sv_len))
+    {
+        dst.text = src.text.clone();
+    }
+    for src in unified_files.iter().skip(user_sv_len) {
+        if let Some(dst) = translation
+            .files
+            .iter_mut()
+            .find(|f| f.name == src.staged_name)
+        {
+            dst.text = src.text.clone();
+        }
+    }
+
+    let instrumented = InstrumentedResult {
+        probe_width,
+        capture_width,
+        required_components: required,
+    };
 
     fs::create_dir_all(build_dir).map_err(|e| format!("failed to create build dir: {e}"))?;
     let manifest = DebugManifest {
@@ -923,7 +1065,7 @@ mod tests {
         let mut tr = Translation {
             files: vec![SvFile {
                 name: "alchitry_top.sv".into(),
-                text: "module alchitry_top (\n    input logic clk,\n    output logic [7:0] led\n);\n    logic u_pll_clk_25m;\nendmodule\n"
+                text: "module mock_pll (input logic clk_in, output logic clk_25m);\n    assign clk_25m = clk_in;\nendmodule\nmodule alchitry_top (\n    input logic clk,\n    output logic [7:0] led\n);\n    logic u_pll_clk_25m;\n    mock_pll u_pll (.clk_in(clk), .clk_25m(u_pll_clk_25m));\nendmodule\n"
                     .into(),
             }],
             name_map: NameMap::default(),
@@ -932,6 +1074,8 @@ mod tests {
         };
         let staged = stage_debug_instrumentation_with_library(
             &mut tr,
+            &mut [],
+            &[],
             "alchitry_top",
             Board::Au,
             &config,
@@ -1007,6 +1151,8 @@ mod tests {
         let resolved_hz = resolve_clock_freq_from_constraints("clk", &acf_constraints);
         let staged2 = stage_debug_instrumentation_with_library(
             &mut tr2,
+            &mut [],
+            &[],
             "alchitry_top",
             Board::Au,
             &config,
@@ -1113,6 +1259,8 @@ mod tests {
         };
         let staged3 = stage_debug_instrumentation_with_library(
             &mut tr3,
+            &mut [],
+            &[],
             "alchitry_top",
             Board::Cu,
             &config,
@@ -1139,5 +1287,334 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn verify_staged_sv_dir_clean(source_dir: &Path) {
+        let mut sources = Vec::new();
+        let mut headers = Vec::new();
+        let mut next_id = 1u32;
+        for entry in fs::read_dir(source_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default();
+            if matches!(ext, "sv" | "v") {
+                let text = fs::read_to_string(&path).unwrap();
+                sources.push(SvSource {
+                    file: alchitry_diagnostics::FileId(next_id),
+                    path,
+                    text,
+                });
+                next_id += 1;
+            } else if matches!(ext, "svh" | "vh") {
+                let text = fs::read_to_string(&path).unwrap();
+                headers.push(SvSource {
+                    file: alchitry_diagnostics::FileId(next_id),
+                    path,
+                    text,
+                });
+                next_id += 1;
+            }
+        }
+        // Known Xilinx primitive used by dbg_transport_jtag
+        let mut options = sv_adapter::SvOptions::default();
+        options.known_modules.push("BSCANE2".to_owned());
+        let analysis = sv_adapter::analyze(&sources, &headers, &options);
+        let errors: Vec<_> = analysis
+            .diagnostics
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .collect();
+        assert!(
+            errors.is_empty(),
+            "staged SV/Verilog files in {} have analysis errors: {errors:#?}",
+            source_dir.display()
+        );
+    }
+
+    #[test]
+    fn prepare_instruments_pure_sv_project_with_svh_include_in_place() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-debug-pure-sv-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proj_dir = root.join("project");
+        let src_dir = proj_dir.join("source");
+        let build_dir = proj_dir.join("build");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        fs::write(src_dir.join("defs.svh"), "`define LED_W 8\n").unwrap();
+        fs::write(
+            src_dir.join("sub_counter.sv"),
+            r#"module sub_counter #(
+    parameter int W = 8
+) (
+    input  logic         clk,
+    output logic [W-1:0] count_out
+);
+    logic signed [W-1:0] signed_acc;
+    always_ff @(posedge clk) begin
+        signed_acc <= signed_acc + 1;
+    end
+    assign count_out = signed_acc;
+endmodule
+"#,
+        )
+        .unwrap();
+        fs::write(
+            src_dir.join("alchitry_top.sv"),
+            r#"`include "defs.svh"
+module alchitry_top (
+    input  logic              clk,
+    input  logic              rst_n,
+    output logic [`LED_W-1:0] led
+);
+    logic [7:0] c_out;
+    sub_counter #(.W(8)) u_cnt (
+        .clk(clk),
+        .count_out(c_out)
+    );
+    assign led = c_out;
+endmodule
+"#,
+        )
+        .unwrap();
+
+        let alp_path = proj_dir.join("sv_demo.alp");
+        let alp_text = serde_json::json!({
+            "project": {
+                "type": "V1.3",
+                "projectName": "SvDemo",
+                "board": "Alchitry Au",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/defs.svh" } },
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.sv" }, "top": true },
+                    { "file": { "type": "DiskFile", "path": "source/sub_counter.sv" } }
+                ],
+                "constraintFiles": []
+            }
+        })
+        .to_string();
+        fs::write(&alp_path, &alp_text).unwrap();
+
+        let mut cfg = DebugConfig {
+            enabled: true,
+            ..DebugConfig::default()
+        };
+        cfg.domains.push(DebugProbeDomain {
+            clock: "clk".to_owned(),
+            reset: None,
+            clock_freq_hz: None,
+            signals: vec![
+                DebugProbeSignal {
+                    path: "led".to_owned(),
+                    width: None,
+                    radix: None,
+                },
+                DebugProbeSignal {
+                    path: "u_cnt.signed_acc".to_owned(),
+                    width: None,
+                    radix: None,
+                },
+            ],
+        });
+        cfg.save_sidecar(&alp_path).unwrap();
+
+        let mut ws = Workspace::new_empty();
+        ws.load_project(&alp_path, alp_text, &ComponentLibrary::default());
+
+        let prepared = crate::prepare(&mut ws, &build_dir).unwrap();
+        // Header keeps its original relative name so `include "defs.svh"` resolves cleanly.
+        assert!(prepared.source_directory.join("defs.svh").is_file());
+        // No duplicate top/sub SV files staged (user files mutated in place).
+        let sv_entries: Vec<String> = fs::read_dir(&prepared.source_directory)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let top_matches: Vec<&String> = sv_entries
+            .iter()
+            .filter(|n| n.ends_with("alchitry_top.sv"))
+            .collect();
+        assert_eq!(
+            top_matches.len(),
+            1,
+            "expected exactly 1 staged alchitry_top.sv, found {top_matches:?}"
+        );
+
+        let manifest = load_debug_manifest(&build_dir).unwrap();
+        assert_eq!(manifest.signals.len(), 2);
+        assert_eq!(manifest.signals[0].width, 8);
+        assert_eq!(manifest.signals[0].radix, None);
+        assert_eq!(manifest.signals[1].width, 8);
+        assert_eq!(manifest.signals[1].radix.as_deref(), Some("signed"));
+
+        verify_staged_sv_dir_clean(&prepared.source_directory);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prepare_instruments_four_level_sv_lucid_sv_lucid_hierarchy() {
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-debug-4level-mixed-e2e-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let proj_dir = root.join("project");
+        let src_dir = proj_dir.join("source");
+        let build_dir = proj_dir.join("build");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        // Level 4 (innermost): Lucid
+        fs::write(
+            src_dir.join("inner_lucid.luc"),
+            r#"module inner_lucid #(
+    W = 6 : W > 0
+)(
+    input clk,
+    output val[W]
+) {
+    .clk(clk) {
+        dff acc[W](#INIT(0))
+    }
+    always {
+        acc.d = acc.q + 1
+        val = acc.q
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // Level 3: SV wrapping inner_lucid
+        fs::write(
+            src_dir.join("mid_sv.sv"),
+            r#"module mid_sv #(
+    parameter int W = 6
+) (
+    input  logic         clk,
+    output logic [W-1:0] y
+);
+    logic [W-1:0] leaf_val;
+    logic signed [W-1:0] mid_s;
+    inner_lucid #(.W(W)) u_leaf (
+        .clk(clk),
+        .val(leaf_val)
+    );
+    assign mid_s = leaf_val;
+    assign y = leaf_val;
+endmodule
+"#,
+        )
+        .unwrap();
+
+        // Level 2: Lucid wrapping mid_sv
+        fs::write(
+            src_dir.join("outer_lucid.luc"),
+            r#"module outer_lucid (
+    input clk,
+    output out_bus[6]
+) {
+    .clk(clk) {
+        dff stage_reg[6](#INIT(0))
+        mid_sv u_mid(#W(6))
+    }
+    always {
+        stage_reg.d = u_mid.y
+        out_bus = stage_reg.q
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        // Level 1 (top): SV wrapping outer_lucid
+        fs::write(
+            src_dir.join("alchitry_top.sv"),
+            r#"module alchitry_top (
+    input  logic       clk,
+    output logic [7:0] led
+);
+    logic [5:0] inner_out;
+    outer_lucid u_outer (
+        .clk(clk),
+        .out_bus(inner_out)
+    );
+    assign led = {2'b0, inner_out};
+endmodule
+"#,
+        )
+        .unwrap();
+
+        let alp_path = proj_dir.join("mixed4.alp");
+        let alp_text = serde_json::json!({
+            "project": {
+                "type": "V1.3",
+                "projectName": "Mixed4",
+                "board": "Alchitry Au",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.sv" }, "top": true },
+                    { "file": { "type": "DiskFile", "path": "source/outer_lucid.luc" } },
+                    { "file": { "type": "DiskFile", "path": "source/mid_sv.sv" } },
+                    { "file": { "type": "DiskFile", "path": "source/inner_lucid.luc" } }
+                ],
+                "constraintFiles": []
+            }
+        })
+        .to_string();
+        fs::write(&alp_path, &alp_text).unwrap();
+
+        let mut cfg = DebugConfig {
+            enabled: true,
+            ..DebugConfig::default()
+        };
+        cfg.domains.push(DebugProbeDomain {
+            clock: "clk".to_owned(),
+            reset: None,
+            clock_freq_hz: None,
+            signals: vec![
+                DebugProbeSignal {
+                    path: "led".to_owned(),
+                    width: None,
+                    radix: None,
+                },
+                DebugProbeSignal {
+                    path: "u_outer.stage_reg.q".to_owned(),
+                    width: None,
+                    radix: None,
+                },
+                DebugProbeSignal {
+                    path: "u_outer.u_mid.mid_s".to_owned(),
+                    width: None,
+                    radix: None,
+                },
+                DebugProbeSignal {
+                    path: "u_outer.u_mid.u_leaf.acc.q".to_owned(),
+                    width: None,
+                    radix: None,
+                },
+            ],
+        });
+        cfg.save_sidecar(&alp_path).unwrap();
+
+        let mut ws = Workspace::new_empty();
+        ws.load_project(&alp_path, alp_text, &ComponentLibrary::default());
+
+        let prepared = crate::prepare(&mut ws, &build_dir).unwrap();
+        let manifest = load_debug_manifest(&build_dir).unwrap();
+        assert_eq!(manifest.signals.len(), 4);
+        assert_eq!(manifest.signals[0].width, 8);
+        assert_eq!(manifest.signals[1].width, 6);
+        assert_eq!(manifest.signals[2].width, 6);
+        assert_eq!(manifest.signals[2].radix.as_deref(), Some("signed"));
+        assert_eq!(manifest.signals[3].width, 6);
+
+        verify_staged_sv_dir_clean(&prepared.source_directory);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

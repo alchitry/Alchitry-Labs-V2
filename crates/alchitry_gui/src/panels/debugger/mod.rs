@@ -127,6 +127,7 @@ struct SignalTreeLeaf {
     full_path: String,
     kind_label: &'static str,
     width_hint: Option<String>,
+    width_bits: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1622,13 +1623,18 @@ impl HardwareDebuggerPanel {
         let selected_paths: HashSet<String> =
             selected_signals.iter().map(|s| s.path.clone()).collect();
 
+        let mut has_unknown_width = false;
         let total_selected_bits: u32 = selected_signals
             .iter()
-            .map(|sig| {
-                sig.width
-                    .or_else(|| width_map.get(&sig.path).copied())
-                    .unwrap_or(1)
-            })
+            .map(
+                |sig| match sig.width.or_else(|| width_map.get(&sig.path).copied()) {
+                    Some(w) => w,
+                    None => {
+                        has_unknown_width = true;
+                        0
+                    }
+                },
+            )
             .sum();
         let exceeds_cap = total_selected_bits > max_bits;
         let full_capture_warn = resolved_profile == ResolvedDebugProfile::Full
@@ -1944,7 +1950,8 @@ impl HardwareDebuggerPanel {
                         let idx = node_idx;
                         node_idx += 1;
                         let toggle_id = node_id.clone();
-                        let has_distinct_type = instance_label != module_name;
+                        let has_distinct_type =
+                            !module_name.is_empty() && instance_label != module_name;
                         let show_type =
                             has_distinct_type && !matches!(width_tier, SignalTreeWidthTier::Narrow);
                         let show_summary = matches!(width_tier, SignalTreeWidthTier::Full);
@@ -2278,10 +2285,10 @@ impl HardwareDebuggerPanel {
             );
         } else {
             for (idx, sig) in selected_signals.iter().enumerate() {
-                let width_bits = sig
-                    .width
-                    .or_else(|| width_map.get(&sig.path).copied())
-                    .unwrap_or(1);
+                let width_label = match sig.width.or_else(|| width_map.get(&sig.path).copied()) {
+                    Some(w) => format!("[{w}b]"),
+                    None => "[?b]".to_owned(),
+                };
                 selected_rows = selected_rows.child(
                     div()
                         .id(("dbg-selected-probe", idx))
@@ -2319,7 +2326,7 @@ impl HardwareDebuggerPanel {
                                         .text_xs()
                                         .text_color(theme.muted_foreground)
                                         .flex_shrink_0()
-                                        .child(format!("[{width_bits}b]")),
+                                        .child(width_label),
                                 ),
                         )
                         .child(
@@ -2406,10 +2413,17 @@ impl HardwareDebuggerPanel {
                                     .font_family(theme.mono_font_family.clone())
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(format!(
-                                        "({})[{total_selected_bits}b]",
-                                        selected_signals.len()
-                                    )),
+                                    .child(if has_unknown_width {
+                                        format!(
+                                            "({})[{total_selected_bits}+b]",
+                                            selected_signals.len()
+                                        )
+                                    } else {
+                                        format!(
+                                            "({})[{total_selected_bits}b]",
+                                            selected_signals.len()
+                                        )
+                                    }),
                             ),
                     )
                     .child(
@@ -3975,10 +3989,9 @@ fn parse_width_hint_bits(hint: Option<&str>) -> Option<u32> {
 
 fn collect_signal_widths(node: &SignalTreeNode, out: &mut HashMap<String, u32>) {
     for sig in &node.signals {
-        out.insert(
-            sig.full_path.clone(),
-            parse_width_hint_bits(sig.width_hint.as_deref()).unwrap_or(1),
-        );
+        if let Some(bits) = sig.width_bits {
+            out.insert(sig.full_path.clone(), bits);
+        }
     }
     for child in &node.children {
         collect_signal_widths(child, out);
@@ -4020,7 +4033,7 @@ pub(crate) fn default_clock_signal_for_project(
 fn collect_clock_candidates(node: &SignalTreeNode) -> Vec<ClockCandidate> {
     fn walk(node: &SignalTreeNode, out: &mut Vec<ClockCandidate>) {
         for sig in &node.signals {
-            if parse_width_hint_bits(sig.width_hint.as_deref()) == Some(1) {
+            if sig.width_bits == Some(1) {
                 let lower = sig.local_name.to_ascii_lowercase();
                 let likely_clock = lower.contains("clk") || lower.contains("clock");
                 out.push(ClockCandidate {
@@ -4073,18 +4086,31 @@ fn build_signal_tree(
 
     let mut signals = Vec::new();
     let mut seen_local = HashSet::new();
-    if let Some(def) = node.definition
-        && let Some(doc) = documents.get(def.file)
-        && doc.language == Language::Lucid
-    {
-        let raw_signals = extract_lucid_module_signals(&doc.text, &node.module_name);
-        collect_module_signal_leaves(
-            &raw_signals,
-            prefix,
-            hierarchy,
-            &mut seen_local,
-            &mut signals,
-        );
+    if !node.is_generate_block {
+        let doc = node.definition.and_then(|def| documents.get(def.file));
+        if let Some(doc) = doc
+            && doc.language == Language::Lucid
+        {
+            let raw_signals = extract_lucid_module_signals(&doc.text, &node.module_name);
+            collect_module_signal_leaves(
+                &raw_signals,
+                prefix,
+                hierarchy,
+                &mut seen_local,
+                &mut signals,
+            );
+        } else if let Some(elab_sigs) = hierarchy.instance_signals(prefix) {
+            collect_hierarchy_signal_leaves(elab_sigs, prefix, &mut seen_local, &mut signals);
+        } else if let Some(doc) = doc
+            && doc.language == Language::SystemVerilog
+        {
+            let sv_sigs = alchitry_project::extract_sv_module_signals(
+                &doc.path,
+                &doc.text,
+                &node.module_name,
+            );
+            collect_sv_fallback_signal_leaves(&sv_sigs, prefix, &mut seen_local, &mut signals);
+        }
     }
 
     let mut children = Vec::new();
@@ -4110,18 +4136,23 @@ fn build_signal_tree(
         return None;
     }
 
-    let instance_label = if depth == 0 {
-        node.module_name.clone()
+    let (instance_label, module_name) = if node.is_generate_block {
+        (node.instance_name.clone(), "generate".to_owned())
+    } else if depth == 0 {
+        (node.module_name.clone(), node.module_name.clone())
     } else if node.array_dims.is_empty() {
-        node.instance_name.clone()
+        (node.instance_name.clone(), node.module_name.clone())
     } else {
-        format!("{}[0]", node.instance_name)
+        (
+            format!("{}[0]", node.instance_name),
+            node.module_name.clone(),
+        )
     };
 
     Some(SignalTreeNode {
         node_id: prefix.to_owned(),
         instance_label,
-        module_name: node.module_name.clone(),
+        module_name,
         signals,
         children,
     })
@@ -4267,18 +4298,71 @@ fn collect_module_signal_leaves(
         } else {
             format!("{prefix}.{local_name}")
         };
+        let resolved_info = hierarchy.signal_info(prefix, &local_name);
         let resolved = hierarchy.resolved_signal_width(prefix, &local_name);
         let width_hint = match (resolved, item.raw_width.as_deref()) {
             (Some("[1]"), None) => None,
             (Some(w), _) => Some(w.to_owned()),
             (None, raw) => raw.map(str::to_owned),
         };
+        let width_bits = resolved_info
+            .and_then(|info| info.width_bits)
+            .or_else(|| parse_width_hint_bits(width_hint.as_deref()));
         if seen.insert(full_path.clone()) {
             out.push(SignalTreeLeaf {
                 local_name,
                 full_path,
                 kind_label: item.kind_label,
                 width_hint,
+                width_bits,
+            });
+        }
+    }
+}
+
+fn collect_hierarchy_signal_leaves(
+    items: &[alchitry_project::HierarchySignal],
+    prefix: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<SignalTreeLeaf>,
+) {
+    for item in items {
+        let full_path = if prefix.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{prefix}.{}", item.name)
+        };
+        if seen.insert(full_path.clone()) {
+            out.push(SignalTreeLeaf {
+                local_name: item.name.clone(),
+                full_path,
+                kind_label: item.kind_label,
+                width_hint: item.width_label.clone(),
+                width_bits: item.width_bits,
+            });
+        }
+    }
+}
+
+fn collect_sv_fallback_signal_leaves(
+    items: &[alchitry_project::SvSignalInfo],
+    prefix: &str,
+    seen: &mut HashSet<String>,
+    out: &mut Vec<SignalTreeLeaf>,
+) {
+    for item in items {
+        let full_path = if prefix.is_empty() {
+            item.name.clone()
+        } else {
+            format!("{prefix}.{}", item.name)
+        };
+        if seen.insert(full_path.clone()) {
+            out.push(SignalTreeLeaf {
+                local_name: item.name.clone(),
+                full_path,
+                kind_label: item.kind.label(),
+                width_hint: item.width_label.clone(),
+                width_bits: item.width_bits,
             });
         }
     }
@@ -4609,5 +4693,107 @@ module top (
                 .collect::<Vec<_>>(),
             vec![("clk", None), ("out", Some("[1]")), ("cnt.q", Some("[1]")),]
         );
+    }
+
+    #[test]
+    fn signal_tree_and_clock_picker_support_systemverilog_and_mixed_nesting() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        use alchitry_project::Language;
+
+        use super::{build_signal_tree, collect_clock_candidates, collect_signal_widths};
+        use crate::services::document::DocumentStore;
+
+        let leaf_luc = r#"
+module leaf_luc #(
+    W = 6 : W > 0
+)(
+    input clk,
+    output val[W]
+) {
+    .clk(clk) {
+        dff acc[W]
+    }
+    always {
+        acc.d = acc.q + 1
+        val = acc.q
+    }
+}
+"#;
+        let sub_sv = r#"
+module sub_sv #(
+    parameter int W = 6
+) (
+    input  logic         clk,
+    output logic [W-1:0] y
+);
+    typedef struct packed {
+        logic [3:0] hdr;
+        logic [7:0] data;
+    } pkt_t;
+    pkt_t cur_pkt;
+    logic div_clk;
+    logic [7:0] mem [0:3];
+    leaf_luc #(.W(W)) u_leaf (.clk(clk), .val(y));
+    always_ff @(posedge clk) begin
+        div_clk <= ~div_clk;
+        cur_pkt.hdr <= y[3:0];
+        cur_pkt.data <= {2'b0, y};
+        mem[0] <= cur_pkt.data;
+    end
+endmodule
+"#;
+        let top_sv = r#"
+module top_sv (
+    input  logic       sys_clk,
+    output logic [7:0] led
+);
+    logic [5:0] sub_y;
+    sub_sv #(.W(6)) u_sub (.clk(sys_clk), .y(sub_y));
+    assign led = {2'b0, sub_y};
+endmodule
+"#;
+
+        let mut ws = Workspace::new_empty();
+        let mut docs = DocumentStore::default();
+        for (path, text, lang) in [
+            ("source/leaf_luc.luc", leaf_luc, Language::Lucid),
+            ("source/sub_sv.sv", sub_sv, Language::SystemVerilog),
+            ("source/top_sv.sv", top_sv, Language::SystemVerilog),
+        ] {
+            let id = ws.upsert_file(path, text, FileRole::Source).unwrap();
+            docs.insert_for_test(
+                id,
+                PathBuf::from(path),
+                text.to_owned(),
+                lang,
+                FileRole::Source,
+                false,
+            );
+        }
+        ws.set_top(Some("top_sv".to_owned()));
+
+        let hierarchy = ws.design_hierarchy_with_resolved_widths();
+        let root = hierarchy.root.as_ref().expect("root");
+        let tree = build_signal_tree(root, "", 0, &docs, &hierarchy).expect("signal tree");
+
+        let mut widths = HashMap::new();
+        collect_signal_widths(&tree, &mut widths);
+        assert_eq!(widths.get("sys_clk"), Some(&1));
+        assert_eq!(widths.get("led"), Some(&8));
+        assert_eq!(widths.get("u_sub.y"), Some(&6));
+        assert_eq!(widths.get("u_sub.cur_pkt"), Some(&12));
+        assert_eq!(widths.get("u_sub.div_clk"), Some(&1));
+        assert_eq!(widths.get("u_sub.u_leaf.acc.q"), Some(&6));
+        // Unpacked array must not appear in the probeable signal tree
+        assert!(!widths.contains_key("u_sub.mem"));
+
+        let clocks = collect_clock_candidates(&tree);
+        let clock_paths: Vec<&str> = clocks.iter().map(|c| c.full_path.as_str()).collect();
+        assert!(clock_paths.contains(&"sys_clk"), "{clock_paths:?}");
+        assert!(clock_paths.contains(&"u_sub.div_clk"), "{clock_paths:?}");
+        assert!(!clock_paths.contains(&"led"), "{clock_paths:?}");
+        assert!(!clock_paths.contains(&"u_sub.cur_pkt"), "{clock_paths:?}");
     }
 }

@@ -1,10 +1,16 @@
-//! Resolves the hardware-debugger probe path(s) for a Lucid signal under a
-//! right-click or cursor offset in a code editor.
+//! Resolves the hardware-debugger probe path(s) for a Lucid or SystemVerilog
+//! signal under a right-click or cursor offset in a code editor.
 
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use alchitry_diagnostics::FileId;
-use alchitry_project::{DesignHierarchy, HierarchyNode, Language};
+use alchitry_project::{
+    DesignHierarchy, HierarchyNode, Language, SvLocalProbeKind, SvSignalKind,
+    extract_sv_module_signals, resolve_sv_probe_at_offset,
+};
 use lucid_syntax::{
     SyntaxKind, SyntaxNode, SyntaxToken,
     ast::{self, AstNode as _},
@@ -16,7 +22,7 @@ use crate::services::document::DocumentStore;
 const MAX_HIERARCHY_DEPTH: usize = 32;
 
 /// Concrete hierarchical debugger probe path(s) resolved from a signal in a
-/// Lucid source editor.
+/// Lucid or SystemVerilog source editor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DebuggerProbeTarget {
     /// Full hierarchical probe paths relative to the design top module in
@@ -27,7 +33,7 @@ pub(crate) struct DebuggerProbeTarget {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum LocalProbeKind {
-    /// Port, module-level `sig`, or `dff` (already normalized to `name.q`).
+    /// Port, module-level signal/variable/net, or Lucid `dff` (already normalized to `name.q`).
     OwnSignal(String),
     /// Port of a child module instance referenced from the enclosing module.
     ChildPort { instance: String, port: String },
@@ -42,7 +48,7 @@ struct ModuleDecls {
 }
 
 /// Resolves the probeable hardware debugger signal(s) at byte `offset` inside a
-/// Lucid document.
+/// Lucid or SystemVerilog document.
 ///
 /// Returns `None` if `offset` does not point at a probeable signal, or if the
 /// enclosing module is not instantiated anywhere under the active design top.
@@ -54,12 +60,33 @@ pub(crate) fn resolve_debugger_probe_target(
     documents: &DocumentStore,
 ) -> Option<DebuggerProbeTarget> {
     let root = hierarchy.root.as_ref()?;
-    let parsed = lucid_syntax::parse(text);
-    let token = identifier_token_at_offset(&parsed.syntax_node(), text, offset)?;
-    let name_node = ast::Name::cast(token.parent()?)?;
+    let doc = documents.get(file);
+    let language = doc.map(|d| d.language).unwrap_or(Language::Lucid);
 
-    let (enclosing_module_name, decls) = find_enclosing_module_decls(&name_node)?;
-    let local_kind = resolve_local_probe(&name_node, &decls)?;
+    let (enclosing_module_name, local_kind, validate_sv_own_signal) = match language {
+        Language::Lucid => {
+            let parsed = lucid_syntax::parse(text);
+            let token = identifier_token_at_offset(&parsed.syntax_node(), text, offset)?;
+            let name_node = ast::Name::cast(token.parent()?)?;
+            let (mod_name, decls) = find_enclosing_module_decls(&name_node)?;
+            let kind = resolve_local_probe(&name_node, &decls)?;
+            (mod_name, kind, false)
+        }
+        Language::SystemVerilog => {
+            let path = doc
+                .map(|d| d.path.as_path())
+                .unwrap_or(Path::new("file.sv"));
+            let (mod_name, sv_kind) = resolve_sv_local_probe(file, path, text, offset, hierarchy)?;
+            let kind = match sv_kind {
+                SvLocalProbeKind::OwnSignal(name) => LocalProbeKind::OwnSignal(name),
+                SvLocalProbeKind::ChildPort { instance, port } => {
+                    LocalProbeKind::ChildPort { instance, port }
+                }
+            };
+            (mod_name, kind, true)
+        }
+        _ => return None,
+    };
 
     let mut paths = Vec::new();
     let mut seen = HashSet::new();
@@ -70,6 +97,7 @@ pub(crate) fn resolve_debugger_probe_target(
         file,
         &enclosing_module_name,
         &local_kind,
+        validate_sv_own_signal,
         hierarchy,
         documents,
         &mut seen,
@@ -81,6 +109,61 @@ pub(crate) fn resolve_debugger_probe_target(
     }
 
     Some(DebuggerProbeTarget { paths })
+}
+
+fn clamp_char_boundary(text: &str, offset: usize) -> usize {
+    let mut clamped = offset.min(text.len());
+    while clamped > 0 && !text.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
+}
+
+/// Resolves an SV probe target using semantic `astli::sema::Sites` from the last
+/// workspace analysis first (verified against the live buffer slice so unsaved
+/// edits never produce stale hits), falling back to single-file CST parsing.
+fn resolve_sv_local_probe(
+    file: FileId,
+    path: &Path,
+    text: &str,
+    offset: usize,
+    hierarchy: &DesignHierarchy,
+) -> Option<(String, SvLocalProbeKind)> {
+    let clamped = clamp_char_boundary(text, offset);
+    let pos = TextSize::from(clamped.min(u32::MAX as usize) as u32);
+
+    if let Some(sites) = hierarchy.sv_probe_sites.get(&file) {
+        let mut best: Option<&alchitry_project::SvProbeSite> = None;
+        for site in sites {
+            if site.range.start() <= pos && pos <= site.range.end() {
+                // Prefer a site strictly starting at/before `pos < end` over a
+                // trailing-edge match, mirroring `TokenAtOffset` behavior.
+                let better = match best {
+                    None => true,
+                    Some(prev) => pos < site.range.end() && prev.range.end() == pos,
+                };
+                if better {
+                    best = Some(site);
+                }
+            }
+        }
+        if let Some(site) = best {
+            let start = usize::from(site.range.start());
+            let end = usize::from(site.range.end());
+            if let Some(slice) = text.get(start..end) {
+                let expected = match &site.kind {
+                    SvLocalProbeKind::OwnSignal(sig) => sig.as_str(),
+                    SvLocalProbeKind::ChildPort { port, .. } => port.as_str(),
+                };
+                if slice.trim_start_matches('\\') == expected {
+                    return Some((site.module_name.clone(), site.kind.clone()));
+                }
+            }
+        }
+    }
+
+    let hit = resolve_sv_probe_at_offset(path, text, clamped)?;
+    Some((hit.module_name, hit.kind))
 }
 
 fn is_identifier_kind(kind: SyntaxKind) -> bool {
@@ -95,10 +178,7 @@ fn identifier_token_at_offset(
     text: &str,
     offset: usize,
 ) -> Option<SyntaxToken> {
-    let mut clamped = offset.min(text.len());
-    while clamped > 0 && !text.is_char_boundary(clamped) {
-        clamped -= 1;
-    }
+    let clamped = clamp_char_boundary(text, offset);
     let pos = TextSize::from(clamped.min(u32::MAX as usize) as u32);
     // `TokenAtOffset` yields `[left, right]` when sitting on a token boundary;
     // keeping the last matching identifier token prefers the token starting at
@@ -312,9 +392,10 @@ fn child_has_probeable_port(
     hierarchy: &DesignHierarchy,
     documents: &DocumentStore,
 ) -> bool {
-    if hierarchy
-        .resolved_signal_width(child_prefix, port_name)
-        .is_some()
+    if hierarchy.signal_info(child_prefix, port_name).is_some()
+        || hierarchy
+            .resolved_signal_width(child_prefix, port_name)
+            .is_some()
     {
         return true;
     }
@@ -324,25 +405,59 @@ fn child_has_probeable_port(
     let Some(doc) = documents.get(def.file) else {
         return false;
     };
-    if doc.language != Language::Lucid {
-        return false;
+    match doc.language {
+        Language::Lucid => {
+            let parsed = lucid_syntax::parse(&doc.text);
+            for item in parsed.tree().items() {
+                let (mod_name, port_list) = match item {
+                    ast::Item::Module(m) => (m.name().map(|n| n.text()), m.port_list()),
+                    ast::Item::HlsModule(m) => (m.name().map(|n| n.text()), m.port_list()),
+                    ast::Item::Global(_) => continue,
+                };
+                if mod_name.as_deref() == Some(child.module_name.as_str())
+                    && let Some(ports) = port_list
+                {
+                    return ports
+                        .ports()
+                        .any(|p| !p.is_mem() && p.name().is_some_and(|n| n.text() == port_name));
+                }
+            }
+            false
+        }
+        Language::SystemVerilog => {
+            extract_sv_module_signals(&doc.path, &doc.text, &child.module_name)
+                .into_iter()
+                .any(|sig| {
+                    matches!(
+                        sig.kind,
+                        SvSignalKind::Input | SvSignalKind::Output | SvSignalKind::InOut
+                    ) && sig.name == port_name
+                })
+        }
+        _ => false,
     }
-    let parsed = lucid_syntax::parse(&doc.text);
-    for item in parsed.tree().items() {
-        let (mod_name, port_list) = match item {
-            ast::Item::Module(m) => (m.name().map(|n| n.text()), m.port_list()),
-            ast::Item::HlsModule(m) => (m.name().map(|n| n.text()), m.port_list()),
-            ast::Item::Global(_) => continue,
-        };
-        if mod_name.as_deref() == Some(child.module_name.as_str())
-            && let Some(ports) = port_list
-        {
-            return ports
-                .ports()
-                .any(|p| !p.is_mem() && p.name().is_some_and(|n| n.text() == port_name));
+}
+
+/// Finds all child module instances named `target_instance` directly under `node`
+/// or inside its active generate-block scopes, returning `(child_node, full_child_prefix)`.
+fn find_child_instances_through_generate<'a>(
+    node: &'a HierarchyNode,
+    prefix: &str,
+    target_instance: &str,
+    out: &mut Vec<(&'a HierarchyNode, String)>,
+) {
+    for child in &node.children {
+        if child.is_cycle {
+            continue;
+        }
+        let seg = child_instance_segment(child);
+        let child_prefix = join_path(prefix, &seg);
+        if child.is_generate_block {
+            find_child_instances_through_generate(child, &child_prefix, target_instance, out);
+        } else if child.instance_name == target_instance {
+            out.push((child, child_prefix));
         }
     }
-    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -353,6 +468,7 @@ fn collect_matching_instance_paths(
     target_file: FileId,
     target_module: &str,
     local_kind: &LocalProbeKind,
+    validate_sv_own_signal: bool,
     hierarchy: &DesignHierarchy,
     documents: &DocumentStore,
     seen: &mut HashSet<String>,
@@ -362,25 +478,39 @@ fn collect_matching_instance_paths(
         return;
     }
 
-    let matches_module = node.module_name == target_module
+    let matches_module = !node.is_generate_block
+        && node.module_name == target_module
         && node.definition.is_some_and(|def| def.file == target_file);
 
     if matches_module {
         match local_kind {
             LocalProbeKind::OwnSignal(sig) => {
-                let full_path = join_path(prefix, sig);
-                if seen.insert(full_path.clone()) {
-                    out.push(full_path);
+                // When elaborated SV signal metadata is available for this concrete
+                // instance, reject non-probeable targets (such as unpacked arrays)
+                // that the single-file CST fallback may have accepted.
+                let allowed = if validate_sv_own_signal
+                    && let Some(elab_sigs) = hierarchy.instance_signals(prefix)
+                {
+                    elab_sigs.iter().any(|s| s.name == *sig)
+                } else {
+                    true
+                };
+                if allowed {
+                    let full_path = join_path(prefix, sig);
+                    if seen.insert(full_path.clone()) {
+                        out.push(full_path);
+                    }
                 }
             }
             LocalProbeKind::ChildPort { instance, port } => {
-                if let Some(child) = node
-                    .children
-                    .iter()
-                    .find(|c| !c.is_cycle && c.instance_name == *instance)
-                {
-                    let seg = child_instance_segment(child);
-                    let child_prefix = join_path(prefix, &seg);
+                let mut matching_children = Vec::new();
+                find_child_instances_through_generate(
+                    node,
+                    prefix,
+                    instance,
+                    &mut matching_children,
+                );
+                for (child, child_prefix) in matching_children {
                     if child_has_probeable_port(child, &child_prefix, port, hierarchy, documents) {
                         let full_path = join_path(&child_prefix, port);
                         if seen.insert(full_path.clone()) {
@@ -402,6 +532,7 @@ fn collect_matching_instance_paths(
             target_file,
             target_module,
             local_kind,
+            validate_sv_own_signal,
             hierarchy,
             documents,
             seen,
@@ -434,11 +565,18 @@ mod tests {
             let file_id = ws
                 .upsert_file(rel_path, text, FileRole::Source)
                 .expect("upsert source");
+            let language = if rel_path.ends_with(".sv") || rel_path.ends_with(".v") {
+                Language::SystemVerilog
+            } else if rel_path.ends_with(".svh") || rel_path.ends_with(".vh") {
+                Language::SystemVerilogHeader
+            } else {
+                Language::Lucid
+            };
             documents.insert_for_test(
                 file_id,
                 PathBuf::from(rel_path),
                 text.to_owned(),
-                Language::Lucid,
+                language,
                 FileRole::Source,
                 false,
             );
@@ -709,5 +847,124 @@ module top (
             resolve_at(&fx, "source/multi.luc", "out = ~clk", 1).map(|t| t.paths),
             Some(vec!["inst_b1.out".to_owned(), "inst_b2.out".to_owned()])
         );
+    }
+
+    #[test]
+    fn resolves_systemverilog_ports_regs_wires_child_ports_multi_instance_and_generate_blocks() {
+        let leaf_luc = r#"
+module leaf_luc (
+    input clk,
+    output val[8]
+) {
+    .clk(clk) {
+        dff acc[8]
+    }
+    always {
+        acc.d = acc.q + 1
+        val = acc.q
+    }
+}
+"#;
+        let sub_sv = r#"
+module sub_sv #(
+    parameter int W = 8
+) (
+    input  logic         clk,
+    output logic [W-1:0] y
+);
+    localparam int OFFSET = 2;
+    logic [W-1:0] inner_reg;
+    wire  [W-1:0] inner_wire;
+    logic [7:0]   mem_arr [0:3];
+    leaf_luc u_leaf (
+        .clk(clk),
+        .val(inner_wire)
+    );
+    always_ff @(posedge clk) begin : blk
+        int loop_idx;
+        loop_idx = OFFSET;
+        inner_reg <= inner_wire + loop_idx[W-1:0];
+        mem_arr[0] <= inner_reg;
+    end
+    assign y = inner_reg;
+endmodule
+"#;
+        let top_sv = r#"
+module top_sv #(
+    parameter bit USE_GEN = 1
+) (
+    input  logic       clk,
+    output logic [7:0] led
+);
+    logic [7:0] y_a;
+    logic [7:0] y_b;
+    sub_sv #(.W(8)) u_a (.clk(clk), .y(y_a));
+    if (USE_GEN) begin : g_extra
+        sub_sv #(.W(8)) u_b (.clk(clk), .y(y_b));
+    end
+    assign led = y_a ^ y_b;
+endmodule
+"#;
+        let fx = build_fixture(
+            &[
+                ("source/leaf_luc.luc", leaf_luc),
+                ("source/sub_sv.sv", sub_sv),
+                ("source/top_sv.sv", top_sv),
+            ],
+            "top_sv",
+        );
+
+        // Top SV port & local logic signal
+        assert_eq!(
+            resolve_at(&fx, "source/top_sv.sv", "output logic [7:0] led", 20).map(|t| t.paths),
+            Some(vec!["led".to_owned()])
+        );
+        assert_eq!(
+            resolve_at(&fx, "source/top_sv.sv", "assign led = y_a ^ y_b", 14).map(|t| t.paths),
+            Some(vec!["y_a".to_owned()])
+        );
+
+        // SV child port connection `.y(y_a)` on direct instance and inside generate block
+        assert_eq!(
+            resolve_at(&fx, "source/top_sv.sv", ".y(y_a)", 1).map(|t| t.paths),
+            Some(vec!["u_a.y".to_owned()])
+        );
+        assert_eq!(
+            resolve_at(&fx, "source/top_sv.sv", ".y(y_b)", 1).map(|t| t.paths),
+            Some(vec!["g_extra.u_b.y".to_owned()])
+        );
+
+        // Multi-instance SV submodule signal returns both instances (including generate block path)
+        assert_eq!(
+            resolve_at(&fx, "source/sub_sv.sv", "inner_reg <= inner_wire", 2).map(|t| t.paths),
+            Some(vec![
+                "u_a.inner_reg".to_owned(),
+                "g_extra.u_b.inner_reg".to_owned(),
+            ])
+        );
+
+        // Cross-language SV -> Lucid child port connection `.val(inner_wire)`
+        assert_eq!(
+            resolve_at(&fx, "source/sub_sv.sv", ".val(inner_wire)", 2).map(|t| t.paths),
+            Some(vec![
+                "u_a.u_leaf.val".to_owned(),
+                "g_extra.u_b.u_leaf.val".to_owned(),
+            ])
+        );
+
+        // Inner Lucid DFF inside SV -> SV -> Lucid resolves across both instances
+        assert_eq!(
+            resolve_at(&fx, "source/leaf_luc.luc", "dff acc[8]", 5).map(|t| t.paths),
+            Some(vec![
+                "u_a.u_leaf.acc.q".to_owned(),
+                "g_extra.u_b.u_leaf.acc.q".to_owned(),
+            ])
+        );
+
+        // Non-probeable SV items rejected: parameter, localparam, block-local var, unpacked array
+        assert!(resolve_at(&fx, "source/sub_sv.sv", "parameter int W", 14).is_none());
+        assert!(resolve_at(&fx, "source/sub_sv.sv", "localparam int OFFSET", 16).is_none());
+        assert!(resolve_at(&fx, "source/sub_sv.sv", "int loop_idx", 5).is_none());
+        assert!(resolve_at(&fx, "source/sub_sv.sv", "mem_arr[0]", 2).is_none());
     }
 }

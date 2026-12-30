@@ -2,15 +2,21 @@ use std::collections::{HashMap, HashSet};
 
 use alchitry_diagnostics::FileId;
 use lucid_analysis::{
-    GlobalScope, InstanceNode, ModuleRef, Scope, SignalKind, elaborate,
+    GlobalScope, ModuleId, ModuleRef, ParamEnv, Scope, SignalKind, check_module, default_env,
     eval::Evaluator,
-    global_scope, module_interface, module_types_in, parse_file, project_index,
-    value::{ExprInfo, StructType, Width},
+    global_scope, module_interface, module_signature, module_types_in, parse_file, project_index,
+    value::{Constness, ExprInfo, StructType, Value, Width},
 };
 use lucid_syntax::ast;
+use sv_adapter::{
+    SvBits, SvElaboratedChild, SvElaborationSession, SvProbeSite, SvSignalInfo, SvSource,
+};
 use text_size::TextRange;
 
-use crate::{FileRole, Language, Workspace};
+use crate::{
+    FileRole, Language, Workspace,
+    workspace::{lucid_value_to_sv_literal, sv_bits_to_lucid_param},
+};
 
 const MAX_HIERARCHY_DEPTH: usize = 64;
 
@@ -29,6 +35,16 @@ pub struct HierarchyLocation {
     pub range: TextRange,
 }
 
+/// Probeable signal metadata resolved for one concrete module instance.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HierarchySignal {
+    pub name: String,
+    pub kind_label: &'static str,
+    pub width_bits: Option<u32>,
+    pub width_label: Option<String>,
+    pub signed: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HierarchyNode {
     pub instance_name: String,
@@ -38,6 +54,7 @@ pub struct HierarchyNode {
     pub instantiation: Option<HierarchyLocation>,
     pub origin: HierarchyModuleOrigin,
     pub is_cycle: bool,
+    pub is_generate_block: bool,
     pub children: Vec<HierarchyNode>,
 }
 
@@ -51,6 +68,12 @@ pub struct DesignHierarchy {
     /// child instances) -> local signal name (e.g. `"out"`, `"cnt.q"`) ->
     /// formatted resolved width (e.g. `"[8]"`, `"[4][8]"`, `"[4]<Packet>"`).
     pub resolved_signal_widths: HashMap<String, HashMap<String, String>>,
+    /// Elaborated probeable signals per concrete instance path (covering both
+    /// Lucid and SystemVerilog modules across arbitrary nesting).
+    pub instance_signals: HashMap<String, Vec<HierarchySignal>>,
+    /// Semantic SystemVerilog probe sites indexed by `FileId` (from `astli::sema::Sites`,
+    /// excluding testbenches) for macro- and include-aware right-click probing.
+    pub sv_probe_sites: HashMap<FileId, Vec<SvProbeSite>>,
 }
 
 impl DesignHierarchy {
@@ -61,6 +84,19 @@ impl DesignHierarchy {
             .get(instance_path)
             .and_then(|signals| signals.get(signal_name))
             .map(String::as_str)
+    }
+
+    /// Returns all elaborated probeable signals for the concrete instance at `instance_path`.
+    pub fn instance_signals(&self, instance_path: &str) -> Option<&[HierarchySignal]> {
+        self.instance_signals.get(instance_path).map(Vec::as_slice)
+    }
+
+    /// Looks up full elaborated signal metadata for `signal_name` inside `instance_path`.
+    pub fn signal_info(&self, instance_path: &str, signal_name: &str) -> Option<&HierarchySignal> {
+        self.instance_signals
+            .get(instance_path)?
+            .iter()
+            .find(|sig| sig.name == signal_name)
     }
 }
 
@@ -350,154 +386,752 @@ impl Workspace {
             root,
             unreferenced,
             resolved_signal_widths: HashMap::new(),
+            instance_signals: HashMap::new(),
+            sv_probe_sites: HashMap::new(),
         }
     }
 
     /// Computes [`Self::design_hierarchy`] enriched with fully elaborated signal
-    /// widths for each reachable module instance in its instantiated parameter
-    /// context (e.g. `out[OUT_SIZE]` resolves to `[8]` when `#OUT_SIZE(8)`).
+    /// lists and bit widths for every reachable Lucid and SystemVerilog module
+    /// instance in its instantiated parameter context across arbitrary
+    /// `SV <-> Lucid` nesting.
     pub fn design_hierarchy_with_resolved_widths(&mut self) -> DesignHierarchy {
         self.refresh_sv_analysis();
         let externals = self.sync_external_modules();
         self.sync_lucid_project_inputs(externals);
 
         let mut hierarchy = self.design_hierarchy();
-        let Some(root_node) = hierarchy.root.as_ref() else {
+
+        // Populate macro/include-aware semantic SV probe sites (excluding testbenches).
+        let test_files: HashSet<FileId> = self
+            .files
+            .values()
+            .filter(|f| f.role == FileRole::Test)
+            .map(|f| f.id)
+            .collect();
+        for site in &self.cached_sv_analysis.probe_sites {
+            if !test_files.contains(&site.file) {
+                hierarchy
+                    .sv_probe_sites
+                    .entry(site.file)
+                    .or_default()
+                    .push(site.clone());
+            }
+        }
+
+        let Some(root_node) = hierarchy.root.as_mut() else {
             return hierarchy;
         };
-        let Some(elab) = elaborate(&self.db, self.project) else {
-            return hierarchy;
-        };
+
+        // Build reusable `astli` elaboration session over non-test SV sources + headers + Lucid stubs.
+        let sv_sources: Vec<SvSource> = self
+            .files
+            .values()
+            .filter(|f| {
+                f.language == Language::SystemVerilog
+                    && !matches!(f.role, FileRole::Test | FileRole::Primitive)
+            })
+            .map(|f| SvSource {
+                file: f.id,
+                path: f.path.clone(),
+                text: f.text.clone(),
+            })
+            .collect();
+        let sv_headers: Vec<SvSource> = self
+            .files
+            .values()
+            .filter(|f| f.language == Language::SystemVerilogHeader && f.role != FileRole::Test)
+            .map(|f| SvSource {
+                file: f.id,
+                path: f.path.clone(),
+                text: f.text.clone(),
+            })
+            .collect();
+        let lucid_stubs = self.lucid_stub_specs();
+        let sv_session = SvElaborationSession::new(&sv_sources, &sv_headers, &lucid_stubs);
+
+        let file_roles: HashMap<FileId, FileRole> =
+            self.files.values().map(|f| (f.id, f.role)).collect();
+        let primitive_names: HashSet<String> = self
+            .files
+            .values()
+            .filter(|f| f.role == FileRole::Primitive)
+            .map(|f| f.id)
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .flat_map(|pid| {
+                self.cached_sv_analysis
+                    .modules
+                    .iter()
+                    .filter(move |m| m.file == pid)
+                    .map(|m| m.name.clone())
+            })
+            .collect();
+
         let index = project_index(&self.db, self.project);
-        let global_structs: Vec<StructType> = index
+        let globals = index
             .globals
             .first()
-            .map(|(_, global)| {
-                global_scope(&self.db, self.project, *global)
-                    .structs
-                    .clone()
-            })
+            .map(|(_, global)| global_scope(&self.db, self.project, *global).clone())
             .unwrap_or_default();
 
-        collect_resolved_signal_widths(
-            &self.db,
-            self.project,
-            root_node,
-            &elab.root,
-            "",
-            &global_structs,
-            &mut hierarchy.resolved_signal_widths,
-        );
+        let mut elab_ctx = UnifiedElabCtx {
+            db: &self.db,
+            project: self.project,
+            sv_session: sv_session.as_ref(),
+            globals: &globals,
+            file_roles: &file_roles,
+            primitive_names: &primitive_names,
+            resolved_signal_widths: &mut hierarchy.resolved_signal_widths,
+            instance_signals: &mut hierarchy.instance_signals,
+        };
+
+        let top_name = root_node.module_name.clone();
+        let mut stack = vec![top_name.clone()];
+        match index.module(&top_name) {
+            Some(ModuleRef::Lucid(module_id)) => {
+                let env = *default_env(&self.db, self.project, module_id);
+                elab_ctx.elaborate_lucid_node(root_node, module_id, env, "", &mut stack, 0);
+            }
+            _ => {
+                // SV top module (or external): elaborate directly via `astli` and recurse into SV & Lucid children.
+                if let Some(session) = sv_session.as_ref()
+                    && let Some(sv_mod) = session.elaborate_module(&top_name, &[])
+                {
+                    elab_ctx.apply_sv_module(
+                        root_node,
+                        &sv_mod.signals,
+                        &sv_mod.children,
+                        "",
+                        &mut stack,
+                        0,
+                    );
+                } else if let Some(ModuleRef::External(ext)) = index.module(&top_name) {
+                    let interface = ext.interface(&self.db);
+                    let env_vals: Vec<(String, ExprInfo)> = interface
+                        .params
+                        .iter()
+                        .map(|p| {
+                            (
+                                p.name.clone(),
+                                p.default
+                                    .clone()
+                                    .map(|v| ExprInfo::new(v, Constness::Constant))
+                                    .unwrap_or_else(|| {
+                                        ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+                                    }),
+                            )
+                        })
+                        .collect();
+                    elab_ctx.record_external_port_widths(interface, &env_vals, "");
+                }
+            }
+        }
+
         hierarchy
     }
 }
 
-fn collect_resolved_signal_widths<'db>(
+struct UnifiedElabCtx<'a, 'db> {
     db: &'db dyn lucid_analysis::Db,
     project: lucid_analysis::Project,
-    h_node: &HierarchyNode,
-    elab_node: &InstanceNode<'db>,
-    prefix: &str,
-    global_structs: &[StructType],
-    out: &mut HashMap<String, HashMap<String, String>>,
-) {
-    if h_node.is_cycle {
-        return;
-    }
+    sv_session: Option<&'a SvElaborationSession>,
+    globals: &'a GlobalScope,
+    file_roles: &'a HashMap<FileId, FileRole>,
+    primitive_names: &'a HashSet<String>,
+    resolved_signal_widths: &'a mut HashMap<String, HashMap<String, String>>,
+    instance_signals: &'a mut HashMap<String, Vec<HierarchySignal>>,
+}
 
-    let mut widths = HashMap::new();
-    match elab_node.module {
-        ModuleRef::Lucid(module_id) => {
-            if project.extern_files(db).contains(&module_id.file(db)) {
-                let interface =
-                    module_interface(db, project, ModuleRef::Lucid(module_id), elab_node.env);
-                for port in &interface.ports {
-                    if let Some(formatted) = format_resolved_width(&port.width, &[], global_structs)
-                    {
-                        widths.insert(port.name.clone(), formatted);
-                    }
+impl<'db> UnifiedElabCtx<'_, 'db> {
+    fn elaborate_lucid_node(
+        &mut self,
+        h_node: &mut HierarchyNode,
+        module_id: ModuleId<'db>,
+        env: ParamEnv<'db>,
+        prefix: &str,
+        stack: &mut Vec<String>,
+        depth: usize,
+    ) {
+        if h_node.is_cycle || depth >= MAX_HIERARCHY_DEPTH {
+            return;
+        }
+
+        let mut widths = HashMap::new();
+        let mut sigs = Vec::new();
+        let is_extern = self
+            .project
+            .extern_files(self.db)
+            .contains(&module_id.file(self.db));
+
+        if is_extern {
+            let interface =
+                module_interface(self.db, self.project, ModuleRef::Lucid(module_id), env);
+            for port in &interface.ports {
+                let formatted = format_resolved_width(&port.width, &[], &self.globals.structs);
+                let bits = width_bit_count(&port.width, &[], &self.globals.structs);
+                if let Some(ref f) = formatted {
+                    widths.insert(port.name.clone(), f.clone());
                 }
+                sigs.push(HierarchySignal {
+                    name: port.name.clone(),
+                    kind_label: match port.direction {
+                        lucid_analysis::Direction::Input => "in",
+                        lucid_analysis::Direction::Output => "out",
+                        lucid_analysis::Direction::InOut => "inout",
+                    },
+                    width_bits: bits,
+                    width_label: if bits == Some(1) { None } else { formatted },
+                    signed: port.signed,
+                });
+            }
+            if !widths.is_empty() {
+                self.resolved_signal_widths
+                    .insert(prefix.to_owned(), widths);
+            }
+            if !sigs.is_empty() {
+                self.instance_signals.insert(prefix.to_owned(), sigs);
+            }
+            return;
+        }
+
+        let types = module_types_in(self.db, self.project, module_id, env);
+        for decl in &types.declarations {
+            let kind_label = match decl.kind {
+                SignalKind::Input => "in",
+                SignalKind::Output => "out",
+                SignalKind::InOut => "inout",
+                SignalKind::Sig => "sig",
+                SignalKind::DffQ => "dff",
+                _ => continue,
+            };
+            let formatted =
+                format_resolved_width(&decl.width, &types.structs, &self.globals.structs);
+            let bits = width_bit_count(&decl.width, &types.structs, &self.globals.structs);
+            if let Some(ref f) = formatted {
+                widths.insert(decl.name.clone(), f.clone());
+            }
+            sigs.push(HierarchySignal {
+                name: decl.name.clone(),
+                kind_label,
+                width_bits: bits,
+                width_label: if bits == Some(1) { None } else { formatted },
+                signed: decl.signed,
+            });
+        }
+        if !widths.is_empty() {
+            self.resolved_signal_widths
+                .insert(prefix.to_owned(), widths);
+        }
+        if !sigs.is_empty() {
+            self.instance_signals.insert(prefix.to_owned(), sigs);
+        }
+
+        let facts = check_module(self.db, self.project, module_id, env);
+        let index = project_index(self.db, self.project);
+
+        for h_child in &mut h_node.children {
+            if h_child.is_cycle {
+                continue;
+            }
+            let seg = if h_child.array_dims.is_empty() {
+                h_child.instance_name.clone()
             } else {
-                let types = module_types_in(db, project, module_id, elab_node.env);
-                for decl in &types.declarations {
-                    if !matches!(
-                        decl.kind,
-                        SignalKind::Input
-                            | SignalKind::Output
-                            | SignalKind::InOut
-                            | SignalKind::Sig
-                            | SignalKind::DffQ
-                    ) {
+                format!("{}[0]", h_child.instance_name)
+            };
+            let next_prefix = join_prefix(prefix, &seg);
+
+            let inst_fact = facts
+                .instances
+                .iter()
+                .find(|inst| inst.instance_name == h_child.instance_name);
+            let Some(inst_fact) = inst_fact else {
+                continue;
+            };
+            let child_values: Vec<(String, ExprInfo)> = if !inst_fact.instance_params.is_empty() {
+                inst_fact.instance_params[0].clone()
+            } else {
+                inst_fact.params.clone()
+            };
+
+            match index.module(&h_child.module_name) {
+                Some(ModuleRef::Lucid(child_mod_id)) => {
+                    if stack.contains(&h_child.module_name) {
                         continue;
                     }
-                    if let Some(formatted) =
-                        format_resolved_width(&decl.width, &types.structs, global_structs)
+                    let child_env = ParamEnv::new(self.db, child_values);
+                    stack.push(h_child.module_name.clone());
+                    self.elaborate_lucid_node(
+                        h_child,
+                        child_mod_id,
+                        child_env,
+                        &next_prefix,
+                        stack,
+                        depth + 1,
+                    );
+                    stack.pop();
+                }
+                Some(ModuleRef::External(ext)) => {
+                    let overrides: Vec<(String, String)> = child_values
+                        .iter()
+                        .filter_map(|(k, info)| {
+                            if !info.constness.is_known() {
+                                return None;
+                            }
+                            let lit = lucid_value_to_sv_literal(&info.value)?;
+                            Some((k.clone(), lit))
+                        })
+                        .collect();
+                    if let Some(session) = self.sv_session
+                        && let Some(sv_mod) =
+                            session.elaborate_module(&h_child.module_name, &overrides)
                     {
-                        widths.insert(decl.name.clone(), formatted);
+                        if stack.contains(&h_child.module_name) {
+                            continue;
+                        }
+                        if h_child.definition.is_none()
+                            && let Some(file) = sv_mod.definition_file
+                        {
+                            h_child.definition = Some(HierarchyLocation {
+                                file,
+                                range: sv_mod.definition_range,
+                            });
+                            if let Some(&role) = self.file_roles.get(&file) {
+                                h_child.origin = origin_for_role(role);
+                            }
+                        }
+                        stack.push(h_child.module_name.clone());
+                        self.apply_sv_module(
+                            h_child,
+                            &sv_mod.signals,
+                            &sv_mod.children,
+                            &next_prefix,
+                            stack,
+                            depth + 1,
+                        );
+                        stack.pop();
+                    } else {
+                        let interface = ext.interface(self.db);
+                        self.record_external_port_widths(interface, &child_values, &next_prefix);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn apply_sv_module(
+        &mut self,
+        h_node: &mut HierarchyNode,
+        signals: &[SvSignalInfo],
+        sv_children: &[SvElaboratedChild],
+        prefix: &str,
+        stack: &mut Vec<String>,
+        depth: usize,
+    ) {
+        self.record_sv_signals(signals, prefix);
+        h_node.children = self.build_sv_children(sv_children, prefix, stack, depth);
+    }
+
+    fn record_sv_signals(&mut self, signals: &[SvSignalInfo], prefix: &str) {
+        let mut widths = HashMap::new();
+        let mut out_sigs = Vec::with_capacity(signals.len());
+        for sig in signals {
+            let resolved_str = if let Some(lbl) = &sig.width_label {
+                Some(lbl.clone())
+            } else {
+                sig.width_bits.map(|b| format!("[{b}]"))
+            };
+            if let Some(r) = resolved_str {
+                widths.insert(sig.name.clone(), r);
+            }
+            out_sigs.push(HierarchySignal {
+                name: sig.name.clone(),
+                kind_label: sig.kind.label(),
+                width_bits: sig.width_bits,
+                width_label: sig.width_label.clone(),
+                signed: sig.signed,
+            });
+        }
+        if !widths.is_empty() {
+            self.resolved_signal_widths
+                .insert(prefix.to_owned(), widths);
+        }
+        if !out_sigs.is_empty() {
+            self.instance_signals.insert(prefix.to_owned(), out_sigs);
+        }
+    }
+
+    fn build_sv_children(
+        &mut self,
+        sv_children: &[SvElaboratedChild],
+        prefix: &str,
+        stack: &mut Vec<String>,
+        depth: usize,
+    ) -> Vec<HierarchyNode> {
+        if depth >= MAX_HIERARCHY_DEPTH {
+            return Vec::new();
+        }
+        let index = project_index(self.db, self.project);
+        let mut out = Vec::new();
+
+        for child in sv_children {
+            match child {
+                SvElaboratedChild::GenerateBlock { label, children } => {
+                    let next_prefix = join_prefix(prefix, label);
+                    let nested = self.build_sv_children(children, &next_prefix, stack, depth + 1);
+                    if !nested.is_empty() {
+                        out.push(HierarchyNode {
+                            instance_name: label.clone(),
+                            module_name: String::new(),
+                            array_dims: Vec::new(),
+                            definition: None,
+                            instantiation: None,
+                            origin: HierarchyModuleOrigin::Source,
+                            is_cycle: false,
+                            is_generate_block: true,
+                            children: nested,
+                        });
+                    }
+                }
+                SvElaboratedChild::Instance {
+                    instance_name,
+                    module_name,
+                    dims,
+                    instantiation_file,
+                    instantiation_range,
+                    definition_file,
+                    definition_range,
+                    signals,
+                    children,
+                    lucid_params,
+                    is_lucid_stub,
+                } => {
+                    let array_dims: Vec<String> = dims
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|(l, r)| format!("{l}:{r}"))
+                        .collect();
+                    let seg = if array_dims.is_empty() {
+                        instance_name.clone()
+                    } else {
+                        format!("{instance_name}[0]")
+                    };
+                    let next_prefix = join_prefix(prefix, &seg);
+                    let instantiation = instantiation_file.map(|file| HierarchyLocation {
+                        file,
+                        range: *instantiation_range,
+                    });
+
+                    if *is_lucid_stub
+                        && let Some(ModuleRef::Lucid(child_mod_id)) = index.module(module_name)
+                    {
+                        let file_id = child_mod_id.file(self.db).id(self.db);
+                        let origin = self
+                            .file_roles
+                            .get(&file_id)
+                            .copied()
+                            .map(origin_for_role)
+                            .unwrap_or(HierarchyModuleOrigin::Source);
+                        let is_cycle = stack.contains(module_name);
+                        let def_range = lucid_module_name_range(self.db, child_mod_id, module_name)
+                            .unwrap_or_else(|| TextRange::empty(0.into()));
+                        let parsed_children = if is_cycle {
+                            Vec::new()
+                        } else {
+                            self.syntactic_lucid_children(child_mod_id, module_name)
+                        };
+                        let mut node = HierarchyNode {
+                            instance_name: instance_name.clone(),
+                            module_name: module_name.clone(),
+                            array_dims,
+                            definition: Some(HierarchyLocation {
+                                file: file_id,
+                                range: def_range,
+                            }),
+                            instantiation,
+                            origin,
+                            is_cycle,
+                            is_generate_block: false,
+                            children: parsed_children,
+                        };
+                        if !is_cycle {
+                            let env = resolve_lucid_env_from_sv(
+                                self.db,
+                                self.project,
+                                child_mod_id,
+                                module_name,
+                                lucid_params,
+                                self.globals,
+                            );
+                            stack.push(module_name.clone());
+                            self.elaborate_lucid_node(
+                                &mut node,
+                                child_mod_id,
+                                env,
+                                &next_prefix,
+                                stack,
+                                depth + 1,
+                            );
+                            stack.pop();
+                        }
+                        out.push(node);
+                    } else {
+                        let definition = definition_file.map(|file| HierarchyLocation {
+                            file,
+                            range: *definition_range,
+                        });
+                        let origin = if let Some(file) = definition_file {
+                            self.file_roles
+                                .get(file)
+                                .copied()
+                                .map(origin_for_role)
+                                .unwrap_or(HierarchyModuleOrigin::Source)
+                        } else if self.primitive_names.contains(module_name) {
+                            HierarchyModuleOrigin::Primitive
+                        } else {
+                            HierarchyModuleOrigin::Unresolved
+                        };
+                        let is_cycle = definition.is_some() && stack.contains(module_name);
+                        let mut node = HierarchyNode {
+                            instance_name: instance_name.clone(),
+                            module_name: module_name.clone(),
+                            array_dims,
+                            definition,
+                            instantiation,
+                            origin,
+                            is_cycle,
+                            is_generate_block: false,
+                            children: Vec::new(),
+                        };
+                        if !is_cycle && definition.is_some() {
+                            stack.push(module_name.clone());
+                            self.apply_sv_module(
+                                &mut node,
+                                signals,
+                                children,
+                                &next_prefix,
+                                stack,
+                                depth + 1,
+                            );
+                            stack.pop();
+                        }
+                        out.push(node);
                     }
                 }
             }
         }
-        ModuleRef::External(external) => {
-            let interface = external.interface(db);
-            let env_values = elab_node.env.values(db);
-            for port in &interface.ports {
-                let resolved = if let Some(sv_dims) = &port.sv_dims {
-                    format_resolved_sv_dims(sv_dims, env_values)
-                        .or_else(|| format_resolved_width(&port.width, &[], global_structs))
-                } else {
-                    format_resolved_width(&port.width, &[], global_structs)
-                };
-                if let Some(formatted) = resolved {
-                    widths.insert(port.name.clone(), formatted);
+
+        out
+    }
+
+    fn syntactic_lucid_children(
+        &self,
+        module_id: ModuleId<'db>,
+        module_name: &str,
+    ) -> Vec<HierarchyNode> {
+        let source = module_id.file(self.db);
+        let file_id = source.id(self.db);
+        let parsed = parse_file(self.db, source);
+        let mut edges = Vec::new();
+        for item in parsed.tree().items() {
+            match item {
+                ast::Item::Module(m) if m.name().is_some_and(|n| n.text() == module_name) => {
+                    edges = collect_lucid_module_instances(&m, file_id);
+                    break;
                 }
+                ast::Item::HlsModule(m) if m.name().is_some_and(|n| n.text() == module_name) => {
+                    if let Some(body) = m.body() {
+                        for inst in body
+                            .syntax()
+                            .descendants()
+                            .filter_map(ast::ModuleInst::cast)
+                        {
+                            push_lucid_instance(&inst, file_id, &mut edges);
+                        }
+                    }
+                    break;
+                }
+                _ => {}
             }
         }
+
+        let index = project_index(self.db, self.project);
+        edges
+            .into_iter()
+            .map(|edge| {
+                let (definition, origin) = match index.module(&edge.module_name) {
+                    Some(ModuleRef::Lucid(cid)) => {
+                        let cfile = cid.file(self.db).id(self.db);
+                        let crange = lucid_module_name_range(self.db, cid, &edge.module_name)
+                            .unwrap_or_else(|| TextRange::empty(0.into()));
+                        let origin = self
+                            .file_roles
+                            .get(&cfile)
+                            .copied()
+                            .map(origin_for_role)
+                            .unwrap_or(HierarchyModuleOrigin::Source);
+                        (
+                            Some(HierarchyLocation {
+                                file: cfile,
+                                range: crange,
+                            }),
+                            origin,
+                        )
+                    }
+                    Some(ModuleRef::External(_)) => {
+                        let origin = if self.primitive_names.contains(&edge.module_name) {
+                            HierarchyModuleOrigin::Primitive
+                        } else {
+                            HierarchyModuleOrigin::Source
+                        };
+                        (None, origin)
+                    }
+                    None => (None, HierarchyModuleOrigin::Unresolved),
+                };
+                HierarchyNode {
+                    instance_name: edge.instance_name,
+                    module_name: edge.module_name,
+                    array_dims: edge.array_dims,
+                    definition,
+                    instantiation: Some(edge.location),
+                    origin,
+                    is_cycle: false,
+                    is_generate_block: false,
+                    children: Vec::new(),
+                }
+            })
+            .collect()
     }
 
-    if !widths.is_empty() {
-        out.insert(prefix.to_owned(), widths);
-    }
-
-    for h_child in &h_node.children {
-        let seg = if h_child.array_dims.is_empty() {
-            h_child.instance_name.clone()
-        } else {
-            format!("{}[0]", h_child.instance_name)
-        };
-        let next_prefix = if prefix.is_empty() {
-            seg.clone()
-        } else {
-            format!("{prefix}.{seg}")
-        };
-        let elab_child = elab_node
-            .children
-            .iter()
-            .find(|child| last_path_segment(&child.path) == seg)
-            .or_else(|| {
-                (!h_child.array_dims.is_empty()).then(|| {
-                    elab_node
-                        .children
-                        .iter()
-                        .find(|child| last_path_segment(&child.path) == h_child.instance_name)
-                })?
-            });
-        if let Some(elab_child) = elab_child {
-            collect_resolved_signal_widths(
-                db,
-                project,
-                h_child,
-                elab_child,
-                &next_prefix,
-                global_structs,
-                out,
-            );
+    fn record_external_port_widths(
+        &mut self,
+        interface: &lucid_analysis::ModuleInterface,
+        env_values: &[(String, ExprInfo)],
+        prefix: &str,
+    ) {
+        let mut widths = HashMap::new();
+        for port in &interface.ports {
+            let resolved = if let Some(sv_dims) = &port.sv_dims {
+                format_resolved_sv_dims(sv_dims, env_values)
+                    .or_else(|| format_resolved_width(&port.width, &[], &self.globals.structs))
+            } else {
+                format_resolved_width(&port.width, &[], &self.globals.structs)
+            };
+            if let Some(formatted) = resolved {
+                widths.insert(port.name.clone(), formatted);
+            }
+        }
+        if !widths.is_empty() {
+            self.resolved_signal_widths
+                .insert(prefix.to_owned(), widths);
         }
     }
 }
 
-fn last_path_segment(path: &str) -> &str {
-    path.rsplit('.').next().unwrap_or(path)
+fn join_prefix(prefix: &str, seg: &str) -> String {
+    if prefix.is_empty() {
+        seg.to_owned()
+    } else {
+        format!("{prefix}.{seg}")
+    }
+}
+
+fn lucid_module_name_range(
+    db: &dyn lucid_analysis::Db,
+    module_id: ModuleId<'_>,
+    module_name: &str,
+) -> Option<TextRange> {
+    let parsed = parse_file(db, module_id.file(db));
+    parsed.tree().items().find_map(|item| match item {
+        ast::Item::Module(m) if m.name().is_some_and(|n| n.text() == module_name) => {
+            m.name().map(|n| n.syntax().text_range())
+        }
+        ast::Item::HlsModule(m) if m.name().is_some_and(|n| n.text() == module_name) => {
+            m.name().map(|n| n.syntax().text_range())
+        }
+        _ => None,
+    })
+}
+
+fn resolve_lucid_env_from_sv<'db>(
+    db: &'db dyn lucid_analysis::Db,
+    project: lucid_analysis::Project,
+    module_id: ModuleId<'db>,
+    module_name: &str,
+    sv_overrides: &[(String, SvBits)],
+    globals: &GlobalScope,
+) -> ParamEnv<'db> {
+    if sv_overrides.is_empty() {
+        return *default_env(db, project, module_id);
+    }
+    let sig = module_signature(db, project, module_id);
+    let parsed = parse_file(db, module_id.file(db));
+    let param_list = parsed.tree().items().find_map(|item| match item {
+        ast::Item::Module(m) if m.name().is_some_and(|n| n.text() == module_name) => m.param_list(),
+        ast::Item::HlsModule(m) if m.name().is_some_and(|n| n.text() == module_name) => {
+            m.param_list()
+        }
+        _ => None,
+    });
+    let override_map: HashMap<&str, Value> = sv_overrides
+        .iter()
+        .map(|(k, bits)| (k.as_str(), sv_bits_to_lucid_param(bits)))
+        .collect();
+    let mut scope = Scope::new(globals.clone());
+    let mut env_entries = Vec::with_capacity(sig.params.len());
+    let ast_params: Vec<_> = param_list
+        .map(|list| list.params().collect())
+        .unwrap_or_default();
+
+    for (idx, param) in sig.params.iter().enumerate() {
+        let info = if let Some(val) = override_map.get(param.name.as_str()) {
+            ExprInfo::new(val.clone(), Constness::Constant)
+        } else if let Some(default_expr) = ast_params
+            .get(idx)
+            .and_then(|p| p.default())
+            .and_then(|d| d.expr())
+        {
+            let mut diags = Vec::new();
+            let mut eval = Evaluator::new(&scope, &mut diags);
+            eval.evaluate(&default_expr)
+        } else if let Some(default_info) = &param.default {
+            default_info.clone()
+        } else {
+            ExprInfo::undefined(Width::Unknown, Constness::Fixed)
+        };
+        scope.add_param(param.name.clone(), info.clone());
+        env_entries.push((param.name.clone(), info));
+    }
+    ParamEnv::new(db, env_entries)
+}
+
+fn width_bit_count(
+    width: &Width,
+    local_structs: &[StructType],
+    global_structs: &[StructType],
+) -> Option<u32> {
+    match width {
+        Width::Bits(bits) => (*bits > 0).then_some(*bits),
+        Width::Array(size, element) => {
+            let elem_bits = width_bit_count(element, local_structs, global_structs)?;
+            size.checked_mul(elem_bits)
+        }
+        Width::Struct(id) => {
+            let st = local_structs
+                .iter()
+                .chain(global_structs.iter())
+                .find(|s| s.id == *id)?;
+            let mut total = 0u32;
+            for member in &st.members {
+                let mb = width_bit_count(&member.width, local_structs, global_structs)?;
+                total = total.checked_add(mb)?;
+            }
+            (total > 0).then_some(total)
+        }
+        Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
+    }
 }
 
 fn format_resolved_width(
@@ -608,6 +1242,7 @@ fn build_node(
                 instantiation,
                 origin: def.origin,
                 is_cycle: true,
+                is_generate_block: false,
                 children: Vec::new(),
             };
         }
@@ -638,6 +1273,7 @@ fn build_node(
             instantiation,
             origin: def.origin,
             is_cycle: false,
+            is_generate_block: false,
             children,
         }
     } else if primitive_names.contains(module_name) {
@@ -649,6 +1285,7 @@ fn build_node(
             instantiation,
             origin: HierarchyModuleOrigin::Primitive,
             is_cycle: false,
+            is_generate_block: false,
             children: Vec::new(),
         }
     } else {
@@ -660,6 +1297,7 @@ fn build_node(
             instantiation,
             origin: HierarchyModuleOrigin::Unresolved,
             is_cycle: false,
+            is_generate_block: false,
             children: Vec::new(),
         }
     }
@@ -960,6 +1598,132 @@ module top (
         assert_eq!(
             hierarchy.resolved_signal_width("u_sv", "dout"),
             Some("[12]")
+        );
+    }
+
+    #[test]
+    fn resolves_arbitrary_four_level_sv_lucid_sv_lucid_signals_and_generate_blocks() {
+        let mut ws = Workspace::new_empty();
+        ws.upsert_file(
+            "source/lucid_leaf.luc",
+            r#"
+module lucid_leaf #(
+    SIZE = 4 : SIZE > 0
+)(
+    input clk,
+    output out[SIZE]
+) {
+    .clk(clk) {
+        dff cnt[SIZE]
+    }
+    always {
+        cnt.d = cnt.q + 1
+        out = cnt.q
+    }
+}
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+        let sv_mid_file = ws
+            .upsert_file(
+                "source/sv_mid.sv",
+                r#"
+module sv_mid #(
+    parameter int W = 8
+)(
+    input logic clk,
+    output logic [W-1:0] y
+);
+    logic [W-1:0] mid_acc;
+    lucid_leaf #(.SIZE(W)) u_leaf (.clk(clk), .out(mid_acc));
+    assign y = mid_acc;
+endmodule
+"#,
+                FileRole::Source,
+            )
+            .unwrap();
+        ws.upsert_file(
+            "source/lucid_outer.luc",
+            r#"
+module lucid_outer #(
+    WIDTH = 6 : WIDTH > 0
+)(
+    input clk,
+    output z[WIDTH]
+) {
+    sv_mid u_sv_mid(#W(WIDTH), .clk(clk))
+    always {
+        z = u_sv_mid.y
+    }
+}
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.upsert_file(
+            "source/sv_top.sv",
+            r#"
+module sv_top (
+    input logic clk,
+    output logic [9:0] led
+);
+    localparam int USE_WIDE = 1;
+    logic [9:0] top_bus;
+    generate
+        if (USE_WIDE) begin : g_wide
+            lucid_outer #(.WIDTH(10)) u_outer (.clk(clk), .z(top_bus));
+        end
+    endgenerate
+    assign led = top_bus;
+endmodule
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.set_top(Some("sv_top".to_owned()));
+
+        let hierarchy = ws.design_hierarchy_with_resolved_widths();
+        let root = hierarchy.root.as_ref().expect("root");
+        assert_eq!(root.module_name, "sv_top");
+        assert_eq!(
+            hierarchy
+                .signal_info("", "top_bus")
+                .and_then(|s| s.width_bits),
+            Some(10)
+        );
+
+        // Generate block preserved as explicit node in hierarchy
+        assert_eq!(root.children.len(), 1);
+        let gen_node = &root.children[0];
+        assert!(gen_node.is_generate_block);
+        assert_eq!(gen_node.instance_name, "g_wide");
+
+        // SV -> Lucid -> SV -> Lucid all resolved with WIDTH=10!
+        let outer = &gen_node.children[0];
+        assert_eq!(outer.instance_name, "u_outer");
+        assert_eq!(
+            hierarchy
+                .signal_info("g_wide.u_outer", "z")
+                .and_then(|s| s.width_bits),
+            Some(10)
+        );
+
+        let sv_mid = &outer.children[0];
+        assert_eq!(sv_mid.instance_name, "u_sv_mid");
+        assert_eq!(sv_mid.definition.map(|d| d.file), Some(sv_mid_file));
+        assert_eq!(
+            hierarchy
+                .signal_info("g_wide.u_outer.u_sv_mid", "mid_acc")
+                .and_then(|s| s.width_bits),
+            Some(10)
+        );
+
+        assert_eq!(
+            hierarchy
+                .signal_info("g_wide.u_outer.u_sv_mid.u_leaf", "cnt.q")
+                .and_then(|s| s.width_bits),
+            Some(10)
         );
     }
 }

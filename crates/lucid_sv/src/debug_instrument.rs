@@ -27,7 +27,6 @@ pub enum InstrumentProfile {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstrumentTransport {
     Jtag { chain: u8 },
-    Uart { clk_freq_hz: u64, baud: u32 },
     Spi,
     Ft,
 }
@@ -86,6 +85,48 @@ fn has_sv_ident(sv_text: &str, ident: &str) -> bool {
     false
 }
 
+fn format_flattened_sv_select(sv_name: &str, dims: &[u32], suffix: &str) -> String {
+    if dims.len() <= 1 || suffix.is_empty() {
+        return format!("{sv_name}{suffix}");
+    }
+    let mut indices = Vec::new();
+    let mut rest = suffix.trim();
+    while let Some(after_open) = rest.strip_prefix('[') {
+        let Some(close) = after_open.find(']') else {
+            return format!("{sv_name}{suffix}");
+        };
+        let inner = after_open[..close].trim();
+        let Ok(idx) = inner.replace('_', "").parse::<u32>() else {
+            return format!("{sv_name}{suffix}");
+        };
+        indices.push(idx);
+        rest = after_open[close + 1..].trim_start();
+    }
+    if !rest.is_empty() || indices.is_empty() || indices.len() > dims.len() {
+        return format!("{sv_name}{suffix}");
+    }
+    let mut bit_offset: u32 = 0;
+    for (dim_idx, &sel) in indices.iter().enumerate() {
+        if sel >= dims[dim_idx] {
+            return format!("{sv_name}{suffix}");
+        }
+        let stride: u32 = dims[dim_idx + 1..].iter().copied().product();
+        let Some(delta) = sel.checked_mul(stride) else {
+            return format!("{sv_name}{suffix}");
+        };
+        let Some(next) = bit_offset.checked_add(delta) else {
+            return format!("{sv_name}{suffix}");
+        };
+        bit_offset = next;
+    }
+    let elem_width: u32 = dims[indices.len()..].iter().copied().product();
+    if elem_width <= 1 {
+        format!("{sv_name}[{bit_offset}]")
+    } else {
+        format!("{sv_name}[{}:{bit_offset}]", bit_offset + elem_width - 1)
+    }
+}
+
 /// Resolves a Lucid signal expression (such as `"ctr.q"`, `"ctr.q[3:0]"`, `"state"`,
 /// `"led"`, or `"pkt.header"`) within a specific module using `NameMap` and optional SV text.
 pub fn resolve_sv_signal_in_module_with_sv(
@@ -101,11 +142,11 @@ pub fn resolve_sv_signal_in_module_with_sv(
 
     if let Some(m) = name_map.modules.iter().find(|m| m.sv_module == sv_module) {
         if let Some(s) = m.signals.iter().find(|s| s.lucid_name == base) {
-            return format!("{}{suffix}", s.sv_name);
+            return format_flattened_sv_select(&s.sv_name, &s.dims, suffix);
         }
         let with_q = format!("{base}.q");
         if let Some(s) = m.signals.iter().find(|s| s.lucid_name == with_q) {
-            return format!("{}{suffix}", s.sv_name);
+            return format_flattened_sv_select(&s.sv_name, &s.dims, suffix);
         }
         if let Some((dff, member)) = base.split_once(".q.") {
             let dff_q = format!("{dff}.q");
@@ -418,73 +459,6 @@ fn connect_child_tap_in_parent(
     Ok(out)
 }
 
-/// Redirects existing `usb_tx` drivers in `top_sv` to `__alchitry_dbg_unused_tx`
-/// (declared at the start of the module body before any procedural blocks) when
-/// `dbg_transport_uart` takes ownership of `usb_tx`.
-fn redirect_existing_usb_tx_drivers(top_sv: &str) -> (String, bool) {
-    let Some((_, header_close)) = find_module_port_list_parens(top_sv) else {
-        return (top_sv.to_owned(), false);
-    };
-    let Some(semi_rel) = top_sv[header_close..].find(';') else {
-        return (top_sv.to_owned(), false);
-    };
-    let body_start = header_close + semi_rel + 1;
-    let header = &top_sv[..body_start];
-    let body = &top_sv[body_start..];
-
-    let mut changed = false;
-    let mut new_body = String::with_capacity(body.len() + 64);
-    for (idx, line) in body.split('\n').enumerate() {
-        if idx > 0 {
-            new_body.push('\n');
-        }
-        let trimmed = line.trim_start();
-        let indent_len = line.len() - trimmed.len();
-        let indent = &line[..indent_len];
-
-        let replaced = if let Some(rest) = trimmed.strip_prefix("usb_tx") {
-            let next = rest.as_bytes().first().copied();
-            if matches!(next, Some(b' ' | b'\t' | b'=' | b'<' | b'[')) {
-                changed = true;
-                Some(format!("{indent}__alchitry_dbg_unused_tx{rest}"))
-            } else {
-                None
-            }
-        } else if let Some(after_assign) = trimmed.strip_prefix("assign ") {
-            let after_ws = after_assign.trim_start();
-            if let Some(rest) = after_ws.strip_prefix("usb_tx")
-                && matches!(
-                    rest.as_bytes().first().copied(),
-                    Some(b' ' | b'\t' | b'=' | b'[')
-                )
-            {
-                changed = true;
-                Some(format!("{indent}assign __alchitry_dbg_unused_tx{rest}"))
-            } else {
-                None
-            }
-        } else if line.contains(".tx(usb_tx)") {
-            changed = true;
-            Some(line.replace(".tx(usb_tx)", ".tx(__alchitry_dbg_unused_tx)"))
-        } else {
-            None
-        };
-
-        match replaced {
-            Some(r) => new_body.push_str(&r),
-            None => new_body.push_str(line),
-        }
-    }
-
-    let mut out = String::with_capacity(header.len() + new_body.len() + 48);
-    out.push_str(header);
-    if changed {
-        out.push_str("\n    logic __alchitry_dbg_unused_tx;");
-    }
-    out.push_str(&new_body);
-    (out, changed)
-}
-
 #[derive(Clone, Debug)]
 enum PlannedExpr {
     Local(String),
@@ -682,13 +656,6 @@ pub fn required_debugger_components(
                 "Debug/dbg_transport_jtag.luc",
             ]);
         }
-        InstrumentTransport::Uart { .. } => {
-            required_components.extend([
-                "Interfaces/uart_rx.luc",
-                "Interfaces/uart_tx.luc",
-                "Debug/dbg_transport_uart.luc",
-            ]);
-        }
         InstrumentTransport::Spi => {
             required_components.extend([
                 "Interfaces/spi_peripheral.luc",
@@ -803,13 +770,6 @@ pub fn debugger_external_instances(
                     "CFG_FIFO_DEPTH".to_owned(),
                     param_min_u64(u64::from(cfg_fifo_depth)),
                 ),
-            ],
-        },
-        InstrumentTransport::Uart { clk_freq_hz, baud } => crate::ExternalLucidInstance {
-            module: "dbg_transport_uart".to_owned(),
-            params: vec![
-                ("CLK_FREQ".to_owned(), param_min_u64(clk_freq_hz)),
-                ("BAUD".to_owned(), param_min_u64(u64::from(baud))),
             ],
         },
         InstrumentTransport::Spi => crate::ExternalLucidInstance {
@@ -999,14 +959,6 @@ pub fn instrument_translation(
         })
         .unwrap_or_else(|| "1'b0".to_owned());
 
-    if matches!(spec.transport, InstrumentTransport::Uart { .. }) {
-        let (redirected, changed) =
-            redirect_existing_usb_tx_drivers(&translation.files[top_file_idx].text);
-        if changed {
-            translation.files[top_file_idx].text = redirected;
-        }
-    }
-
     let hash_lo = (spec.schema_hash & 0xFFFF_FFFF) as u32;
     let hash_hi = ((spec.schema_hash >> 32) & 0xFFFF_FFFF) as u32;
 
@@ -1030,9 +982,6 @@ pub fn instrument_translation(
     let transport_inst = match spec.transport {
         InstrumentTransport::Jtag { chain } => format!(
             "    dbg_transport_jtag #(\n        .JTAG_CHAIN({chain}),\n        .CFG_FIFO_DEPTH({cfg_fifo_depth})\n    ) __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
-        ),
-        InstrumentTransport::Uart { clk_freq_hz, baud } => format!(
-            "    // Connect rx/tx to your board UART pins or top-level ports\n    dbg_transport_uart #(\n        .CLK_FREQ({clk_freq_hz}),\n        .BAUD({baud})\n    ) __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .rx(usb_rx),\n        .tx(usb_tx),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
         ),
         InstrumentTransport::Spi => format!(
             "    dbg_transport_spi __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .sck(dbg_sck),\n        .mosi(dbg_mosi),\n        .miso(dbg_miso),\n        .cs_n(dbg_cs_n),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
@@ -1507,34 +1456,6 @@ mod tests {
             }],
         };
         assert!(instrument_translation(&mut tr_wide, &bad_balanced).is_err());
-
-        // UART transport on standard Alchitry top with `usb_tx = usb_rx;` must not leave two drivers on `usb_tx`
-        let mut tr_uart = make_tr();
-        let uart_spec = DebugInstrumentSpec {
-            top_module: "alchitry_top".into(),
-            clock_lucid: "clk".into(),
-            reset_lucid: None,
-            profile: InstrumentProfile::Simple,
-            transport: InstrumentTransport::Uart {
-                clk_freq_hz: 100_000_000,
-                baud: 1_000_000,
-            },
-            capture_width: None,
-            ram_width: 8,
-            ram_depth: 64,
-            page_words: 0,
-            schema_hash: 0,
-            signals: vec![TappedSignal {
-                lucid_path: "wide[7:0]".into(),
-                width: 8,
-            }],
-        };
-        instrument_translation(&mut tr_uart, &uart_spec).unwrap();
-        let top_sv = &tr_uart.files[0].text;
-        assert!(
-            !(top_sv.contains("usb_tx =") && top_sv.contains(".tx(usb_tx)")),
-            "UART instrumentation left procedural `usb_tx =` colliding with `.tx(usb_tx)`:\n{top_sv}"
-        );
     }
 
     #[test]

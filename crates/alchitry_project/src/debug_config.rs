@@ -125,7 +125,6 @@ pub enum DebugTransportChoice {
     #[default]
     Auto,
     Jtag,
-    Uart,
     Spi,
     Ft,
 }

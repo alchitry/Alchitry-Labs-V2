@@ -23,15 +23,11 @@ pub use protocol::{
     STREAM_SYNC_BYTE, TriggerRule, encode_basic_trigger_rules, pack_serial_config_bits,
     parse_micro_frames,
 };
-pub use transport::{
-    DEFAULT_DEBUG_TCK_HZ, DEFAULT_DEBUG_UART_BAUD, DebugClient, DebugTransport, JtagDebugTransport,
-    UartDebugTransport,
-};
+pub use transport::{DEFAULT_DEBUG_TCK_HZ, DebugClient, DebugTransport, JtagDebugTransport};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::usb::serial::SerialDevice;
 
     #[test]
     fn pack_serial_config_bits_places_leading_padding_for_right_shift_regs() {
@@ -298,146 +294,6 @@ mod tests {
         assert_eq!(paged_dec.samples[4].slice_u64(0, 16), 0xAB34);
         assert_eq!(paged_dec.samples[6].slice_u64(0, 16), 0xAB34);
         assert_eq!(paged_dec.samples[7].slice_u64(0, 16), 0xCAFE);
-    }
-
-    #[test]
-    fn uart_debug_transport_round_trips_protocol_over_serial_device() {
-        struct MockUartFpga {
-            rx_queue: std::collections::VecDeque<u8>,
-            written: Vec<u8>,
-            regs: std::collections::HashMap<u8, u32>,
-            last_cfg: Vec<u8>,
-            stream_words: std::collections::VecDeque<u32>,
-        }
-
-        impl MockUartFpga {
-            fn handle_tx(&mut self, bytes: &[u8]) {
-                self.written.extend_from_slice(bytes);
-                let mut i = 0;
-                while i < bytes.len() {
-                    let cmd = bytes[i];
-                    i += 1;
-                    match cmd & 0xC0 {
-                        0x00 => self.rx_queue.push_back(0x3A), // STATUS / FLUSH
-                        0x40 => {
-                            let addr = bytes[i];
-                            i += 1;
-                            let val = *self.regs.get(&addr).unwrap_or(&0);
-                            self.rx_queue.extend(val.to_le_bytes());
-                        }
-                        0x80 => {
-                            let addr = bytes[i];
-                            let val = u32::from_le_bytes([
-                                bytes[i + 1],
-                                bytes[i + 2],
-                                bytes[i + 3],
-                                bytes[i + 4],
-                            ]);
-                            i += 5;
-                            self.regs.insert(addr, val);
-                            self.rx_queue.push_back(0x3A);
-                        }
-                        0xC0 => {
-                            if (cmd & 0x20) == 0 {
-                                let len = usize::from(u16::from_le_bytes([bytes[i], bytes[i + 1]]));
-                                i += 2;
-                                self.last_cfg = bytes[i..i + len].to_vec();
-                                i += len;
-                                self.rx_queue.push_back(0x3A);
-                            } else {
-                                let frames = usize::from(bytes[i]);
-                                i += 1;
-                                for seq in 0..frames {
-                                    let mut frame = [0u8; MICRO_FRAME_BYTES];
-                                    frame[0] = STREAM_SYNC_BYTE;
-                                    let mut vmask = 0u16;
-                                    for slot in 0..SLOTS_PER_FRAME {
-                                        if let Some(w) = self.stream_words.pop_front() {
-                                            frame[1 + slot * 4..1 + slot * 4 + 4]
-                                                .copy_from_slice(&w.to_le_bytes());
-                                            vmask |= 1u16 << slot;
-                                        }
-                                    }
-                                    frame[61..63].copy_from_slice(&vmask.to_le_bytes());
-                                    frame[63] = (0x3 << 4) | ((seq as u8) & 0x0F);
-                                    self.rx_queue.extend(frame);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        impl SerialDevice for MockUartFpga {
-            fn set_baudrate(&mut self, baud: u32) -> crate::Result<u32> {
-                Ok(baud)
-            }
-            fn set_dtr_rts(&mut self, _dtr: bool, _rts: bool) -> crate::Result<()> {
-                Ok(())
-            }
-            fn set_timeouts(&mut self, _read_ms: u32, _write_ms: u32) -> crate::Result<()> {
-                Ok(())
-            }
-            fn write_data(&mut self, data: &[u8]) -> crate::Result<usize> {
-                self.handle_tx(data);
-                Ok(data.len())
-            }
-            fn read_data_with_timeout(&mut self, data: &mut [u8]) -> crate::Result<usize> {
-                let n = data.len().min(self.rx_queue.len());
-                for slot in data.iter_mut().take(n) {
-                    *slot = self.rx_queue.pop_front().unwrap();
-                }
-                Ok(n)
-            }
-            fn read_data(&mut self, data: &mut [u8]) -> crate::Result<usize> {
-                self.read_data_with_timeout(data)
-            }
-            fn flush_read_buffer(&mut self) -> crate::Result<()> {
-                self.rx_queue.clear();
-                Ok(())
-            }
-        }
-
-        let mut regs = std::collections::HashMap::new();
-        regs.insert(REG_MAGIC_VER, MAGIC_VER);
-        regs.insert(REG_SCHEMA_LO, 0xAAAA_BBBB);
-        regs.insert(REG_SCHEMA_HI, 0xCCCC_DDDD);
-        regs.insert(
-            REG_GEOMETRY,
-            (u32::from(PROFILE_SIMPLE) << 24) | (8 << 12) | 8,
-        );
-        regs.insert(REG_RAM_INFO, (8 << 24) | (16 << 8));
-        regs.insert(REG_CAPS, CAP_STREAMING | CAP_PRETRIGGER);
-        regs.insert(REG_STATUS, (3 << 16) | 0x03);
-        regs.insert(REG_WRITE_PTR, 3);
-        regs.insert(REG_SAMPLE_CNT_LO, 3);
-        regs.insert(REG_TRIG_POS_LO, 1);
-
-        let serial = MockUartFpga {
-            rx_queue: std::collections::VecDeque::new(),
-            written: Vec::new(),
-            regs,
-            last_cfg: Vec::new(),
-            stream_words: std::collections::VecDeque::from(vec![0x11, 0x22, 0x33]),
-        };
-
-        let transport = UartDebugTransport::new(serial, DEFAULT_DEBUG_UART_BAUD).unwrap();
-        let mut client = DebugClient::new(transport);
-        let info = client.discover().unwrap();
-        assert_eq!(info.profile, DebugProfile::Simple);
-        assert_eq!(info.probe_width, 8);
-
-        client
-            .configure_basic_capture(&[TriggerRule::High, TriggerRule::DontCare], 2, 0, 0)
-            .unwrap();
-        assert!(!client.transport().serial().last_cfg.is_empty());
-
-        client.arm(false).unwrap();
-        let (status, words) = client.drain_capture(&info).unwrap();
-        assert_eq!(words, vec![0x11, 0x22, 0x33]);
-        assert_eq!(status.trigger_pos, 1);
     }
 
     #[test]

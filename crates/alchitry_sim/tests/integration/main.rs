@@ -7,7 +7,6 @@ mod python_tests;
 mod regressions;
 mod simple;
 mod sv_bench;
-mod uart;
 
 use std::{
     fs,

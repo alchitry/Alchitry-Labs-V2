@@ -69,8 +69,36 @@ pub(crate) fn prepare_with_config(
                         &constraint_set,
                     )
                 });
+                let mut staged_sv_files = Vec::new();
+                let mut staged_sv_headers = Vec::new();
+                for file in &inputs.source_files {
+                    match file.language {
+                        Language::SystemVerilog => {
+                            let extension = file
+                                .path
+                                .extension()
+                                .and_then(|extension| extension.to_str())
+                                .unwrap_or("sv");
+                            staged_sv_files.push(sv_adapter::StagedSvFile {
+                                staged_name: staged_name(file.id.0, &file.path, extension),
+                                path: file.path.clone(),
+                                text: file.text.clone(),
+                            });
+                        }
+                        Language::SystemVerilogHeader => {
+                            staged_sv_headers.push(sv_adapter::SvSource {
+                                file: file.id,
+                                path: file.path.clone(),
+                                text: file.text.clone(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
                 crate::debug_build::stage_debug_instrumentation_with_library(
                     &mut translation,
+                    &mut staged_sv_files,
+                    &staged_sv_headers,
                     &sv_top,
                     board,
                     &debug_cfg,
@@ -80,6 +108,13 @@ pub(crate) fn prepare_with_config(
                 )
                 .map_err(|err| BuildError::Unsupported(vec![err]))?;
                 let mut seen: HashSet<PathBuf> = source_list.iter().cloned().collect();
+                for sv_file in &staged_sv_files {
+                    let destination = source_directory.join(&sv_file.staged_name);
+                    fs::write(&destination, &sv_file.text)?;
+                    if seen.insert(destination.clone()) {
+                        source_list.push(destination);
+                    }
+                }
                 for generated in &translation.files {
                     let destination = source_directory.join(&generated.name);
                     fs::write(&destination, &generated.text)?;
@@ -234,19 +269,33 @@ pub fn stage_sources(
     let directory = directory.as_ref();
     let source_directory = directory.join(SOURCE_DIR);
     reset_directory(&source_directory)?;
+    let project_root = workspace
+        .project_info()
+        .and_then(|info| info.path.parent().map(Path::to_path_buf));
     let mut sources = Vec::new();
     for file in &inputs.source_files {
-        if file.language == Language::Lucid {
-            continue;
+        match file.language {
+            Language::Lucid => continue,
+            Language::SystemVerilogHeader => {
+                let rel = staged_header_relative_path(&file.path, project_root.as_deref());
+                let destination = source_directory.join(rel);
+                if let Some(parent) = destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&destination, &file.text)?;
+            }
+            _ => {
+                let extension = file
+                    .path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or("sv");
+                let destination =
+                    source_directory.join(staged_name(file.id.0, &file.path, extension));
+                fs::write(&destination, &file.text)?;
+                sources.push(destination);
+            }
         }
-        let extension = file
-            .path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .unwrap_or("sv");
-        let destination = source_directory.join(staged_name(file.id.0, &file.path, extension));
-        fs::write(&destination, &file.text)?;
-        sources.push(destination);
     }
 
     for generated in &translation.files {
@@ -545,6 +594,41 @@ fn staged_name(id: u32, path: &Path, fallback_extension: &str) -> String {
         })
         .collect::<String>();
     format!("{id}_{safe_stem}.{extension}")
+}
+
+fn staged_header_relative_path(path: &Path, project_root: Option<&Path>) -> PathBuf {
+    if let Some(root) = project_root {
+        let source_root = root.join(SOURCE_DIR);
+        if let Ok(rel) = path.strip_prefix(&source_root)
+            && !rel.as_os_str().is_empty()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return rel.to_path_buf();
+        }
+        if let Ok(rel) = path.strip_prefix(root)
+            && !rel.as_os_str().is_empty()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return rel.to_path_buf();
+        }
+    }
+    if path.is_relative() {
+        let stripped = path.strip_prefix(SOURCE_DIR).unwrap_or(path);
+        if !stripped.as_os_str().is_empty()
+            && stripped
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return stripped.to_path_buf();
+        }
+    }
+    path.file_name()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("header.svh"))
 }
 
 #[cfg(test)]

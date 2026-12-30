@@ -193,7 +193,9 @@ fn build_hierarchy_node(
     let tree_key = format!("hierarchy:{path_key}");
     let element_id = format!("hierarchy-node-{path_key}");
 
-    let primary_label = if is_root || node.instantiation.is_none() {
+    let primary_label = if node.is_generate_block {
+        node.instance_name.clone()
+    } else if is_root || node.instantiation.is_none() {
         node.module_name.clone()
     } else if node.array_dims.is_empty() {
         node.instance_name.clone()
@@ -202,17 +204,22 @@ fn build_hierarchy_node(
     };
 
     let severity = propagated_severity(node, file_severities);
-    let default_color = if node.origin == HierarchyModuleOrigin::Unresolved {
-        cx.theme().muted_foreground
-    } else {
-        cx.theme().foreground
-    };
+    let default_color =
+        if node.is_generate_block || node.origin == HierarchyModuleOrigin::Unresolved {
+            cx.theme().muted_foreground
+        } else {
+            cx.theme().foreground
+        };
     let text_color = severity_color(severity, default_color, cx);
     let is_active = node
         .definition
         .is_some_and(|def| active_file == Some(def.file));
 
-    let (badge_label, badge_color) = origin_badge(node.origin, is_root, cx);
+    let (badge_label, badge_color) = if node.is_generate_block {
+        ("GEN", cx.theme().muted_foreground)
+    } else {
+        origin_badge(node.origin, is_root, cx)
+    };
     let definition = node.definition;
     let instantiation = node.instantiation;
     let click_target = definition.or(instantiation);
@@ -268,7 +275,11 @@ fn build_hierarchy_node(
         .emphasized(is_root)
         .selected(is_selected);
 
-    if !is_root && node.instantiation.is_some() {
+    if !is_root
+        && !node.is_generate_block
+        && !node.module_name.is_empty()
+        && node.instantiation.is_some()
+    {
         item = item.secondary_label(
             format!(": {}", node.module_name),
             cx.theme().muted_foreground,
@@ -278,7 +289,7 @@ fn build_hierarchy_node(
     if node.is_cycle {
         let warn = cx.theme().warning;
         item = item.badge("cycle", warn.alpha(0.15), warn.alpha(0.4), warn);
-    } else if node.origin == HierarchyModuleOrigin::Unresolved {
+    } else if !node.is_generate_block && node.origin == HierarchyModuleOrigin::Unresolved {
         let muted = cx.theme().muted_foreground;
         item = item.badge("missing", muted.alpha(0.12), muted.alpha(0.3), muted);
     }
@@ -354,6 +365,7 @@ mod tests {
             instantiation: Some(loc(2)),
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: Vec::new(),
         };
         let mid_warning = HierarchyNode {
@@ -364,6 +376,7 @@ mod tests {
             instantiation: Some(loc(1)),
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: vec![leaf_error],
         };
         let root = HierarchyNode {
@@ -374,6 +387,7 @@ mod tests {
             instantiation: None,
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: vec![mid_warning],
         };
 
@@ -401,6 +415,7 @@ mod tests {
             instantiation: Some(loc(3)),
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: Vec::new(),
         };
         let mid = HierarchyNode {
@@ -411,6 +426,7 @@ mod tests {
             instantiation: Some(loc(1)),
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: vec![grandchild],
         };
         let leaf = HierarchyNode {
@@ -421,6 +437,7 @@ mod tests {
             instantiation: Some(loc(1)),
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: Vec::new(),
         };
         let root = HierarchyNode {
@@ -431,6 +448,7 @@ mod tests {
             instantiation: None,
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: vec![leaf, mid],
         };
         let orphan_child = HierarchyNode {
@@ -441,6 +459,7 @@ mod tests {
             instantiation: Some(loc(5)),
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: Vec::new(),
         };
         let orphan = HierarchyNode {
@@ -451,6 +470,7 @@ mod tests {
             instantiation: None,
             origin: HierarchyModuleOrigin::Source,
             is_cycle: false,
+            is_generate_block: false,
             children: vec![orphan_child],
         };
         let hierarchy = DesignHierarchy {
@@ -458,6 +478,8 @@ mod tests {
             root: Some(root),
             unreferenced: vec![orphan],
             resolved_signal_widths: Default::default(),
+            instance_signals: Default::default(),
+            sv_probe_sites: Default::default(),
         };
 
         let mut keys = HashSet::new();

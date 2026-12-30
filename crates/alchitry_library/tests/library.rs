@@ -99,7 +99,6 @@ fn component_supports_board_filters_by_supported_boards_and_defaults_to_all() {
         "Debug/dbg_core_simple.luc",
         "Debug/dbg_core_balanced.luc",
         "Debug/dbg_core_full.luc",
-        "Debug/dbg_transport_uart.luc",
         "Debug/dbg_transport_spi.luc",
         "Debug/dbg_transport_ft.luc",
     ] {

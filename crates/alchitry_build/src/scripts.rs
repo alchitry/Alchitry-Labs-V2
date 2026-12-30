@@ -259,7 +259,7 @@ pub(super) fn icecube_project(
     project.push_str(&format!(
         "#options\n\
          impl -add alchitry_imp -type fpga\n\
-         set_option -vlog_std v2001\n\
+         set_option -vlog_std sysv\n\
          set_option -project_relative_includes 1\n\
          set_option -technology SBTiCE40\n\
          set_option -part {}\n\

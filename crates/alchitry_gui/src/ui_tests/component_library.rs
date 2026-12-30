@@ -58,15 +58,15 @@ fn component_library_search_filters_auto_expands_and_preserves_checked_selection
             .expect("match count label should be present while filtering")
             .to_owned();
         assert!(
-            match_count.starts_with("3 of "),
-            "expected 3 UART matches (UART Rx, UART Tx, Debugger UART Transport), got: {match_count}"
+            match_count.starts_with("2 of "),
+            "expected 2 UART matches (UART Rx, UART Tx), got: {match_count}"
         );
         assert!(window.try_find("component-library-search-clear").is_some());
     })
     .unwrap();
     advance_tree_animation(cx, library_window);
 
-    // Matching categories auto-expanded so UART TX/RX and Debugger UART Transport are visible; non-matches are hidden.
+    // Matching categories auto-expanded so UART TX/RX are visible; non-matches are hidden.
     cx.update_window(library_window, |_, window, cx| {
         assert!(
             window
@@ -76,11 +76,6 @@ fn component_library_search_filters_auto_expands_and_preserves_checked_selection
         assert!(
             window
                 .try_find("component-Interfaces/uart_rx.luc")
-                .is_some()
-        );
-        assert!(
-            window
-                .try_find("component-Debug/dbg_transport_uart.luc")
                 .is_some()
         );
         assert!(

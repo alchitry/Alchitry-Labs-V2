@@ -16,7 +16,7 @@ use alchitry_interface::{
         CAP_BIT_EXACT, CAP_BITSTREAM_RLE, CAP_COMPACTOR, CAP_POW2_PACK, CAP_WORD_RLE, CaptureState,
         CoreInfo, CoreStatus, DEFAULT_MAX_SPARSE_TRANSITIONS, DebugClient, DebugProfile,
         DebugTransport, DecodedCapture, JtagDebugTransport, SLOTS_PER_FRAME,
-        StreamingCaptureDecoder, TriggerRule, UartDebugTransport, decode_balanced_stream_sparse,
+        StreamingCaptureDecoder, TriggerRule, decode_balanced_stream_sparse,
         decode_full_paged_bitstream_sparse, decode_full_raw_bitstream_sparse,
         decode_simple_raw_sparse,
     },
@@ -34,15 +34,8 @@ const TRIGGER_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DebuggerTransportMode {
-    Jtag {
-        tck_hz: u32,
-        chain: u8,
-    },
+    Jtag { tck_hz: u32, chain: u8 },
     Spi,
-    #[allow(dead_code)]
-    Uart {
-        baud: u32,
-    },
 }
 
 #[derive(Clone, Debug)]
@@ -116,12 +109,6 @@ fn open_transport(
             "SPI hardware debugger transport for {} is not yet implemented on the host.",
             board.name()
         )),
-        DebuggerTransportMode::Uart { baud } => {
-            let serial = connections.open_serial_in_session(lease)?;
-            let transport =
-                UartDebugTransport::new(serial, baud.max(9600)).map_err(|e| e.to_string())?;
-            Ok(Box::new(transport))
-        }
     }
 }
 
@@ -140,11 +127,7 @@ pub(crate) fn debugger_worker(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let channel = match mode {
-            DebuggerTransportMode::Uart { .. } => UsbChannel::Serial,
-            DebuggerTransportMode::Jtag { .. } | DebuggerTransportMode::Spi => UsbChannel::Jtag,
-        };
-        let lease = connections.acquire_channel_lease(board, index, channel)?;
+        let lease = connections.acquire_channel_lease(board, index, UsbChannel::Jtag)?;
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
