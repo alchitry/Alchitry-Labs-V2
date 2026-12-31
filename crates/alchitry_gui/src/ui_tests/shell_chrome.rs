@@ -204,9 +204,10 @@ fn titlebar_logo_badge_renders_only_in_light_theme(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn titlebar_title_shows_version_and_avoids_buttons(cx: &mut TestAppContext) {
-    // Use 1600px so the title has room to center even on macOS where the
-    // traffic-light spacer widens the left toolbar.
-    let (wide_window, _) = workspace_at_width(cx, 1600.);
+    // Use 1800px so the title has room to center even on macOS where the
+    // 80px traffic-light spacer widens the left toolbar to ~692px (requiring
+    // at least 2 * 692 + title_width ~= 1673px for true horizontal centering).
+    let (wide_window, _) = workspace_at_width(cx, 1800.);
     cx.update_window(wide_window.into(), |_, window, cx| {
         window.render_frame(cx);
         let title = window.find("titlebar-title").bounds();
@@ -220,17 +221,17 @@ fn titlebar_title_shows_version_and_avoids_buttons(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    // Narrow enough to constrain the title, while still fitting the fixed
-    // left toolbar (including the macOS traffic-light spacer) and right window controls.
-    let (narrow_window, _) = workspace_with_width(cx, 780.);
+    // Narrow enough to constrain the title on all platforms (< 624 + 289 + 135 = 1048px),
+    // while still fitting the fixed left toolbar (~692px on macOS) and right window controls (135px).
+    let (narrow_window, _) = workspace_with_width(cx, 920.);
     cx.update_window(narrow_window.into(), |_, window, cx| {
         window.render_frame(cx);
         let title = window.find("titlebar-title").bounds();
-        let settings = window.find("application-menu").bounds();
+        let rightmost_left_button = window.find("register-interface").bounds();
         let minimize = window.find("minimize-window").bounds();
         assert!(
-            title.left() >= settings.right(),
-            "title overlaps the left toolbar buttons: title={title:?}, settings={settings:?}"
+            title.left() >= rightmost_left_button.right(),
+            "title overlaps the left toolbar buttons: title={title:?}, rightmost_left_button={rightmost_left_button:?}"
         );
         assert!(
             title.right() <= minimize.left(),
