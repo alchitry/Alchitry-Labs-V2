@@ -19,6 +19,14 @@ use crate::{
 };
 
 pub fn detect_sv_bench_top(bench: &Path, text: &str) -> Result<String, String> {
+    detect_sv_bench_top_with_headers(bench, text, &[])
+}
+
+pub fn detect_sv_bench_top_with_headers(
+    bench: &Path,
+    text: &str,
+    headers: &[SvSource],
+) -> Result<String, String> {
     let source = SvSource {
         file: FileId(0),
         path: bench.to_path_buf(),
@@ -26,7 +34,7 @@ pub fn detect_sv_bench_top(bench: &Path, text: &str) -> Result<String, String> {
     };
     let analysis = analyze(
         &[source],
-        &[],
+        headers,
         &SvOptions {
             lint: false,
             ..SvOptions::default()
@@ -35,7 +43,7 @@ pub fn detect_sv_bench_top(bench: &Path, text: &str) -> Result<String, String> {
     let portless: Vec<String> = analysis
         .modules
         .iter()
-        .filter(|module| module.ports.is_empty())
+        .filter(|module| module.file == FileId(0) && module.ports.is_empty())
         .map(|module| module.name.clone())
         .collect();
     if let Some(stem) = bench.file_stem().and_then(|stem| stem.to_str())
@@ -46,7 +54,11 @@ pub fn detect_sv_bench_top(bench: &Path, text: &str) -> Result<String, String> {
     if let Some(last) = portless.last() {
         return Ok(last.clone());
     }
-    if !analysis.modules.is_empty() {
+    if analysis
+        .modules
+        .iter()
+        .any(|module| module.file == FileId(0))
+    {
         return Err(format!(
             "no portless top module found in SystemVerilog testbench {}",
             bench.display()
@@ -71,7 +83,15 @@ fn scan_portless_module_name(text: &str) -> Option<String> {
         if !rest.starts_with(char::is_whitespace) {
             continue;
         }
-        let rest = rest.trim_start();
+        let mut rest = rest.trim_start();
+        for lifetime in ["automatic", "static"] {
+            if let Some(after) = rest.strip_prefix(lifetime)
+                && after.starts_with(char::is_whitespace)
+            {
+                rest = after.trim_start();
+                break;
+            }
+        }
         let name: String = rest
             .chars()
             .take_while(|character| *character == '_' || character.is_ascii_alphanumeric())
@@ -81,6 +101,56 @@ fn scan_portless_module_name(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn collect_staged_headers(includes: &[PathBuf]) -> Vec<SvSource> {
+    let mut headers = Vec::new();
+    let mut next_id = 1u32;
+    let mut stack: Vec<PathBuf> = includes.to_vec();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                stack.push(path);
+                continue;
+            }
+            let is_header = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| matches!(ext.to_ascii_lowercase().as_str(), "svh" | "vh"));
+            if is_header && let Ok(text) = fs::read_to_string(&path) {
+                headers.push(SvSource {
+                    file: FileId(next_id),
+                    path,
+                    text,
+                });
+                next_id = next_id.saturating_add(1);
+            }
+        }
+    }
+    headers
+}
+
+fn verilator_wrapper_source(
+    top: &str,
+    extra_toplevels: &[String],
+    wave_path: Option<&Path>,
+) -> String {
+    let mut content = format!("module alchitry_sv_dump;\n    {top} tb();\n");
+    for extra in extra_toplevels {
+        content.push_str(&format!("    {extra} {extra}();\n"));
+    }
+    if let Some(wave) = wave_path {
+        content.push_str(&format!(
+            "    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, tb);\n    end\n",
+            escape_sv_string(&posix_path(wave))
+        ));
+    }
+    content.push_str("endmodule\n");
+    content
 }
 
 pub fn run_sv_bench(
@@ -118,7 +188,8 @@ pub fn run_sv_bench_with_cancel(
         }
     };
 
-    let top = match detect_sv_bench_top(bench, &text) {
+    let staged_headers = collect_staged_headers(&staged.includes);
+    let top = match detect_sv_bench_top_with_headers(bench, &text, &staged_headers) {
         Ok(top) => top,
         Err(error) => return errored(bench, &bench_name, error, String::new()),
     };
@@ -241,12 +312,11 @@ pub fn run_sv_bench_with_cancel(
 
             let mut all_sources = staged.sources.clone();
             all_sources.push(bench.to_path_buf());
-            let run_top = if let Some(wave) = &wave_path {
+            let needs_wrapper = wave_path.is_some() || !staged.extra_toplevels.is_empty();
+            let run_top = if needs_wrapper {
                 let dump_sv = build_dir.join("alchitry_sv_dump.sv");
-                let content = format!(
-                    "module alchitry_sv_dump;\n    {top} tb();\n    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, tb);\n    end\nendmodule\n",
-                    escape_sv_string(&posix_path(wave))
-                );
+                let content =
+                    verilator_wrapper_source(&top, &staged.extra_toplevels, wave_path.as_deref());
                 if let Err(error) = fs::write(&dump_sv, content) {
                     return errored(
                         bench,
@@ -296,6 +366,7 @@ pub fn run_sv_bench_with_cancel(
     let name_map = staged.source_directory.join("name_map.json");
     let name_map = name_map.is_file().then_some(name_map);
 
+    let allows_silent_finish = sv_adapter::has_silent_finish(&text);
     classify_run(
         run_output.simulator,
         bench,
@@ -305,6 +376,7 @@ pub fn run_sv_bench_with_cancel(
         output,
         waveform,
         name_map,
+        allows_silent_finish,
     )
 }
 
@@ -373,6 +445,7 @@ fn classify_run(
     output: String,
     waveform: Option<PathBuf>,
     name_map: Option<PathBuf>,
+    allows_silent_finish: bool,
 ) -> TestReport {
     let make_report = |status, message, sim_time_ps| TestReport {
         file: bench.to_path_buf(),
@@ -430,7 +503,7 @@ fn classify_run(
         );
     }
 
-    if !reached_finish {
+    if !reached_finish && !allows_silent_finish {
         return make_report(
             TestStatus::Failed,
             Some("testbench exited without calling $finish".to_owned()),
@@ -723,8 +796,81 @@ mod tests {
             Ok("broken_tb")
         );
 
+        let auto_broken = "module automatic auto_tb;\n  assign = ???;\nendmodule\n";
+        assert_eq!(
+            detect_sv_bench_top(Path::new("auto_tb.sv"), auto_broken).as_deref(),
+            Ok("auto_tb")
+        );
+
+        let header = sv_adapter::SvSource {
+            file: alchitry_diagnostics::FileId(1),
+            path: std::path::PathBuf::from("inc/macros.svh"),
+            text: "`define TB_NAME hdr_tb\n".to_owned(),
+        };
+        let with_header = "`include \"macros.svh\"\nmodule `TB_NAME; initial $finish; endmodule\n";
+        assert_eq!(
+            super::detect_sv_bench_top_with_headers(
+                Path::new("inc/hdr_tb.sv"),
+                with_header,
+                &[header]
+            )
+            .as_deref(),
+            Ok("hdr_tb")
+        );
+
         let no_module = "// just comments\n";
         assert!(detect_sv_bench_top(Path::new("empty.sv"), no_module).is_err());
+    }
+
+    #[test]
+    fn silent_finish_zero_is_detected_and_allowed_without_banner() {
+        assert!(sv_adapter::has_silent_finish(
+            "module tb; initial begin #1; $finish(0); end endmodule"
+        ));
+        assert!(sv_adapter::has_silent_finish(
+            "module tb; initial begin $finish(32'd0); end endmodule"
+        ));
+        assert!(sv_adapter::has_silent_finish(
+            "module tb; initial begin $finish('0); end endmodule"
+        ));
+        assert!(!sv_adapter::has_silent_finish(
+            "module tb; initial begin // $finish(0);\n $finish(1); end endmodule"
+        ));
+        assert!(!sv_adapter::has_silent_finish(
+            "module tb; initial begin $display(\"$finish(0)\"); end endmodule"
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt as _;
+            let ok_status = std::process::ExitStatus::from_raw(0);
+            let passed = super::classify_run(
+                Simulator::Icarus,
+                Path::new("tb.sv"),
+                "tb",
+                Ok(ok_status),
+                1,
+                String::new(),
+                None,
+                None,
+                true,
+            );
+            assert_eq!(passed.status, crate::TestStatus::Passed);
+
+            let failed = super::classify_run(
+                Simulator::Icarus,
+                Path::new("tb.sv"),
+                "tb",
+                Ok(ok_status),
+                1,
+                String::new(),
+                None,
+                None,
+                false,
+            );
+            assert_eq!(failed.status, crate::TestStatus::Failed);
+            assert!(failed.message.as_deref().unwrap_or("").contains("$finish"));
+        }
     }
 
     #[test]
@@ -737,5 +883,26 @@ mod tests {
         let relocated = verilator_safe_dir(spaced, hash);
         assert!(!relocated.to_string_lossy().contains(' '));
         assert!(relocated.to_string_lossy().contains("0123456789abcdef"));
+    }
+
+    #[test]
+    fn verilator_wrapper_instantiates_extra_toplevels_with_and_without_wave() {
+        let with_wave = super::verilator_wrapper_source(
+            "my_tb",
+            &["glbl".to_owned()],
+            Some(Path::new("/tmp/out.fst")),
+        );
+        assert!(with_wave.contains("my_tb tb();"), "{with_wave}");
+        assert!(with_wave.contains("glbl glbl();"), "{with_wave}");
+        assert!(
+            with_wave.contains("$dumpfile(\"/tmp/out.fst\")"),
+            "{with_wave}"
+        );
+        assert!(with_wave.contains("$dumpvars(0, tb);"), "{with_wave}");
+
+        let no_wave = super::verilator_wrapper_source("my_tb", &["glbl".to_owned()], None);
+        assert!(no_wave.contains("my_tb tb();"), "{no_wave}");
+        assert!(no_wave.contains("glbl glbl();"), "{no_wave}");
+        assert!(!no_wave.contains("$dumpfile"), "{no_wave}");
     }
 }

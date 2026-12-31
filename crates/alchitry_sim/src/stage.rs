@@ -216,10 +216,19 @@ pub(crate) fn stage_with_benches_and_instances(
         sources.push(destination);
     }
 
+    let mut globals_sources = Vec::new();
     for generated in &translation.files {
         let destination = source_directory.join(&generated.name);
         fs::write(&destination, &generated.text)?;
-        sources.push(destination);
+        if generated.name == "lucid_globals.sv" {
+            globals_sources.push(destination);
+        } else {
+            sources.push(destination);
+        }
+    }
+    if !globals_sources.is_empty() {
+        globals_sources.append(&mut sources);
+        sources = globals_sources;
     }
     let name_map = translation.name_map_json()?;
     fs::write(source_directory.join("name_map.json"), name_map)?;
@@ -718,6 +727,47 @@ mod tests {
                 .file_name()
                 .is_some_and(|n| n.to_string_lossy().ends_with(".svh")
                     || n.to_string_lossy().ends_with(".vh")))
+        );
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    #[test]
+    fn stage_orders_lucid_globals_before_user_sv_sources() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "globals.luc",
+                "global Shared { const VAL = 8hAA }\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "helper.sv",
+                "module helper(output logic [7:0] y); assign y = 8'hAA; endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "top.luc",
+                "module top (output a[8], output b[8]) {\n    helper h(.y(a))\n    always { b = Shared.VAL }\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+
+        let out = temp_dir("globals-order");
+        let staged = stage(&mut workspace, &out).unwrap();
+        assert_eq!(
+            staged
+                .sources
+                .first()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("lucid_globals.sv"),
+            "expected lucid_globals.sv first in {:?}",
+            staged.sources
         );
         let _ = std::fs::remove_dir_all(out);
     }

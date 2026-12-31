@@ -776,6 +776,88 @@ impl Workspace {
             .collect()
     }
 
+    pub fn module_declarations_in_file(&mut self, file: FileId) -> Vec<crate::ModuleDeclaration> {
+        let Some(workspace_file) = self.file(file).cloned() else {
+            return Vec::new();
+        };
+        match workspace_file.language {
+            Language::Lucid => crate::module_declarations(
+                workspace_file.language,
+                &workspace_file.path,
+                &workspace_file.text,
+            ),
+            Language::SystemVerilog => {
+                self.refresh_sv_analysis();
+                let decls: Vec<_> = self
+                    .cached_sv_analysis
+                    .modules
+                    .iter()
+                    .filter(|module| module.file == file)
+                    .map(crate::module_declaration_from_sv)
+                    .collect();
+                if !decls.is_empty() || workspace_file.role != FileRole::Primitive {
+                    decls
+                } else {
+                    let (sv_sources, sv_headers) = self.sv_context_sources_and_headers();
+                    crate::module_declarations_with_sv_context(
+                        workspace_file.language,
+                        &workspace_file.path,
+                        &workspace_file.text,
+                        &sv_sources,
+                        &sv_headers,
+                    )
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn find_module_declaration(&mut self, name: &str) -> Option<crate::ModuleDeclaration> {
+        let file_ids: Vec<FileId> = self
+            .files
+            .values()
+            .filter(|file| {
+                !matches!(file.role, FileRole::Primitive | FileRole::Test)
+                    && matches!(file.language, Language::Lucid | Language::SystemVerilog)
+            })
+            .map(|file| file.id)
+            .collect();
+        for file_id in file_ids {
+            if let Some(decl) = self
+                .module_declarations_in_file(file_id)
+                .into_iter()
+                .find(|decl| decl.name == name)
+            {
+                return Some(decl);
+            }
+        }
+        None
+    }
+
+    fn sv_context_sources_and_headers(&self) -> (Vec<SvSource>, Vec<SvSource>) {
+        let mut sources = Vec::new();
+        let mut headers = Vec::new();
+        for file in self.files.values() {
+            if file.role == FileRole::Primitive {
+                continue;
+            }
+            match file.language {
+                Language::SystemVerilog => sources.push(SvSource {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                }),
+                Language::SystemVerilogHeader => headers.push(SvSource {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                }),
+                _ => {}
+            }
+        }
+        (sources, headers)
+    }
+
     pub fn instantiated_modules(&mut self) -> Vec<(String, FileId, TextRange)> {
         self.refresh_sv_analysis();
         let mut instances = Vec::new();

@@ -717,7 +717,10 @@ impl WaveformViewport {
             match scope {
                 SignalScopeFilter::Ports => {
                     for group in &wave.groups {
-                        if group.id == "ports" || group.id == "top" {
+                        if group.id == "ports"
+                            || group.id == "top"
+                            || (group.id.starts_with("sub/") && group.default_expanded)
+                        {
                             self.expanded_groups.insert(group.id.clone());
                         } else {
                             self.expanded_groups.remove(&group.id);
@@ -726,7 +729,11 @@ impl WaveformViewport {
                 }
                 SignalScopeFilter::WithInternal => {
                     for group in &wave.groups {
-                        if group.id == "ports" || group.id == "top" || group.id == "internal" {
+                        if group.id == "ports"
+                            || group.id == "top"
+                            || group.id == "internal"
+                            || group.id.starts_with("sub/")
+                        {
                             self.expanded_groups.insert(group.id.clone());
                         } else {
                             self.expanded_groups.remove(&group.id);
@@ -1270,13 +1277,17 @@ fn collect_pinned_signal_rows(
 fn group_visible_for_scope(group: &WaveGroup, scope: SignalScopeFilter) -> bool {
     match scope {
         SignalScopeFilter::Ports => {
-            group.id == "ports" || group.id == "top" || group.id == "hw_debugger"
+            group.id == "ports"
+                || group.id == "top"
+                || group.id == "hw_debugger"
+                || group.id.starts_with("sub/")
         }
         SignalScopeFilter::WithInternal => {
             group.id == "ports"
                 || group.id == "top"
                 || group.id == "internal"
                 || group.id == "hw_debugger"
+                || group.id.starts_with("sub/")
         }
         SignalScopeFilter::All => true,
     }
@@ -2048,6 +2059,61 @@ def helper():
             })
             .collect();
         assert_eq!(child_ids, vec![("ports", 0), ("bus", 1), ("bus_0", 2)]);
+    }
+
+    #[test]
+    fn testbench_promoted_dut_group_visible_under_default_ports_filter() {
+        let wave = LoadedWaveform {
+            duration_ps: 100,
+            clock_period_ps: None,
+            clock_rising_edges_ps: Vec::new(),
+            groups: vec![
+                WaveGroup {
+                    id: "top".to_owned(),
+                    label: "Testbench (tb)".to_owned(),
+                    default_expanded: true,
+                    signals: vec![make_signal(
+                        "tb_clk",
+                        "clk",
+                        "tb.clk",
+                        true,
+                        false,
+                        Vec::new(),
+                    )],
+                    subgroups: Vec::new(),
+                },
+                WaveGroup {
+                    id: "sub/dut".to_owned(),
+                    label: "dut".to_owned(),
+                    default_expanded: true,
+                    signals: vec![make_signal(
+                        "dut_led",
+                        "led",
+                        "tb.dut.led",
+                        false,
+                        false,
+                        Vec::new(),
+                    )],
+                    subgroups: Vec::new(),
+                },
+            ],
+            trigger_marker: None,
+            overflow_gaps: Vec::new(),
+        };
+        let mut vp = WaveformViewport::default();
+        vp.sync_for_waveform_with_layout(&wave, None, Some("tb".to_owned()), None);
+        assert_eq!(vp.scope_filter, SignalScopeFilter::Ports);
+        let rows = flatten_visible_rows(&wave, &vp);
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, VisibleRow::GroupHeader { id, .. } if id == "sub/dut")),
+            "promoted DUT group should be visible by default"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, VisibleRow::Signal { signal, .. } if signal.id == "dut_led")),
+            "promoted DUT signals should be expanded when default_expanded is true"
+        );
     }
 
     #[test]

@@ -45,12 +45,13 @@ pub use project_ops::{
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use sv_adapter::{
-    SvLocalProbeKind, SvProbeHit, SvProbeSite, SvSignalInfo, SvSignalKind,
+    SvLocalProbeKind, SvProbeHit, SvProbeSite, SvSignalInfo, SvSignalKind, SvSource,
     extract_sv_module_signals, resolve_sv_probe_at_offset,
 };
 pub use symbols::{SymbolKey, SymbolOccurrence};
 pub use testbench::{
-    ModuleDeclaration, ModuleParameter, ModulePort, PortDirection, module_declarations,
+    ModuleDeclaration, ModuleParameter, ModulePort, PortDirection, find_sv_module_declaration,
+    module_declaration_from_sv, module_declarations, module_declarations_with_sv_context,
     python_testbench_template, system_verilog_testbench_template,
 };
 pub use version::{ProjectVersion, ProjectVersionError, check_project_version};

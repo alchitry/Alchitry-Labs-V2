@@ -1738,14 +1738,39 @@ pub(crate) fn find_module_declaration(
     shared: &SharedWorkspace,
     name: &str,
 ) -> Option<ModuleDeclaration> {
-    shared.documents.borrow().iter().find_map(|document| {
-        if document.role == FileRole::Test {
+    let documents = shared.documents.borrow();
+    if let Some(found) = documents.iter().find_map(|document| {
+        if document.role == FileRole::Test || document.language != Language::Lucid {
             return None;
         }
         module_declarations(document.language, &document.path, &document.text)
             .into_iter()
             .find(|module| module.name == name)
-    })
+    }) {
+        return Some(found);
+    }
+
+    let mut sv_sources = Vec::new();
+    let mut sv_headers = Vec::new();
+    for (idx, doc) in documents.iter().enumerate() {
+        if doc.role == FileRole::Test || doc.role == FileRole::Primitive {
+            continue;
+        }
+        match doc.language {
+            Language::SystemVerilog => sv_sources.push(alchitry_project::SvSource {
+                file: alchitry_diagnostics::FileId(idx as u32),
+                path: doc.path.clone(),
+                text: doc.text.clone(),
+            }),
+            Language::SystemVerilogHeader => sv_headers.push(alchitry_project::SvSource {
+                file: alchitry_diagnostics::FileId(idx as u32),
+                path: doc.path.clone(),
+                text: doc.text.clone(),
+            }),
+            _ => {}
+        }
+    }
+    alchitry_project::find_sv_module_declaration(&sv_sources, &sv_headers, name)
 }
 
 fn open_project_initial_directory(

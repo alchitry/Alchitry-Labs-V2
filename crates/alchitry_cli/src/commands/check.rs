@@ -108,17 +108,20 @@ pub(crate) fn run_parse(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
         .and_then(|extension| extension.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
+    if matches!(extension.as_str(), "sv" | "v" | "svh" | "vh") {
+        if parsed_args.show_tokens {
+            print!("{}", sv_adapter::debug_tokens(&text));
+        }
+        println!("{}", debug_tree(&file.display().to_string(), &text));
+        return Ok(0);
+    }
+
     if parsed_args.show_tokens {
         if extension == "acf" {
             print_acf_tokens(&text);
         } else {
             print_tokens(&text);
         }
-    }
-
-    if matches!(extension.as_str(), "sv" | "v") {
-        println!("{}", debug_tree(&file.display().to_string(), &text));
-        return Ok(0);
     }
 
     if extension == "acf" {

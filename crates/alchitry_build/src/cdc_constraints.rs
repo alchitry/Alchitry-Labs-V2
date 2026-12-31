@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lucid_sv::{ModuleName, ModuleTimingConstraint, NameMap, TimingEndpoint};
+use sv_adapter::{SvElaboratedChild, SvElaboratedModule};
 
 /// Filename prefix for Vivado module-scoped XDC files loaded via `read_xdc -ref <sv_module>`.
 pub(crate) const VIVADO_REF_XDC_PREFIX: &str = "alchitry_ref_";
@@ -16,8 +17,25 @@ pub(crate) fn vivado_ref_module_name(path: &std::path::Path) -> Option<&str> {
 /// `sv_top` that declares timing/CDC attributes.
 ///
 /// Returns `(sv_module, xdc_contents)` pairs sorted deterministically by `sv_module`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn vivado_ref_xdcs(name_map: &NameMap, sv_top: &str) -> Vec<(String, String)> {
-    let reachable = reachable_sv_modules(name_map, sv_top);
+    vivado_ref_xdcs_with_hierarchy(name_map, sv_top, None)
+}
+
+/// Like [`vivado_ref_xdcs`], additionally walking an elaborated SV+Lucid hierarchy rooted at
+/// `sv_top` so Lucid modules instantiated beneath SystemVerilog tops or SV intermediaries keep
+/// their scoped CDC constraints.
+pub(crate) fn vivado_ref_xdcs_with_hierarchy(
+    name_map: &NameMap,
+    sv_top: &str,
+    sv_root: Option<&SvElaboratedModule>,
+) -> Vec<(String, String)> {
+    let mut seeds: Vec<&str> = vec![sv_top];
+    if let Some(root) = sv_root {
+        seeds.push(root.name.as_str());
+        collect_sv_module_names(&root.children, &mut seeds);
+    }
+    let reachable = reachable_sv_modules(name_map, &seeds);
     let mut by_module: BTreeMap<String, String> = BTreeMap::new();
     for module in &name_map.modules {
         if !reachable.contains(module.sv_module.as_str()) || module.timing_constraints.is_empty() {
@@ -33,15 +51,39 @@ pub(crate) fn vivado_ref_xdcs(name_map: &NameMap, sv_top: &str) -> Vec<(String, 
 
 /// Generates flat hierarchical Synplify/iCEcube2 SDC constraints for all reachable instances
 /// starting at `sv_top`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn icecube_component_sdc(name_map: &NameMap, sv_top: &str) -> String {
+    icecube_component_sdc_with_hierarchy(name_map, sv_top, None)
+}
+
+/// Like [`icecube_component_sdc`], additionally walking an elaborated SV+Lucid hierarchy rooted at
+/// `sv_top` so Lucid modules instantiated beneath SystemVerilog tops or SV intermediaries emit
+/// their hierarchical SDC paths.
+pub(crate) fn icecube_component_sdc_with_hierarchy(
+    name_map: &NameMap,
+    sv_top: &str,
+    sv_root: Option<&SvElaboratedModule>,
+) -> String {
     let modules_by_sv: HashMap<&str, &ModuleName> = name_map
         .modules
         .iter()
         .map(|module| (module.sv_module.as_str(), module))
         .collect();
     let mut lines = Vec::new();
-    let mut stack = Vec::new();
-    collect_icecube_sdc(sv_top, "", &modules_by_sv, &mut stack, &mut lines);
+    if let Some(root) = sv_root {
+        let mut stack = Vec::new();
+        collect_icecube_sdc_from_sv_module(
+            root.name.as_str(),
+            &root.children,
+            "",
+            &modules_by_sv,
+            &mut stack,
+            &mut lines,
+        );
+    } else {
+        let mut stack = Vec::new();
+        collect_icecube_sdc(sv_top, "", &modules_by_sv, &mut stack, &mut lines);
+    }
     if lines.is_empty() {
         String::new()
     } else {
@@ -55,14 +97,32 @@ pub(crate) fn icecube_component_sdc(name_map: &NameMap, sv_top: &str) -> String 
     }
 }
 
-fn reachable_sv_modules<'a>(name_map: &'a NameMap, sv_top: &'a str) -> HashSet<&'a str> {
+fn collect_sv_module_names<'a>(children: &'a [SvElaboratedChild], out: &mut Vec<&'a str>) {
+    for child in children {
+        match child {
+            SvElaboratedChild::Instance {
+                module_name,
+                children,
+                ..
+            } => {
+                out.push(module_name.as_str());
+                collect_sv_module_names(children, out);
+            }
+            SvElaboratedChild::GenerateBlock { children, .. } => {
+                collect_sv_module_names(children, out);
+            }
+        }
+    }
+}
+
+fn reachable_sv_modules<'a>(name_map: &'a NameMap, seeds: &[&'a str]) -> HashSet<&'a str> {
     let modules_by_sv: HashMap<&str, &ModuleName> = name_map
         .modules
         .iter()
         .map(|module| (module.sv_module.as_str(), module))
         .collect();
     let mut visited = HashSet::new();
-    let mut pending = vec![sv_top];
+    let mut pending: Vec<&'a str> = seeds.to_vec();
     while let Some(current) = pending.pop() {
         if !visited.insert(current) {
             continue;
@@ -252,20 +312,7 @@ fn vivado_port_patterns(sv_name: &str, indices: &[u32]) -> String {
     format!("{sv_name}{idx_pat} {sv_name}{idx_pat}\\[*\\]")
 }
 
-fn collect_icecube_sdc<'a>(
-    sv_module: &'a str,
-    prefix: &str,
-    modules_by_sv: &HashMap<&'a str, &'a ModuleName>,
-    stack: &mut Vec<&'a str>,
-    lines: &mut Vec<String>,
-) {
-    if stack.contains(&sv_module) {
-        return;
-    }
-    let Some(module) = modules_by_sv.get(sv_module) else {
-        return;
-    };
-    stack.push(sv_module);
+fn emit_module_icecube_sdc(module: &ModuleName, prefix: &str, lines: &mut Vec<String>) {
     for constraint in &module.timing_constraints {
         match constraint {
             ModuleTimingConstraint::AsyncReg { .. } => {}
@@ -284,18 +331,117 @@ fn collect_icecube_sdc<'a>(
             }
         }
     }
-    for inst in &module.instances {
-        let child_prefix = if prefix.is_empty() {
-            if inst.array_dims > 0 {
-                format!("{}*", inst.sv_name)
-            } else {
-                inst.sv_name.clone()
+}
+
+fn collect_icecube_sdc_from_sv_module<'a>(
+    sv_module: &'a str,
+    children: &'a [SvElaboratedChild],
+    prefix: &str,
+    modules_by_sv: &HashMap<&'a str, &'a ModuleName>,
+    stack: &mut Vec<&'a str>,
+    lines: &mut Vec<String>,
+) {
+    if stack.contains(&sv_module) {
+        return;
+    }
+    stack.push(sv_module);
+    if let Some(module) = modules_by_sv.get(sv_module) {
+        emit_module_icecube_sdc(module, prefix, lines);
+    }
+    if children.is_empty() {
+        if let Some(module) = modules_by_sv.get(sv_module) {
+            for inst in &module.instances {
+                let child_prefix = join_icecube_prefix(prefix, &inst.sv_name, inst.array_dims > 0);
+                collect_icecube_sdc(&inst.sv_module, &child_prefix, modules_by_sv, stack, lines);
             }
-        } else if inst.array_dims > 0 {
-            format!("{prefix}.{}*", inst.sv_name)
+        }
+    } else {
+        collect_icecube_sdc_from_sv_children(children, prefix, modules_by_sv, stack, lines);
+    }
+    stack.pop();
+}
+
+fn collect_icecube_sdc_from_sv_children<'a>(
+    children: &'a [SvElaboratedChild],
+    prefix: &str,
+    modules_by_sv: &HashMap<&'a str, &'a ModuleName>,
+    stack: &mut Vec<&'a str>,
+    lines: &mut Vec<String>,
+) {
+    for child in children {
+        match child {
+            SvElaboratedChild::Instance {
+                instance_name,
+                module_name,
+                dims,
+                children,
+                ..
+            } => {
+                let child_prefix = join_icecube_prefix(
+                    prefix,
+                    instance_name,
+                    dims.as_deref().is_some_and(|d| !d.is_empty()),
+                );
+                collect_icecube_sdc_from_sv_module(
+                    module_name.as_str(),
+                    children,
+                    &child_prefix,
+                    modules_by_sv,
+                    stack,
+                    lines,
+                );
+            }
+            SvElaboratedChild::GenerateBlock { label, children } => {
+                let block_prefix = if label.is_empty() {
+                    prefix.to_owned()
+                } else if prefix.is_empty() {
+                    label.clone()
+                } else {
+                    format!("{prefix}.{label}")
+                };
+                collect_icecube_sdc_from_sv_children(
+                    children,
+                    &block_prefix,
+                    modules_by_sv,
+                    stack,
+                    lines,
+                );
+            }
+        }
+    }
+}
+
+fn join_icecube_prefix(prefix: &str, name: &str, is_array: bool) -> String {
+    if prefix.is_empty() {
+        if is_array {
+            format!("{name}*")
         } else {
-            format!("{prefix}.{}", inst.sv_name)
-        };
+            name.to_owned()
+        }
+    } else if is_array {
+        format!("{prefix}.{name}*")
+    } else {
+        format!("{prefix}.{name}")
+    }
+}
+
+fn collect_icecube_sdc<'a>(
+    sv_module: &'a str,
+    prefix: &str,
+    modules_by_sv: &HashMap<&'a str, &'a ModuleName>,
+    stack: &mut Vec<&'a str>,
+    lines: &mut Vec<String>,
+) {
+    if stack.contains(&sv_module) {
+        return;
+    }
+    let Some(module) = modules_by_sv.get(sv_module) else {
+        return;
+    };
+    stack.push(sv_module);
+    emit_module_icecube_sdc(module, prefix, lines);
+    for inst in &module.instances {
+        let child_prefix = join_icecube_prefix(prefix, &inst.sv_name, inst.array_dims > 0);
         collect_icecube_sdc(&inst.sv_module, &child_prefix, modules_by_sv, stack, lines);
     }
     stack.pop();
@@ -477,5 +623,56 @@ mod tests {
         assert!(sdc.contains("set_false_path -from [get_pins {reset_cond.in*}] -to [get_cells {reset_cond.D_stage_q*}]"));
         assert!(!sdc.contains("unused_sync"));
         assert!(!sdc.contains("ASYNC_REG"));
+    }
+
+    #[test]
+    fn sv_top_and_sv_intermediary_emit_lucid_cdc_xdcs_and_sdcs() {
+        use alchitry_diagnostics::FileId;
+        use std::path::PathBuf;
+        use sv_adapter::{SvElaborationSession, SvSource};
+
+        let name_map = sample_name_map();
+        let sv_sources = vec![SvSource {
+            file: FileId(1),
+            path: PathBuf::from("sv_top.sv"),
+            text: r#"
+module sv_top (input logic clk, input logic rst_n);
+    sv_mid u_mid (.clk(clk), .rst_n(rst_n));
+endmodule
+module sv_mid (input logic clk, input logic rst_n);
+    reset_conditioner u_rst (.clk(clk), .in(rst_n));
+    generate
+        if (1) begin : gen_fifo
+            async_fifo u_fifo (.wclk(clk));
+        end
+    endgenerate
+endmodule
+module reset_conditioner (input logic clk, input logic in);
+endmodule
+module async_fifo (input logic wclk);
+endmodule
+"#
+            .to_owned(),
+        }];
+        let session = SvElaborationSession::new(&sv_sources, &[], &[]).expect("elaborate session");
+        let root = session
+            .elaborate_module("sv_top", &[])
+            .expect("elaborate sv_top");
+
+        let refs = super::vivado_ref_xdcs_with_hierarchy(&name_map, "sv_top", Some(&root));
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].0, "async_fifo");
+        assert_eq!(refs[1].0, "reset_conditioner");
+
+        let sdc = super::icecube_component_sdc_with_hierarchy(&name_map, "sv_top", Some(&root));
+        assert!(
+            sdc.contains("set_false_path -from [get_pins {u_mid.u_rst.in*}] -to [get_cells {u_mid.u_rst.D_stage_q*}]"),
+            "{sdc}"
+        );
+        assert!(
+            sdc.contains("set_max_delay 10.000 -from [get_cells {u_mid.gen_fifo.u_fifo.D_gwsync_q*}] -to [get_cells {u_mid.gen_fifo.u_fifo.D_rsync_q[0]*}]"),
+            "{sdc}"
+        );
+        assert!(!sdc.contains("unused_sync"), "{sdc}");
     }
 }

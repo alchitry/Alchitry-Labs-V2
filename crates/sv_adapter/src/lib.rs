@@ -107,12 +107,15 @@ pub struct SvModule {
     pub name_range: TextRange,
     pub params: Vec<SvParam>,
     pub ports: Vec<SvPort>,
+    pub interface_ports: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SvParam {
     pub name: String,
     pub local: bool,
+    pub is_type: bool,
+    pub has_default: bool,
     pub default: Option<SvBits>,
 }
 
@@ -129,6 +132,8 @@ pub struct SvPort {
     pub signed: bool,
     pub ty: SvType,
     pub dims: Vec<String>,
+    pub packed_ranges: Vec<String>,
+    pub unpacked_ranges: Vec<String>,
     pub param_dependent: bool,
 }
 
@@ -172,6 +177,83 @@ pub fn analyze(sources: &[SvSource], headers: &[SvSource], options: &SvOptions) 
 pub fn debug_tree(path: &str, text: &str) -> String {
     let tree = astli::parse::SyntaxTree::parse(path, text.to_owned());
     format!("{:#?}", tree.root())
+}
+
+pub fn debug_tokens(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for token in astli::syntax::tokenize(text) {
+        if token.kind == astli::syntax::SyntaxKind::EOF {
+            continue;
+        }
+        let _ = writeln!(out, "{:?} {:?}", token.kind, token.text(text));
+    }
+    out
+}
+
+/// Returns `true` when `text` contains a `$finish(0)` call (including sized/unbased zero literals
+/// such as `$finish('0)` or `$finish(32'd0)`), ignoring comments and string literals.
+pub fn has_silent_finish(text: &str) -> bool {
+    use astli::syntax::SyntaxKind;
+
+    let tokens: Vec<_> = astli::syntax::tokenize(text)
+        .into_iter()
+        .filter(|token| !token.kind.is_trivia() && token.kind != SyntaxKind::EOF)
+        .collect();
+
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].kind == SyntaxKind::SYSTEM_IDENT
+            && tokens[i].text(text) == "$finish"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == SyntaxKind::L_PAREN)
+        {
+            let mut j = i + 2;
+            let mut arg = String::new();
+            let mut depth = 1usize;
+            while j < tokens.len() && depth > 0 {
+                match tokens[j].kind {
+                    SyntaxKind::L_PAREN => depth += 1,
+                    SyntaxKind::R_PAREN => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                arg.push_str(tokens[j].text(text));
+                j += 1;
+            }
+            if depth == 0 && is_sv_zero_literal(&arg) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_sv_zero_literal(raw: &str) -> bool {
+    let clean: String = raw
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '_')
+        .collect();
+    if clean.is_empty() {
+        return false;
+    }
+    if clean == "'0" {
+        return true;
+    }
+    if let Some((_, digits)) = clean.split_once('\'') {
+        let digits = digits.strip_prefix(['s', 'S']).unwrap_or(digits);
+        let digits = digits
+            .strip_prefix(['b', 'B', 'o', 'O', 'd', 'D', 'h', 'H'])
+            .unwrap_or(digits);
+        return !digits.is_empty() && digits.chars().all(|ch| ch == '0');
+    }
+    clean.chars().all(|ch| ch == '0')
 }
 
 fn internal_error(file: FileId, path: &str) -> Diagnostic {
@@ -567,6 +649,7 @@ fn extract_modules(
     let mut bodies = Vec::new();
     let mut parameter_dependent_ports = HashSet::new();
     let mut port_dimensions = HashMap::new();
+    let mut port_ranges = HashMap::new();
     for (file, hir) in design.files() {
         for (_, scope) in hir.scopes() {
             if scope.kind != ScopeKind::Definition {
@@ -613,6 +696,7 @@ fn extract_modules(
                     key.clone(),
                     sv_port_dimensions(hir, &port.ty, origins).unwrap_or_default(),
                 );
+                port_ranges.insert(key.clone(), sv_port_ranges(hir, &port.ty, origins));
                 if port_type_is_parameter_dependent(hir, &port.ty, origins, &parameter_names) {
                     parameter_dependent_ports.insert(key);
                 }
@@ -641,20 +725,31 @@ fn extract_modules(
             let params = definition
                 .parameters
                 .into_iter()
-                .map(|parameter| SvParam {
-                    name: parameter.name.into(),
-                    local: parameter.local,
-                    default: match parameter.value {
-                        ParameterValue::Value { value, .. } => sv_bits(&value),
-                        ParameterValue::Type(_) => None,
-                    },
+                .map(|parameter| {
+                    let is_type = matches!(parameter.value, ParameterValue::Type(_));
+                    let (has_default, default) = match parameter.value {
+                        ParameterValue::Value { value, .. } => {
+                            let bits = sv_bits(&value);
+                            (parameter.default && bits.is_some(), bits)
+                        }
+                        ParameterValue::Type(ty) => (!matches!(ty, Ty::Unknown), None),
+                    };
+                    SvParam {
+                        name: parameter.name.into(),
+                        local: parameter.local,
+                        is_type,
+                        has_default,
+                        default,
+                    }
                 })
                 .collect();
-            let ports = definition
-                .ports
-                .into_iter()
-                .filter_map(|port| match port {
-                    PortEntry::Interface { .. } => None,
+            let mut ports = Vec::new();
+            let mut interface_ports = Vec::new();
+            for port in definition.ports {
+                match port {
+                    PortEntry::Interface { name, .. } => {
+                        interface_ports.push(name.into());
+                    }
                     PortEntry::Data {
                         name,
                         direction,
@@ -665,8 +760,30 @@ fn extract_modules(
                             definition.name.to_string(),
                             name.to_string(),
                         );
-                        Some(SvPort {
-                            param_dependent: parameter_dependent_ports.contains(&key),
+                        let param_dependent = parameter_dependent_ports.contains(&key);
+                        let (elab_packed, elab_unpacked) = elaborated_ty_ranges(&ty);
+                        let (packed_ranges, unpacked_ranges) = if !param_dependent
+                            && (!elab_packed.is_empty() || !elab_unpacked.is_empty())
+                        {
+                            (elab_packed, elab_unpacked)
+                        } else {
+                            let (mut packed, mut unpacked, packed_complete, unpacked_complete) =
+                                port_ranges.get(&key).cloned().unwrap_or((
+                                    Vec::new(),
+                                    Vec::new(),
+                                    true,
+                                    true,
+                                ));
+                            if packed_complete && packed.len() < elab_packed.len() {
+                                packed.extend_from_slice(&elab_packed[packed.len()..]);
+                            }
+                            if unpacked_complete && unpacked.len() < elab_unpacked.len() {
+                                unpacked.extend_from_slice(&elab_unpacked[unpacked.len()..]);
+                            }
+                            (packed, unpacked)
+                        };
+                        ports.push(SvPort {
+                            param_dependent,
                             name: name.into(),
                             direction: match direction {
                                 Some("input") => SvDirection::Input,
@@ -676,16 +793,19 @@ fn extract_modules(
                             signed: ty_is_signed(&ty),
                             ty: sv_type(&ty),
                             dims: port_dimensions.get(&key).cloned().unwrap_or_default(),
-                        })
+                            packed_ranges,
+                            unpacked_ranges,
+                        });
                     }
-                })
-                .collect();
+                }
+            }
             Some(SvModule {
                 name: definition.name.into(),
                 file: source_file,
                 name_range,
                 params,
                 ports,
+                interface_ports,
             })
         })
         .collect()
@@ -711,6 +831,76 @@ fn sv_port_dimensions(hir: &Hir, ty: &Type, origins: &Origins) -> Option<Vec<Str
             Dim::Empty | Dim::Wildcard => None,
         })
         .collect()
+}
+
+fn sv_port_ranges(
+    hir: &Hir,
+    ty: &Type,
+    origins: &Origins,
+) -> (Vec<String>, Vec<String>, bool, bool) {
+    let format_dim = |dimension: &Dim| -> Option<String> {
+        match dimension {
+            Dim::Range(msb, lsb) => {
+                let msb = origins.slice(origins.reported_at(hir[*msb].span)).trim();
+                let lsb = origins.slice(origins.reported_at(hir[*lsb].span)).trim();
+                (!msb.is_empty() && !lsb.is_empty()).then(|| format!("[{msb}:{lsb}]"))
+            }
+            Dim::Single(size) => {
+                let text = origins.slice(origins.reported_at(hir[*size].span)).trim();
+                (!text.is_empty() && text != "$").then(|| format!("[{text}]"))
+            }
+            Dim::Empty | Dim::Wildcard => None,
+        }
+    };
+    let packed = ty.packed.min(ty.dims.len());
+    let packed_slice = &ty.dims[..packed];
+    let unpacked_slice = &ty.dims[packed..];
+    let packed_ranges: Vec<String> = packed_slice.iter().filter_map(format_dim).collect();
+    let unpacked_ranges: Vec<String> = unpacked_slice.iter().filter_map(format_dim).collect();
+    let packed_complete = packed_ranges.len() == packed_slice.len();
+    let unpacked_complete = unpacked_ranges.len() == unpacked_slice.len();
+    (
+        packed_ranges,
+        unpacked_ranges,
+        packed_complete,
+        unpacked_complete,
+    )
+}
+
+fn elaborated_ty_ranges(ty: &Ty) -> (Vec<String>, Vec<String>) {
+    let mut unpacked = Vec::new();
+    let mut current = ty;
+    while let Ty::Array(array) = current {
+        unpacked.push(format!("[{}:{}]", array.left, array.right));
+        current = &array.element;
+    }
+    let mut packed = Vec::new();
+    if let Ty::Packed(p) = current {
+        collect_packed_ranges(p, &mut packed);
+    }
+    (packed, unpacked)
+}
+
+fn collect_packed_ranges(packed: &Packed, out: &mut Vec<String>) {
+    match &packed.shape {
+        Shape::Scalar => {}
+        Shape::Vector { left, right } => {
+            out.push(format!("[{left}:{right}]"));
+        }
+        Shape::Array {
+            left,
+            right,
+            element,
+        } => {
+            out.push(format!("[{left}:{right}]"));
+            collect_packed_ranges(element, out);
+        }
+        Shape::Struct(_) | Shape::Enum(_) => {
+            if packed.width > 1 {
+                out.push(format!("[{}:0]", packed.width - 1));
+            }
+        }
+    }
 }
 
 fn port_type_is_parameter_dependent(

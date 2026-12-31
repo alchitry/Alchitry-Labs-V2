@@ -8,7 +8,7 @@ use alchitry_diagnostics::{Diagnostic, LineIndex, Origin, Severity};
 use alchitry_library::create_project as create_template_project;
 use alchitry_project::{
     FileRole, HierarchyModuleOrigin, HierarchyNode, Language, ModuleDeclaration, NewFileKind,
-    PortDirection, Workspace, add_project_components, create_project_file, module_declarations,
+    PortDirection, Workspace, add_project_components, create_project_file,
     python_testbench_template, set_project_board, system_verilog_testbench_template,
 };
 use lucid_sv::TranslateOptions;
@@ -169,26 +169,32 @@ pub fn get_hierarchy(state: &mut ServerState, args: Value) -> ToolOutcome {
         return ToolOutcome::error(error);
     }
 
-    let workspace = state.workspace();
-    let hierarchy = workspace.design_hierarchy();
+    let file_metas: Vec<_> = state
+        .workspace()
+        .files()
+        .filter(|file| {
+            matches!(file.language, Language::Lucid | Language::SystemVerilog)
+                && !matches!(file.role, FileRole::Primitive)
+        })
+        .map(|file| (file.id, file.path.clone(), file.role))
+        .collect();
 
     let mut modules = Vec::new();
-    for file in workspace.files() {
-        if !matches!(file.language, Language::Lucid | Language::SystemVerilog) {
-            continue;
-        }
-        if matches!(file.role, FileRole::Primitive) {
-            continue;
-        }
-        for decl in module_declarations(file.language, &file.path, &file.text) {
-            if let Some(filter) = args.module.as_deref()
-                && decl.name != filter
-            {
-                continue;
+    {
+        let workspace = state.workspace_mut();
+        for (file_id, path, role) in &file_metas {
+            for decl in workspace.module_declarations_in_file(*file_id) {
+                if let Some(filter) = args.module.as_deref()
+                    && decl.name != filter
+                {
+                    continue;
+                }
+                modules.push(module_decl_json(&decl, path, *role));
             }
-            modules.push(module_decl_json(&decl, &file.path, file.role));
         }
     }
+    let workspace = state.workspace();
+    let hierarchy = workspace.design_hierarchy();
     modules.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
 
     if let Some(filter) = args.module.as_deref()
@@ -522,12 +528,7 @@ pub fn manage_project(state: &mut ServerState, args: Value) -> ToolOutcome {
             if let Err(error) = state.load_project(&project_path, &[]) {
                 return ToolOutcome::error(error);
             }
-            let decl = state
-                .workspace()
-                .files()
-                .filter(|file| matches!(file.language, Language::Lucid | Language::SystemVerilog))
-                .flat_map(|file| module_declarations(file.language, &file.path, &file.text))
-                .find(|decl| decl.name == module_name);
+            let decl = state.workspace_mut().find_module_declaration(module_name);
             let Some(decl) = decl else {
                 return ToolOutcome::error(format!(
                     "module '{module_name}' not found in project {}",

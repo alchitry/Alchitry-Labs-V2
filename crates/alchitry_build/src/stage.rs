@@ -142,14 +142,18 @@ pub(crate) fn prepare_with_config(
         xci_files.extend(stage_ip_core(core, &cores_directory)?);
     }
 
+    let cdc_sv_root = elaborate_cdc_hierarchy(&source_directory, &inputs, &translation, &sv_top);
+
     if board.family() == FpgaFamily::Artix7 {
         fs::write(
             constraint_directory.join("alchitry.xdc"),
             to_xdc_with_bitstream_xdc(&constraint_set, &top_ports, &bitstream_xdc),
         )?;
-        for (sv_module, ref_xdc) in
-            crate::cdc_constraints::vivado_ref_xdcs(&translation.name_map, &sv_top)
-        {
+        for (sv_module, ref_xdc) in crate::cdc_constraints::vivado_ref_xdcs_with_hierarchy(
+            &translation.name_map,
+            &sv_top,
+            cdc_sv_root.as_ref(),
+        ) {
             fs::write(
                 constraint_directory.join(format!(
                     "{}{sv_module}.xdc",
@@ -167,8 +171,11 @@ pub(crate) fn prepare_with_config(
             constraint_directory.join("alchitry.sdc"),
             to_sdc(&constraint_set, &top_ports),
         )?;
-        let component_sdc =
-            crate::cdc_constraints::icecube_component_sdc(&translation.name_map, &sv_top);
+        let component_sdc = crate::cdc_constraints::icecube_component_sdc_with_hierarchy(
+            &translation.name_map,
+            &sv_top,
+            cdc_sv_root.as_ref(),
+        );
         if !component_sdc.is_empty() {
             fs::write(
                 constraint_directory.join("alchitry_components.sdc"),
@@ -629,6 +636,81 @@ fn staged_header_relative_path(path: &Path, project_root: Option<&Path>) -> Path
     path.file_name()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("header.svh"))
+}
+
+/// Elaborates the staged SV + translated Lucid design starting at `sv_top` when the project
+/// mixes SystemVerilog with CDC-annotated Lucid modules (such as an SV top or SV intermediary
+/// instantiating `reset_conditioner` or `async_fifo`).
+fn elaborate_cdc_hierarchy(
+    source_directory: &Path,
+    inputs: &alchitry_project::BuildInputs,
+    translation: &lucid_sv::Translation,
+    sv_top: &str,
+) -> Option<sv_adapter::SvElaboratedModule> {
+    let has_cdc = translation
+        .name_map
+        .modules
+        .iter()
+        .any(|module| !module.timing_constraints.is_empty());
+    if !has_cdc {
+        return None;
+    }
+    let has_sv_files = inputs
+        .source_files
+        .iter()
+        .any(|file| file.language == Language::SystemVerilog);
+    let top_in_name_map = translation
+        .name_map
+        .modules
+        .iter()
+        .any(|module| module.sv_module == sv_top);
+    if !has_sv_files && top_in_name_map {
+        return None;
+    }
+
+    let mut sv_sources = Vec::new();
+    let mut sv_headers = Vec::new();
+    let mut next_id = 1u32;
+    for file in &inputs.source_files {
+        match file.language {
+            Language::SystemVerilog => {
+                let extension = file
+                    .path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("sv");
+                let staged_path =
+                    source_directory.join(staged_name(file.id.0, &file.path, extension));
+                let text = fs::read_to_string(&staged_path).unwrap_or_else(|_| file.text.clone());
+                sv_sources.push(sv_adapter::SvSource {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text,
+                });
+                next_id = next_id.max(file.id.0.saturating_add(1));
+            }
+            Language::SystemVerilogHeader => {
+                sv_headers.push(sv_adapter::SvSource {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                });
+                next_id = next_id.max(file.id.0.saturating_add(1));
+            }
+            _ => {}
+        }
+    }
+    for generated in &translation.files {
+        sv_sources.push(sv_adapter::SvSource {
+            file: alchitry_diagnostics::FileId(next_id),
+            path: source_directory.join(&generated.name),
+            text: generated.text.clone(),
+        });
+        next_id = next_id.saturating_add(1);
+    }
+
+    let session = sv_adapter::SvElaborationSession::new(&sv_sources, &sv_headers, &[])?;
+    session.elaborate_module(sv_top, &[])
 }
 
 #[cfg(test)]
@@ -1381,5 +1463,78 @@ mod tests {
         assert_eq!(super::sanitized_core_name(""), "ip_core");
         assert_eq!(super::sanitized_core_name("mig_7-v1"), "mig_7-v1");
         assert_eq!(super::sanitized_core_name("clk wiz/0"), "clk_wiz_0");
+    }
+
+    #[test]
+    fn prepare_emits_cdc_constraints_for_lucid_component_under_sv_top() {
+        use alchitry_boards::Board;
+        use alchitry_project::{FileRole, Workspace};
+
+        let lucid_sync = r#"
+#[false_path(in -> stage)]
+module my_sync (
+    input clk,
+    input in,
+    output out
+) {
+    #[async_reg]
+    dff stage[2](.clk(clk))
+    always {
+        stage.d = c{stage.q[0], in}
+        out = stage.q[1]
+    }
+}
+"#;
+        let sv_top = r#"
+module sv_top (
+    input  logic clk,
+    input  logic rst_n,
+    output logic led
+);
+    my_sync u_sync (
+        .clk(clk),
+        .in(rst_n),
+        .out(led)
+    );
+endmodule
+"#;
+        let acf = "\
+STANDARD(LVCMOS33) {
+    pin clk CLOCK FREQUENCY(100MHz);
+    pin rst_n RESET;
+    pin led LED0;
+}
+";
+
+        for (board, expect_file) in [
+            (Board::AuV2T35, "alchitry_ref_my_sync.xdc"),
+            (Board::CuV2, "alchitry_components.sdc"),
+        ] {
+            let mut ws = Workspace::new();
+            ws.set_board(Some(board));
+            ws.set_top(Some("sv_top".to_owned()));
+            ws.upsert_file("source/my_sync.luc", lucid_sync, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("source/sv_top.sv", sv_top, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("constraint/pins.acf", acf, FileRole::Source)
+                .unwrap();
+
+            let dir = std::env::temp_dir().join(format!(
+                "alchitry_sv_cdc_stage_{}_{board:?}",
+                std::process::id(),
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let prepared = super::prepare(&mut ws, &dir).expect("prepare should succeed");
+            let cdc_path = prepared.constraint_directory.join(expect_file);
+            assert!(
+                cdc_path.is_file(),
+                "expected CDC constraint file {} for {board:?}",
+                cdc_path.display()
+            );
+            let content = std::fs::read_to_string(&cdc_path).unwrap();
+            assert!(content.contains("D_stage_q"), "{content}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
