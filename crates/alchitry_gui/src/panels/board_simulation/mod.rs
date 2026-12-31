@@ -32,6 +32,7 @@ use gpui_kit::{
         },
         menu::PopupMenuItem,
         resizable::{ResizableState, h_resizable, resizable_panel},
+        scroll::ScrollableElement,
     },
     prelude::FluentBuilder as _,
     *,
@@ -44,9 +45,9 @@ use crate::{
     },
     services::project::load_saved_workspace_with_library,
     ui::{
-        LabsButtonExt, LabsDropdownMenu, PanelToolbar, SmoothEditorScroll, SmoothScrollEditor,
-        danger_button, dropdown_button, fading_tab_close_button, icon_button, primary_button,
-        sash_handle_appearance, secondary_button, secondary_icon_button,
+        LabsButtonExt, LabsDropdownMenu, SmoothEditorScroll, SmoothScrollEditor, SmoothScrollExt,
+        SmoothScrollHandle, danger_button, dropdown_button, fading_tab_close_button, icon_button,
+        primary_button, sash_handle_appearance, secondary_button, secondary_icon_button,
         svg_image::ScalableSvgLayer, tab_close_button, text_input, toggle_button,
     },
     workspace::WorkspaceShell,
@@ -107,6 +108,7 @@ pub(crate) struct BoardSimulationPanel {
     project_path: PathBuf,
     component_library: ComponentLibrary,
     simulator: Simulator,
+    toolbar_scroll: SmoothScrollHandle,
     target_rate_hz: u64,
     ungoverned: bool,
     rate_input: Entity<InputState>,
@@ -421,6 +423,7 @@ impl BoardSimulationPanel {
             project_path,
             component_library,
             simulator,
+            toolbar_scroll: SmoothScrollHandle::default(),
             target_rate_hz: DEFAULT_TARGET_RATE_HZ,
             ungoverned: false,
             rate_input: inputs.rate_input,
@@ -504,6 +507,7 @@ impl BoardSimulationPanel {
             project_path: PathBuf::new(),
             component_library: ComponentLibrary::default(),
             simulator: Simulator::Icarus,
+            toolbar_scroll: SmoothScrollHandle::default(),
             target_rate_hz: DEFAULT_TARGET_RATE_HZ,
             ungoverned: false,
             rate_input: inputs.rate_input,
@@ -1376,10 +1380,10 @@ impl BoardSimulationPanel {
             label
         };
 
-        let small_btn = |id: &'static str, label: String| secondary_button(id, label, cx).small();
+        let btn = |id: &'static str, label: String| secondary_button(id, label, cx).flex_shrink_0();
 
         let icon_btn = |id: &'static str, icon_path: &'static str, tooltip: &'static str| {
-            secondary_icon_button(id, Icon::default().path(icon_path), tooltip, cx).small()
+            secondary_icon_button(id, Icon::default().path(icon_path), tooltip, cx).flex_shrink_0()
         };
 
         let play_pause_btn = if is_running {
@@ -1415,21 +1419,21 @@ impl BoardSimulationPanel {
                 }
             }));
 
-        let step_1_btn = small_btn("board-sim-step-1", "+1".to_owned())
+        let step_1_btn = btn("board-sim-step-1", "+1".to_owned())
             .tooltip("Step 1 cycle (.)")
             .disabled_flat(!is_paused)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.send_sim_command(SimCommand::Step(1));
                 cx.notify();
             }));
-        let step_10_btn = small_btn("board-sim-step-10", "+10".to_owned())
+        let step_10_btn = btn("board-sim-step-10", "+10".to_owned())
             .tooltip("Step 10 cycles")
             .disabled_flat(!is_paused)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.send_sim_command(SimCommand::Step(10));
                 cx.notify();
             }));
-        let step_100_btn = small_btn("board-sim-step-100", "+100".to_owned())
+        let step_100_btn = btn("board-sim-step-100", "+100".to_owned())
             .tooltip("Step 100 cycles")
             .disabled_flat(!is_paused)
             .on_click(cx.listener(|this, _, _, cx| {
@@ -1439,7 +1443,7 @@ impl BoardSimulationPanel {
 
         let capture_btn = if capturing_wave {
             danger_button("board-sim-capture-wave", "Stop Capture", cx)
-                .small()
+                .flex_shrink_0()
                 .icon(Icon::default().path("alchitry/icons/cancel.svg"))
                 .tooltip("Stop waveform capture early and open captured cycles in Simulation panel")
                 .disabled_flat(!is_live_phase || is_crashed)
@@ -1455,7 +1459,7 @@ impl BoardSimulationPanel {
             } else {
                 "Capture VCD waveform from current state and open in Simulation panel".to_owned()
             };
-            small_btn("board-sim-capture-wave", "Capture Wave".to_owned())
+            btn("board-sim-capture-wave", "Capture Wave".to_owned())
                 .icon(Icon::default().path("alchitry/icons/simulate.svg"))
                 .tooltip(capture_tooltip)
                 .disabled_flat(!is_live_phase || is_crashed || !can_start_capture)
@@ -1471,7 +1475,7 @@ impl BoardSimulationPanel {
             "Quick-select capture duration (seconds)",
             cx,
         )
-        .small()
+        .flex_shrink_0()
         .disabled_flat(!is_live_phase || is_crashed || capturing_wave)
         .dropdown_menu(move |mut menu, window, _cx| {
             for &preset in CAPTURE_SECOND_PRESETS {
@@ -1496,7 +1500,7 @@ impl BoardSimulationPanel {
             "UART".to_owned()
         };
         let uart_btn = toggle_button("board-sim-uart-toggle", uart_label, uart_open, cx)
-            .small()
+            .flex_shrink_0()
             .icon(Icon::default().path("alchitry/icons/terminal.svg"))
             .tooltip("Toggle Virtual UART terminal")
             .disabled_flat(!is_live_phase)
@@ -1532,6 +1536,8 @@ impl BoardSimulationPanel {
                 div()
                     .id("board-sim-rate-readout")
                     .test_support()
+                    .flex_none()
+                    .whitespace_nowrap()
                     .text_sm()
                     .font_semibold()
                     .text_color(color)
@@ -1545,6 +1551,8 @@ impl BoardSimulationPanel {
             div()
                 .id("board-sim-cycle-readout")
                 .test_support()
+                .flex_none()
+                .whitespace_nowrap()
                 .px_1p5()
                 .py_0p5()
                 .rounded_sm()
@@ -1557,25 +1565,38 @@ impl BoardSimulationPanel {
         let divider = || {
             div()
                 .w(px(1.))
-                .h(px(18.))
+                .h(px(20.))
                 .mx_0p5()
                 .flex_none()
                 .bg(theme.border)
         };
 
-        PanelToolbar::new("board-sim-controller-bar")
+        let toolbar_content = div()
+            .flex_none()
+            .min_w_full()
+            .flex()
+            .flex_row()
+            .flex_nowrap()
+            .items_center()
             .justify_between()
-            .gap_2()
+            .gap_3()
+            .px_2p5()
+            .py_1p5()
+            .font_family(theme.font_family.clone())
+            .text_size(theme.font_size)
             .child(
                 div()
+                    .flex_none()
                     .flex()
-                    .flex_wrap()
+                    .flex_row()
+                    .flex_nowrap()
                     .items_center()
                     .gap_1p5()
                     .child(play_pause_btn)
                     .child(restart_btn)
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
                             .gap_1()
@@ -1586,11 +1607,14 @@ impl BoardSimulationPanel {
                     .child(divider())
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child("Target Rate"),
@@ -1599,23 +1623,25 @@ impl BoardSimulationPanel {
                                 div()
                                     .id("board-sim-rate-input")
                                     .test_support()
-                                    .w(px(96.0))
+                                    .flex_none()
+                                    .w(px(108.0))
                                     .child(
                                         text_input(&self.rate_input)
-                                            .small()
                                             .invalid(!rate_valid && !ungoverned)
                                             .disabled(ungoverned),
                                     ),
                             )
                             .child(
                                 div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child("Hz"),
                             )
                             .child(
                                 toggle_button("board-sim-ungoverned", "Max Speed", ungoverned, cx)
-                                    .small()
+                                    .flex_shrink_0()
                                     .tooltip(
                                         "Run simulation as fast as possible without a clock rate governor",
                                     )
@@ -1636,11 +1662,12 @@ impl BoardSimulationPanel {
                     .child(divider())
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
-                                small_btn("board-sim-rebuild", "Rebuild".to_owned())
+                                btn("board-sim-rebuild", "Rebuild".to_owned())
                                     .disabled_flat(is_compiling)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         let board = this.current_board_and_io().0;
@@ -1649,7 +1676,7 @@ impl BoardSimulationPanel {
                             )
                             .child(
                                 dropdown_button("board-sim-backend", sim_label, cx)
-                                    .small()
+                                    .flex_shrink_0()
                                     .dropdown_menu(move |menu, window, _cx| {
                                         menu.item(
                                             PopupMenuItem::new("Icarus Verilog")
@@ -1691,24 +1718,27 @@ impl BoardSimulationPanel {
                     .child(divider())
                     .child(
                         div()
+                            .flex_none()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_1p5()
                             .child(capture_btn)
                             .child(
                                 div()
                                     .id("board-sim-capture-seconds-input")
                                     .test_support()
-                                    .w(px(64.0))
+                                    .flex_none()
+                                    .w(px(72.0))
                                     .child(
                                         text_input(&self.capture_seconds_input)
-                                            .small()
                                             .invalid(!capture_input_valid)
                                             .disabled(capturing_wave),
                                     ),
                             )
                             .child(
                                 div()
+                                    .flex_none()
+                                    .whitespace_nowrap()
                                     .text_sm()
                                     .text_color(theme.muted_foreground)
                                     .child("s"),
@@ -1720,7 +1750,10 @@ impl BoardSimulationPanel {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
+                    .flex_row()
+                    .flex_nowrap()
                     .items_center()
                     .gap_2()
                     .children(rate_readout)
@@ -1729,6 +1762,8 @@ impl BoardSimulationPanel {
                         div()
                             .id("board-sim-board-badge")
                             .test_support()
+                            .flex_none()
+                            .whitespace_nowrap()
                             .px_2()
                             .py_0p5()
                             .rounded_sm()
@@ -1737,7 +1772,35 @@ impl BoardSimulationPanel {
                             .text_color(theme.muted_foreground)
                             .child(board_badge),
                     ),
+            );
+
+        div()
+            .id("board-sim-controller-bar")
+            .test_support()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .flex_none()
+            .flex()
+            .flex_row()
+            .overflow_hidden()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.title_bar)
+            .child(
+                div()
+                    .id("board-sim-controller-bar-scroll")
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .child(toolbar_content)
+                    .smooth_scroll(&self.toolbar_scroll)
+                    .map_vertical_wheel_to_horizontal(),
             )
+            .horizontal_scrollbar(self.toolbar_scroll.scroll_handle())
     }
 
     fn render_uart_drawer(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
