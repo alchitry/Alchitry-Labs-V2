@@ -14,7 +14,7 @@ use alchitry_boards::{Board, BoardSide, ConverterVersion, Pin as BoardPin, PinCo
 use alchitry_diagnostics::FileId;
 use alchitry_project::{
     Language,
-    constraints::{PortDirection, PortType, TopPorts},
+    constraints::{PortDirection, TopPorts},
 };
 use gpui_kit::SharedString;
 use text_size::TextRange;
@@ -511,7 +511,7 @@ pub(crate) fn build_pin_planner_snapshot(
                 continue;
             }
             top_port_directions.insert(port.name.clone(), port.direction);
-            if let Some(paths) = expand_leaf_paths(&port.name, &port.width, 4096) {
+            if let Some(paths) = port.leaf_paths(4096) {
                 for path in paths {
                     known_leaf_signals.insert(path.clone());
                     leaf_ports.push((SharedString::from(path), port.direction));
@@ -1052,39 +1052,6 @@ fn sort_bank_pins(kind: PinBankKind, pins: &mut [PhysicalPinEntry]) {
     }
 }
 
-fn expand_leaf_paths(name: &str, ty: &PortType, limit: u64) -> Option<Vec<String>> {
-    let count = ty.bit_count()?;
-    if count > limit {
-        return None;
-    }
-    if count == 1 {
-        return Some(vec![name.to_owned()]);
-    }
-    let mut paths = Vec::with_capacity(count as usize);
-    collect_leaf_paths(name, ty, &mut paths);
-    Some(paths)
-}
-
-fn collect_leaf_paths(prefix: &str, ty: &PortType, output: &mut Vec<String>) {
-    match ty {
-        PortType::Bits(1) => output.push(prefix.to_owned()),
-        PortType::Bits(width) => {
-            output.extend((0..*width).map(|index| format!("{prefix}[{index}]")));
-        }
-        PortType::Array(size, element) => {
-            for index in 0..*size {
-                collect_leaf_paths(&format!("{prefix}[{index}]"), element, output);
-            }
-        }
-        PortType::Struct(members) => {
-            for (member_name, member_type) in members {
-                collect_leaf_paths(&format!("{prefix}.{member_name}"), member_type, output);
-            }
-        }
-        PortType::Unknown => {}
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 struct InheritedAttrs {
     standard: Option<String>,
@@ -1572,6 +1539,7 @@ mod tests {
             name: name.to_owned(),
             direction,
             width,
+            sv_shape: None,
             file: FileId(0),
             range: TextRange::empty(TextSize::from(0)),
         }

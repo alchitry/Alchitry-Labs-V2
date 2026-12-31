@@ -636,5 +636,11 @@ fn options_defines_and_include_dirs_control_preprocessing() {
         analysis.diagnostics
     );
     let top = analysis.modules.iter().find(|m| m.name == "top").unwrap();
-    assert_eq!(top.ports[0].ty, sv_adapter::SvType::Bits(16));
+    assert_eq!(
+        top.ports[0].ty,
+        sv_adapter::SvType::Bits {
+            width: 16,
+            range: Some(sv_adapter::SvRange { left: 15, right: 0 }),
+        }
+    );
 }

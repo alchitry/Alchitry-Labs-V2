@@ -10,7 +10,7 @@ use alchitry_boards::{Board, FpgaFamily};
 use alchitry_constraints::{ConstraintFormat, TopPorts, default_board_bitstream_xdc};
 use alchitry_diagnostics::{Diagnostic, FileId};
 use alchitry_library::{Component, ComponentLibrary};
-use lucid_analysis::value::{Bit, BitList, Value, Width};
+use lucid_analysis::value::{Bit, BitList, StructMember, StructType, Value, Width};
 use lucid_analysis::{
     AnalysisDatabase, Direction, ExternalModule, ModuleInterface, ModuleRef, ParamInfo, PortInfo,
     Project, SourceFile, TopInterface, module_signature_with_sim, parse_file, project_index,
@@ -19,9 +19,9 @@ use lucid_analysis::{
 use lucid_syntax::format::format as format_lucid;
 use salsa::Setter as _;
 use sv_adapter::{
-    LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvAnalysis, SvBits, SvDiagnosticFix, SvDirection,
-    SvLintCache, SvModule, SvOptions, SvRootOverride, SvSource, SvSymbolKey, SvType, analyze,
-    analyze_with_cache, discover_lucid_instantiations, extract_module_names,
+    LucidStubParam, LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvAnalysis, SvBits, SvDiagnosticFix,
+    SvDirection, SvElaborationSession, SvLintCache, SvModule, SvOptions, SvRootOverride, SvSource,
+    SvSymbolKey, SvType, analyze, analyze_with_cache, extract_module_names,
 };
 use text_size::{TextRange, TextSize};
 
@@ -734,12 +734,16 @@ impl Workspace {
             }
         }
 
+        let extra_globals = self.synthetic_lucid_globals_source();
         for _ in 0..8 {
-            let discovered = discover_lucid_instantiations(
+            let discovered = sv_adapter::discover_lucid_instantiations_with_config(
                 &sv_sources,
                 &sv_headers,
                 &lucid_stubs,
                 &sv_root_overrides,
+                &self.sv_defines,
+                &self.sv_include_dirs,
+                extra_globals.as_slice(),
             );
             resolved_options.external_instances = options.external_instances.clone();
             for inst in discovered {
@@ -774,6 +778,45 @@ impl Workspace {
             }
         }
 
+        // Concretely elaborate any overridden SV module whose ports depend on
+        // module localparams or parameter-dependent typedefs so Lucid callers
+        // emit exact overridden port net widths instead of default widths.
+        let index = project_index(&self.db, self.project);
+        let overrides_needing_elab: Vec<&SvRootOverride> = sv_root_overrides
+            .iter()
+            .filter(|ov| {
+                let key = (ov.module.clone(), ov.params.clone());
+                if resolved_options.external_sv_overrides.contains_key(&key) {
+                    return false;
+                }
+                matches!(
+                    index.module(&ov.module),
+                    Some(ModuleRef::External(ext))
+                        if ext.interface(&self.db).ports.iter().any(|p| p.sv_dims_default_only)
+                )
+            })
+            .collect();
+        if !overrides_needing_elab.is_empty()
+            && let Some(session) = SvElaborationSession::new_with_config(
+                &sv_sources,
+                &sv_headers,
+                &lucid_stubs,
+                &self.sv_defines,
+                &self.sv_include_dirs,
+                extra_globals.as_slice(),
+            )
+        {
+            for ov in overrides_needing_elab {
+                if let Some(elaborated) = session.elaborate_module_interface(&ov.module, &ov.params)
+                {
+                    resolved_options.external_sv_overrides.insert(
+                        (ov.module.clone(), ov.params.clone()),
+                        module_interface(&elaborated),
+                    );
+                }
+            }
+        }
+
         lucid_sv::translate_with(&self.db, self.project, &resolved_options)
     }
 
@@ -803,15 +846,39 @@ impl Workspace {
                         .filter(|info| info.constness.is_known())
                         .and_then(|info| lucid_value_to_sv_literal(&info.value))
                         .unwrap_or_else(|| REQUIRED_PARAM_SENTINEL.to_owned());
-                    (param.name.clone(), default_expr)
+                    LucidStubParam {
+                        lucid_name: param.name.clone(),
+                        sv_name: lucid_sv::sv_signal_name(&param.name),
+                        default_expr,
+                    }
                 })
                 .collect();
             specs.push(LucidStubSpec {
                 name: name.clone(),
+                sv_name: lucid_sv::sv_signal_name(name),
                 params,
             });
         }
         specs
+    }
+
+    pub(crate) fn synthetic_lucid_globals_source(&self) -> Vec<SvSource> {
+        let Some(globals_sv) = self.cached_lucid_sv_stubs.globals_sv.as_ref() else {
+            return Vec::new();
+        };
+        vec![SvSource {
+            file: FileId(u32::MAX - 10),
+            path: PathBuf::from("__alchitry_lucid_globals.sv"),
+            text: globals_sv.clone(),
+        }]
+    }
+
+    pub fn is_lucid_module(&mut self, name: &str) -> bool {
+        self.sync_lucid_file_lists();
+        matches!(
+            project_index(&self.db, self.project).module(name),
+            Some(ModuleRef::Lucid(_))
+        )
     }
 
     pub fn test_files(&self) -> Vec<WorkspaceFile> {
@@ -958,10 +1025,112 @@ impl Workspace {
         self.refresh_sv_analysis();
         let externals = self.sync_external_modules();
         self.sync_lucid_project_inputs(externals);
+
+        let is_external = matches!(
+            project_index(&self.db, self.project).module(module),
+            Some(ModuleRef::External(_))
+        );
+        if is_external
+            && let Some(sv_module) = self
+                .cached_sv_analysis
+                .modules
+                .iter()
+                .find(|candidate| candidate.name == module)
+                .cloned()
+        {
+            return self.elaborate_sv_sim_target(&sv_module, overrides);
+        }
+
         let (interface, structs) =
             lucid_analysis::target_interface(&self.db, self.project, module, overrides)?;
         Ok(SimInterface {
             sv_module: module.to_owned(),
+            interface,
+            structs,
+        })
+    }
+
+    fn elaborate_sv_sim_target(
+        &self,
+        sv_module: &SvModule,
+        overrides: &[(String, Value)],
+    ) -> Result<SimInterface, Vec<String>> {
+        let mut errors = Vec::new();
+        let overridable: Vec<&sv_adapter::SvParam> = sv_module
+            .params
+            .iter()
+            .filter(|param| !param.local)
+            .collect();
+        let mut override_map = HashMap::<&str, &Value>::new();
+        for (name, value) in overrides {
+            if !overridable.iter().any(|param| param.name == *name) {
+                errors.push(format!(
+                    "Unknown parameter '{name}' on target module '{}'",
+                    sv_module.name
+                ));
+                continue;
+            }
+            if value.integer().is_none() {
+                errors.push(format!("Parameter '{name}' must be an integer"));
+                continue;
+            }
+            override_map.insert(name.as_str(), value);
+        }
+        for param in &overridable {
+            if !override_map.contains_key(param.name.as_str()) && !param.has_default {
+                errors.push(format!(
+                    "Missing required parameter '{}' on target module '{}'",
+                    param.name, sv_module.name
+                ));
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        let sv_overrides: Vec<(String, String)> = overrides
+            .iter()
+            .filter_map(|(name, value)| {
+                let literal = value
+                    .integer()
+                    .map(|int| int.to_string())
+                    .or_else(|| lucid_value_to_sv_literal(value))?;
+                Some((name.clone(), literal))
+            })
+            .collect();
+
+        let elaborated = if sv_overrides.is_empty() {
+            sv_module.clone()
+        } else {
+            let (sv_sources, sv_headers) = self.sv_context_sources_and_headers();
+            let lucid_stubs = self.lucid_stub_specs();
+            let extra_globals = self.synthetic_lucid_globals_source();
+            let Some(session) = SvElaborationSession::new_with_config(
+                &sv_sources,
+                &sv_headers,
+                &lucid_stubs,
+                &self.sv_defines,
+                &self.sv_include_dirs,
+                extra_globals.as_slice(),
+            ) else {
+                return Err(vec![format!(
+                    "Unable to elaborate SystemVerilog target module '{}'",
+                    sv_module.name
+                )]);
+            };
+            session
+                .elaborate_module_interface(&sv_module.name, &sv_overrides)
+                .ok_or_else(|| {
+                    vec![format!(
+                        "Unable to elaborate SystemVerilog target module '{}' with supplied parameter overrides",
+                        sv_module.name
+                    )]
+                })?
+        };
+
+        let (interface, structs) = sv_module_to_sim_interface(&elaborated);
+        Ok(SimInterface {
+            sv_module: elaborated.name,
             interface,
             structs,
         })
@@ -1744,6 +1913,12 @@ const fn is_sv_language(language: Language) -> bool {
 }
 
 fn module_interface(module: &SvModule) -> ModuleInterface {
+    let localparam_names: HashSet<&str> = module
+        .params
+        .iter()
+        .filter(|parameter| parameter.local)
+        .map(|parameter| parameter.name.as_str())
+        .collect();
     ModuleInterface {
         name: module.name.clone(),
         params: module
@@ -1752,6 +1927,7 @@ fn module_interface(module: &SvModule) -> ModuleInterface {
             .filter(|parameter| !parameter.local)
             .map(|parameter| ParamInfo {
                 name: parameter.name.clone(),
+                has_default: parameter.has_default,
                 default: parameter.default.as_ref().map(|value| {
                     Value::Bits(BitList::new(
                         value
@@ -1768,37 +1944,215 @@ fn module_interface(module: &SvModule) -> ModuleInterface {
         ports: module
             .ports
             .iter()
-            .map(|port| PortInfo {
-                name: port.name.clone(),
-                direction: match port.direction {
-                    SvDirection::Input => Direction::Input,
-                    SvDirection::Output => Direction::Output,
-                    SvDirection::InOut => Direction::InOut,
-                },
-                signed: port.signed,
-                width: if port.param_dependent {
-                    unknown_width(&port.ty)
+            .map(|port| {
+                let sv_dims_default_only = port.param_dependent
+                    && (port.dims_depend_on_local
+                        || port.dims.is_empty()
+                        || exprs_use_any_ident(&port.dims, &localparam_names)
+                        || exprs_use_any_ident(&port.unpacked_ranges, &localparam_names));
+                let sv_dims = if port.param_dependent {
+                    if !sv_dims_default_only {
+                        Some(port.dims.clone())
+                    } else {
+                        let concrete = sv_type_concrete_dims(&port.ty);
+                        (!concrete.is_empty()).then_some(concrete)
+                    }
                 } else {
-                    concrete_width(&port.ty)
-                },
-                sv_dims: port.param_dependent.then(|| port.dims.clone()),
+                    None
+                };
+                let sv_unpacked_dims = if sv_dims_default_only
+                    || exprs_use_any_ident(&port.unpacked_ranges, &localparam_names)
+                {
+                    sv_type_unpacked_ranges(&port.ty)
+                } else {
+                    port.unpacked_ranges.clone()
+                };
+                PortInfo {
+                    name: port.name.clone(),
+                    direction: match port.direction {
+                        SvDirection::Input => Direction::Input,
+                        SvDirection::Output => Direction::Output,
+                        SvDirection::InOut | SvDirection::Ref | SvDirection::Unspecified => {
+                            Direction::InOut
+                        }
+                    },
+                    signed: port.signed,
+                    width: if port.param_dependent {
+                        unknown_width(&port.ty)
+                    } else {
+                        concrete_width(&port.ty)
+                    },
+                    sv_dims,
+                    sv_unpacked_dims,
+                    sv_dims_default_only,
+                }
             })
             .collect(),
     }
 }
 
+fn exprs_use_any_ident(exprs: &[String], idents: &HashSet<&str>) -> bool {
+    if idents.is_empty() {
+        return false;
+    }
+    exprs.iter().any(|expr| {
+        let bytes = expr.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            if bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'_' {
+                let start = idx;
+                while idx < bytes.len()
+                    && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_')
+                {
+                    idx += 1;
+                }
+                if idents.contains(&expr[start..idx]) {
+                    return true;
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        false
+    })
+}
+
+fn sv_type_concrete_dims(ty: &SvType) -> Vec<String> {
+    let mut dims = Vec::new();
+    let mut current = ty;
+    loop {
+        match current {
+            SvType::Array { size, element, .. } => {
+                dims.push(size.to_string());
+                current = element;
+            }
+            SvType::Bits { width, range } => {
+                if *width > 1 || range.is_some() {
+                    dims.push(width.to_string());
+                }
+                break;
+            }
+            SvType::Struct { width, .. } => {
+                if *width > 1 {
+                    dims.push(width.to_string());
+                }
+                break;
+            }
+            SvType::Unknown => break,
+        }
+    }
+    dims
+}
+
+fn sv_type_unpacked_ranges(ty: &SvType) -> Vec<String> {
+    let mut ranges = Vec::new();
+    let mut current = ty;
+    while let SvType::Array {
+        range,
+        packed: false,
+        element,
+        ..
+    } = current
+    {
+        ranges.push(format!("[{}:{}]", range.left, range.right));
+        current = element;
+    }
+    ranges
+}
+
+fn sv_module_to_sim_interface(module: &SvModule) -> (ModuleInterface, Vec<StructType>) {
+    let mut structs = Vec::new();
+    let params = module
+        .params
+        .iter()
+        .filter(|parameter| !parameter.local)
+        .map(|parameter| ParamInfo {
+            name: parameter.name.clone(),
+            has_default: parameter.has_default,
+            default: parameter.default.as_ref().map(|value| {
+                Value::Bits(BitList::new(
+                    value
+                        .bits
+                        .iter()
+                        .map(|bit| if *bit { Bit::B1 } else { Bit::B0 })
+                        .collect(),
+                    value.signed,
+                ))
+            }),
+            has_constraint: false,
+        })
+        .collect();
+    let ports = module
+        .ports
+        .iter()
+        .map(|port| PortInfo {
+            name: port.name.clone(),
+            direction: match port.direction {
+                SvDirection::Input => Direction::Input,
+                SvDirection::Output => Direction::Output,
+                SvDirection::InOut | SvDirection::Ref | SvDirection::Unspecified => {
+                    Direction::InOut
+                }
+            },
+            signed: port.signed,
+            width: sv_type_to_sim_width(&port.ty, &mut structs),
+            sv_dims: None,
+            sv_unpacked_dims: port.unpacked_ranges.clone(),
+            sv_dims_default_only: false,
+        })
+        .collect();
+    (
+        ModuleInterface {
+            name: module.name.clone(),
+            params,
+            ports,
+        },
+        structs,
+    )
+}
+
+fn sv_type_to_sim_width(ty: &SvType, structs: &mut Vec<StructType>) -> Width {
+    match ty {
+        SvType::Bits { width, .. } => Width::Bits(*width),
+        SvType::Array { size, element, .. } => {
+            Width::Array(*size, Box::new(sv_type_to_sim_width(element, structs)))
+        }
+        SvType::Struct { name, members, .. } => {
+            let member_list = members
+                .iter()
+                .map(|(member_name, member_ty)| StructMember {
+                    name: member_name.clone(),
+                    width: sv_type_to_sim_width(member_ty, structs),
+                    signed: false,
+                    scalar: None,
+                })
+                .collect();
+            let id = structs.len() as u32;
+            structs.push(StructType {
+                id,
+                name: name.clone().unwrap_or_else(|| format!("sv_struct_{id}")),
+                members: member_list,
+            });
+            Width::Struct(id)
+        }
+        SvType::Unknown => Width::Unknown,
+    }
+}
+
 fn concrete_width(ty: &SvType) -> Width {
     match ty {
-        SvType::Bits(width) => Width::Bits(*width),
-        SvType::Array(size, element) => Width::Array(*size, Box::new(concrete_width(element))),
+        SvType::Bits { width, .. } | SvType::Struct { width, .. } => Width::Bits(*width),
+        SvType::Array { size, element, .. } => {
+            Width::Array(*size, Box::new(concrete_width(element)))
+        }
         SvType::Unknown => Width::Unknown,
     }
 }
 
 fn unknown_width(ty: &SvType) -> Width {
     match ty {
-        SvType::Bits(_) | SvType::Unknown => Width::UnknownBits,
-        SvType::Array(_, element) => Width::UnknownArray(Box::new(concrete_width(element))),
+        SvType::Bits { .. } | SvType::Struct { .. } | SvType::Unknown => Width::UnknownBits,
+        SvType::Array { element, .. } => Width::UnknownArray(Box::new(concrete_width(element))),
     }
 }
 

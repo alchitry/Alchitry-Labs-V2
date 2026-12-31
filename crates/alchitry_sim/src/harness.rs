@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex, OnceLock, PoisonError, atomic::AtomicBool},
 };
 
-use alchitry_constraints::PortDirection;
+use alchitry_constraints::{NativePortType, PortDirection};
 use alchitry_toolchain::{Toolchain, process::ProcessError};
 use sha2::{Digest, Sha256};
 
@@ -86,12 +86,22 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
 
     // Declare nets/regs for every top-module port.
     let mut input_list = Vec::<(usize, String, u32)>::new();
+    let mut unpacked_ports = Vec::<(&crate::interactive::PortDecl, UnpackedPortShape)>::new();
     for port in &binding.ports {
         let width = port.bits.max(1);
         let range = if width > 1 {
             format!("[{}:0] ", width - 1)
         } else {
             String::new()
+        };
+        let is_unpacked = if let Some(shape) = &port.sv_shape
+            && shape.has_unpacked()
+            && let Some(unpacked) = split_unpacked_sv_dims(shape, u64::from(width))
+        {
+            unpacked_ports.push((port, unpacked));
+            true
+        } else {
+            false
         };
         if port.sv_name == binding.clock {
             writeln!(sv, "    logic p_{} = 1'b0;", port.sv_name).unwrap();
@@ -109,9 +119,39 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
                 "'0"
             };
             writeln!(sv, "    logic {range}p_{} = {initial};", port.sv_name).unwrap();
+        } else if port.direction == PortDirection::InOut || is_unpacked {
+            writeln!(sv, "    wire {range}p_{};", port.sv_name).unwrap();
         } else {
             writeln!(sv, "    logic {range}p_{};", port.sv_name).unwrap();
         }
+    }
+
+    // Bridge any unpacked native-SV array ports between flat `p_<name>` and unpacked `dut_<name>`.
+    let mut dut_port_expr = HashMap::<String, String>::new();
+    for (port, unpacked) in &unpacked_ports {
+        let elem_range = if unpacked.packed_dims.is_empty() {
+            String::new()
+        } else {
+            let dims: String = unpacked
+                .packed_dims
+                .iter()
+                .map(|(left, right)| format!("[{left}:{right}]"))
+                .collect();
+            format!("{dims} ")
+        };
+        let dim_suffix: String = unpacked
+            .unpacked_dims
+            .iter()
+            .map(|(left, right)| format!("[{left}:{right}]"))
+            .collect();
+        writeln!(
+            sv,
+            "    wire {elem_range}dut_{} {dim_suffix};",
+            port.sv_name
+        )
+        .unwrap();
+        emit_unpacked_port_bridge(&mut sv, port, &binding.clock, unpacked);
+        dut_port_expr.insert(port.sv_name.clone(), format!("dut_{}", port.sv_name));
     }
 
     // Shadow registers for delta-encoded VCD waveform capture.
@@ -133,7 +173,11 @@ pub fn generate_harness_sv(binding: &BoardBinding) -> (String, BTreeMap<String, 
         } else {
             ","
         };
-        writeln!(sv, "        .{}(p_{}){comma}", port.sv_name, port.sv_name).unwrap();
+        let connected = dut_port_expr
+            .get(&port.sv_name)
+            .cloned()
+            .unwrap_or_else(|| format!("p_{}", port.sv_name));
+        writeln!(sv, "        .{}({connected}){comma}", port.sv_name).unwrap();
     }
     writeln!(sv, "    );").unwrap();
 
@@ -700,6 +744,166 @@ fn bit_expr(bit_ref: &BitRef, binding: &BoardBinding) -> String {
     }
 }
 
+struct UnpackedPortShape {
+    unpacked_dims: Vec<(i64, i64)>,
+    packed_dims: Vec<(i64, i64)>,
+    elem_bits: u64,
+}
+
+fn split_unpacked_sv_dims(shape: &NativePortType, expected_bits: u64) -> Option<UnpackedPortShape> {
+    let mut unpacked_dims = Vec::new();
+    let mut total_elems = 1u64;
+    let mut current = shape;
+    while let NativePortType::Array {
+        left,
+        right,
+        packed: false,
+        element,
+    } = current
+    {
+        let len = left.abs_diff(*right).checked_add(1)?;
+        total_elems = total_elems.checked_mul(len)?;
+        unpacked_dims.push((*left, *right));
+        current = element;
+    }
+    if unpacked_dims.is_empty() || current.has_unpacked() {
+        return None;
+    }
+    let elem_bits = current.bit_count()?;
+    if elem_bits == 0 || total_elems.checked_mul(elem_bits)? != expected_bits {
+        return None;
+    }
+
+    let mut packed_dims = Vec::new();
+    let mut elem = current;
+    loop {
+        match elem {
+            NativePortType::Array {
+                left,
+                right,
+                packed: true,
+                element,
+            } => {
+                packed_dims.push((*left, *right));
+                elem = element;
+            }
+            NativePortType::Bits {
+                range: Some((left, right)),
+                ..
+            } => {
+                packed_dims.push((*left, *right));
+                break;
+            }
+            NativePortType::Bits { width, range: None } => {
+                if *width > 1 {
+                    packed_dims.push((i64::from(*width) - 1, 0));
+                }
+                break;
+            }
+            NativePortType::Struct(_) => {
+                let struct_bits = elem.bit_count()?;
+                if struct_bits > 1 {
+                    packed_dims.push((i64::try_from(struct_bits - 1).ok()?, 0));
+                }
+                break;
+            }
+            NativePortType::Array { packed: false, .. } | NativePortType::Unknown => {
+                return None;
+            }
+        }
+    }
+
+    Some(UnpackedPortShape {
+        unpacked_dims,
+        packed_dims,
+        elem_bits,
+    })
+}
+
+fn emit_unpacked_port_bridge(
+    sv: &mut String,
+    port: &crate::interactive::PortDecl,
+    clock_port: &str,
+    shape: &UnpackedPortShape,
+) {
+    let dim_count = shape.unpacked_dims.len();
+    for k in 0..dim_count {
+        writeln!(sv, "    genvar _g_{}_{k};", port.sv_name).unwrap();
+    }
+
+    let mut strides = vec![0u64; dim_count];
+    let mut stride = shape.elem_bits;
+    for (k, (left, right)) in shape.unpacked_dims.iter().enumerate().rev() {
+        strides[k] = stride;
+        stride = stride.saturating_mul(left.abs_diff(*right).saturating_add(1));
+    }
+
+    writeln!(sv, "    generate").unwrap();
+    for (k, (left, right)) in shape.unpacked_dims.iter().enumerate() {
+        let len = left.abs_diff(*right) + 1;
+        let g = format!("_g_{}_{k}", port.sv_name);
+        let ind = "    ".repeat(k + 2);
+        writeln!(
+            sv,
+            "{ind}for ({g} = 0; {g} < {len}; {g} = {g} + 1) begin : g_{}_{k}",
+            port.sv_name
+        )
+        .unwrap();
+    }
+
+    let mut dut_indices = String::new();
+    for (k, &(left, right)) in shape.unpacked_dims.iter().enumerate() {
+        let g = format!("_g_{}_{k}", port.sv_name);
+        if left >= right {
+            if right == 0 {
+                write!(dut_indices, "[{g}]").unwrap();
+            } else if right > 0 {
+                write!(dut_indices, "[{right} + {g}]").unwrap();
+            } else {
+                write!(dut_indices, "[({right}) + {g}]").unwrap();
+            }
+        } else if right >= 0 {
+            write!(dut_indices, "[{right} - {g}]").unwrap();
+        } else {
+            write!(dut_indices, "[({right}) - {g}]").unwrap();
+        }
+    }
+    let dut_expr = format!("dut_{}{dut_indices}", port.sv_name);
+
+    let offset_terms: Vec<String> = strides
+        .iter()
+        .enumerate()
+        .map(|(k, &s)| {
+            let g = format!("_g_{}_{k}", port.sv_name);
+            if s == 1 { g } else { format!("({g} * {s})") }
+        })
+        .collect();
+    let bit_offset = offset_terms.join(" + ");
+    let flat_expr = if port.bits <= 1 {
+        format!("p_{}", port.sv_name)
+    } else if shape.elem_bits == 1 {
+        format!("p_{}[{bit_offset}]", port.sv_name)
+    } else if offset_terms.len() == 1 {
+        format!("p_{}[{bit_offset} +: {}]", port.sv_name, shape.elem_bits)
+    } else {
+        format!("p_{}[({bit_offset}) +: {}]", port.sv_name, shape.elem_bits)
+    };
+
+    let body_ind = "    ".repeat(dim_count + 2);
+    let is_tb_driven = port.sv_name == clock_port || port.direction == PortDirection::Input;
+    if is_tb_driven {
+        writeln!(sv, "{body_ind}assign {dut_expr} = {flat_expr};").unwrap();
+    } else {
+        writeln!(sv, "{body_ind}assign {flat_expr} = {dut_expr};").unwrap();
+    }
+
+    for k in (0..dim_count).rev() {
+        let ind = "    ".repeat(k + 2);
+        writeln!(sv, "{ind}end").unwrap();
+    }
+    writeln!(sv, "    endgenerate").unwrap();
+}
+
 fn cache_dir_mutex(cache_dir: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
@@ -878,36 +1082,42 @@ mod tests {
                 sv_name: "clk".to_owned(),
                 direction: PortDirection::Input,
                 bits: 1,
+                sv_shape: None,
             },
             PortDecl {
                 lucid_name: "en".to_owned(),
                 sv_name: "en".to_owned(),
                 direction: PortDirection::Input,
                 bits: 1,
+                sv_shape: None,
             },
             PortDecl {
                 lucid_name: "bus".to_owned(),
                 sv_name: "bus".to_owned(),
                 direction: PortDirection::Input,
                 bits: 8,
+                sv_shape: None,
             },
             PortDecl {
                 lucid_name: "wide".to_owned(),
                 sv_name: "wide".to_owned(),
                 direction: PortDirection::Input,
                 bits: 80,
+                sv_shape: None,
             },
             PortDecl {
                 lucid_name: "led".to_owned(),
                 sv_name: "led".to_owned(),
                 direction: PortDirection::Output,
                 bits: 8,
+                sv_shape: None,
             },
             PortDecl {
                 lucid_name: "single_out".to_owned(),
                 sv_name: "single_out".to_owned(),
                 direction: PortDirection::Output,
                 bits: 1,
+                sv_shape: None,
             },
         ];
         if let Some((ref rst_name, _)) = reset {
@@ -918,6 +1128,7 @@ mod tests {
                     sv_name: rst_name.clone(),
                     direction: PortDirection::Input,
                     bits: 1,
+                    sv_shape: None,
                 },
             );
         }
@@ -1019,12 +1230,14 @@ mod tests {
             sv_name: "usb_rx".to_owned(),
             direction: PortDirection::Input,
             bits: 1,
+            sv_shape: None,
         });
         binding.ports.push(PortDecl {
             lucid_name: "usb_tx".to_owned(),
             sv_name: "usb_tx".to_owned(),
             direction: PortDirection::Output,
             bits: 1,
+            sv_shape: None,
         });
         binding.uart = Some(UartBinding {
             rx: Some(BitRef {
@@ -1049,6 +1262,214 @@ mod tests {
         );
         assert!(sv.contains("uart_tx_state"), "{sv}");
         assert!(sv.contains("$display(\"U %02x\", uart_tx_byte)"), "{sv}");
+    }
+
+    #[test]
+    fn generate_harness_sv_bridges_unpacked_and_inout_native_sv_ports() {
+        use alchitry_constraints::NativePortType;
+
+        let binding = BoardBinding {
+            board: None,
+            top_module: "sv_top".to_owned(),
+            sv_top_module: "sv_top".to_owned(),
+            ports: vec![
+                PortDecl {
+                    lucid_name: "clk".to_owned(),
+                    sv_name: "clk".to_owned(),
+                    direction: PortDirection::Input,
+                    bits: 1,
+                    sv_shape: Some(NativePortType::Bits {
+                        width: 1,
+                        range: None,
+                    }),
+                },
+                PortDecl {
+                    lucid_name: "io_dip".to_owned(),
+                    sv_name: "io_dip".to_owned(),
+                    direction: PortDirection::Input,
+                    bits: 24,
+                    sv_shape: Some(NativePortType::Array {
+                        left: 0,
+                        right: 2,
+                        packed: false,
+                        element: Box::new(NativePortType::Bits {
+                            width: 8,
+                            range: Some((7, 0)),
+                        }),
+                    }),
+                },
+                PortDecl {
+                    lucid_name: "io_led".to_owned(),
+                    sv_name: "io_led".to_owned(),
+                    direction: PortDirection::Output,
+                    bits: 24,
+                    sv_shape: Some(NativePortType::Array {
+                        left: 0,
+                        right: 2,
+                        packed: false,
+                        element: Box::new(NativePortType::Bits {
+                            width: 8,
+                            range: Some((7, 0)),
+                        }),
+                    }),
+                },
+                PortDecl {
+                    lucid_name: "mat".to_owned(),
+                    sv_name: "mat".to_owned(),
+                    direction: PortDirection::Output,
+                    bits: 16,
+                    sv_shape: Some(NativePortType::Array {
+                        left: 1,
+                        right: 0,
+                        packed: false,
+                        element: Box::new(NativePortType::Array {
+                            left: 7,
+                            right: 4,
+                            packed: false,
+                            element: Box::new(NativePortType::Bits {
+                                width: 2,
+                                range: Some((1, 0)),
+                            }),
+                        }),
+                    }),
+                },
+                PortDecl {
+                    lucid_name: "packed2d".to_owned(),
+                    sv_name: "packed2d".to_owned(),
+                    direction: PortDirection::Output,
+                    bits: 16,
+                    sv_shape: Some(NativePortType::Array {
+                        left: 1,
+                        right: 0,
+                        packed: true,
+                        element: Box::new(NativePortType::Bits {
+                            width: 8,
+                            range: Some((7, 0)),
+                        }),
+                    }),
+                },
+                PortDecl {
+                    lucid_name: "pkts".to_owned(),
+                    sv_name: "pkts".to_owned(),
+                    direction: PortDirection::Output,
+                    bits: 48,
+                    sv_shape: Some(NativePortType::Array {
+                        left: 0,
+                        right: 2,
+                        packed: false,
+                        element: Box::new(NativePortType::Array {
+                            left: 1,
+                            right: 0,
+                            packed: true,
+                            element: Box::new(NativePortType::Struct(vec![
+                                (
+                                    "hi".to_owned(),
+                                    NativePortType::Bits {
+                                        width: 4,
+                                        range: Some((3, 0)),
+                                    },
+                                ),
+                                (
+                                    "lo".to_owned(),
+                                    NativePortType::Bits {
+                                        width: 4,
+                                        range: Some((3, 0)),
+                                    },
+                                ),
+                            ])),
+                        }),
+                    }),
+                },
+                PortDecl {
+                    lucid_name: "flags".to_owned(),
+                    sv_name: "flags".to_owned(),
+                    direction: PortDirection::Output,
+                    bits: 6,
+                    sv_shape: Some(NativePortType::Array {
+                        left: 0,
+                        right: 2,
+                        packed: false,
+                        element: Box::new(NativePortType::Array {
+                            left: 1,
+                            right: 0,
+                            packed: true,
+                            element: Box::new(NativePortType::Struct(vec![(
+                                "en".to_owned(),
+                                NativePortType::Bits {
+                                    width: 1,
+                                    range: None,
+                                },
+                            )])),
+                        }),
+                    }),
+                },
+                PortDecl {
+                    lucid_name: "gpio".to_owned(),
+                    sv_name: "gpio".to_owned(),
+                    direction: PortDirection::InOut,
+                    bits: 4,
+                    sv_shape: Some(NativePortType::Bits {
+                        width: 4,
+                        range: Some((7, 4)),
+                    }),
+                },
+            ],
+            clock: "clk".to_owned(),
+            reset: None,
+            leds: Default::default(),
+            io: None,
+            uart: None,
+        };
+
+        let (sv, inputs) = generate_harness_sv(&binding);
+        assert!(inputs.contains_key("io_dip"), "{inputs:?}");
+        // Unpacked input keeps flat `logic p_io_dip` and drives `dut_io_dip`.
+        assert!(sv.contains("logic [23:0] p_io_dip = '0;"), "{sv}");
+        assert!(sv.contains("wire [7:0] dut_io_dip [0:2];"), "{sv}");
+        assert!(
+            sv.contains("assign dut_io_dip[2 - _g_io_dip_0] = p_io_dip[(_g_io_dip_0 * 8) +: 8];"),
+            "{sv}"
+        );
+        assert!(sv.contains(".io_dip(dut_io_dip)"), "{sv}");
+
+        // Unpacked output uses `wire p_io_led` driven from `dut_io_led`.
+        assert!(sv.contains("wire [23:0] p_io_led;"), "{sv}");
+        assert!(sv.contains("wire [7:0] dut_io_led [0:2];"), "{sv}");
+        assert!(
+            sv.contains("assign p_io_led[(_g_io_led_0 * 8) +: 8] = dut_io_led[2 - _g_io_led_0];"),
+            "{sv}"
+        );
+        assert!(sv.contains(".io_led(dut_io_led)"), "{sv}");
+
+        // 2D unpacked with offset bounds [1:0][7:4] uses nested generate loops.
+        assert!(sv.contains("wire [1:0] dut_mat [1:0][7:4];"), "{sv}");
+        assert!(
+            sv.contains("assign p_mat[((_g_mat_0 * 8) + (_g_mat_1 * 2)) +: 2] = dut_mat[_g_mat_0][4 + _g_mat_1];"),
+            "{sv}"
+        );
+
+        // 2D packed stays directly connected to `p_packed2d` without bridge wire.
+        assert!(sv.contains("logic [15:0] p_packed2d;"), "{sv}");
+        assert!(sv.contains(".packed2d(p_packed2d)"), "{sv}");
+        assert!(!sv.contains("dut_packed2d"), "{sv}");
+
+        // Unpacked array of packed array of packed structs uses each struct's own bit width.
+        assert!(sv.contains("wire [47:0] p_pkts;"), "{sv}");
+        assert!(sv.contains("wire [1:0][7:0] dut_pkts [0:2];"), "{sv}");
+        assert!(
+            sv.contains("assign p_pkts[(_g_pkts_0 * 16) +: 16] = dut_pkts[2 - _g_pkts_0];"),
+            "{sv}"
+        );
+        assert!(sv.contains("wire [5:0] p_flags;"), "{sv}");
+        assert!(sv.contains("wire [1:0] dut_flags [0:2];"), "{sv}");
+        assert!(
+            sv.contains("assign p_flags[(_g_flags_0 * 2) +: 2] = dut_flags[2 - _g_flags_0];"),
+            "{sv}"
+        );
+
+        // InOut port uses `wire`.
+        assert!(sv.contains("wire [3:0] p_gpio;"), "{sv}");
+        assert!(sv.contains(".gpio(p_gpio)"), "{sv}");
     }
 
     #[test]

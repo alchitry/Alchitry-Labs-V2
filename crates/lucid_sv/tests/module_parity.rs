@@ -179,14 +179,14 @@ fn concrete_parameter_instances_match_sv_parameter_constant_and_port_types() {
                         .find(|sv_port| sv_port.name == port.name)
                         .is_some_and(|sv_port| {
                             let actual_width = match &sv_port.ty {
-                                SvType::Bits(width) => Width::Bits(*width),
-                                SvType::Array(size, element) => match element.as_ref() {
-                                    SvType::Bits(width) => {
+                                SvType::Bits { width, .. } => Width::Bits(*width),
+                                SvType::Array { size, element, .. } => match element.as_ref() {
+                                    SvType::Bits { width, .. } => {
                                         Width::Array(*size, Box::new(Width::Bits(*width)))
                                     }
                                     _ => return false,
                                 },
-                                SvType::Unknown => Width::Unknown,
+                                SvType::Struct { .. } | SvType::Unknown => Width::Unknown,
                             };
                             actual_width == port.width
                         })
@@ -217,12 +217,14 @@ fn concrete_parameter_instances_match_sv_parameter_constant_and_port_types() {
                 .unwrap_or_else(|| panic!("missing SV port {} at {}", port.name, node.path));
             let expected_width = port.width.clone();
             let actual_width = match &sv_port.ty {
-                SvType::Bits(width) => Width::Bits(*width),
-                SvType::Array(size, element) => match element.as_ref() {
-                    SvType::Bits(width) => Width::Array(*size, Box::new(Width::Bits(*width))),
+                SvType::Bits { width, .. } => Width::Bits(*width),
+                SvType::Array { size, element, .. } => match element.as_ref() {
+                    SvType::Bits { width, .. } => {
+                        Width::Array(*size, Box::new(Width::Bits(*width)))
+                    }
                     _ => panic!("unsupported SV port type {:?}", sv_port.ty),
                 },
-                SvType::Unknown => Width::Unknown,
+                SvType::Struct { .. } | SvType::Unknown => Width::Unknown,
             };
             assert_eq!(
                 actual_width, expected_width,
@@ -317,9 +319,12 @@ fn library_counter_defaults_and_interface_match_its_translated_module() {
             .find(|sv_port| sv_port.name == port.name)
             .unwrap_or_else(|| panic!("missing SV port {}", port.name));
         assert_eq!(
-            actual.ty,
+            match actual.ty {
+                SvType::Bits { width, .. } => width,
+                ref other => panic!("unexpected SV counter port type {other:?}"),
+            },
             match port.width {
-                Width::Bits(width) => SvType::Bits(width),
+                Width::Bits(width) => width,
                 ref width => panic!("unexpected Lucid counter width {width:?}"),
             },
             "counter port {}",
@@ -592,11 +597,7 @@ fn assert_bits(expected: &ExprInfo, actual: &SvBits, description: &str) {
 }
 
 fn sv_type_bit_count(ty: &SvType) -> Option<u32> {
-    match ty {
-        SvType::Bits(width) => Some(*width),
-        SvType::Array(size, element) => sv_type_bit_count(element)?.checked_mul(*size),
-        SvType::Unknown => None,
-    }
+    ty.bit_count()
 }
 
 fn lucid_type_bit_count(width: &Width) -> Option<u32> {

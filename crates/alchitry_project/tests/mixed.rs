@@ -727,3 +727,450 @@ fn alp_loads_optional_sv_defines_and_include_dirs() {
 
     let _ = std::fs::remove_dir_all(&temp);
 }
+
+#[test]
+fn sv_top_module_preserves_parameterized_ports_bounds_and_invalidates_constraints() {
+    let mut workspace = Workspace::new();
+    workspace.set_lint_enabled(false);
+    workspace.set_board(Some(alchitry_boards::Board::Au));
+    let sv_top_v1 = r#"typedef struct packed {
+    logic [1:0] hi;
+    logic [1:0] lo;
+} pair_t;
+
+module top #(
+    parameter int W = 4
+) (
+    output logic [W+3:4] bus,
+    output logic [7:0] io_led [0:1],
+    output pair_t pkt
+);
+    assign bus = '0;
+    assign io_led = '{default: '0};
+    assign pkt = '0;
+endmodule
+"#;
+    workspace
+        .upsert_file("src/top.sv", sv_top_v1, FileRole::Source)
+        .unwrap();
+    workspace
+        .upsert_file(
+            "constraint/pins.acf",
+            "\
+STANDARD(LVCMOS33) {
+    pin bus[4] A2
+    pin bus[7] A3
+    pin io_led[0][0] A11
+    pin io_led[1][7] A5
+    pin pkt.hi[1] A6
+    pin pkt.lo[0] A8
+}
+",
+            FileRole::Source,
+        )
+        .unwrap();
+    workspace.set_top(Some("top".to_owned()));
+
+    let top_ports = workspace.top_ports().expect("SV top ports");
+    assert!(top_ports.is_native_sv());
+    assert_eq!(top_ports.get("bus").unwrap().width.bit_count(), Some(4));
+    assert_eq!(top_ports.get("io_led").unwrap().width.bit_count(), Some(16));
+    assert_eq!(top_ports.get("pkt").unwrap().width.bit_count(), Some(4));
+
+    let acf_errors: Vec<_> = workspace
+        .diagnostics()
+        .into_iter()
+        .filter(|d| {
+            d.origin == Origin::Constraint && d.severity == alchitry_diagnostics::Severity::Error
+        })
+        .collect();
+    assert!(acf_errors.is_empty(), "{acf_errors:#?}");
+
+    let xdc = alchitry_constraints::to_xdc(&workspace.constraint_set(), &top_ports, 4);
+    assert!(xdc.contains("{bus[4]}"), "{xdc}");
+    assert!(xdc.contains("{bus[7]}"), "{xdc}");
+    assert!(xdc.contains("{io_led[0][0]}"), "{xdc}");
+    assert!(xdc.contains("{io_led[1][7]}"), "{xdc}");
+    // pair_t: hi[1] is bit 3, lo[0] is bit 0.
+    assert!(xdc.contains("{pkt[3]}"), "{xdc}");
+    assert!(xdc.contains("{pkt[0]}"), "{xdc}");
+
+    // Shrinking parameter default from W=4 to W=2 must invalidate cached ACF checks
+    // and immediately flag bus[7] as out of bounds (valid range 4..=5).
+    let sv_top_v2 = sv_top_v1.replace("parameter int W = 4", "parameter int W = 2");
+    workspace
+        .upsert_file("src/top.sv", sv_top_v2, FileRole::Source)
+        .unwrap();
+    let updated_errors: Vec<_> = workspace
+        .diagnostics()
+        .into_iter()
+        .filter(|d| d.origin == Origin::Constraint && d.code == "C0301")
+        .collect();
+    assert_eq!(updated_errors.len(), 1, "{updated_errors:#?}");
+    assert!(
+        updated_errors[0].message.contains("4..=5"),
+        "{updated_errors:#?}"
+    );
+}
+
+#[test]
+fn lucid_instantiating_sv_handles_unpacked_ports_inout_wire_localparam_and_non_bit_defaults() {
+    let sv = r#"module sv_child #(
+    parameter real GAIN = 1.5,
+    parameter string MODE = "FAST",
+    parameter type T = logic [3:0],
+    parameter int W = 8
+) (
+    input  logic clk,
+    input  logic [HALF-1:0] arr [0:1],
+    inout  wire  [1:0] bidir,
+    output T out_t
+);
+    localparam int HALF = W / 2;
+    assign out_t = arr[0];
+endmodule
+"#;
+    let lucid = r#"module top (
+    input clk,
+    input a[4],
+    input b[4],
+    output y[4]
+) {
+    sv_child u (.clk(clk))
+    always {
+        u.arr[0] = a
+        u.arr[1] = b
+        u.bidir = 2bz
+        y = u.out_t
+    }
+}
+"#;
+    let (mut workspace, _, _) = workspace_with_lucid_and_sv(lucid, sv);
+    workspace.set_top(Some("top".to_owned()));
+
+    let errors: Vec<_> = workspace
+        .diagnostics()
+        .into_iter()
+        .filter(|d| d.severity == alchitry_diagnostics::Severity::Error)
+        .collect();
+    assert!(
+        errors.is_empty(),
+        "expected no false L0402 or width errors, got: {errors:#?}"
+    );
+
+    let translation = workspace.translate();
+    let top_sv = translation
+        .files
+        .iter()
+        .find(|f| f.name == "top.sv")
+        .expect("translated top.sv");
+    assert!(
+        top_sv.text.contains("logic [3:0] M_u_arr [0:1];"),
+        "expected unpacked dimensions after net name (and no leaked localparam HALF):\n{}",
+        top_sv.text
+    );
+    assert!(
+        top_sv.text.contains("logic [3:0] M_u_out_t;"),
+        "expected default concrete width for parameter type port:\n{}",
+        top_sv.text
+    );
+    assert!(
+        top_sv.text.contains("wire [1:0] M_u_bidir;")
+            && top_sv.text.contains("logic [1:0] IO_M_u_bidir;")
+            && top_sv.text.contains("assign M_u_bidir = IO_M_u_bidir;")
+            && top_sv.text.contains("IO_M_u_bidir = 2'bzz;"),
+        "expected wire net + IO_ logic driver for external SV inout:\n{}",
+        top_sv.text
+    );
+}
+
+#[test]
+fn sv_instantiating_lucid_reserved_keyword_module_and_port_monomorphizes_and_builds_hierarchy() {
+    let lucid = r#"module byte #(
+    WIDTH = 4 : WIDTH > 0
+) (
+    input clk,
+    output logic[WIDTH]
+) {
+    always {
+        if (WIDTH > 4) {
+            logic = WIDTHx{1b1}
+        } else {
+            logic = 0
+        }
+    }
+}
+"#;
+    let sv = r#"module top (
+    input  logic clk,
+    output logic [7:0] out
+);
+    L_byte #(.WIDTH(8)) u0 (
+        .clk(clk),
+        .L_logic(out)
+    );
+endmodule
+"#;
+    let (mut workspace, _, _) = workspace_with_lucid_and_sv(lucid, sv);
+    workspace.set_top(Some("top".to_owned()));
+
+    let errors: Vec<_> = workspace
+        .diagnostics()
+        .into_iter()
+        .filter(|d| d.severity == alchitry_diagnostics::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+
+    let translation = workspace.translate();
+    let wrapper = translation
+        .files
+        .iter()
+        .find(|f| f.name == "L_byte.sv")
+        .expect("expected SV dispatch wrapper L_byte.sv");
+    assert!(
+        wrapper.text.contains("module L_byte #(") && wrapper.text.contains("L_logic"),
+        "{}",
+        wrapper.text
+    );
+    assert!(
+        wrapper.text.contains("(WIDTH == 8)"),
+        "expected monomorphized dispatch branch for WIDTH == 8:\n{}",
+        wrapper.text
+    );
+
+    let hierarchy = workspace.design_hierarchy_with_resolved_widths();
+    let root = hierarchy.root.as_ref().expect("hierarchy root");
+    assert_eq!(root.module_name, "top");
+    let u0 = root
+        .children
+        .iter()
+        .find(|c| c.instance_name == "u0")
+        .expect("u0 Lucid child in SV top hierarchy");
+    assert_eq!(u0.module_name, "byte");
+    let u0_widths = hierarchy
+        .resolved_signal_widths
+        .get("u0")
+        .expect("resolved widths for u0");
+    assert_eq!(u0_widths.get("logic").map(String::as_str), Some("[8]"));
+}
+
+#[test]
+fn lucid_overriding_sv_localparam_and_param_typedef_elaborates_exact_widths() {
+    let sv = r#"module sv_derived #(
+    parameter int W = 8,
+    localparam int HALF = W / 2
+) (
+    input  logic [HALF-1:0] arr [0:1],
+    output logic [W-1:0] word_out
+);
+    assign word_out = {arr[1], arr[0]};
+endmodule
+
+module sv_typedef_child #(
+    parameter int W = 8
+) (
+    in_word,
+    out_word
+);
+    typedef logic [W-1:0] word_t;
+    input  word_t in_word;
+    output word_t out_word;
+    assign out_word = ~in_word;
+endmodule
+"#;
+    let lucid = r#"module wrap #(
+    P = 8
+) (
+    input  a[2][P/2],
+    output b[P],
+    output c[P]
+) {
+    sv_derived u0(#W(P))
+    sv_typedef_child u1(#W(P))
+    always {
+        u0.arr = a
+        b = u0.word_out
+        u1.in_word = u0.word_out
+        c = u1.out_word
+    }
+}
+
+module top (
+    input  a[2][8],
+    output b[16],
+    output c[16]
+) {
+    wrap w(#P(16))
+    always {
+        w.a = a
+        b = w.b
+        c = w.c
+    }
+}
+"#;
+    let (mut workspace, _, _) = workspace_with_lucid_and_sv(lucid, sv);
+    workspace.set_top(Some("top".to_owned()));
+
+    let errors: Vec<_> = workspace
+        .diagnostics()
+        .into_iter()
+        .filter(|d| d.severity == alchitry_diagnostics::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+
+    let translation = workspace.translate();
+    assert!(
+        translation.diagnostics.is_empty(),
+        "expected clean translation, got: {:#?}",
+        translation.diagnostics
+    );
+    let wrap_sv = translation
+        .files
+        .iter()
+        .find(|f| f.name.starts_with("wrap") && f.name.ends_with(".sv"))
+        .expect("translated wrap SV file");
+    assert!(
+        wrap_sv.text.contains("logic [7:0] M_u0_arr [0:1];"),
+        "expected overridden HALF=8 net width for arr:\n{}",
+        wrap_sv.text
+    );
+    assert!(
+        wrap_sv.text.contains("logic [15:0] M_u1_in_word;")
+            && wrap_sv.text.contains("logic [15:0] M_u1_out_word;"),
+        "expected overridden W=16 net widths for typedef ports:\n{}",
+        wrap_sv.text
+    );
+}
+
+#[test]
+fn lucid_instantiating_sv_typedef_and_struct_unpacked_arrays_preserves_element_width() {
+    let sv = r#"typedef logic [7:0] byte_t;
+typedef struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+} pkt_t;
+
+module sv_arr #(
+    parameter int N = 2
+) (
+    input  byte_t arr [0:N-1],
+    output pkt_t  pkts [0:N-1],
+    input  int    words [0:N-1]
+);
+    always_comb begin
+        for (int i = 0; i < N; i++) begin
+            pkts[i] = pkt_t'(arr[i] ^ words[i][7:0]);
+        end
+    end
+endmodule
+"#;
+    let lucid = r#"module top (
+    input  bytes_def[2][8],
+    input  words_def[2][32],
+    output out_def[2][8],
+    input  bytes_ov[4][8],
+    input  words_ov[4][32],
+    output out_ov[4][8]
+) {
+    sv_arr u_def
+    sv_arr u_ov(#N(4))
+    always {
+        u_def.arr = bytes_def
+        u_def.words = words_def
+        out_def = u_def.pkts
+        u_ov.arr = bytes_ov
+        u_ov.words = words_ov
+        out_ov = u_ov.pkts
+    }
+}
+"#;
+    let (mut workspace, _, _) = workspace_with_lucid_and_sv(lucid, sv);
+    workspace.set_top(Some("top".to_owned()));
+
+    let errors: Vec<_> = workspace
+        .diagnostics()
+        .into_iter()
+        .filter(|d| d.severity == alchitry_diagnostics::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+
+    let translation = workspace.translate();
+    assert!(
+        translation.diagnostics.is_empty(),
+        "expected clean translation, got: {:#?}",
+        translation.diagnostics
+    );
+    let top_sv = translation
+        .files
+        .iter()
+        .find(|f| f.name == "top.sv")
+        .expect("top.sv");
+    assert!(
+        top_sv
+            .text
+            .contains("logic [7:0] M_u_def_arr [0:_MP_u_def_N-1];")
+            && top_sv
+                .text
+                .contains("logic [7:0] M_u_def_pkts [0:_MP_u_def_N-1];")
+            && top_sv
+                .text
+                .contains("logic signed [31:0] M_u_def_words [0:_MP_u_def_N-1];"),
+        "expected preserved typedef/struct/int element widths on default SV unpacked arrays:\n{}",
+        top_sv.text
+    );
+    assert!(
+        top_sv
+            .text
+            .contains("logic [7:0] M_u_ov_arr [0:_MP_u_ov_N-1];")
+            && top_sv
+                .text
+                .contains("logic [7:0] M_u_ov_pkts [0:_MP_u_ov_N-1];")
+            && top_sv
+                .text
+                .contains("logic signed [31:0] M_u_ov_words [0:_MP_u_ov_N-1];"),
+        "expected preserved typedef/struct/int element widths on overridden SV unpacked arrays:\n{}",
+        top_sv.text
+    );
+}
+
+#[test]
+fn generic_lucid_forwarding_unresolved_param_to_localparam_dependent_sv_port_reports_t0001() {
+    let sv = r#"module sv_local_dep #(
+    parameter int W = 8,
+    localparam int HALF = W / 2
+) (
+    input  logic [HALF-1:0] arr [0:1],
+    output logic [W-1:0]    out
+);
+    assign out = {arr[1], arr[0]};
+endmodule
+"#;
+    // Required parameter `P` with no default or test value keeps `generic_caller`
+    // generic when top == None so the overridden SV port cannot be concretely elaborated.
+    let lucid = r#"module generic_caller #(
+    P
+) (
+    input  a[2][8],
+    output b[16]
+) {
+    sv_local_dep u(#W(P))
+    always {
+        u.arr = a
+        b = u.out
+    }
+}
+"#;
+    let (mut workspace, _, _) = workspace_with_lucid_and_sv(lucid, sv);
+    workspace.set_top(None);
+    let _ = workspace.diagnostics();
+
+    let translation = workspace.translate();
+    assert!(
+        translation
+            .diagnostics
+            .iter()
+            .any(|d| d.code == "T0001" && d.message.contains("arr")),
+        "expected T0001 for unresolved localparam-dependent SV port on generic caller, got: {:#?}",
+        translation.diagnostics
+    );
+}

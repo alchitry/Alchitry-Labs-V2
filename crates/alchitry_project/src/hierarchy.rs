@@ -448,7 +448,15 @@ impl Workspace {
             })
             .collect();
         let lucid_stubs = self.lucid_stub_specs();
-        let sv_session = SvElaborationSession::new(&sv_sources, &sv_headers, &lucid_stubs);
+        let extra_globals = self.synthetic_lucid_globals_source();
+        let sv_session = SvElaborationSession::new_with_config(
+            &sv_sources,
+            &sv_headers,
+            &lucid_stubs,
+            &self.sv_defines,
+            &self.sv_include_dirs,
+            extra_globals.as_slice(),
+        );
 
         let file_roles: HashMap<FileId, FileRole> =
             self.files.values().map(|f| (f.id, f.role)).collect();

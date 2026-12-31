@@ -64,13 +64,19 @@ pub fn module_declaration_from_sv(module: &SvModule) -> ModuleDeclaration {
                 direction: match port.direction {
                     SvDirection::Input => PortDirection::Input,
                     SvDirection::Output => PortDirection::Output,
-                    SvDirection::InOut => PortDirection::InOut,
+                    SvDirection::InOut | SvDirection::Ref | SvDirection::Unspecified => {
+                        PortDirection::InOut
+                    }
                 },
                 dims: port.packed_ranges.clone(),
                 unpacked_dims: port.unpacked_ranges.clone(),
             })
             .collect(),
-        interface_ports: module.interface_ports.clone(),
+        interface_ports: module
+            .interface_ports
+            .iter()
+            .map(|iface| iface.name.clone())
+            .collect(),
     }
 }
 

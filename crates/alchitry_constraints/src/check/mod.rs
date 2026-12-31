@@ -12,7 +12,7 @@ use text_size::{TextRange, TextSize};
 use self::attrs::RawAttribute;
 use crate::model::{
     ClockGroupConstraint, ClockGroupKind, ConstraintFile, ConstraintFormat, ConstraintSet,
-    NativeBlock, PortType, TopPorts,
+    NativeBlock, TopPorts,
 };
 
 const SYNTAX: &str = "C0001";
@@ -90,7 +90,7 @@ pub fn check_coverage(
         if mig_present && port.name.starts_with("ddr3_") {
             continue;
         }
-        let Some(expected) = leaf_paths(&port.name, &port.width, 4096) else {
+        let Some(expected) = port.leaf_paths(4096) else {
             continue;
         };
         let constrained: Vec<_> = constraints
@@ -378,39 +378,6 @@ fn substitute_native(
         cursor = close + 1;
     }
     output
-}
-
-fn leaf_paths(name: &str, ty: &PortType, limit: u64) -> Option<Vec<String>> {
-    let count = ty.bit_count()?;
-    if count > limit {
-        return None;
-    }
-    if count == 1 {
-        return Some(vec![name.to_owned()]);
-    }
-    let mut paths = Vec::with_capacity(count as usize);
-    collect_leaf_paths(name, ty, &mut paths);
-    Some(paths)
-}
-
-fn collect_leaf_paths(prefix: &str, ty: &PortType, output: &mut Vec<String>) {
-    match ty {
-        PortType::Bits(width) if *width == 1 => output.push(prefix.to_owned()),
-        PortType::Bits(width) => {
-            output.extend((0..*width).map(|index| format!("{prefix}[{index}]")))
-        }
-        PortType::Array(size, element) => {
-            for index in 0..*size {
-                collect_leaf_paths(&format!("{prefix}[{index}]"), element, output);
-            }
-        }
-        PortType::Struct(members) => {
-            for (name, member) in members {
-                collect_leaf_paths(&format!("{prefix}.{name}"), member, output);
-            }
-        }
-        PortType::Unknown => {}
-    }
 }
 
 pub(super) fn quote_list(items: &[String]) -> String {

@@ -1033,6 +1033,7 @@ pub fn module_interface_with_sim<'db>(
         .iter()
         .map(|param| ParamInfo {
             name: param.name.clone(),
+            has_default: param.default.is_some(),
             default: param.default.as_ref().map(|value| value.value.clone()),
             has_constraint: param.has_constraint,
         })
@@ -1049,6 +1050,8 @@ pub fn module_interface_with_sim<'db>(
                     signed: false,
                     width: Width::Bits(1),
                     sv_dims: None,
+                    sv_unpacked_dims: Vec::new(),
+                    sv_dims_default_only: false,
                 });
             }
         };
@@ -1082,6 +1085,8 @@ pub fn module_interface_with_sim<'db>(
             signed: port.signed,
             width: resolve_width(&port.width, env.values(db), &globals),
             sv_dims: None,
+            sv_unpacked_dims: Vec::new(),
+            sv_dims_default_only: false,
         });
     }
     ModuleInterface {
@@ -1127,6 +1132,8 @@ fn expand_mem_port(
         signed: false,
         width: addr_width,
         sv_dims: None,
+        sv_unpacked_dims: Vec::new(),
+        sv_dims_default_only: false,
     });
     ports.push(PortInfo {
         name: format!("{base}_rdata"),
@@ -1134,6 +1141,8 @@ fn expand_mem_port(
         signed: port.signed,
         width: elem_width.clone(),
         sv_dims: None,
+        sv_unpacked_dims: Vec::new(),
+        sv_dims_default_only: false,
     });
     ports.push(PortInfo {
         name: format!("{base}_wdata"),
@@ -1141,6 +1150,8 @@ fn expand_mem_port(
         signed: port.signed,
         width: elem_width,
         sv_dims: None,
+        sv_unpacked_dims: Vec::new(),
+        sv_dims_default_only: false,
     });
     ports.push(PortInfo {
         name: format!("{base}_we"),
@@ -1148,6 +1159,8 @@ fn expand_mem_port(
         signed: false,
         width: Width::Bits(1),
         sv_dims: None,
+        sv_unpacked_dims: Vec::new(),
+        sv_dims_default_only: false,
     });
     ports.push(PortInfo {
         name: format!("{base}_ce"),
@@ -1155,6 +1168,8 @@ fn expand_mem_port(
         signed: false,
         width: Width::Bits(1),
         sv_dims: None,
+        sv_unpacked_dims: Vec::new(),
+        sv_dims_default_only: false,
     });
 }
 

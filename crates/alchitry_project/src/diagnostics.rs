@@ -5,12 +5,15 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_constraints::{
-    ConstraintFile, ConstraintSet, PortDirection, PortType, TopPort, TopPorts, check_acf,
-    check_coverage, not_checked_diagnostic, unsupported_format_diagnostic,
+    ConstraintFile, ConstraintSet, NativePortType, PortDirection, PortType, TopPort, TopPorts,
+    check_acf, check_coverage, not_checked_diagnostic, unsupported_format_diagnostic,
 };
 use alchitry_diagnostics::{Diagnostic, FileId, sort_and_dedup};
 use lucid_analysis::value::{StructType, Width};
-use lucid_analysis::{Direction, TopInterface, project_diagnostics, project_index, top_interface};
+use lucid_analysis::{
+    Direction, ModuleRef, TopInterface, project_diagnostics, project_index, top_interface,
+};
+use sv_adapter::{SvDirection, SvType};
 use text_size::{TextRange, TextSize};
 
 use crate::{FileRole, Language, Workspace};
@@ -21,6 +24,7 @@ pub(crate) struct ConstraintCacheKey {
     board: Option<Board>,
     top: Option<String>,
     top_interface: Option<TopInterface>,
+    top_ports: Option<TopPorts>,
     mig_present: bool,
 }
 
@@ -105,6 +109,7 @@ impl Workspace {
             board: self.board,
             top: top_name,
             top_interface: interface,
+            top_ports: top_ports.clone(),
             mig_present,
         };
         if let Some(cache) = &self.constraint_cache
@@ -180,6 +185,51 @@ impl Workspace {
             .as_ref()
             .and_then(|info| info.top_file)
             .unwrap_or(FileId(0));
+
+        // When the top module is native SystemVerilog, build `TopPorts` directly
+        // from its concrete default-parameter elaborated `SvModule` so parameter-dependent
+        // ports, multi-dim/unpacked arrays, non-zero/ascending bounds, and packed structs
+        // retain exact geometry instead of erasing to `PortType::Unknown`.
+        let index = project_index(&self.db, self.project);
+        if matches!(
+            index.module(&interface.interface.name),
+            Some(ModuleRef::External(_))
+        ) && let Some(sv_module) = self
+            .cached_sv_analysis
+            .modules
+            .iter()
+            .find(|module| module.name == interface.interface.name)
+        {
+            return TopPorts {
+                ports: sv_module
+                    .ports
+                    .iter()
+                    .map(|port| {
+                        let (file, range) = ranges
+                            .get(&port.name)
+                            .copied()
+                            .unwrap_or((sv_module.file, sv_module.name_range));
+                        let native = sv_type_to_native_port_type(&port.ty);
+                        let width = native.to_port_type();
+                        TopPort {
+                            name: port.name.clone(),
+                            direction: match port.direction {
+                                SvDirection::Input => PortDirection::Input,
+                                SvDirection::Output => PortDirection::Output,
+                                SvDirection::InOut
+                                | SvDirection::Ref
+                                | SvDirection::Unspecified => PortDirection::InOut,
+                            },
+                            width,
+                            sv_shape: Some(native),
+                            file,
+                            range,
+                        }
+                    })
+                    .collect(),
+            };
+        }
+
         TopPorts {
             ports: interface
                 .interface
@@ -202,12 +252,40 @@ impl Workspace {
                             &interface.structs,
                             &mut HashSet::new(),
                         ),
+                        sv_shape: None,
                         file,
                         range,
                     }
                 })
                 .collect(),
         }
+    }
+}
+
+pub(crate) fn sv_type_to_native_port_type(ty: &SvType) -> NativePortType {
+    match ty {
+        SvType::Bits { width, range } => NativePortType::Bits {
+            width: *width,
+            range: range.map(|r| (r.left, r.right)),
+        },
+        SvType::Array {
+            range,
+            packed,
+            element,
+            ..
+        } => NativePortType::Array {
+            left: range.left,
+            right: range.right,
+            packed: *packed,
+            element: Box::new(sv_type_to_native_port_type(element)),
+        },
+        SvType::Struct { members, .. } => NativePortType::Struct(
+            members
+                .iter()
+                .map(|(name, member_ty)| (name.clone(), sv_type_to_native_port_type(member_ty)))
+                .collect(),
+        ),
+        SvType::Unknown => NativePortType::Unknown,
     }
 }
 

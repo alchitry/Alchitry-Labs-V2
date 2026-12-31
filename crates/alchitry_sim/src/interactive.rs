@@ -14,7 +14,9 @@ use std::{
 };
 
 use alchitry_boards::{Board, ConverterVersion, IO_V1_PINOUT, IO_V2_PINOUT};
-use alchitry_constraints::{PinConstraint, PortDirection, PortType, Selector, TopPorts};
+use alchitry_constraints::{
+    NativePortType, PinConstraint, PortDirection, PortType, Selector, TopPorts,
+};
 use alchitry_project::Workspace;
 use alchitry_toolchain::Toolchain;
 
@@ -41,6 +43,7 @@ pub struct PortDecl {
     pub sv_name: String,
     pub direction: PortDirection,
     pub bits: u32,
+    pub sv_shape: Option<NativePortType>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -310,6 +313,7 @@ impl BoardBinding {
                 sv_name,
                 direction: port.direction,
                 bits: bits as u32,
+                sv_shape: port.sv_shape.clone(),
             });
         }
 
@@ -329,21 +333,46 @@ impl BoardBinding {
             .get("CLOCK")
             .map(|bit_ref| bit_ref.port.clone())
             .or_else(|| {
-                ports
-                    .iter()
-                    .find(|port| port.lucid_name == "clk" && port.direction == PortDirection::Input)
-                    .map(|port| port.sv_name.clone())
+                ["clk", "clock"].into_iter().find_map(|candidate| {
+                    ports
+                        .iter()
+                        .find(|port| {
+                            port.lucid_name == candidate
+                                && port.direction == PortDirection::Input
+                                && port.bits == 1
+                        })
+                        .map(|port| port.sv_name.clone())
+                })
             })
             .ok_or_else(|| {
                 SimError::InvalidTarget(vec![
-                    "no CLOCK constraint (or `clk` port) found for interactive simulation"
+                    "no CLOCK constraint (or `clk` / `clock` port) found for interactive simulation"
                         .to_owned(),
                 ])
             })?;
 
         let reset = by_pin
             .get("RESET")
-            .map(|bit_ref| (bit_ref.port.clone(), true));
+            .map(|bit_ref| (bit_ref.port.clone(), true))
+            .or_else(|| {
+                [
+                    ("rst_n", true),
+                    ("reset_n", true),
+                    ("rst", false),
+                    ("reset", false),
+                ]
+                .into_iter()
+                .find_map(|(candidate, active_low)| {
+                    ports
+                        .iter()
+                        .find(|port| {
+                            port.lucid_name == candidate
+                                && port.direction == PortDirection::Input
+                                && port.bits == 1
+                        })
+                        .map(|port| (port.sv_name.clone(), active_low))
+                })
+            });
 
         let leds = std::array::from_fn(|index| by_pin.get(&format!("LED{index}")).cloned());
 
@@ -529,6 +558,13 @@ fn resolve_pin_bit(
         .get(&port.name)
         .cloned()
         .unwrap_or_else(|| port.name.clone());
+    if let Some(shape) = &port.sv_shape {
+        let bit = resolve_native_sv_bit_offset(shape, &pin.port.selectors)?;
+        return Some(BitRef {
+            port: sv_port,
+            bit: u32::try_from(bit).ok()?,
+        });
+    }
     if pin.port.selectors.is_empty() {
         return (port.width.bit_count()? == 1).then_some(BitRef {
             port: sv_port,
@@ -572,6 +608,64 @@ fn resolve_pin_bit(
         port: sv_port,
         bit: offset as u32,
     })
+}
+
+fn resolve_native_sv_bit_offset(shape: &NativePortType, selectors: &[Selector]) -> Option<u64> {
+    if selectors.is_empty() {
+        return (!matches!(shape, NativePortType::Array { .. }) && shape.bit_count()? == 1)
+            .then_some(0);
+    }
+    let mut offset = 0u64;
+    let mut current = shape;
+    let mut remaining = selectors;
+    while let Some((selector, rest)) = remaining.split_first() {
+        match (selector, current) {
+            (
+                Selector::Index(index),
+                NativePortType::Array {
+                    left,
+                    right,
+                    element,
+                    ..
+                },
+            ) if NativePortType::contains_index(*left, *right, *index) => {
+                let pos = i64::from(*index).abs_diff(*right);
+                offset = offset.checked_add(pos.checked_mul(element.bit_count()?)?)?;
+                current = element;
+                remaining = rest;
+            }
+            (
+                Selector::Index(index),
+                NativePortType::Bits {
+                    range: Some((left, right)),
+                    ..
+                },
+            ) if rest.is_empty() && NativePortType::contains_index(*left, *right, *index) => {
+                let pos = i64::from(*index).abs_diff(*right);
+                return offset.checked_add(pos);
+            }
+            (
+                Selector::Index(0),
+                NativePortType::Bits {
+                    width: 1,
+                    range: None,
+                },
+            ) if rest.is_empty() => {
+                return Some(offset);
+            }
+            (Selector::Member(member), NativePortType::Struct(members)) => {
+                let idx = members.iter().position(|(name, _)| name == member)?;
+                for (_, lower_type) in &members[idx + 1..] {
+                    offset = offset.checked_add(lower_type.bit_count()?)?;
+                }
+                current = &members[idx].1;
+                remaining = rest;
+            }
+            _ => return None,
+        }
+    }
+    (!matches!(current, NativePortType::Array { .. }) && current.bit_count()? == 1)
+        .then_some(offset)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2045,6 +2139,7 @@ mod tests {
             name: name.to_owned(),
             direction,
             width,
+            sv_shape: None,
             file: alchitry_diagnostics::FileId(0),
             range: Default::default(),
         };
@@ -2626,24 +2721,28 @@ mod tests {
                     sv_name: "clk".to_owned(),
                     direction: PortDirection::Input,
                     bits: 1,
+                    sv_shape: None,
                 },
                 PortDecl {
                     lucid_name: "led".to_owned(),
                     sv_name: "led".to_owned(),
                     direction: PortDirection::Output,
                     bits: 8,
+                    sv_shape: None,
                 },
                 PortDecl {
                     lucid_name: "usb_rx".to_owned(),
                     sv_name: "usb_rx".to_owned(),
                     direction: PortDirection::Input,
                     bits: 1,
+                    sv_shape: None,
                 },
                 PortDecl {
                     lucid_name: "usb_tx".to_owned(),
                     sv_name: "usb_tx".to_owned(),
                     direction: PortDirection::Output,
                     bits: 1,
+                    sv_shape: None,
                 },
             ],
             clock: "clk".to_owned(),
@@ -2950,6 +3049,7 @@ mod tests {
                     sv_name: "clk".to_owned(),
                     direction: PortDirection::Input,
                     bits: 1,
+                    sv_shape: None,
                 }],
                 clock: "clk".to_owned(),
                 reset: None,
@@ -3087,5 +3187,165 @@ mod tests {
         assert!(!snapshot.lock().unwrap().running);
         drop(tx);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn board_binding_supports_parameterized_bounded_unpacked_sv_top_and_fallbacks() {
+        let library = ComponentLibrary::default();
+        let alchitry_acf = library.find("Constraints/alchitry.acf").unwrap();
+        let io_v2_acf = library.find("Constraints/io_v2.acf").unwrap();
+
+        // Parameterized SV top with unpacked io_led/io_dip arrays and offset-bounded vector.
+        let mut ws = Workspace::new();
+        ws.set_board(Some(Board::AuV2T35));
+        ws.upsert_file(
+            "sv_top.sv",
+            r#"module sv_top #(
+    parameter int LED_W = 8
+) (
+    input  logic clk,
+    input  logic rst_n,
+    output logic [LED_W-1:0] led,
+    input  logic usb_rx,
+    output logic usb_tx,
+    output logic [7:0] io_led [0:2],
+    output logic [7:0] io_segment,
+    output logic [3:0] io_select,
+    input  logic [4:0] io_button,
+    input  logic [7:0] io_dip [0:2]
+);
+    assign led = '0;
+    assign usb_tx = usb_rx;
+    assign io_segment = 8'hff;
+    assign io_select = 4'hf;
+    assign io_led = '{default: '0};
+endmodule
+"#,
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.upsert_file("alchitry.acf", alchitry_acf.text.clone(), FileRole::Library)
+            .unwrap();
+        ws.upsert_file("io_v2.acf", io_v2_acf.text.clone(), FileRole::Library)
+            .unwrap();
+        ws.set_top(Some("sv_top".to_owned()));
+
+        let binding = BoardBinding::from_project(&mut ws).expect("SV top BoardBinding");
+        assert_eq!(binding.clock, "clk");
+        assert_eq!(binding.reset, Some(("rst_n".to_owned(), true)));
+        assert!(binding.leds.iter().all(Option::is_some));
+        let led_port = binding.ports.iter().find(|p| p.sv_name == "led").unwrap();
+        assert_eq!(led_port.bits, 8);
+        assert!(led_port.sv_shape.is_some());
+        let io_led_port = binding
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "io_led")
+            .unwrap();
+        assert_eq!(io_led_port.bits, 24);
+        assert!(io_led_port.sv_shape.as_ref().unwrap().has_unpacked());
+
+        let io = binding.io.as_ref().expect("Io V2 binding");
+        assert_eq!(io.version, ConverterVersion::V2);
+        // io_led is [0:2] unpacked of [7:0]:
+        // bank 0 bit 0 -> |0 - 2| * 8 + 0 = 16; bank 2 bit 7 -> |2 - 2| * 8 + 7 = 7.
+        assert_eq!(
+            io.leds[0][0],
+            Some(BitRef {
+                port: "io_led".to_owned(),
+                bit: 16
+            })
+        );
+        assert_eq!(
+            io.leds[2][7],
+            Some(BitRef {
+                port: "io_led".to_owned(),
+                bit: 7
+            })
+        );
+
+        // ACF-less SV top with `clock` + `rst` falls back cleanly.
+        let mut fallback_ws = Workspace::new();
+        fallback_ws
+            .upsert_file(
+                "simple.sv",
+                "module simple (input logic clock, input logic rst, output logic [7:4] bus); assign bus = '0; endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        fallback_ws.set_top(Some("simple".to_owned()));
+        let fb = BoardBinding::from_project(&mut fallback_ws).expect("fallback SV BoardBinding");
+        assert_eq!(fb.clock, "clock");
+        assert_eq!(fb.reset, Some(("rst".to_owned(), false)));
+        let bus = fb.ports.iter().find(|p| p.sv_name == "bus").unwrap();
+        assert_eq!(bus.bits, 4);
+    }
+
+    #[test]
+    fn resolve_native_sv_bit_offset_rejects_unindexed_single_array_and_extra_bit_selectors() {
+        let single_arr = NativePortType::Array {
+            left: 2,
+            right: 2,
+            packed: false,
+            element: Box::new(NativePortType::Bits {
+                width: 1,
+                range: None,
+            }),
+        };
+        assert_eq!(resolve_native_sv_bit_offset(&single_arr, &[]), None);
+        assert_eq!(
+            resolve_native_sv_bit_offset(&single_arr, &[Selector::Index(2)]),
+            Some(0)
+        );
+
+        let pkt = NativePortType::Struct(vec![
+            (
+                "en".to_owned(),
+                NativePortType::Bits {
+                    width: 1,
+                    range: None,
+                },
+            ),
+            (
+                "data".to_owned(),
+                NativePortType::Bits {
+                    width: 2,
+                    range: Some((1, 0)),
+                },
+            ),
+        ]);
+        assert_eq!(
+            resolve_native_sv_bit_offset(&pkt, &[Selector::Member("en".to_owned())]),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_native_sv_bit_offset(
+                &pkt,
+                &[Selector::Member("en".to_owned()), Selector::Index(0)]
+            ),
+            Some(2)
+        );
+        assert_eq!(
+            resolve_native_sv_bit_offset(
+                &pkt,
+                &[
+                    Selector::Member("en".to_owned()),
+                    Selector::Index(0),
+                    Selector::Index(0)
+                ]
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_native_sv_bit_offset(
+                &pkt,
+                &[
+                    Selector::Member("data".to_owned()),
+                    Selector::Index(1),
+                    Selector::Index(0)
+                ]
+            ),
+            None
+        );
     }
 }

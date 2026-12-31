@@ -181,41 +181,12 @@ fn emit_rtl_header<'a>(
         .param_list()
         .map(|list| list.params().collect())
         .unwrap_or_default();
-    if !params.is_empty() {
-        output.push_str(" #(\n");
-        for (index, parameter) in params.iter().enumerate() {
-            let name = parameter
-                .name()
-                .map(|n| translator.param_sv(&n.text()))
-                .unwrap_or_else(|| "L_missing".to_owned());
-            let is_test_only = parameter.default().is_some_and(|d| {
-                d.syntax()
-                    .children_with_tokens()
-                    .any(|t| t.kind() == lucid_syntax::SyntaxKind::TILDE)
-            });
-            let default = if is_test_only && !fallback_missing_defaults {
-                None
-            } else {
-                parameter
-                    .default()
-                    .and_then(|d| d.expr())
-                    .map(|expr| wrapper_param_default_expr(&expr, &mut translator))
-                    .or_else(|| fallback_missing_defaults.then(|| "0".to_owned()))
-            };
-            if let Some(default) = default {
-                output.push_str(&format!(
-                    "    parameter {name} = {default}{}\n",
-                    comma_suffix(index, params.len())
-                ));
-            } else {
-                output.push_str(&format!(
-                    "    parameter {name}{}\n",
-                    comma_suffix(index, params.len())
-                ));
-            }
-        }
-        output.push(')');
-    }
+    emit_header_params(
+        &mut output,
+        &params,
+        &mut translator,
+        fallback_missing_defaults,
+    );
 
     let ports: Vec<_> = ast_module
         .port_list()
@@ -245,6 +216,50 @@ fn emit_rtl_header<'a>(
     }
     output.push_str(");\n");
     (output, port_sv_names)
+}
+
+fn emit_header_params(
+    output: &mut String,
+    params: &[ast::ParamDec],
+    translator: &mut Translator<'_, '_>,
+    fallback_missing_defaults: bool,
+) {
+    if params.is_empty() {
+        return;
+    }
+    output.push_str(" #(\n");
+    for (index, parameter) in params.iter().enumerate() {
+        let name = parameter
+            .name()
+            .map(|n| translator.param_sv(&n.text()))
+            .unwrap_or_else(|| "L_missing".to_owned());
+        let is_test_only = parameter.default().is_some_and(|d| {
+            d.syntax()
+                .children_with_tokens()
+                .any(|t| t.kind() == lucid_syntax::SyntaxKind::TILDE)
+        });
+        let default = if is_test_only && !fallback_missing_defaults {
+            None
+        } else {
+            parameter
+                .default()
+                .and_then(|d| d.expr())
+                .map(|expr| wrapper_param_default_expr(&expr, translator))
+                .or_else(|| fallback_missing_defaults.then(|| "0".to_owned()))
+        };
+        if let Some(default) = default {
+            output.push_str(&format!(
+                "    parameter {name} = {default}{}\n",
+                comma_suffix(index, params.len())
+            ));
+        } else {
+            output.push_str(&format!(
+                "    parameter {name}{}\n",
+                comma_suffix(index, params.len())
+            ));
+        }
+    }
+    output.push(')');
 }
 
 fn emit_hls_wrapper<'a>(
@@ -281,6 +296,12 @@ fn emit_hls_header<'a>(
     state.param_map = param_map;
     state.struct_types = ctx.global_struct_types.clone();
     state.enum_widths = ctx.global_enum_widths.clone();
+    state.signal_widths = facts
+        .declarations
+        .iter()
+        .filter(|declaration| declaration.kind != lucid_analysis::SignalKind::Temporary)
+        .map(|declaration| (declaration.name.clone(), declaration.width.clone()))
+        .collect();
     let mut translator = Translator { ctx, state };
 
     let mut output = String::new();
@@ -293,41 +314,12 @@ fn emit_hls_header<'a>(
         .param_list()
         .map(|list| list.params().collect())
         .unwrap_or_default();
-    if !params.is_empty() {
-        output.push_str(" #(\n");
-        for (index, parameter) in params.iter().enumerate() {
-            let name = parameter
-                .name()
-                .map(|n| translator.param_sv(&n.text()))
-                .unwrap_or_else(|| "L_missing".to_owned());
-            let is_test_only = parameter.default().is_some_and(|d| {
-                d.syntax()
-                    .children_with_tokens()
-                    .any(|t| t.kind() == lucid_syntax::SyntaxKind::TILDE)
-            });
-            let default = if is_test_only && !fallback_missing_defaults {
-                None
-            } else {
-                parameter
-                    .default()
-                    .and_then(|d| d.expr())
-                    .map(|expr| wrapper_param_default_expr(&expr, &mut translator))
-                    .or_else(|| fallback_missing_defaults.then(|| "0".to_owned()))
-            };
-            if let Some(default) = default {
-                output.push_str(&format!(
-                    "    parameter {name} = {default}{}\n",
-                    comma_suffix(index, params.len())
-                ));
-            } else {
-                output.push_str(&format!(
-                    "    parameter {name}{}\n",
-                    comma_suffix(index, params.len())
-                ));
-            }
-        }
-        output.push(')');
-    }
+    emit_header_params(
+        &mut output,
+        &params,
+        &mut translator,
+        fallback_missing_defaults,
+    );
 
     // Build synthesized HLS control ports + user ports (including expanded mem ports).
     let mut port_decls: Vec<(String, String, String)> = Vec::new();

@@ -110,6 +110,16 @@ pub fn target_interface(
             )
         }
     };
+    let external_non_bit_defaults: std::collections::HashSet<String> = match module {
+        ModuleRef::External(external) => external
+            .interface(db)
+            .params
+            .iter()
+            .filter(|parameter| parameter.has_default && parameter.default.is_none())
+            .map(|parameter| parameter.name.clone())
+            .collect(),
+        ModuleRef::Lucid(_) => std::collections::HashSet::new(),
+    };
 
     for name in override_map.keys() {
         if !parameters.iter().any(|parameter| parameter.name == *name) {
@@ -144,6 +154,9 @@ pub fn target_interface(
             parameter.default.clone()
         };
         let Some(value) = value else {
+            if external_non_bit_defaults.contains(&parameter.name) {
+                continue;
+            }
             errors.push(format!(
                 "Missing required parameter '{}' on target module '{module_name}'",
                 parameter.name

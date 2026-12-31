@@ -470,6 +470,7 @@ fn translate_with_plan(
         state.param_values = spec.param_values.iter().cloned().collect();
         state.child_specs = spec.child_specs.clone();
         state.child_envs = spec.child_envs.clone();
+        state.external_sv_params = spec.external_sv_params.clone();
         state.struct_types = struct_types;
         state.enum_widths = enum_widths;
         state.instance_types = instance_types;
@@ -643,6 +644,8 @@ pub(super) struct ModuleState<'a> {
     pub(super) child_specs: HashMap<(u32, usize), String>,
     /// Resolved concrete `ParamEnv`s for monomorphized child instantiations: `(inst_start, elem_idx) -> env`.
     pub(super) child_envs: HashMap<(u32, usize), ParamEnv<'a>>,
+    /// Resolved SV parameter literals for external SV instantiations: `inst_start -> per-element sorted (param, literal)`.
+    pub(super) external_sv_params: HashMap<u32, Vec<Vec<(String, String)>>>,
     pub(super) struct_types: HashMap<String, String>,
     pub(super) enum_widths: HashMap<String, u32>,
     pub(super) const_radices: HashMap<String, LiteralRadix>,
@@ -657,6 +660,8 @@ pub(super) struct ModuleState<'a> {
     pub(super) always_locals: HashMap<u32, String>,
     pub(super) local_signed: HashMap<String, bool>,
     pub(super) bound_inouts: HashSet<String>,
+    pub(super) external_inout_nets: HashMap<String, String>,
+    pub(super) written_external_inouts: HashSet<String>,
     pub(super) sequential: Vec<SequentialDff>,
     pub(super) diagnostics: Vec<Diagnostic>,
     pub(super) reverse_functions: BTreeMap<(String, String), String>,
@@ -681,6 +686,7 @@ impl<'a> ModuleState<'a> {
             param_values: HashMap::new(),
             child_specs: HashMap::new(),
             child_envs: HashMap::new(),
+            external_sv_params: HashMap::new(),
             struct_types: HashMap::new(),
             enum_widths: HashMap::new(),
             const_radices: HashMap::new(),
@@ -694,6 +700,8 @@ impl<'a> ModuleState<'a> {
             always_locals: HashMap::new(),
             local_signed: HashMap::new(),
             bound_inouts: HashSet::new(),
+            external_inout_nets: HashMap::new(),
+            written_external_inouts: HashSet::new(),
             sequential: Vec::new(),
             diagnostics: Vec::new(),
             reverse_functions: BTreeMap::new(),
@@ -1741,6 +1749,7 @@ module top (
                         4,
                         false,
                     ))),
+                    has_default: true,
                     has_constraint: false,
                 }],
                 ports: vec![
@@ -1750,6 +1759,8 @@ module top (
                         signed: false,
                         width: Width::Bits(1),
                         sv_dims: None,
+                        sv_unpacked_dims: Vec::new(),
+                        sv_dims_default_only: false,
                     },
                     PortInfo {
                         name: "din".to_owned(),
@@ -1757,6 +1768,8 @@ module top (
                         signed: false,
                         width: Width::UnknownBits,
                         sv_dims: Some(vec!["W".to_owned()]),
+                        sv_unpacked_dims: Vec::new(),
+                        sv_dims_default_only: false,
                     },
                     PortInfo {
                         name: "dout".to_owned(),
@@ -1764,6 +1777,8 @@ module top (
                         signed: true,
                         width: Width::UnknownBits,
                         sv_dims: Some(vec!["W".to_owned()]),
+                        sv_unpacked_dims: Vec::new(),
+                        sv_dims_default_only: false,
                     },
                 ],
             },

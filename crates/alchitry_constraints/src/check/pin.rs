@@ -11,8 +11,8 @@ use super::{
     UNKNOWN_PIN, UNKNOWN_PORT, attrs::RawAttribute,
 };
 use crate::{
-    export::flattened_port_path,
-    model::{ConstraintFile, PinConstraint, PortPath, PortType, Selector},
+    export::exported_port_path,
+    model::{ConstraintFile, NativePortType, PinConstraint, PortPath, PortType, Selector, TopPort},
 };
 
 impl Checker<'_> {
@@ -63,7 +63,7 @@ impl Checker<'_> {
                 );
                 return;
             };
-            let selected = match select_port(&top_port.width, &port.selectors, &port.name) {
+            let selected = match select_port(top_port, &port.selectors) {
                 Ok(selected) => selected,
                 Err(message) => {
                     self.emit(
@@ -301,8 +301,8 @@ impl Checker<'_> {
             );
             return None;
         };
-        match select_port(&top_port.width, &path.selectors, &path.name) {
-            Ok((Some(1), resolved)) => Some(flattened_port_path(&path, top).unwrap_or(resolved)),
+        match select_port(top_port, &path.selectors) {
+            Ok((Some(1), resolved)) => Some(exported_port_path(&path, top).unwrap_or(resolved)),
             Ok((None, _)) => Some(path.to_string()),
             Ok(_) => {
                 self.emit(
@@ -379,15 +379,135 @@ fn port_path(port: &PortName) -> Option<PortPath> {
 }
 
 fn select_port(
-    ty: &PortType,
+    top_port: &TopPort,
     selectors: &[Selector],
-    base: &str,
 ) -> Result<(Option<u64>, String), String> {
-    let (width, path) = select_type(ty, selectors, base)?;
-    if ty.bit_count() == Some(1) && width == Some(1) {
-        Ok((width, base.to_owned()))
+    if let Some(shape) = &top_port.sv_shape {
+        let (width, path) = select_native_sv_type(shape, selectors, &top_port.name)?;
+        if shape.bit_count() == Some(1)
+            && width == Some(1)
+            && !matches!(shape, NativePortType::Array { .. })
+        {
+            let normalized = match shape {
+                NativePortType::Bits {
+                    range: Some((left, right)),
+                    ..
+                } if left == right && *left != 0 => format!("{}[{left}]", top_port.name),
+                _ => top_port.name.clone(),
+            };
+            Ok((width, normalized))
+        } else {
+            Ok((width, path))
+        }
     } else {
-        Ok((width, path))
+        let (width, path) = select_type(&top_port.width, selectors, &top_port.name)?;
+        if top_port.width.bit_count() == Some(1) && width == Some(1) {
+            Ok((width, top_port.name.clone()))
+        } else {
+            Ok((width, path))
+        }
+    }
+}
+
+fn select_native_sv_type(
+    ty: &NativePortType,
+    selectors: &[Selector],
+    path: &str,
+) -> Result<(Option<u64>, String), String> {
+    let Some((selector, rest)) = selectors.split_first() else {
+        if let NativePortType::Array { left, right, .. } = ty
+            && ty.bit_count() == Some(1)
+        {
+            let index = (*left).min(*right);
+            return Err(format!(
+                "Array port '{path}' must be indexed (e.g. '{path}[{index}]')."
+            ));
+        }
+        let normalized = match ty {
+            NativePortType::Bits {
+                width: 1,
+                range: Some((left, right)),
+            } if left == right && *left != 0 => format!("{path}[{left}]"),
+            _ => path.to_owned(),
+        };
+        return Ok((ty.bit_count(), normalized));
+    };
+    match (ty, selector) {
+        (
+            NativePortType::Bits {
+                width,
+                range: Some((left, right)),
+            },
+            Selector::Index(index),
+        ) => {
+            if !NativePortType::contains_index(*left, *right, *index) {
+                let lo = (*left).min(*right);
+                let hi = (*left).max(*right);
+                return Err(format!(
+                    "Index {index} is out of bounds for port '{path}' (valid range is {lo}..={hi})."
+                ));
+            }
+            if !rest.is_empty() {
+                return Err(format!("Port {path} is not an array or struct."));
+            }
+            let selected = if *width == 1 && *left == 0 && *right == 0 {
+                path.to_owned()
+            } else {
+                format!("{path}[{index}]")
+            };
+            Ok((Some(1), selected))
+        }
+        (NativePortType::Bits { width, range: None }, Selector::Index(index)) => {
+            if *index >= *width {
+                return Err(format!(
+                    "Index {index} is out of bounds for port '{path}' (width {width}; valid range is 0..{}).",
+                    width.saturating_sub(1)
+                ));
+            }
+            if !rest.is_empty() {
+                return Err(format!("Port {path} is not an array or struct."));
+            }
+            let selected = if *width == 1 {
+                path.to_owned()
+            } else {
+                format!("{path}[{index}]")
+            };
+            Ok((Some(1), selected))
+        }
+        (
+            NativePortType::Array {
+                left,
+                right,
+                element,
+                ..
+            },
+            Selector::Index(index),
+        ) => {
+            if !NativePortType::contains_index(*left, *right, *index) {
+                let lo = (*left).min(*right);
+                let hi = (*left).max(*right);
+                return Err(format!(
+                    "Index {index} is out of bounds for port '{path}' (valid range is {lo}..={hi})."
+                ));
+            }
+            select_native_sv_type(element, rest, &format!("{path}[{index}]"))
+        }
+        (NativePortType::Struct(members), Selector::Member(member)) => {
+            let Some((_, member_type)) = members.iter().find(|(name, _)| name == member) else {
+                return Err(format!(
+                    "Unknown struct member \"{member}\" in port {path}."
+                ));
+            };
+            select_native_sv_type(member_type, rest, &format!("{path}.{member}"))
+        }
+        (NativePortType::Unknown, _) => Ok((None, path.to_owned())),
+        (NativePortType::Bits { .. }, Selector::Member(member))
+        | (NativePortType::Array { .. }, Selector::Member(member)) => Err(format!(
+            "Port {path} is not a struct; it has no member \"{member}\"."
+        )),
+        (NativePortType::Struct(_), Selector::Index(index)) => Err(format!(
+            "Port {path} is not an array; it cannot be indexed by {index}."
+        )),
     }
 }
 

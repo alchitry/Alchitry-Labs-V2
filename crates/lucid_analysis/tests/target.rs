@@ -135,6 +135,7 @@ fn target_interface_supports_external_modules() {
             params: vec![ParamInfo {
                 name: "DEPTH".to_owned(),
                 default: Some(bits(8)),
+                has_default: true,
                 has_constraint: false,
             }],
             ports: vec![PortInfo {
@@ -143,6 +144,8 @@ fn target_interface_supports_external_modules() {
                 signed: false,
                 width: lucid_analysis::value::Width::Bits(1),
                 sv_dims: None,
+                sv_unpacked_dims: Vec::new(),
+                sv_dims_default_only: false,
             }],
         },
         None,

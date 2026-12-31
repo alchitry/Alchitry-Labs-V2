@@ -103,7 +103,7 @@ pub struct SvElaborationSession {
     source_by_path: HashMap<PathBuf, FileId>,
     adapter_file_ids: Vec<FileId>,
     stub_file_index: Option<usize>,
-    stub_names: HashSet<String>,
+    stub_by_sv: HashMap<String, LucidStubSpec>,
 }
 
 impl SvElaborationSession {
@@ -114,11 +114,31 @@ impl SvElaborationSession {
         headers: &[SvSource],
         lucid_stubs: &[LucidStubSpec],
     ) -> Option<Self> {
+        Self::new_with_config(sources, headers, lucid_stubs, &[], &[], &[])
+    }
+
+    /// Builds an elaboration session with additional preprocessor defines, include directories,
+    /// and extra SV sources (such as synthetic `lucid_globals.sv`).
+    pub fn new_with_config(
+        sources: &[SvSource],
+        headers: &[SvSource],
+        lucid_stubs: &[LucidStubSpec],
+        defines: &[(String, String)],
+        include_dirs: &[PathBuf],
+        extra_sources: &[SvSource],
+    ) -> Option<Self> {
         if sources.is_empty() {
             return None;
         }
         catch_unwind(AssertUnwindSafe(|| {
-            Self::new_inner(sources, headers, lucid_stubs)
+            Self::new_inner(
+                sources,
+                headers,
+                lucid_stubs,
+                defines,
+                include_dirs,
+                extra_sources,
+            )
         }))
         .ok()
     }
@@ -127,22 +147,31 @@ impl SvElaborationSession {
         sources: &[SvSource],
         headers: &[SvSource],
         lucid_stubs: &[LucidStubSpec],
+        defines: &[(String, String)],
+        extra_include_dirs: &[PathBuf],
+        extra_sources: &[SvSource],
     ) -> Self {
-        let mut all_sources = sources.to_vec();
-        let stub_names: HashSet<String> = lucid_stubs.iter().map(|s| s.name.clone()).collect();
+        let mut all_sources = extra_sources.to_vec();
+        all_sources.extend_from_slice(sources);
+        let stub_by_sv: HashMap<String, LucidStubSpec> = lucid_stubs
+            .iter()
+            .map(|s| (s.sv_name.clone(), s.clone()))
+            .collect();
         let stub_file_index = if lucid_stubs.is_empty() {
             None
         } else {
             let mut stub_text = String::new();
             for stub in lucid_stubs {
                 stub_text.push_str("module ");
-                stub_text.push_str(&stub.name);
+                stub_text.push_str(&stub.sv_name);
                 if !stub.params.is_empty() {
                     stub_text.push_str(" #(\n");
-                    for (idx, (pname, default_expr)) in stub.params.iter().enumerate() {
+                    for (idx, param) in stub.params.iter().enumerate() {
                         let comma = if idx + 1 < stub.params.len() { "," } else { "" };
-                        stub_text
-                            .push_str(&format!("    parameter {pname} = {default_expr}{comma}\n"));
+                        stub_text.push_str(&format!(
+                            "    parameter {} = {}{comma}\n",
+                            param.sv_name, param.default_expr
+                        ));
                     }
                     stub_text.push(')');
                 }
@@ -173,6 +202,12 @@ impl SvElaborationSession {
                 .collect::<Vec<_>>(),
         );
         let mut include_dirs = Vec::new();
+        for dir in extra_include_dirs {
+            let cleaned = clean(dir);
+            if !include_dirs.contains(&cleaned) {
+                include_dirs.push(cleaned);
+            }
+        }
         for source in all_sources.iter().chain(headers) {
             if let Some(parent) = source.path.parent()
                 && !parent.as_os_str().is_empty()
@@ -185,6 +220,11 @@ impl SvElaborationSession {
         }
         for include_dir in include_dirs {
             build = build.include_dir(include_dir);
+        }
+        for (name, value) in defines {
+            if !name.trim().is_empty() {
+                build = build.define(name.clone(), value.clone());
+            }
         }
 
         let mut session = Session::reading(&reader).building(build);
@@ -210,8 +250,168 @@ impl SvElaborationSession {
             source_by_path,
             adapter_file_ids,
             stub_file_index,
-            stub_names,
+            stub_by_sv,
         }
+    }
+
+    /// Elaborates `module_name` with optional concrete SV literal parameter overrides and returns
+    /// its resolved `SvModule` interface (including concrete port widths, bounds, and packed structs).
+    pub fn elaborate_module_interface(
+        &self,
+        module_name: &str,
+        param_overrides: &[(String, String)],
+    ) -> Option<crate::SvModule> {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.elaborate_module_interface_inner(module_name, param_overrides)
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn elaborate_module_interface_inner(
+        &self,
+        module_name: &str,
+        param_overrides: &[(String, String)],
+    ) -> Option<crate::SvModule> {
+        if self.stub_by_sv.contains_key(module_name) {
+            return None;
+        }
+        let def_ref = self.design.definition(module_name)?;
+        if Some(def_ref.file.index()) == self.stub_file_index {
+            return None;
+        }
+        let root_body = if param_overrides.is_empty() {
+            self.elaboration.body(def_ref)?
+        } else {
+            let settings: Vec<(String, TopSetting)> = param_overrides
+                .iter()
+                .map(|(k, v)| (k.clone(), TopSetting::Literal(v.clone())))
+                .collect();
+            self.elaboration.top_with(module_name, &settings).ok()?
+        };
+        let hierarchy = Hierarchy::new(&self.elaboration, &[root_body]);
+        let &root_idx = hierarchy.tops.first()?;
+        let body_entry = hierarchy.bodies.get(root_idx)?;
+        let definition = body_entry.definition.as_ref()?;
+        if definition.keyword != "module" {
+            return None;
+        }
+        let (ast_file, name_span) = definition.at;
+        let source_file = *self.adapter_file_ids.get(ast_file.index())?;
+        let (name_file, name_range) =
+            crate::source_location(name_span, &self.origins, &self.source_by_path, source_file);
+        let name_range = if name_file == source_file {
+            name_range
+        } else {
+            TextRange::empty(TextSize::from(0))
+        };
+        let hir = &self.design[ast_file];
+        let mut param_has_default = HashMap::new();
+        let mut port_hir_symbols = HashMap::new();
+        if let SymbolKind::Definition {
+            scope,
+            parameters,
+            ports,
+            ..
+        } = &self.design.symbol(def_ref).kind
+        {
+            let body_decls = hir[*scope].members.iter().filter_map(|member| {
+                let Member::Declare(sym_id) = member else {
+                    return None;
+                };
+                Some(*sym_id)
+            });
+            for sym_id in parameters.iter().copied().chain(body_decls) {
+                if let SymbolKind::Parameter(param) = &hir[sym_id].kind {
+                    param_has_default
+                        .entry(hir[sym_id].name.text.as_ref())
+                        .or_insert(param.value.is_some());
+                }
+            }
+            for &port_id in ports {
+                port_hir_symbols.insert(hir[port_id].name.text.as_ref(), port_id);
+            }
+        }
+        let params = definition
+            .parameters
+            .iter()
+            .map(|parameter| {
+                let is_type = matches!(parameter.value, ParameterValue::Type(_));
+                let default = match &parameter.value {
+                    ParameterValue::Value { value, .. } => sv_bits(value),
+                    ParameterValue::Type(_) => None,
+                };
+                let has_default = param_has_default
+                    .get(parameter.name.as_ref())
+                    .copied()
+                    .unwrap_or(match &parameter.value {
+                        ParameterValue::Value { value, .. } => {
+                            parameter.default && !matches!(value, astli::sema::Value::Unknown)
+                        }
+                        ParameterValue::Type(ty) => !matches!(ty, Ty::Unknown),
+                    });
+                crate::SvParam {
+                    name: parameter.name.as_ref().to_owned(),
+                    local: parameter.local,
+                    is_type,
+                    has_default,
+                    default,
+                }
+            })
+            .collect();
+        let mut ports = Vec::new();
+        let mut interface_ports = Vec::new();
+        for port in &definition.ports {
+            match port {
+                astli::sema::PortEntry::Interface {
+                    name,
+                    ty: (_, span),
+                } => {
+                    let (interface_name, modport) = port_hir_symbols
+                        .get(name.as_ref())
+                        .and_then(|&port_id| {
+                            let SymbolKind::Port(hir_port) = &hir[port_id].kind else {
+                                return None;
+                            };
+                            crate::extract_interface_port_type(hir, &hir_port.ty, &self.origins)
+                        })
+                        .unwrap_or_else(|| {
+                            crate::parse_interface_port_type(self.origins.slice(*span))
+                        });
+                    interface_ports.push(crate::SvInterfacePort {
+                        name: name.as_ref().to_owned(),
+                        interface_name,
+                        modport,
+                    });
+                }
+                astli::sema::PortEntry::Data {
+                    name,
+                    direction,
+                    ty,
+                } => {
+                    let (packed_ranges, unpacked_ranges) = crate::elaborated_ty_ranges(ty);
+                    ports.push(crate::SvPort {
+                        name: name.as_ref().to_owned(),
+                        direction: crate::sv_direction(*direction),
+                        signed: crate::ty_is_signed(ty),
+                        ty: crate::sv_type(ty),
+                        dims: Vec::new(),
+                        packed_ranges,
+                        unpacked_ranges,
+                        param_dependent: false,
+                        dims_depend_on_local: false,
+                    });
+                }
+            }
+        }
+        Some(crate::SvModule {
+            name: definition.name.as_ref().to_owned(),
+            file: source_file,
+            name_range,
+            params,
+            ports,
+            interface_ports,
+        })
     }
 
     /// Elaborates `module_name` with optional concrete scalar SV literal parameter overrides.
@@ -233,7 +433,7 @@ impl SvElaborationSession {
         module_name: &str,
         param_overrides: &[(String, String)],
     ) -> Option<SvElaboratedModule> {
-        if self.stub_names.contains(module_name) {
+        if self.stub_by_sv.contains_key(module_name) {
             return None;
         }
         let def_ref = self.design.definition(module_name)?;
@@ -313,12 +513,16 @@ impl SvElaborationSession {
                 } => {
                     let (instantiation_file, instantiation_range) =
                         self.span_to_location(at.0.index(), at.1);
-                    let is_lucid_stub = self.stub_names.contains(definition.as_ref());
+                    let stub_spec = self.stub_by_sv.get(definition.as_ref());
+                    let is_lucid_stub = stub_spec.is_some();
+                    let resolved_module_name = stub_spec
+                        .map(|stub| stub.name.clone())
+                        .unwrap_or_else(|| definition.to_string());
                     let (definition_file, definition_range, signals, children, lucid_params) =
                         if let Some(body_idx) = body
                             && let Some(body_entry) = hierarchy.bodies.get(*body_idx)
                         {
-                            if is_lucid_stub {
+                            if let Some(stub) = stub_spec {
                                 let mut params = Vec::new();
                                 if let Some(def) = &body_entry.definition {
                                     for param in &def.parameters {
@@ -328,7 +532,13 @@ impl SvElaborationSession {
                                         if let ParameterValue::Value { value, .. } = &param.value
                                             && let Some(bits) = sv_bits(value)
                                         {
-                                            params.push((param.name.to_string(), bits));
+                                            let lucid_param_name = stub
+                                                .params
+                                                .iter()
+                                                .find(|p| p.sv_name == param.name.as_ref())
+                                                .map(|p| p.lucid_name.clone())
+                                                .unwrap_or_else(|| param.name.to_string());
+                                            params.push((lucid_param_name, bits));
                                         }
                                     }
                                 }
@@ -365,7 +575,7 @@ impl SvElaborationSession {
 
                     out.push(SvElaboratedChild::Instance {
                         instance_name: entry.name.to_string(),
-                        module_name: definition.to_string(),
+                        module_name: resolved_module_name,
                         dims: dims.clone(),
                         instantiation_file,
                         instantiation_range,
@@ -380,9 +590,12 @@ impl SvElaborationSession {
                 EntryKind::Missing { definition, at } => {
                     let (instantiation_file, instantiation_range) =
                         self.span_to_location(at.0.index(), at.1);
+                    let stub_spec = self.stub_by_sv.get(definition.as_ref());
                     out.push(SvElaboratedChild::Instance {
                         instance_name: entry.name.to_string(),
-                        module_name: definition.to_string(),
+                        module_name: stub_spec
+                            .map(|stub| stub.name.clone())
+                            .unwrap_or_else(|| definition.to_string()),
                         dims: None,
                         instantiation_file,
                         instantiation_range,
@@ -391,7 +604,7 @@ impl SvElaborationSession {
                         signals: Vec::new(),
                         children: Vec::new(),
                         lucid_params: Vec::new(),
-                        is_lucid_stub: self.stub_names.contains(definition.as_ref()),
+                        is_lucid_stub: stub_spec.is_some(),
                     });
                 }
                 EntryKind::Block { children } => {
@@ -966,7 +1179,8 @@ endmodule
         };
         let stubs = vec![LucidStubSpec {
             name: "lucid_leaf".into(),
-            params: vec![("SIZE".into(), "8".into())],
+            sv_name: "lucid_leaf".into(),
+            params: vec![crate::LucidStubParam::same("SIZE", "8")],
         }];
         let session = SvElaborationSession::new(&[src], &[], &stubs).expect("session");
         let elab = session.elaborate_module("top", &[]).expect("top");
@@ -995,5 +1209,80 @@ endmodule
             }
             other => panic!("expected generate block, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn elaborates_module_interface_with_parameter_overrides_and_packed_structs() {
+        let src = SvSource {
+            file: FileId(2),
+            path: PathBuf::from("dut.sv"),
+            text: r#"
+typedef struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+} pkt_t;
+
+module dut #(parameter int W = 8, parameter int N = 2) (
+    input  logic [W-1:0] din,
+    output logic [W-1:0] bank [0:N-1],
+    output pkt_t pkt
+);
+    assign pkt = '0;
+endmodule
+"#
+            .to_owned(),
+        };
+        let session = SvElaborationSession::new(&[src], &[], &[]).expect("session");
+        let elab = session
+            .elaborate_module_interface(
+                "dut",
+                &[("W".into(), "12".into()), ("N".into(), "3".into())],
+            )
+            .expect("elaborated interface");
+        let din = elab.ports.iter().find(|p| p.name == "din").unwrap();
+        assert_eq!(
+            din.ty,
+            crate::SvType::Bits {
+                width: 12,
+                range: Some(crate::SvRange { left: 11, right: 0 }),
+            }
+        );
+        let bank = elab.ports.iter().find(|p| p.name == "bank").unwrap();
+        assert_eq!(
+            bank.ty,
+            crate::SvType::Array {
+                size: 3,
+                range: crate::SvRange { left: 0, right: 2 },
+                packed: false,
+                element: Box::new(crate::SvType::Bits {
+                    width: 12,
+                    range: Some(crate::SvRange { left: 11, right: 0 }),
+                }),
+            }
+        );
+        let pkt = elab.ports.iter().find(|p| p.name == "pkt").unwrap();
+        assert_eq!(
+            pkt.ty,
+            crate::SvType::Struct {
+                name: Some("pkt_t".into()),
+                width: 8,
+                members: vec![
+                    (
+                        "hi".into(),
+                        crate::SvType::Bits {
+                            width: 4,
+                            range: Some(crate::SvRange { left: 3, right: 0 }),
+                        }
+                    ),
+                    (
+                        "lo".into(),
+                        crate::SvType::Bits {
+                            width: 4,
+                            range: Some(crate::SvRange { left: 3, right: 0 }),
+                        }
+                    ),
+                ],
+            }
+        );
     }
 }

@@ -596,4 +596,139 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(out);
     }
+
+    #[test]
+    fn manifest_builder_elaborates_parameterized_sv_target_with_overrides_and_packed_struct() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "sv_mod.sv",
+                r#"typedef struct packed {
+    logic [3:0] tag;
+    logic [7:0] payload;
+} sv_pkt_t;
+
+module sv_param_dut #(
+    parameter int W = 8
+) (
+    input  logic [W-1:0] data_in,
+    output logic [W-1:0] data_out,
+    output sv_pkt_t pkt
+);
+    assign data_out = data_in;
+    assign pkt = '0;
+endmodule
+
+module sv_req_param #(
+    parameter int REQ_W
+) (
+    input  logic [REQ_W-1:0] a,
+    output logic [REQ_W-1:0] b
+);
+    assign b = a;
+endmodule
+"#,
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_top(Some("sv_param_dut".to_owned()));
+
+        let out = std::env::temp_dir().join(format!(
+            "alchitry-sim-sv-manifest-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out);
+        let staged = stage(&mut workspace, out.join("staged")).unwrap();
+
+        let mut tc = test_toolchain();
+        tc.installed.profiles = vec![Profile::Sim];
+        let mut builder = ManifestBuilder::new(&staged, &tc, out.join("run")).unwrap();
+
+        // Default parameter elaboration: W=8, packed struct preserved with exact MSB-first offsets.
+        let default_manifest = builder
+            .target(
+                &mut workspace,
+                "sv_param_dut",
+                &BTreeMap::new(),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .expect("default SV target manifest");
+        let data_in = default_manifest
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "data_in")
+            .unwrap();
+        assert_eq!(data_in.bits, 8);
+        let pkt = default_manifest
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "pkt")
+            .unwrap();
+        assert_eq!(pkt.bits, 12);
+        assert_eq!(
+            pkt.layout,
+            Layout::Struct {
+                members: vec![
+                    ("tag".to_owned(), 8, 4, false, Layout::Bits),
+                    ("payload".to_owned(), 0, 8, false, Layout::Bits),
+                ],
+            }
+        );
+
+        // Parameter override elaboration: W=12 resolves port widths dynamically.
+        let override_manifest = builder
+            .target(
+                &mut workspace,
+                "sv_param_dut",
+                &BTreeMap::from([("W".to_owned(), serde_json::json!(12))]),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .expect("overridden SV target manifest");
+        let data_in_12 = override_manifest
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "data_in")
+            .unwrap();
+        assert_eq!(data_in_12.bits, 12);
+        let data_out_12 = override_manifest
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "data_out")
+            .unwrap();
+        assert_eq!(data_out_12.bits, 12);
+
+        // Missing required parameter on SV module fails with InvalidTarget.
+        let missing_req = builder
+            .target(
+                &mut workspace,
+                "sv_req_param",
+                &BTreeMap::new(),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(missing_req, SimError::InvalidTarget(ref errs) if errs.iter().any(|e| e.contains("REQ_W"))),
+            "{missing_req:?}"
+        );
+
+        // Supplying required parameter succeeds.
+        let req_ok = builder
+            .target(
+                &mut workspace,
+                "sv_req_param",
+                &BTreeMap::from([("REQ_W".to_owned(), serde_json::json!(6))]),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .expect("SV target with supplied required param");
+        assert_eq!(
+            req_ok.ports.iter().find(|p| p.sv_name == "a").unwrap().bits,
+            6
+        );
+
+        let _ = std::fs::remove_dir_all(out);
+    }
 }

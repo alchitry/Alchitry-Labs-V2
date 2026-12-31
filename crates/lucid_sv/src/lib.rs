@@ -4,6 +4,8 @@ mod names;
 mod translate;
 pub mod width;
 
+use std::collections::BTreeMap;
+
 use alchitry_diagnostics::Diagnostic;
 use serde::{Deserialize, Serialize};
 
@@ -29,6 +31,11 @@ pub struct TranslateOptions {
     /// sources or testbenches so monomorphized modules generate matching
     /// specializations and dispatch wrappers without modifying SV code.
     pub external_instances: Vec<ExternalLucidInstance>,
+    /// Concretely elaborated interfaces for external SystemVerilog modules
+    /// instantiated with parameter overrides, keyed by
+    /// `(module_name, sorted (param_name, sv_literal))`.
+    pub external_sv_overrides:
+        BTreeMap<(String, Vec<(String, String)>), lucid_analysis::ModuleInterface>,
     /// Target FPGA family for HLS primitive selection and timing-driven
     /// scheduling (Artix-7 DSP multipliers vs. iCE40 shift-add multipliers).
     pub target_family: TargetFamily,

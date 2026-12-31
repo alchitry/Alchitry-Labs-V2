@@ -9,6 +9,6 @@ pub use export::{
 };
 pub use model::{
     ClockEdge, ClockGroupConstraint, ClockGroupKind, ConstraintFile, ConstraintFormat,
-    ConstraintSet, IoDelayConstraint, Located, NativeBlock, PinAttributes, PinConstraint, PinPull,
-    PortDirection, PortPath, PortType, Selector, TopPort, TopPorts,
+    ConstraintSet, IoDelayConstraint, Located, NativeBlock, NativePortType, PinAttributes,
+    PinConstraint, PinPull, PortDirection, PortPath, PortType, Selector, TopPort, TopPorts,
 };
