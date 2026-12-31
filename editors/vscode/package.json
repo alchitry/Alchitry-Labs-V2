@@ -2,13 +2,40 @@
   "name": "alchitry-hdl",
   "displayName": "Alchitry HDL",
   "description": "Lucid and SystemVerilog language support powered by Alchitry Core.",
-  "version": "0.1.0",
+  "version": "2.1.0",
   "publisher": "alchitry",
+  "license": "GPL-3.0-only",
+  "icon": "icon.png",
+  "galleryBanner": {
+    "color": "#343434",
+    "theme": "dark"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alchitry/Alchitry-Labs-V2.git"
+  },
+  "homepage": "https://github.com/alchitry/Alchitry-Labs-V2/tree/master/editors/vscode#readme",
+  "bugs": {
+    "url": "https://github.com/alchitry/Alchitry-Labs-V2/issues"
+  },
+  "qna": "marketplace",
+  "keywords": [
+    "alchitry",
+    "lucid",
+    "fpga",
+    "hdl",
+    "verilog",
+    "systemverilog",
+    "acf",
+    "lsp"
+  ],
   "engines": {
     "vscode": "^1.85.0"
   },
   "categories": [
-    "Programming Languages"
+    "Programming Languages",
+    "Linters",
+    "Formatters"
   ],
   "activationEvents": [
     "onLanguage:lucid",
@@ -25,19 +52,14 @@
     "onView:alchitry.project"
   ],
   "main": "./out/extension.js",
-  "files": [
-    "out/**",
-    "syntaxes/**",
-    "language-configuration.json",
-    "verilog-language-configuration.json",
-    "acf-language-configuration.json",
-    "constraint-language-configuration.json",
-    "README.md"
-  ],
   "scripts": {
-    "compile": "tsc -p .",
-    "watch": "tsc -watch -p .",
-    "package": "vsce package"
+    "typecheck": "tsc --noEmit",
+    "bundle": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --sourcemap",
+    "bundle:prod": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --minify",
+    "compile": "npm run typecheck && npm run bundle",
+    "watch": "esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node --target=node18 --sourcemap --watch",
+    "vscode:prepublish": "npm run typecheck && npm run bundle:prod",
+    "package": "vsce package --no-dependencies --githubBranch master"
   },
   "dependencies": {
     "vscode-languageclient": "^9.0.1"
@@ -45,7 +67,8 @@
   "devDependencies": {
     "@types/node": "^20.12.12",
     "@types/vscode": "^1.85.0",
-    "@vscode/vsce": "^2.26.1",
+    "@vscode/vsce": "^4.1.1",
+    "esbuild": "^0.28.2",
     "typescript": "^5.4.5"
   },
   "contributes": {
@@ -180,7 +203,7 @@
         "alchitry.serverPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the Alchitry executable. If empty, uses target/debug/alchitry in this checkout when available, otherwise searches PATH."
+          "description": "Path to the Alchitry executable. If empty, uses the bundled binary when present, then target/debug/alchitry in a source checkout, otherwise searches PATH."
         },
         "alchitry.top": {
           "type": "string",
