@@ -2,7 +2,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitStatus},
-    sync::atomic::AtomicBool,
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Instant,
 };
 
@@ -12,6 +12,48 @@ use alchitry_toolchain::{
 };
 
 use crate::{Simulator, Trace};
+
+static FST_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for a short, per-invocation temp directory used to isolate
+/// Windows `TMP`/`TEMP` for FST writers (Icarus `vvp -fst` and Verilator
+/// `--trace-fst`).
+///
+/// Under MinGW, `fstapi.c` creates scratch files with `GetTempPath()` +
+/// `GetTempFileName(..., "FSTW", 0, ...)` followed by `unlink()` + `fopen()`.
+/// Concurrent processes sharing `%TMP%`/`%TEMP%` within the same 15.6ms
+/// Windows tick can collide on the same `FSTxxxx.tmp` filename, causing
+/// `fstWriterCreate()` to fail with `Unable to open ... .fst for output.`.
+struct FstTempDir(PathBuf);
+
+impl FstTempDir {
+    fn create() -> std::io::Result<Self> {
+        let base = std::env::temp_dir();
+        for _ in 0..16 {
+            let seq = FST_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = base.join(format!("alch-fst-{}-{seq}", std::process::id()));
+            match fs::create_dir(&dir) {
+                Ok(()) => return Ok(Self(dir)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "unable to allocate unique FST temp directory",
+        ))
+    }
+
+    fn apply_to(&self, cmd: &mut Command) {
+        cmd.env("TMP", &self.0).env("TEMP", &self.0);
+    }
+}
+
+impl Drop for FstTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 const HARMLESS_ICARUS_MARKER: &str =
     "sorry: constant selects in always_* processes are not currently supported";
@@ -71,6 +113,7 @@ pub(crate) struct CompiledSim {
     pub artifact: PathBuf,
     pub compile_lines: Vec<String>,
     vvp_fst: bool,
+    uses_fst: bool,
     filter_harmless: bool,
 }
 
@@ -256,6 +299,7 @@ pub(crate) fn compile_sim(
                 artifact: vvp_output.clone(),
                 compile_lines,
                 vvp_fst: *vvp_fst,
+                uses_fst: *vvp_fst,
                 filter_harmless: *filter_harmless,
             })
         }
@@ -334,6 +378,7 @@ pub(crate) fn compile_sim(
                 artifact: build_dir.join(exe_name),
                 compile_lines,
                 vvp_fst: false,
+                uses_fst: matches!(trace, Trace::Fst),
                 filter_harmless: false,
             })
         }
@@ -351,6 +396,17 @@ pub(crate) fn compile_and_run_sim(
         config.toolchain,
         compiled.vvp_fst,
     );
+    let _fst_temp = if cfg!(windows) && compiled.uses_fst {
+        match FstTempDir::create() {
+            Ok(temp) => {
+                temp.apply_to(&mut run_cmd);
+                Some(temp)
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
 
     let started = Instant::now();
     let mut run_lines = Vec::new();
@@ -381,9 +437,9 @@ fn is_harmless_icarus_line(line: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::PathBuf};
+    use std::{ffi::OsStr, fs, path::PathBuf, process::Command};
 
-    use super::{posix_path, sanitize_slug, stage_space_free_sources};
+    use super::{FstTempDir, posix_path, sanitize_slug, stage_space_free_sources};
 
     #[test]
     fn posix_path_normalizes_backslashes() {
@@ -428,5 +484,27 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fst_temp_dir_isolates_tmp_and_temp_and_cleans_up_on_drop() {
+        let first = FstTempDir::create().unwrap();
+        let second = FstTempDir::create().unwrap();
+        assert_ne!(first.0, second.0);
+        assert!(first.0.is_dir());
+        assert!(second.0.is_dir());
+
+        let mut cmd = Command::new("vvp");
+        first.apply_to(&mut cmd);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("TMP"), Some(first.0.as_os_str()))));
+        assert!(envs.contains(&(OsStr::new("TEMP"), Some(first.0.as_os_str()))));
+
+        let first_path = first.0.clone();
+        let second_path = second.0.clone();
+        drop(first);
+        drop(second);
+        assert!(!first_path.exists());
+        assert!(!second_path.exists());
     }
 }

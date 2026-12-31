@@ -6,7 +6,7 @@ use alchitry_sim::{
     SimOptions, Simulator, TestStatus, Trace, detect_sv_bench_top, run_sv_bench, stage,
     stage_with_benches,
 };
-use alchitry_toolchain::{CxxStatus, Tool, Toolchain};
+use alchitry_toolchain::{CxxStatus, Toolchain};
 
 fn toolchain() -> Option<Toolchain> {
     match Toolchain::locate() {
@@ -112,14 +112,7 @@ fn assert_sv_bench_passes_with_fst(simulator: Simulator, dir_name: &str) {
     let wave = report.waveform.as_ref().expect("FST waveform missing");
     assert!(wave.is_file());
     let vcd = out.join("counter_tb.vcd");
-    let status = toolchain
-        .command(Tool::Fst2vcd)
-        .arg("-f")
-        .arg(wave)
-        .arg("-o")
-        .arg(&vcd)
-        .status()
-        .unwrap();
+    let status = crate::run_fst2vcd(&toolchain, wave, &vcd);
     assert!(status.success());
     let vcd_text = fs::read_to_string(&vcd).unwrap();
     assert!(vcd_text.contains("D_ctr_q"));

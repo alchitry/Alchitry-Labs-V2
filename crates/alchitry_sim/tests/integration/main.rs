@@ -165,3 +165,34 @@ pub(crate) fn run_debugger_bench(
         }
     }
 }
+
+pub(crate) fn run_fst2vcd(
+    toolchain: &Toolchain,
+    fst: &Path,
+    vcd: &Path,
+) -> std::process::ExitStatus {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut cmd = toolchain.command(Tool::Fst2vcd);
+    cmd.arg("-f").arg(fst).arg("-o").arg(vcd);
+
+    let isolated_tmp = if cfg!(windows) {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("alch-fst2vcd-{}-{seq}", std::process::id()));
+        if fs::create_dir_all(&dir).is_ok() {
+            cmd.env("TMP", &dir).env("TEMP", &dir);
+            Some(dir)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let status = cmd.status().unwrap();
+    if let Some(dir) = isolated_tmp {
+        let _ = fs::remove_dir_all(dir);
+    }
+    status
+}

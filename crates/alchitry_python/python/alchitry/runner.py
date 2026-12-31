@@ -17,6 +17,7 @@ import textwrap
 import threading
 import traceback
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -325,6 +326,72 @@ def _extract_traceback(log_text: str, fullname: str, test_file: str) -> tuple[st
     return tb_text, best_loc or fallback_loc
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
+@contextlib.contextmanager
+def _isolated_fst_temp_dir(enabled: bool) -> Iterator[Path | None]:
+    """Create a short, per-invocation temp directory on Windows.
+
+    Icarus Verilog and GTKWave's `fstapi.c` (compiled under MinGW) open scratch
+    files via `GetTempPath()` -> `GetTempFileName(..., "FSTW", 0, ...)` ->
+    `unlink()` -> `fopen(..., "w+b")`. When multiple `vvp`/`fst2vcd` processes
+    share `%TMP%`/`%TEMP%` within the same 15.6ms Windows tick, two processes
+    can collide on the same `FSTxxxx.tmp` path, making `fstWriterCreate()` fail
+    with `Unable to open ... .fst for output.`.
+    """
+    if not enabled:
+        yield None
+        return
+    tmp_dir = tempfile.mkdtemp(prefix="alch-fst-")
+    try:
+        yield Path(tmp_dir)
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _temp_dir_env(temp_dir: Path) -> dict[str, str]:
+    temp_str = str(temp_dir)
+    return {"TMP": temp_str, "TEMP": temp_str}
+
+
+def _env_with_overrides(
+    base: Mapping[str, str], overrides: Mapping[str, str]
+) -> dict[str, str]:
+    env = dict(base)
+    upper_keys = {k.upper() for k in overrides}
+    for key in list(env):
+        if key.upper() in upper_keys and key not in overrides:
+            del env[key]
+    env.update(overrides)
+    return env
+
+
+def _override_runner_env(runner: Any, overrides: Mapping[str, str]) -> None:
+    """Apply `overrides` after cocotb's `_set_env_test()` merges `os.environ`.
+
+    In cocotb 2.x, `Runner._set_env_common()` executes `self.env.update(os.environ)`,
+    which overwrites any keys from `extra_env` that already exist in the parent
+    environment (such as `TMP` and `TEMP`).
+    """
+    if not overrides:
+        return
+    orig_set_env_test = getattr(runner, "_set_env_test", None)
+    if not callable(orig_set_env_test):
+        return
+
+    def _wrapped_set_env_test() -> None:
+        orig_set_env_test()
+        env = getattr(runner, "env", None)
+        if isinstance(env, dict):
+            merged = _env_with_overrides(env, overrides)
+            env.clear()
+            env.update(merged)
+
+    runner._set_env_test = _wrapped_set_env_test
+
+
 def _copy_icarus_waveform(
     manifest: dict[str, Any],
     build_dir: Path,
@@ -352,12 +419,20 @@ def _copy_icarus_waveform(
                     fst2vcd = str(candidate)
                     break
         if fst2vcd is not None:
-            subprocess.run(
-                [fst2vcd, "-f", str(src_fst), "-o", str(wave_path)],
-                check=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            with _isolated_fst_temp_dir(_is_windows()) as fst_tmp:
+                run_kwargs: dict[str, Any] = {
+                    "check": True,
+                    "stdout": subprocess.DEVNULL,
+                    "stderr": subprocess.DEVNULL,
+                }
+                if fst_tmp is not None:
+                    run_kwargs["env"] = _env_with_overrides(
+                        os.environ, _temp_dir_env(fst_tmp)
+                    )
+                subprocess.run(
+                    [fst2vcd, "-f", str(src_fst), "-o", str(wave_path)],
+                    **run_kwargs,
+                )
             return wave_path
     return None
 
@@ -559,19 +634,25 @@ def _run_target(
 
             def _invoke() -> None:
                 nonlocal actual_wave
-                runner.test(
-                    test_module=py_module,
-                    hdl_toplevel=sv_module,
-                    hdl_toplevel_lang="verilog",
-                    build_dir=build_dir,
-                    test_dir=run_dir,
-                    results_xml=str(results_xml),
-                    test_filter=test_filter,
-                    waves=(trace != "none"),
-                    extra_env=extra_env,
-                    test_args=test_args,
-                    log_file=sim_log_path,
-                )
+                with _isolated_fst_temp_dir(_is_windows() and trace != "none") as fst_tmp:
+                    case_env = dict(extra_env)
+                    if fst_tmp is not None:
+                        tmp_overrides = _temp_dir_env(fst_tmp)
+                        case_env.update(tmp_overrides)
+                        _override_runner_env(runner, tmp_overrides)
+                    runner.test(
+                        test_module=py_module,
+                        hdl_toplevel=sv_module,
+                        hdl_toplevel_lang="verilog",
+                        build_dir=build_dir,
+                        test_dir=run_dir,
+                        results_xml=str(results_xml),
+                        test_filter=test_filter,
+                        waves=(trace != "none"),
+                        extra_env=case_env,
+                        test_args=test_args,
+                        log_file=sim_log_path,
+                    )
                 if sim == "icarus" and wave_path is not None:
                     actual_wave = _copy_icarus_waveform(
                         manifest, build_dir, sv_module, wave_path, trace

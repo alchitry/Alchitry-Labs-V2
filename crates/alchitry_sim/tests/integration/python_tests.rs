@@ -15,7 +15,7 @@ use alchitry_sim::{
     PyDriverEvent, SimOptions, Simulator, TestStatus, Trace, run_python_tests,
     run_python_tests_with_cancel, stage,
 };
-use alchitry_toolchain::{CxxStatus, Platform, Tool, Toolchain};
+use alchitry_toolchain::{CxxStatus, Platform, Toolchain};
 
 fn toolchain() -> Option<Toolchain> {
     match Toolchain::locate() {
@@ -110,14 +110,7 @@ fn example_python_tests_pass_on_icarus_and_write_fst_with_internal_signals() {
         .expect("counter FST waveform should be written");
     assert!(wave.is_file(), "waveform missing: {}", wave.display());
     let vcd = out.join("counter.vcd");
-    let status = toolchain
-        .command(Tool::Fst2vcd)
-        .arg("-f")
-        .arg(wave)
-        .arg("-o")
-        .arg(&vcd)
-        .status()
-        .unwrap();
+    let status = crate::run_fst2vcd(&toolchain, wave, &vcd);
     assert!(status.success(), "fst2vcd failed");
     let vcd_text = fs::read_to_string(&vcd).unwrap();
     assert!(

@@ -204,6 +204,7 @@ class TestRunnerHelpers(unittest.TestCase):
             fake_fst2vcd.write_text("#!/bin/sh\n", encoding="utf-8")
             wave_vcd = tmp_path / "out" / "top.vcd"
             with (
+                mock.patch("alchitry.runner._is_windows", return_value=False),
                 mock.patch("alchitry.runner.shutil.which", return_value=None),
                 mock.patch("alchitry.runner.subprocess.run") as run_mock,
             ):
@@ -222,6 +223,90 @@ class TestRunnerHelpers(unittest.TestCase):
             self.assertIsNone(
                 runner._copy_icarus_waveform(manifest, build_dir, "top", wave_fst, "none")
             )
+
+    def test_isolated_fst_temp_dir_creates_and_cleans_up_when_enabled(self) -> None:
+        with runner._isolated_fst_temp_dir(False) as disabled:
+            self.assertIsNone(disabled)
+
+        created_path: Path | None = None
+        with runner._isolated_fst_temp_dir(True) as tmp_dir:
+            assert tmp_dir is not None
+            created_path = tmp_dir
+            self.assertTrue(tmp_dir.is_dir())
+            self.assertTrue(tmp_dir.name.startswith("alch-fst-"))
+        assert created_path is not None
+        self.assertFalse(created_path.exists())
+
+        failed_path: Path | None = None
+        with self.assertRaises(RuntimeError):
+            with runner._isolated_fst_temp_dir(True) as tmp_dir:
+                assert tmp_dir is not None
+                failed_path = tmp_dir
+                self.assertTrue(tmp_dir.is_dir())
+                raise RuntimeError("boom")
+        assert failed_path is not None
+        self.assertFalse(failed_path.exists())
+
+    def test_override_runner_env_wins_after_cocotb_merges_os_environ(self) -> None:
+        class FakeCocotbRunner:
+            def __init__(self) -> None:
+                self.env: dict[str, str] = {}
+
+            def _set_env_test(self) -> None:
+                # Mirrors cocotb 2.x Runner._set_env_common(), which overwrites
+                # keys from extra_env with os.environ.
+                self.env.update({"TMP": "/global/tmp", "Temp": "/global/temp", "KEEP": "1"})
+
+            def test(self, extra_env: dict[str, str]) -> dict[str, str]:
+                self.env = dict(extra_env)
+                self._set_env_test()
+                return dict(self.env)
+
+        fake = FakeCocotbRunner()
+        isolated = Path("/isolated/alch-fst-1234")
+        overrides = runner._temp_dir_env(isolated)
+        runner._override_runner_env(fake, overrides)
+        final_env = fake.test(extra_env=dict(overrides))
+
+        self.assertEqual(final_env["TMP"], str(isolated))
+        self.assertEqual(final_env["TEMP"], str(isolated))
+        self.assertNotIn("Temp", final_env)
+        self.assertEqual(final_env["KEEP"], "1")
+
+    def test_copy_icarus_waveform_vcd_isolates_temp_env_on_windows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            build_dir = tmp_path / "build"
+            build_dir.mkdir()
+            src_fst = build_dir / "top.fst"
+            src_fst.write_bytes(b"fst-data")
+            wave_vcd = tmp_path / "out" / "top.vcd"
+            manifest = {"toolchain": {"root": str(tmp_path / "tc")}}
+
+            observed_tmp: list[Path] = []
+
+            def fake_run(cmd: list[str], **kwargs: object) -> None:
+                env = kwargs.get("env")
+                self.assertIsInstance(env, dict)
+                assert isinstance(env, dict)
+                self.assertEqual(env["TMP"], env["TEMP"])
+                tmp_dir = Path(env["TMP"])
+                self.assertTrue(tmp_dir.is_dir())
+                observed_tmp.append(tmp_dir)
+
+            with (
+                mock.patch("alchitry.runner._is_windows", return_value=True),
+                mock.patch("alchitry.runner.shutil.which", return_value="fst2vcd.exe"),
+                mock.patch("alchitry.runner.subprocess.run", side_effect=fake_run) as run_mock,
+            ):
+                converted = runner._copy_icarus_waveform(
+                    manifest, build_dir, "top", wave_vcd, "vcd"
+                )
+                self.assertEqual(converted, wave_vcd)
+                self.assertEqual(run_mock.call_count, 1)
+
+            self.assertEqual(len(observed_tmp), 1)
+            self.assertFalse(observed_tmp[0].exists())
 
 
 if __name__ == "__main__":
