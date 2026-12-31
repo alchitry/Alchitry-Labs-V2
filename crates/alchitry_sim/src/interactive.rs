@@ -1138,18 +1138,24 @@ fn worker_loop_with_spawner<H, F>(
         // Drain all queued commands without blocking when running, or block briefly when paused/crashed.
         let mut should_stop = false;
         let mut pending = std::mem::take(&mut deferred);
-        if pending.is_empty() {
-            let poll_timeout = if running && live.is_some() {
-                Duration::from_millis(1)
-            } else {
-                Duration::from_millis(20)
-            };
-            if let Ok(msg) = receiver.recv_timeout(poll_timeout) {
-                pending.push(msg);
+        if pending.is_empty() && !(running && live.is_some()) {
+            match receiver.recv_timeout(Duration::from_millis(20)) {
+                Ok(msg) => pending.push(msg),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => should_stop = true,
             }
         }
-        while let Ok(msg) = receiver.try_recv() {
-            pending.push(msg);
+        if !should_stop {
+            loop {
+                match receiver.try_recv() {
+                    Ok(msg) => pending.push(msg),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        should_stop = true;
+                        break;
+                    }
+                }
+            }
         }
 
         for msg in pending {
@@ -2867,5 +2873,219 @@ mod tests {
         tx.send(WorkerMsg::Stop).unwrap();
         handle.join().unwrap();
         let _ = fs::remove_dir_all(&work_dir);
+    }
+
+    #[test]
+    fn worker_loop_ungoverned_has_no_inter_batch_poll_sleep_and_exits_on_disconnect() {
+        use std::collections::BTreeMap;
+
+        struct FastFakeHarness {
+            work_dir: PathBuf,
+            total_cycles: u64,
+            batch_cycles: u64,
+            out_lines: VecDeque<String>,
+            last_snapshot_returned: Option<Instant>,
+            gaps: Arc<Mutex<Vec<Duration>>>,
+        }
+
+        impl HarnessChannel for FastFakeHarness {
+            fn write_cmd(&mut self, cmd: &str) -> Result<(), String> {
+                for raw in cmd.lines() {
+                    let line = raw.trim();
+                    if let Some(rest) = line.strip_prefix("R ") {
+                        if let Some(prev) = self.last_snapshot_returned.take()
+                            && let Ok(mut guard) = self.gaps.lock()
+                        {
+                            guard.push(prev.elapsed());
+                        }
+                        let n: u64 = rest.parse().unwrap();
+                        self.total_cycles = self.total_cycles.saturating_add(n);
+                        self.batch_cycles = self.batch_cycles.saturating_add(n);
+                    } else if line == "S" {
+                        self.out_lines.push_back(format!(
+                            "S {} {} 0 0 0 0 0 0 0 0 0\n",
+                            self.total_cycles, self.batch_cycles
+                        ));
+                        self.batch_cycles = 0;
+                    }
+                }
+                Ok(())
+            }
+
+            fn read_stdout_line(&mut self) -> Result<String, String> {
+                let line = self
+                    .out_lines
+                    .pop_front()
+                    .ok_or_else(|| "fast fake harness had no output line".to_owned())?;
+                if line.starts_with("S ") {
+                    self.last_snapshot_returned = Some(Instant::now());
+                }
+                Ok(line)
+            }
+
+            fn work_dir(&self) -> &Path {
+                &self.work_dir
+            }
+
+            fn shutdown(self, pid_slot: &AtomicU32) {
+                pid_slot.store(0, Ordering::Relaxed);
+            }
+
+            fn kill_on_crash(self, pid_slot: &AtomicU32) {
+                pid_slot.store(0, Ordering::Relaxed);
+            }
+        }
+
+        let make_binding_and_built = || {
+            let work_dir = std::env::temp_dir().join(format!(
+                "alchitry-ungoverned-gap-test-{}",
+                std::process::id()
+            ));
+            let binding = BoardBinding {
+                board: None,
+                top_module: "top".to_owned(),
+                sv_top_module: "top".to_owned(),
+                ports: vec![PortDecl {
+                    lucid_name: "clk".to_owned(),
+                    sv_name: "clk".to_owned(),
+                    direction: PortDirection::Input,
+                    bits: 1,
+                }],
+                clock: "clk".to_owned(),
+                reset: None,
+                leds: Default::default(),
+                io: None,
+                uart: None,
+            };
+            let built = BuiltHarness {
+                simulator: Simulator::Icarus,
+                artifact: work_dir.join("fake.vvp"),
+                work_dir: work_dir.clone(),
+                input_ports: BTreeMap::new(),
+                has_io: false,
+                has_uart_rx: false,
+                has_uart_tx: false,
+            };
+            (binding, built)
+        };
+
+        // 1. Running in ungoverned mode must not insert a 1 ms recv_timeout between batches,
+        //    and dropping the sender must exit the worker cleanly.
+        let (binding, built) = make_binding_and_built();
+        let gaps = Arc::new(Mutex::new(Vec::<Duration>::new()));
+        let gaps_ref = gaps.clone();
+        let snapshot = Arc::new(Mutex::new(BoardSnapshot {
+            running: true,
+            ..Default::default()
+        }));
+        let pid_slot = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+
+        tx.send(WorkerMsg::Command(SimCommand::SetUngoverned(true)))
+            .unwrap();
+
+        let snap_ref = snapshot.clone();
+        let pid_ref = pid_slot.clone();
+        let work_dir_for_worker = built.work_dir.clone();
+        let handle = thread::spawn(move || {
+            worker_loop_with_spawner(
+                built,
+                binding,
+                1_000_000,
+                rx,
+                snap_ref,
+                pid_ref,
+                ready_tx,
+                move |_, _| {
+                    Ok(FastFakeHarness {
+                        work_dir: work_dir_for_worker.clone(),
+                        total_cycles: 0,
+                        batch_cycles: 0,
+                        out_lines: VecDeque::new(),
+                        last_snapshot_returned: None,
+                        gaps: gaps_ref.clone(),
+                    })
+                },
+            );
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            if gaps.lock().unwrap().len() >= 50 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        drop(tx);
+        handle.join().unwrap();
+
+        let mut recorded = gaps.lock().unwrap().clone();
+        assert!(
+            recorded.len() >= 50,
+            "expected at least 50 inter-batch gaps, got {}",
+            recorded.len()
+        );
+        recorded.sort_unstable();
+        let median = recorded[recorded.len() / 2];
+        assert!(
+            median < Duration::from_micros(500),
+            "expected no 1 ms inter-batch poll sleep in ungoverned mode, median gap was {median:?}"
+        );
+
+        // 2. Dropping the sender while paused must also exit the worker cleanly.
+        let (binding, built) = make_binding_and_built();
+        let snapshot = Arc::new(Mutex::new(BoardSnapshot {
+            running: true,
+            ..Default::default()
+        }));
+        let pid_slot = Arc::new(AtomicU32::new(0));
+        let (tx, rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        tx.send(WorkerMsg::Command(SimCommand::Pause)).unwrap();
+
+        let snap_ref = snapshot.clone();
+        let pid_ref = pid_slot.clone();
+        let work_dir_for_worker = built.work_dir.clone();
+        let handle = thread::spawn(move || {
+            worker_loop_with_spawner(
+                built,
+                binding,
+                1_000,
+                rx,
+                snap_ref,
+                pid_ref,
+                ready_tx,
+                move |_, _| {
+                    Ok(FastFakeHarness {
+                        work_dir: work_dir_for_worker.clone(),
+                        total_cycles: 0,
+                        batch_cycles: 0,
+                        out_lines: VecDeque::new(),
+                        last_snapshot_returned: None,
+                        gaps: Arc::new(Mutex::new(Vec::new())),
+                    })
+                },
+            );
+        });
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+
+        let pause_start = Instant::now();
+        while pause_start.elapsed() < Duration::from_secs(2) {
+            if !snapshot.lock().unwrap().running {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!snapshot.lock().unwrap().running);
+        drop(tx);
+        handle.join().unwrap();
     }
 }
