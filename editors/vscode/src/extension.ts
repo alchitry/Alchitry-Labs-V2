@@ -167,11 +167,39 @@ class ComponentContentProvider implements vscode.TextDocumentContentProvider {
     }
 }
 
+function isExistingFile(candidate: string): boolean {
+    try {
+        return fs.statSync(candidate).isFile();
+    } catch {
+        return false;
+    }
+}
+
+export function resolveServerCommand(
+    extensionPath: string,
+    configuredPath: string,
+    platform: NodeJS.Platform = process.platform
+): string {
+    const trimmed = configuredPath.trim();
+    if (trimmed) {
+        return trimmed;
+    }
+    const binaryName = platform === 'win32' ? 'alchitry.exe' : 'alchitry';
+    const bundledBinary = path.join(extensionPath, 'bin', binaryName);
+    if (isExistingFile(bundledBinary)) {
+        return bundledBinary;
+    }
+    const checkoutBinary = path.resolve(extensionPath, '../../target/debug', binaryName);
+    if (isExistingFile(checkoutBinary)) {
+        return checkoutBinary;
+    }
+    return 'alchitry';
+}
+
 export async function activate(context: vscode.ExtensionContext): Promise<void> {
     const configuration = vscode.workspace.getConfiguration('alchitry');
-    const configuredPath = configuration.get<string>('serverPath', '').trim();
-    const checkoutBinary = path.resolve(context.extensionPath, '../../target/debug/alchitry');
-    const command = configuredPath || (fs.existsSync(checkoutBinary) ? checkoutBinary : 'alchitry');
+    const configuredPath = configuration.get<string>('serverPath', '');
+    const command = resolveServerCommand(context.extensionPath, configuredPath);
     const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
     const watcher = vscode.workspace.createFileSystemWatcher('**/*.{luc,sv,v,svh,vh,acf,xdc,pcf,sdc,alp}');
     const projectTree = new ProjectTreeProvider();

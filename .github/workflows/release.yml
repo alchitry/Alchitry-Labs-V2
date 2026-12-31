@@ -12,7 +12,7 @@ on:
           - beta
           - stable
       action:
-        description: "Conveyor target: site (build artifact only), copied-site (GitHub Release + gh-pages; also updates AUR for nightly when AUR_SSH_PRIVATE_KEY is set), or publish (+ MS Store + AUR; disallowed for nightly)"
+        description: "Release target: site (artifacts only), copied-site (GitHub Release + gh-pages + VSIX assets; also updates AUR for nightly), or publish (+ MS Store + AUR + VS Code Marketplace/Open VSX; disallowed for nightly)"
         type: choice
         default: site
         options:
@@ -110,6 +110,7 @@ jobs:
         env:
           INPUT_CHANNEL: ${{ inputs.channel || 'beta' }}
           INPUT_ACTION: ${{ inputs.action || 'site' }}
+          INPUT_VERSION: ${{ inputs.version || '' }}
         run: |
           case "$INPUT_CHANNEL" in
             stable|beta|nightly) ;;
@@ -126,8 +127,23 @@ jobs:
               ;;
           esac
           if [ "$INPUT_CHANNEL" = "nightly" ] && [ "$INPUT_ACTION" = "publish" ]; then
-            echo "Error: nightly channel only supports 'site' and 'copied-site' (never Microsoft Store)." >&2
+            echo "Error: nightly channel only supports 'site' and 'copied-site' (never Microsoft Store or VS Code registries)." >&2
             exit 1
+          fi
+          if [ -n "$INPUT_VERSION" ]; then
+            THREE_PART='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+            FOUR_PART='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+            if [ "$INPUT_CHANNEL" = "nightly" ]; then
+              if [[ ! "$INPUT_VERSION" =~ $THREE_PART ]] && [[ ! "$INPUT_VERSION" =~ $FOUR_PART ]]; then
+                echo "Error: nightly version '$INPUT_VERSION' must be 3- or 4-part numeric (e.g. 2.1.0.6)." >&2
+                exit 1
+              fi
+            else
+              if [[ ! "$INPUT_VERSION" =~ $THREE_PART ]]; then
+                echo "Error: $INPUT_CHANNEL version '$INPUT_VERSION' must be strict 3-part SemVer (MAJOR.MINOR.PATCH)." >&2
+                exit 1
+              fi
+            fi
           fi
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -168,7 +184,9 @@ jobs:
       id-token: write
     outputs:
       channel: ${{ steps.config.outputs.channel }}
+      action: ${{ steps.config.outputs.action }}
       version: ${{ steps.config.outputs.version }}
+      repo: ${{ steps.config.outputs.repo }}
     steps:
       - uses: actions/checkout@v7
 
@@ -220,16 +238,19 @@ jobs:
             stable)
               CONFIG_FILE="stable.conf"
               LOCAL_CONF="conveyor-local.conf"
+              TARGET_REPO="alchitry/Alchitry-Labs-V2"
               ;;
             beta)
               CONFIG_FILE="beta.conf"
               LOCAL_CONF="conveyor-local-beta.conf"
+              TARGET_REPO="alchitry/Alchitry-Labs-V2-Beta"
               ;;
             nightly)
               CONFIG_FILE="nightly.conf"
               LOCAL_CONF="conveyor-local-nightly.conf"
+              TARGET_REPO="alchitry/Alchitry-Labs-V2-Nightly"
               if [ "$INPUT_ACTION" = "publish" ]; then
-                echo "Error: nightly channel only supports 'site' and 'copied-site' (never Microsoft Store)." >&2
+                echo "Error: nightly channel only supports 'site' and 'copied-site' (never Microsoft Store or VS Code registries)." >&2
                 exit 1
               fi
               ;;
@@ -244,6 +265,9 @@ jobs:
           else
             VERSION="$(python3 packaging/print-version.py)"
           fi
+
+          # Validate early that the resolved version is compatible with VS Code extension packaging.
+          VSCODE_VERSION="$(python3 packaging/package-vscode.py --channel "$INPUT_CHANNEL" --version "$VERSION" --print-version)"
 
           case "$INPUT_ACTION" in
             site)
@@ -262,9 +286,10 @@ jobs:
           echo "action=$INPUT_ACTION" >> "$GITHUB_OUTPUT"
           echo "config_file=$CONFIG_FILE" >> "$GITHUB_OUTPUT"
           echo "local_conf=$LOCAL_CONF" >> "$GITHUB_OUTPUT"
+          echo "repo=$TARGET_REPO" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
-          echo "Packaging channel=$INPUT_CHANNEL action=$INPUT_ACTION version=$VERSION config=$CONFIG_FILE"
+          echo "Packaging channel=$INPUT_CHANNEL action=$INPUT_ACTION version=$VERSION vscode_version=$VSCODE_VERSION config=$CONFIG_FILE repo=$TARGET_REPO"
 
       - name: Write optional Conveyor signing and store config
         id: secrets
@@ -502,6 +527,56 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Extract signed binaries for VS Code extension
+        shell: bash
+        env:
+          CONVEYOR_AGREE_TO_LICENSE: "1"
+          CONVEYOR_SIGNING_KEY: ${{ secrets.CONVEYOR_SIGNING_KEY }}
+          CONVEYOR_PASSPHRASE: ${{ secrets.CONVEYOR_PASSPHRASE }}
+          CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+        run: |
+          if [ "${{ steps.config.outputs.action }}" = "site" ]; then
+            SITE_DIR="output"
+          else
+            SITE_DIR="dist/conveyor-site"
+            rm -rf "$SITE_DIR"
+            PASS_ARGS=()
+            if [ -n "$CONVEYOR_PASSPHRASE" ]; then
+              PASS_ARGS+=(--passphrase=env:CONVEYOR_PASSPHRASE)
+            fi
+            conveyor --cache-dir=".conveyor/cache" \
+              --output-dir="$SITE_DIR" \
+              "${PASS_ARGS[@]}" \
+              -f "${{ steps.config.outputs.config_file }}" \
+              -Kapp.version="${{ steps.config.outputs.version }}" \
+              make site
+          fi
+          python3 packaging/extract-vscode-binaries.py \
+            --site-dir "$SITE_DIR" \
+            --stage-dir dist/stage \
+            --out-dir dist/vscode-binaries
+          if [ "$SITE_DIR" = "dist/conveyor-site" ]; then
+            rm -rf "$SITE_DIR"
+          fi
+
+      - name: Upload signed VS Code binaries
+        uses: actions/upload-artifact@v7
+        with:
+          name: vscode-binaries-${{ steps.config.outputs.channel }}-${{ steps.config.outputs.version }}
+          path: dist/vscode-binaries
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Publish to Microsoft Store
         if: steps.config.outputs.action == 'publish' && steps.config.outputs.channel != 'nightly' && steps.secrets.outputs.has_ms_store == 'true'
         shell: bash
@@ -659,3 +734,154 @@ jobs:
             git commit -m "Updated to ${VERSION}"
             git push
           fi
+
+  package-vscode:
+    name: Package VS Code extension (${{ needs.package.outputs.channel }})
+    needs: [package]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.channel || 'beta' }}
+    permissions:
+      contents: write
+    outputs:
+      vscode_version: ${{ steps.version.outputs.vscode_version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: editors/vscode/package-lock.json
+
+      - name: Download signed VS Code binaries
+        uses: actions/download-artifact@v8
+        with:
+          name: vscode-binaries-${{ needs.package.outputs.channel }}-${{ needs.package.outputs.version }}
+          path: dist/vscode-binaries
+
+      - name: Resolve VS Code extension version
+        id: version
+        shell: bash
+        env:
+          CHANNEL: ${{ needs.package.outputs.channel }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          VSCODE_VERSION="$(python3 packaging/package-vscode.py --channel "$CHANNEL" --version "$VERSION" --print-version)"
+          echo "vscode_version=$VSCODE_VERSION" >> "$GITHUB_OUTPUT"
+          echo "Resolved VS Code extension version: $VSCODE_VERSION"
+
+      - name: Install extension dependencies
+        working-directory: editors/vscode
+        run: npm ci
+
+      - name: Package platform-specific and universal VSIX files
+        shell: bash
+        env:
+          CHANNEL: ${{ needs.package.outputs.channel }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          python3 packaging/package-vscode.py \
+            --channel "$CHANNEL" \
+            --version "$VERSION" \
+            --binaries-dir dist/vscode-binaries \
+            --out-dir dist/vscode
+
+      - name: Upload VSIX workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vscode-extension-${{ needs.package.outputs.channel }}-${{ needs.package.outputs.version }}
+          path: dist/vscode/*.vsix
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload VSIX files to GitHub Release
+        if: needs.package.outputs.action == 'copied-site' || needs.package.outputs.action == 'publish'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
+          TARGET_REPO: ${{ needs.package.outputs.repo }}
+          VERSION: ${{ needs.package.outputs.version }}
+        run: |
+          gh release upload "$VERSION" dist/vscode/*.vsix \
+            --repo "$TARGET_REPO" \
+            --clobber
+
+  publish-vscode:
+    name: Publish VS Code extension (${{ needs.package.outputs.channel }})
+    needs: [package, package-vscode]
+    if: needs.package.outputs.action == 'publish' && needs.package.outputs.channel != 'nightly'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Download packaged VSIX files
+        uses: actions/download-artifact@v8
+        with:
+          name: vscode-extension-${{ needs.package.outputs.channel }}-${{ needs.package.outputs.version }}
+          path: dist/vscode
+
+      - name: Publish to Visual Studio Marketplace
+        shell: bash
+        env:
+          CHANNEL: ${{ needs.package.outputs.channel }}
+          MARKETPLACE_ENABLED: ${{ vars.VSCODE_MARKETPLACE_PUBLISH }}
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: |
+          if [ "$MARKETPLACE_ENABLED" != "true" ] && [ -z "$VSCE_PAT" ]; then
+            echo "::notice::VS Code Marketplace publishing is not enabled (set repository variable VSCODE_MARKETPLACE_PUBLISH=true after configuring Trusted Publishing). Skipping Marketplace publish."
+            exit 0
+          fi
+
+          shopt -s nullglob
+          VSIX_FILES=(dist/vscode/*.vsix)
+          if [ "${#VSIX_FILES[@]}" -eq 0 ]; then
+            echo "Error: no .vsix files found in dist/vscode" >&2
+            exit 1
+          fi
+
+          ARGS=(publish --skip-duplicate)
+          if [ "$CHANNEL" != "stable" ]; then
+            ARGS+=(--pre-release)
+          fi
+          if [ -z "$VSCE_PAT" ]; then
+            unset VSCE_PAT
+            ARGS+=(--oidc)
+          fi
+          ARGS+=(--packagePath "${VSIX_FILES[@]}")
+
+          npx --yes @vscode/vsce@4.1.1 "${ARGS[@]}"
+
+      - name: Publish to Open VSX Registry
+        shell: bash
+        env:
+          OPEN_VSX_ENABLED: ${{ vars.OPEN_VSX_PUBLISH }}
+          OVSX_PAT: ${{ secrets.OVSX_PAT }}
+        run: |
+          if [ "$OPEN_VSX_ENABLED" != "true" ] && [ -z "$OVSX_PAT" ]; then
+            echo "::notice::Open VSX publishing is not enabled (set repository secret OVSX_PAT for the initial publish, or repository variable OPEN_VSX_PUBLISH=true after configuring Trusted Publishing). Skipping Open VSX publish."
+            exit 0
+          fi
+
+          shopt -s nullglob
+          VSIX_FILES=(dist/vscode/*.vsix)
+          if [ "${#VSIX_FILES[@]}" -eq 0 ]; then
+            echo "Error: no .vsix files found in dist/vscode" >&2
+            exit 1
+          fi
+
+          AUTH_ARGS=()
+          if [ -z "$OVSX_PAT" ]; then
+            unset OVSX_PAT
+            AUTH_ARGS+=(--trusted-publishing)
+          fi
+
+          for vsix in "${VSIX_FILES[@]}"; do
+            npx --yes ovsx@1.5.0 publish --skip-duplicate "${AUTH_ARGS[@]}" "$vsix"
+          done
