@@ -11,7 +11,7 @@ use std::{
 
 use alchitry_toolchain::{
     CancelToken, InstallStage, Installer, OpenXc7Store, Pinned, Profile, Progress, ReleaseSource,
-    Store, default_profiles_for_host, install_openxc7_to,
+    Store, default_profiles_for_host, install_openxc7_to, install_ty,
 };
 use sha2::{Digest, Sha256};
 
@@ -26,15 +26,30 @@ fn run() -> Result<(), Box<dyn Error>> {
     let mut args = env::args().skip(1);
     match args.next().as_deref() {
         Some("toolchain") => toolchain(args.collect()),
+        Some("ty") => ty(args.collect()),
         Some("dist") => dist(args.collect()),
         Some("stage") => stage(args.collect()),
         Some("conveyor") => conveyor(args.collect()),
         Some("update-aur") => update_aur(args.collect()),
         Some("publish") => publish(args.collect()),
         _ => Err(
-            "usage: cargo xtask toolchain|dist|stage|conveyor|update-aur|publish [options]".into(),
+            "usage: cargo xtask toolchain|ty|dist|stage|conveyor|update-aur|publish [options]"
+                .into(),
         ),
     }
+}
+
+fn ty(args: Vec<String>) -> Result<(), Box<dyn Error>> {
+    if args.as_slice() != ["install"] {
+        return Err("usage: cargo xtask ty install".into());
+    }
+    let cancel = CancelToken::default();
+    let cancel_handler = cancel.clone();
+    ctrlc::set_handler(move || cancel_handler.cancel())?;
+    let progress = TerminalProgress::default();
+    let binary = install_ty(&progress, &cancel)?;
+    println!("Installed ty at {}", binary.path.display());
+    Ok(())
 }
 
 fn toolchain(args: Vec<String>) -> Result<(), Box<dyn Error>> {
