@@ -12,7 +12,7 @@ use crate::db::{
     PortInfo, Project,
 };
 use crate::eval::{EvalDiagnostic, EvalScope, Evaluator, evaluate};
-use crate::global::{GlobalScope, global_scope};
+use crate::global::{GlobalScope, global_scope_with_sim};
 use crate::index::{ProjectIndex, project_index};
 use crate::names::{is_lowercase_name, is_parameter_name};
 use crate::syntax::parse_file;
@@ -270,6 +270,16 @@ pub fn module_signature<'db>(
     project: Project,
     module: ModuleId<'db>,
 ) -> ModuleSignature {
+    module_signature_with_sim(db, project, module, false).clone()
+}
+
+#[salsa::tracked]
+pub fn module_signature_with_sim<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleId<'db>,
+    simulation: bool,
+) -> ModuleSignature {
     let file = module.file(db);
     let header = module_header(db, file, module.name(db).clone());
     let parsed = parse(&format!("{} {{ }}", header.as_str()));
@@ -287,7 +297,7 @@ pub fn module_signature<'db>(
         };
     };
     let index = project_index(db, project);
-    let globals = project_global_scope(db, project, index);
+    let globals = project_global_scope(db, project, index, simulation);
     build_module_signature(db, file, module.name(db), &ast_module, &globals, false)
 }
 
@@ -315,7 +325,7 @@ pub fn module_signature_diagnostics<'db>(db: &'db dyn Db, project: Project, modu
         return;
     };
     let index = project_index(db, project);
-    let globals = project_global_scope(db, project, index);
+    let globals = project_global_scope(db, project, index, false);
     let _ = build_module_signature(db, file, module.name(db), &ast_module, &globals, true);
 }
 
@@ -964,7 +974,17 @@ pub(crate) fn parse_bool_attr(
 
 #[salsa::tracked]
 pub fn default_env<'db>(db: &'db dyn Db, project: Project, module: ModuleId<'db>) -> ParamEnv<'db> {
-    let signature = module_signature(db, project, module);
+    *default_env_with_sim(db, project, module, false)
+}
+
+#[salsa::tracked]
+pub fn default_env_with_sim<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleId<'db>,
+    simulation: bool,
+) -> ParamEnv<'db> {
+    let signature = module_signature_with_sim(db, project, module, simulation);
     let values: Vec<(String, ExprInfo)> = signature
         .params
         .iter()
@@ -988,15 +1008,26 @@ pub fn module_interface<'db>(
     module: ModuleRef<'db>,
     env: ParamEnv<'db>,
 ) -> ModuleInterface {
+    module_interface_with_sim(db, project, module, env, false).clone()
+}
+
+#[salsa::tracked]
+pub fn module_interface_with_sim<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleRef<'db>,
+    env: ParamEnv<'db>,
+    simulation: bool,
+) -> ModuleInterface {
     let ModuleRef::Lucid(module) = module else {
         let ModuleRef::External(external) = module else {
             unreachable!()
         };
         return external.interface(db).clone();
     };
-    let signature = module_signature(db, project, module);
+    let signature = module_signature_with_sim(db, project, module, simulation);
     let index = project_index(db, project);
-    let globals = project_global_scope(db, project, index);
+    let globals = project_global_scope(db, project, index, simulation);
     let params = signature
         .params
         .iter()
@@ -1259,12 +1290,19 @@ fn parse_expression(source: &str) -> Option<ast::Expr> {
     })
 }
 
-fn project_global_scope(db: &dyn Db, project: Project, index: &ProjectIndex<'_>) -> GlobalScope {
-    index
+fn project_global_scope(
+    db: &dyn Db,
+    project: Project,
+    index: &ProjectIndex<'_>,
+    simulation: bool,
+) -> GlobalScope {
+    let mut scope = index
         .globals
         .first()
-        .map(|(_, global)| global_scope(db, project, *global).clone())
-        .unwrap_or_default()
+        .map(|(_, global)| global_scope_with_sim(db, project, *global, simulation).clone())
+        .unwrap_or_default();
+    scope.simulation = simulation;
+    scope
 }
 
 struct ModuleEvalScope<'a> {
@@ -1288,6 +1326,10 @@ impl EvalScope for ModuleEvalScope<'_> {
 
     fn struct_type(&self, id: u32) -> Option<crate::value::StructType> {
         self.globals.struct_type(id)
+    }
+
+    fn is_sim(&self) -> bool {
+        self.globals.is_sim()
     }
 
     fn unresolved_signal(&self, path: &[String]) -> Option<(&'static str, String)> {

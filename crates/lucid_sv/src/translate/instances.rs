@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use lucid_analysis::{
-    ModuleRef, ModuleTypes, ParamEnv, module_types, module_types_in,
+    ModuleRef, ModuleTypes, ParamEnv, module_types_in_with_sim, module_types_with_sim,
     value::{Value, Width},
 };
 use lucid_syntax::ast;
@@ -55,19 +55,36 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     find_ast_module(self.ctx.db, module.file(self.ctx.db), name)
                 {
                     let types = match mono_env {
-                        Some(env) => module_types_in(self.ctx.db, self.ctx.project, module, env),
-                        None => module_types(self.ctx.db, self.ctx.project, module),
+                        Some(env) => module_types_in_with_sim(
+                            self.ctx.db,
+                            self.ctx.project,
+                            module,
+                            env,
+                            self.ctx.options.simulation,
+                        ),
+                        None => module_types_with_sim(
+                            self.ctx.db,
+                            self.ctx.project,
+                            module,
+                            self.ctx.options.simulation,
+                        ),
                     };
                     Some(ChildModule::Lucid(ast_module, types, mono_env))
                 } else {
                     let env = mono_env.unwrap_or_else(|| {
-                        *lucid_analysis::default_env(self.ctx.db, self.ctx.project, module)
+                        *lucid_analysis::default_env_with_sim(
+                            self.ctx.db,
+                            self.ctx.project,
+                            module,
+                            self.ctx.options.simulation,
+                        )
                     });
-                    let interface = lucid_analysis::module_interface(
+                    let interface = lucid_analysis::module_interface_with_sim(
                         self.ctx.db,
                         self.ctx.project,
                         *module_ref,
                         env,
+                        self.ctx.options.simulation,
                     );
                     Some(ChildModule::Hls(interface.clone()))
                 }

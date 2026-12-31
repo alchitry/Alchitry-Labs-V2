@@ -15,8 +15,8 @@ use crate::eval::{EvalScope, Evaluator};
 use crate::index::project_index;
 use crate::scope::Scope;
 use crate::signature::{
-    HlsPortKind, HlsScalarType, ModuleKind, eval_positive_u32, module_interface, module_signature,
-    parse_bool_attr, parse_positive_int_attr,
+    HlsPortKind, HlsScalarType, ModuleKind, eval_positive_u32, module_interface_with_sim,
+    module_signature_with_sim, parse_bool_attr, parse_positive_int_attr,
 };
 use crate::value::{BitList, Constness, ExprInfo, Value, Width};
 
@@ -65,6 +65,10 @@ impl EvalScope for HlsEvalScope<'_> {
     fn is_hls(&self) -> bool {
         true
     }
+
+    fn is_sim(&self) -> bool {
+        self.base.is_sim()
+    }
 }
 
 #[derive(Clone)]
@@ -87,6 +91,7 @@ struct ParBranchAccess {
     calls: HashMap<String, TextRange>,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_hls_module<'db>(
     db: &'db dyn Db,
     project: Project,
@@ -95,10 +100,11 @@ pub(crate) fn check_hls_module<'db>(
     env: ParamEnv<'db>,
     generic: bool,
     record_types: bool,
+    simulation: bool,
 ) -> (ModuleFacts, ModuleTypes) {
     let file = module.file(db);
     let index = project_index(db, project);
-    let globals = project_global_scope(db, project, index);
+    let globals = project_global_scope(db, project, index, simulation);
     let hls_kind = match hls_module.kind() {
         ast::HlsKind::Module => ModuleKind::HlsModule,
         ast::HlsKind::Pipeline => ModuleKind::HlsPipeline,
@@ -655,7 +661,8 @@ impl CheckContext<'_> {
             return;
         };
 
-        let callee_sig = module_signature(self.db, self.project, callee_id);
+        let callee_sig =
+            module_signature_with_sim(self.db, self.project, callee_id, self.scope.is_sim());
         if !callee_sig.kind.is_hls() {
             self.emit(
                 module_name_node.syntax().text_range(),
@@ -783,7 +790,13 @@ impl CheckContext<'_> {
         }
 
         let callee_env = ParamEnv::new(self.db, param_values.clone());
-        let callee_iface = module_interface(self.db, self.project, module_ref, callee_env);
+        let callee_iface = module_interface_with_sim(
+            self.db,
+            self.project,
+            module_ref,
+            callee_env,
+            self.scope.is_sim(),
+        );
 
         let mut input_widths = Vec::new();
         let mut output_widths = Vec::new();

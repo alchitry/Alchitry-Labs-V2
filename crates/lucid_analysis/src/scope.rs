@@ -13,14 +13,28 @@ pub struct Scope {
     ports: HashMap<String, ExprInfo>,
     globals: GlobalScope,
     local_structs: Vec<StructType>,
+    simulation: bool,
 }
 
 impl Scope {
     pub fn new(globals: GlobalScope) -> Self {
+        let simulation = globals.simulation;
         Self {
             globals,
+            simulation,
             ..Self::default()
         }
+    }
+
+    pub fn with_simulation(mut self, simulation: bool) -> Self {
+        self.simulation = simulation;
+        self.globals.simulation = simulation;
+        self
+    }
+
+    pub fn set_simulation(&mut self, simulation: bool) {
+        self.simulation = simulation;
+        self.globals.simulation = simulation;
     }
 
     pub fn add_local(&mut self, path: Vec<String>, value: ExprInfo) {
@@ -106,6 +120,10 @@ impl EvalScope for Scope {
             return Some(struct_type.clone());
         }
         self.globals.resolve_struct(path)
+    }
+
+    fn is_sim(&self) -> bool {
+        self.simulation
     }
 
     fn unresolved_signal(&self, path: &[String]) -> Option<(&'static str, String)> {

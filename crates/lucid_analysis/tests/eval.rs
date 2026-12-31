@@ -266,6 +266,22 @@ fn is_sim_evaluates_to_fixed_zero() {
 }
 
 #[test]
+fn is_sim_evaluates_to_fixed_one_in_simulation_scope() {
+    let scope = lucid_analysis::Scope::default().with_simulation(true);
+    let mut diagnostics = Vec::new();
+    let is_sim = Evaluator::new(&scope, &mut diagnostics).evaluate(&expression("$is_sim()"));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(is_sim.constness, Constness::Fixed);
+    assert_eq!(bigint(&is_sim), Some(BigInt::from(1)));
+
+    let ternary =
+        Evaluator::new(&scope, &mut diagnostics).evaluate(&expression("$is_sim() ? 3 : 8"));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(ternary.constness, Constness::Fixed);
+    assert_eq!(bigint(&ternary), Some(BigInt::from(3)));
+}
+
+#[test]
 fn array_string_and_array_concat_preserve_lsb_at_last_element() {
     let element = |info: &ExprInfo, index: usize| match &info.value {
         Value::Array(values) => values[index].to_bigint(false),

@@ -21,7 +21,9 @@ use crate::eval::{EvalDiagnostic, EvalScope, Evaluator};
 use crate::global::GlobalScope;
 use crate::index::project_index;
 use crate::scope::Scope;
-use crate::signature::{HlsScalarType, ModuleKind, module_interface, module_signature};
+use crate::signature::{
+    HlsScalarType, ModuleKind, module_interface_with_sim, module_signature_with_sim,
+};
 use crate::syntax::parse_file;
 use crate::value::{Constness, ExprInfo, StructType, Value, Width};
 
@@ -174,12 +176,33 @@ pub fn check_module<'db>(
     module: ModuleId<'db>,
     env: ParamEnv<'db>,
 ) -> ModuleFacts {
-    check_module_inner(db, project, module, env, false, false).0
+    check_module_with_sim(db, project, module, env, false).clone()
+}
+
+#[salsa::tracked]
+pub fn check_module_with_sim<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleId<'db>,
+    env: ParamEnv<'db>,
+    simulation: bool,
+) -> ModuleFacts {
+    check_module_inner(db, project, module, env, false, false, simulation).0
 }
 
 #[salsa::tracked]
 pub fn module_types<'db>(db: &'db dyn Db, project: Project, module: ModuleId<'db>) -> ModuleTypes {
-    let signature = module_signature(db, project, module);
+    module_types_with_sim(db, project, module, false).clone()
+}
+
+#[salsa::tracked]
+pub fn module_types_with_sim<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleId<'db>,
+    simulation: bool,
+) -> ModuleTypes {
+    let signature = module_signature_with_sim(db, project, module, simulation);
     let values: Vec<(String, ExprInfo)> = signature
         .params
         .iter()
@@ -191,7 +214,7 @@ pub fn module_types<'db>(db: &'db dyn Db, project: Project, module: ModuleId<'db
         })
         .collect();
     let env = ParamEnv::new(db, values);
-    check_module_inner(db, project, module, env, true, true).1
+    check_module_inner(db, project, module, env, true, true, simulation).1
 }
 
 #[salsa::tracked]
@@ -201,7 +224,18 @@ pub fn module_types_in<'db>(
     module: ModuleId<'db>,
     env: ParamEnv<'db>,
 ) -> ModuleTypes {
-    check_module_inner(db, project, module, env, false, true).1
+    module_types_in_with_sim(db, project, module, env, false).clone()
+}
+
+#[salsa::tracked]
+pub fn module_types_in_with_sim<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    module: ModuleId<'db>,
+    env: ParamEnv<'db>,
+    simulation: bool,
+) -> ModuleTypes {
+    check_module_inner(db, project, module, env, false, true, simulation).1
 }
 
 fn check_module_inner<'db>(
@@ -211,6 +245,7 @@ fn check_module_inner<'db>(
     env: ParamEnv<'db>,
     generic: bool,
     record_types: bool,
+    simulation: bool,
 ) -> (ModuleFacts, ModuleTypes) {
     let file = module.file(db);
     if project.extern_files(db).contains(&file) {
@@ -227,7 +262,16 @@ fn check_module_inner<'db>(
         }
         _ => None,
     }) {
-        return hls::check_hls_module(db, project, module, &hls_module, env, generic, record_types);
+        return hls::check_hls_module(
+            db,
+            project,
+            module,
+            &hls_module,
+            env,
+            generic,
+            record_types,
+            simulation,
+        );
     }
 
     let Some(ast_module) = parsed.tree().items().find_map(|item| match item {
@@ -244,8 +288,9 @@ fn check_module_inner<'db>(
     };
 
     let index = project_index(db, project);
-    let globals = project_global_scope(db, project, index);
-    let interface = module_interface(db, project, ModuleRef::Lucid(module), env).clone();
+    let globals = project_global_scope(db, project, index, simulation);
+    let interface =
+        module_interface_with_sim(db, project, ModuleRef::Lucid(module), env, simulation).clone();
     let mut context = CheckContext {
         db,
         file,
@@ -929,12 +974,17 @@ fn project_global_scope(
     db: &dyn Db,
     project: Project,
     index: &crate::index::ProjectIndex<'_>,
+    simulation: bool,
 ) -> GlobalScope {
-    index
+    let mut scope = index
         .globals
         .first()
-        .map(|(_, global)| crate::global::global_scope(db, project, *global).clone())
-        .unwrap_or_default()
+        .map(|(_, global)| {
+            crate::global::global_scope_with_sim(db, project, *global, simulation).clone()
+        })
+        .unwrap_or_default();
+    scope.simulation = simulation;
+    scope
 }
 
 fn access_fact(name: &str, range: TextRange, source: u32) -> SignalAccess {

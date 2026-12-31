@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use alchitry_diagnostics::Severity;
 use lucid_analysis::{
-    Db, ModuleId, ModuleRef, ParamEnv, Project, Scope, SourceFile, check_module, default_env,
+    Db, ModuleId, ModuleRef, ParamEnv, Project, Scope, SourceFile, check_module_with_sim,
+    default_env_with_sim,
     eval::evaluate,
-    global_scope, module_signature, module_types, parse_file, project_index,
+    global_scope_with_sim, module_signature_with_sim, module_types_with_sim, parse_file,
+    project_index,
     value::{Bit, Constness, ExprInfo, Value, Width},
 };
 use lucid_syntax::ast;
@@ -83,13 +85,15 @@ pub(crate) fn build_plan<'db>(
     project: Project,
     options: &TranslateOptions,
 ) -> MonomorphizationPlan<'db> {
+    let simulation = options.simulation;
     let index = project_index(db, project);
     let extern_files = project.extern_files(db);
-    let globals = index
+    let mut globals = index
         .globals
         .first()
-        .map(|(_, global)| global_scope(db, project, *global).clone())
+        .map(|(_, global)| global_scope_with_sim(db, project, *global, simulation).clone())
         .unwrap_or_default();
+    globals.simulation = simulation;
 
     let mut all_lucid_modules = BTreeMap::<String, ModuleId<'db>>::new();
     for (name, module_ref) in &index.modules {
@@ -151,7 +155,13 @@ pub(crate) fn build_plan<'db>(
         all_lucid_modules
     };
 
-    let mut kinds = classify_modules(db, project, &lucid_modules, &options.external_instances);
+    let mut kinds = classify_modules(
+        db,
+        project,
+        &lucid_modules,
+        &options.external_instances,
+        simulation,
+    );
 
     type SpecKey = (String, Vec<(String, Value)>);
     type SpecQueueItem<'a> = (String, ModuleId<'a>, ParamEnv<'a>, Vec<(String, Value)>);
@@ -194,7 +204,7 @@ pub(crate) fn build_plan<'db>(
             continue;
         };
         if kinds[&ext.module] != ModuleTranslationKind::Monomorphized {
-            let def_env = *default_env(db, project, module_id);
+            let def_env = *default_env_with_sim(db, project, module_id, simulation);
             let def_vals = env_values(db, def_env);
             enqueue(
                 &ext.module,
@@ -227,7 +237,7 @@ pub(crate) fn build_plan<'db>(
     // 2. Seed from `project.top` (if Lucid), or from uninstantiated roots when `top` is `None`.
     if let Some(top) = &top_name {
         if let Some(&module_id) = lucid_modules.get(top) {
-            let env = *default_env(db, project, module_id);
+            let env = *default_env_with_sim(db, project, module_id, simulation);
             let values = env_values(db, env);
             enqueue(
                 top,
@@ -242,7 +252,7 @@ pub(crate) fn build_plan<'db>(
     } else {
         for (name, &module_id) in &lucid_modules {
             if !instantiated_by_lucid.contains(name) {
-                let env = *default_env(db, project, module_id);
+                let env = *default_env_with_sim(db, project, module_id, simulation);
                 let values = env_values(db, env);
                 enqueue(
                     name,
@@ -267,7 +277,7 @@ pub(crate) fn build_plan<'db>(
         while let Some((parent_name, parent_id, parent_env, parent_values)) = queue.pop_front() {
             let parent_key = (parent_name.clone(), parent_values);
             let parent_idx = seen_specs[&parent_key];
-            let facts = check_module(db, project, parent_id, parent_env);
+            let facts = check_module_with_sim(db, project, parent_id, parent_env, simulation);
 
             for inst in &facts.instances {
                 let Some(child_ref) = index.module(&inst.module_name) else {
@@ -310,7 +320,8 @@ pub(crate) fn build_plan<'db>(
                                 // Still ensure reachable Single/Generic modules get explored
                                 // in case they transitively instantiate a Monomorphized module
                                 // with constant params.
-                                let def_env = *default_env(db, project, child_id);
+                                let def_env =
+                                    *default_env_with_sim(db, project, child_id, simulation);
                                 let def_vals = env_values(db, def_env);
                                 enqueue(
                                     &inst.module_name,
@@ -372,7 +383,7 @@ pub(crate) fn build_plan<'db>(
             let kind = kinds[name];
             let has_any = raw_specs.iter().any(|s| s.lucid_name == *name);
             if !has_any {
-                let def_env = *default_env(db, project, module_id);
+                let def_env = *default_env_with_sim(db, project, module_id, simulation);
                 let def_vals = env_values(db, def_env);
                 let all_concrete = def_env
                     .values(db)
@@ -516,14 +527,16 @@ pub(crate) fn build_preview_plan<'db>(
     project: Project,
     file: SourceFile,
     param_overrides: &HashMap<String, Vec<(String, String)>>,
+    simulation: bool,
 ) -> PreviewPlan<'db> {
     let index = project_index(db, project);
     let extern_files = project.extern_files(db);
-    let globals = index
+    let mut globals = index
         .globals
         .first()
-        .map(|(_, global)| global_scope(db, project, *global).clone())
+        .map(|(_, global)| global_scope_with_sim(db, project, *global, simulation).clone())
         .unwrap_or_default();
+    globals.simulation = simulation;
 
     let parsed_target = parse_file(db, file);
     let mut declared_modules = Vec::<String>::new();
@@ -601,7 +614,7 @@ pub(crate) fn build_preview_plan<'db>(
         .filter(|(name, _)| reachable.contains(name))
         .collect();
 
-    let kinds = classify_modules(db, project, &lucid_modules, &[]);
+    let kinds = classify_modules(db, project, &lucid_modules, &[], simulation);
 
     type SpecKey = (String, Vec<(String, Value)>);
     type SpecQueueItem<'a> = (String, ModuleId<'a>, ParamEnv<'a>, Vec<(String, Value)>);
@@ -646,7 +659,7 @@ pub(crate) fn build_preview_plan<'db>(
             .copied()
             .unwrap_or(ModuleTranslationKind::Single);
         let monomorphized = kind == ModuleTranslationKind::Monomorphized;
-        let sig = module_signature(db, project, module_id);
+        let sig = module_signature_with_sim(db, project, module_id, simulation);
         let inlined_params: Vec<PreviewParam> = if monomorphized && !sig.params.is_empty() {
             sig.params
                 .iter()
@@ -691,7 +704,7 @@ pub(crate) fn build_preview_plan<'db>(
                 root_spec_idx,
             });
         } else {
-            let def_env = *default_env(db, project, module_id);
+            let def_env = *default_env_with_sim(db, project, module_id, simulation);
             let def_vals = env_values(db, def_env);
             let idx = enqueue(
                 mod_name,
@@ -718,7 +731,7 @@ pub(crate) fn build_preview_plan<'db>(
     while let Some((parent_name, parent_id, parent_env, parent_values)) = queue.pop_front() {
         let parent_key = (parent_name.clone(), parent_values);
         let parent_idx = seen_specs[&parent_key];
-        let facts = check_module(db, project, parent_id, parent_env);
+        let facts = check_module_with_sim(db, project, parent_id, parent_env, simulation);
 
         for inst in &facts.instances {
             let Some(ModuleRef::Lucid(child_id)) = index.module(&inst.module_name) else {
@@ -756,7 +769,7 @@ pub(crate) fn build_preview_plan<'db>(
                         .child_envs
                         .insert((inst.start, elem_idx), concrete_env);
                 } else {
-                    let def_env = *default_env(db, project, child_id);
+                    let def_env = *default_env_with_sim(db, project, child_id, simulation);
                     let def_vals = env_values(db, def_env);
                     enqueue(
                         &inst.module_name,
@@ -862,7 +875,7 @@ fn resolve_preview_env<'db>(
     overrides: &[(String, String)],
     globals: &lucid_analysis::GlobalScope,
 ) -> (ParamEnv<'db>, Vec<(String, Value)>, Vec<String>) {
-    let sig = module_signature(db, project, module_id);
+    let sig = module_signature_with_sim(db, project, module_id, globals.simulation);
     let parsed = parse_file(db, module_id.file(db));
     let param_list = parsed.tree().items().find_map(|item| match item {
         ast::Item::Module(m) if m.name().is_some_and(|n| n.text() == module_name) => m.param_list(),
@@ -1006,12 +1019,13 @@ fn classify_modules<'db>(
     project: Project,
     lucid_modules: &BTreeMap<String, ModuleId<'db>>,
     external_instances: &[ExternalLucidInstance],
+    simulation: bool,
 ) -> HashMap<String, ModuleTranslationKind> {
     let mut kinds = HashMap::new();
     let mut param_edges = HashMap::<String, HashSet<String>>::new();
 
     for (name, &module_id) in lucid_modules {
-        let sig = module_signature(db, project, module_id);
+        let sig = module_signature_with_sim(db, project, module_id, simulation);
         if sig.kind.is_hls() {
             kinds.insert(name.clone(), ModuleTranslationKind::Monomorphized);
             continue;
@@ -1033,7 +1047,7 @@ fn classify_modules<'db>(
                 })
         });
 
-        let generic_types = module_types(db, project, module_id);
+        let generic_types = module_types_with_sim(db, project, module_id, simulation);
         let non_trivial = has_non_scalar_external
             || is_non_trivial_rtl_module(&ast_module, &sig.params, &param_names, generic_types);
 
@@ -1053,8 +1067,8 @@ fn classify_modules<'db>(
     // to a `Generic` module, promote that child to `Monomorphized` so `parameter int unsigned`
     // never drops signedness or truncates >32-bit constants.
     for &caller_id in lucid_modules.values() {
-        let def_env = *default_env(db, project, caller_id);
-        let facts = check_module(db, project, caller_id, def_env);
+        let def_env = *default_env_with_sim(db, project, caller_id, simulation);
+        let facts = check_module_with_sim(db, project, caller_id, def_env, simulation);
         for inst in &facts.instances {
             if kinds.get(&inst.module_name) != Some(&ModuleTranslationKind::Generic) {
                 continue;
@@ -1907,7 +1921,7 @@ fn resolve_external_env<'db>(
     overrides: &[(String, Value)],
     globals: &lucid_analysis::GlobalScope,
 ) -> (ParamEnv<'db>, Vec<(String, Value)>) {
-    let sig = module_signature(db, project, module_id);
+    let sig = module_signature_with_sim(db, project, module_id, globals.simulation);
     let parsed = parse_file(db, module_id.file(db));
     let param_list = parsed.tree().items().find_map(|item| match item {
         ast::Item::Module(m) if m.name().is_some_and(|n| n.text() == module_name) => m.param_list(),

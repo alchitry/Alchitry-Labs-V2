@@ -8,7 +8,7 @@ use crate::codes;
 use crate::db::{Direction, ModuleRef, ParamEnv};
 use crate::eval::EvalScope;
 use crate::scope::Scope;
-use crate::signature::{module_interface, module_signature};
+use crate::signature::{module_interface_with_sim, module_signature_with_sim};
 use crate::value::{Constness, ExprInfo, Value, Width};
 
 use super::{CheckContext, DUPLICATE_BODY_NAME, INVALID_DIMENSIONS, SignalKind};
@@ -115,7 +115,8 @@ impl CheckContext<'_> {
 
         let (parameters, external_interface) = match module_ref {
             ModuleRef::Lucid(module) => {
-                let signature = module_signature(self.db, self.project, module);
+                let signature =
+                    module_signature_with_sim(self.db, self.project, module, self.scope.is_sim());
                 (
                     signature
                         .params
@@ -297,11 +298,12 @@ impl CheckContext<'_> {
             instance_params
                 .iter()
                 .map(|values| {
-                    module_interface(
+                    module_interface_with_sim(
                         self.db,
                         self.project,
                         module_ref,
                         ParamEnv::new(self.db, values.clone()),
+                        self.scope.is_sim(),
                     )
                     .clone()
                 })

@@ -30,6 +30,7 @@ pub struct GlobalScope {
     pub constants: Vec<(Vec<String>, ExprInfo)>,
     pub enums: Vec<EnumInfo>,
     pub structs: Vec<StructType>,
+    pub simulation: bool,
 }
 
 #[derive(Clone)]
@@ -58,7 +59,17 @@ struct ConstantDefinition {
 }
 
 #[salsa::tracked]
-pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'db>) -> GlobalScope {
+pub fn global_scope<'db>(db: &'db dyn Db, project: Project, global: GlobalId<'db>) -> GlobalScope {
+    global_scope_with_sim(db, project, global, false).clone()
+}
+
+#[salsa::tracked]
+pub fn global_scope_with_sim<'db>(
+    db: &'db dyn Db,
+    project: Project,
+    _global: GlobalId<'db>,
+    simulation: bool,
+) -> GlobalScope {
     let index = crate::index::project_index(db, project);
     let mut constants = Vec::new();
     let mut enums = Vec::new();
@@ -373,6 +384,7 @@ pub fn global_scope<'db>(db: &'db dyn Db, project: Project, _global: GlobalId<'d
         constants,
         enums,
         structs,
+        simulation,
     };
     let mut unresolved_members: Vec<_> = struct_member_widths
         .into_iter()
@@ -569,6 +581,10 @@ impl EvalScope for GlobalScope {
     fn struct_type(&self, id: u32) -> Option<StructType> {
         self.structs.iter().find(|ty| ty.id == id).cloned()
     }
+
+    fn is_sim(&self) -> bool {
+        self.simulation
+    }
 }
 
 struct GlobalEvalScope<'a> {
@@ -603,6 +619,10 @@ impl EvalScope for GlobalEvalScope<'_> {
 
     fn struct_type(&self, id: u32) -> Option<StructType> {
         self.values.struct_type(id)
+    }
+
+    fn is_sim(&self) -> bool {
+        self.values.is_sim()
     }
 }
 

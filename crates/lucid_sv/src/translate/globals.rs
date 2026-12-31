@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use alchitry_diagnostics::Diagnostic;
-use lucid_analysis::{Db, GlobalId, ModuleTypes, Project, SourceFile, global_scope, parse_file};
+use lucid_analysis::{
+    Db, GlobalId, ModuleTypes, Project, SourceFile, global_scope_with_sim, parse_file,
+};
 use lucid_syntax::ast;
 
 use crate::{SvFile, TranslateOptions};
@@ -127,7 +129,7 @@ pub(super) fn translate_globals(
 
     let mut output = String::from("package lucid_globals;\n");
     for (namespace, _, global, global_id) in entries {
-        let scope = global_scope(db, project, global_id);
+        let scope = global_scope_with_sim(db, project, global_id, options.simulation);
         translator.state.current_global = Some(namespace.clone());
         for stat in global.stats() {
             match stat {

@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use lucid_analysis::{
     Direction, HlsPortKind, HlsScalarType, ModuleKind, ModuleRef, ModuleTypes, ParamEnv,
-    default_env, module_interface, module_signature,
+    default_env_with_sim, module_interface_with_sim, module_signature_with_sim,
     value::{Bit, StructType, Value, Width},
 };
 use lucid_calyx::hir::{
@@ -144,7 +144,12 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
     }
 
     fn lower(&mut self) -> Option<HlsModuleIr> {
-        let sig = module_signature(self.ctx.db, self.ctx.project, self.spec.module_id);
+        let sig = module_signature_with_sim(
+            self.ctx.db,
+            self.ctx.project,
+            self.spec.module_id,
+            self.ctx.options.simulation,
+        );
         let kind = match sig.kind {
             ModuleKind::HlsModule => HlsModuleKind::Module,
             ModuleKind::HlsPipeline => HlsModuleKind::Pipeline {
@@ -908,9 +913,27 @@ impl<'ctx, 'a> HlsLowerer<'ctx, 'a> {
             .get(&(syntax_start, 0))
             .or_else(|| self.spec.child_envs.get(&(name_start, 0)))
             .copied()
-            .unwrap_or_else(|| *default_env(self.ctx.db, self.ctx.project, child_id));
-        let child_sig = module_signature(self.ctx.db, self.ctx.project, child_id);
-        let child_iface = module_interface(self.ctx.db, self.ctx.project, *module_ref, child_env);
+            .unwrap_or_else(|| {
+                *default_env_with_sim(
+                    self.ctx.db,
+                    self.ctx.project,
+                    child_id,
+                    self.ctx.options.simulation,
+                )
+            });
+        let child_sig = module_signature_with_sim(
+            self.ctx.db,
+            self.ctx.project,
+            child_id,
+            self.ctx.options.simulation,
+        );
+        let child_iface = module_interface_with_sim(
+            self.ctx.db,
+            self.ctx.project,
+            *module_ref,
+            child_env,
+            self.ctx.options.simulation,
+        );
 
         let mut inputs = Vec::new();
         let mut outputs = Vec::new();

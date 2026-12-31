@@ -643,3 +643,76 @@ endmodule
         None,
     );
 }
+
+#[test]
+fn wave_component_and_sv_tb_use_is_sim_defaults_in_simulation() {
+    let library = alchitry_library::ComponentLibrary::default();
+    let wave = library
+        .find("LED Effects/wave.luc")
+        .expect("embedded wave.luc component");
+    let sv_tb = r#"
+module wave_tb;
+    logic clk = 0;
+    logic rst = 0;
+    logic [7:0] out;
+    wave dut (.clk(clk), .rst(rst), .out(out));
+    integer i, k, cnt[0:7];
+    initial begin
+        #1;
+        // With simulation defaults (RES=3, CTR_LEN=9), 512 cycles is a full wave.
+        for (k = 0; k < 8; k = k + 1) cnt[k] = 0;
+        for (i = 0; i < 512; i = i + 1) begin
+            clk = 1; #5;
+            for (k = 0; k < 8; k = k + 1) if (out[k] === 1'b1) cnt[k] = cnt[k] + 1;
+            clk = 0; #5;
+        end
+        for (k = 0; k < 8; k = k + 1) begin
+            if (cnt[k] < 150 || cnt[k] > 300) begin
+                $display("FAIL led[%0d] cnt=%0d", k, cnt[k]);
+                $finish;
+            end
+        end
+        $display("PASS");
+        $finish;
+    end
+endmodule
+"#;
+
+    let mut ws = Workspace::new();
+    ws.set_lint_enabled(false);
+    ws.upsert_file("source/wave.luc", wave.text, FileRole::Library)
+        .unwrap();
+    ws.upsert_file("tests/wave_tb.sv", sv_tb, FileRole::Test)
+        .unwrap();
+
+    let sim = ws.translate_with(&TranslateOptions {
+        simulation: true,
+        ..Default::default()
+    });
+    assert!(
+        sim.files
+            .iter()
+            .any(|f| f.name == "wave__RES_3__CTR_LEN_9__OUT_SIZE_8.sv"),
+        "expected sim wave specialization, got: {:?}",
+        sim.files.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+    let wrapper = sim
+        .files
+        .iter()
+        .find(|f| f.name == "wave.sv")
+        .expect("wave.sv wrapper");
+    assert!(
+        wrapper.text.contains("wave__RES_3__CTR_LEN_9__OUT_SIZE_8"),
+        "{}",
+        wrapper.text
+    );
+
+    assert_sv_and_lucid_clean(&[("wave_tb.sv", sv_tb)], &sim);
+    run_iverilog_sim(
+        "wave_sv_tb_sim_mode",
+        "wave_tb",
+        &[("wave_tb.sv", sv_tb)],
+        &sim,
+        None,
+    );
+}

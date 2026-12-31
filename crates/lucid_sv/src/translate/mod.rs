@@ -11,8 +11,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use alchitry_diagnostics::{Diagnostic, Origin, Severity};
 use lucid_analysis::{
-    Db, ModuleRef, ModuleTypes, ParamEnv, Project, SourceFile, global_scope, module_types,
-    module_types_in, parse_file, project_index,
+    Db, ModuleRef, ModuleTypes, ParamEnv, Project, SourceFile, global_scope_with_sim,
+    module_types_in_with_sim, module_types_with_sim, parse_file, project_index,
     value::{StructType, Value, Width},
 };
 use lucid_syntax::ast;
@@ -49,7 +49,8 @@ pub fn translate_file_detached(
     file: SourceFile,
     options: &TranslateOptions,
 ) -> Translation {
-    let preview = monomorphize::build_preview_plan(db, project, file, &HashMap::new());
+    let preview =
+        monomorphize::build_preview_plan(db, project, file, &HashMap::new(), options.simulation);
     translate_with_plan(db, project, options, &preview.plan)
 }
 
@@ -63,7 +64,8 @@ pub fn translate_file_preview(
     param_overrides: &HashMap<String, Vec<(String, String)>>,
     options: &TranslateOptions,
 ) -> PreviewTranslation {
-    let preview = monomorphize::build_preview_plan(db, project, file, param_overrides);
+    let preview =
+        monomorphize::build_preview_plan(db, project, file, param_overrides, options.simulation);
 
     // Collect semantic errors from `check_module` on concrete preview specializations
     // (including transitive child specializations) so parameter overrides that trigger
@@ -72,11 +74,16 @@ pub fn translate_file_preview(
     let mut spec_errors: Vec<Vec<Diagnostic>> =
         Vec::with_capacity(preview.plan.specializations.len());
     for spec in &preview.plan.specializations {
-        let diags: Vec<Diagnostic> =
-            lucid_analysis::module_diagnostics_in(db, project, spec.module_id, spec.env)
-                .into_iter()
-                .filter(|d| d.severity == Severity::Error)
-                .collect();
+        let diags: Vec<Diagnostic> = lucid_analysis::module_diagnostics_in_with_sim(
+            db,
+            project,
+            spec.module_id,
+            spec.env,
+            options.simulation,
+        )
+        .into_iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
         spec_errors.push(diags);
     }
 
@@ -225,7 +232,7 @@ fn translate_with_plan(
         .collect::<HashSet<_>>();
     let mut struct_layouts = HashMap::new();
     for (_, global) in &index.globals {
-        for structure in &global_scope(db, project, *global).structs {
+        for structure in &global_scope_with_sim(db, project, *global, options.simulation).structs {
             struct_layouts.insert(structure.id, structure.clone());
         }
     }
@@ -266,7 +273,13 @@ fn translate_with_plan(
         let source = spec.module_id.file(db);
         let Some(ast_module) = find_ast_module(db, source, &spec.lucid_name) else {
             if let Some(ast_hls) = find_ast_hls_module(db, source, &spec.lucid_name) {
-                let facts = module_types_in(db, project, spec.module_id, spec.env);
+                let facts = module_types_in_with_sim(
+                    db,
+                    project,
+                    spec.module_id,
+                    spec.env,
+                    options.simulation,
+                );
                 let (ir, diags) = hls::lower_hls_specialization(&ctx, spec, &ast_hls, facts);
                 result.diagnostics.extend(diags);
                 if let Some(ir) = ir {
@@ -286,9 +299,9 @@ fn translate_with_plan(
             continue;
         };
         let facts = if spec.monomorphized {
-            module_types_in(db, project, spec.module_id, spec.env)
+            module_types_in_with_sim(db, project, spec.module_id, spec.env, options.simulation)
         } else {
-            module_types(db, project, spec.module_id)
+            module_types_with_sim(db, project, spec.module_id, options.simulation)
         };
         let file_id = source.id(db);
         let param_names: HashSet<String> = ast_module
@@ -1210,6 +1223,151 @@ mod tests {
 
         assert!(build.files[0].text.contains("sim = 1'b0"));
         assert!(simulation.files[0].text.contains("sim = 1'b1"));
+    }
+
+    #[test]
+    fn simulation_option_applies_to_monomorphized_params_globals_and_branches() {
+        let db = AnalysisDatabase::default();
+        let source = SourceFile::new(
+            &db,
+            FileId(640),
+            PathBuf::from("src/sim_mono.luc"),
+            r#"
+global SimCfg {
+    const LIMIT = $is_sim() ? 4 : 100
+}
+
+module wave_like #(
+    RES = $is_sim() ? 3 : 8 : RES > 1,
+    CTR_LEN = $is_sim() ? 9 : 25 : CTR_LEN >= RES + 1,
+    OUT_SIZE = 8 : OUT_SIZE > 0
+) (
+    input clk,
+    input rst,
+    output out[OUT_SIZE]
+) {
+    .clk(clk), .rst(rst) {
+        dff ctr[CTR_LEN]
+        dff out_r[OUT_SIZE]
+    }
+    always {
+        ctr.d = ctr.q + 1
+        out_r.d = 0
+        repeat (i, 8) {
+            sig result[RES+1] = ctr.q[-1-:RES+1] + (i << (RES - 2))
+            sig acmp[RES] = result[-1] ? ~result[-2:0] : result[-2:0]
+            out_r.d[i] = acmp > ctr.q[RES-1:0]
+        }
+        out = out_r.q
+    }
+}
+
+module branch_mod #(DIV = 1 : DIV >= 0) (
+    input clk,
+    output out[8]
+) {
+    const DUMMY = DIV
+    dff ctr[DIV + 1](.clk(clk))
+    always {
+        ctr.d = ctr.q + 1
+        if ($is_sim()) {
+            out = 8hAA
+        } else {
+            out = 8h55
+        }
+    }
+}
+
+module top (
+    input clk,
+    input rst,
+    output led[8],
+    output mode[8],
+    output lim[8]
+) {
+    wave_like w(.clk(clk), .rst(rst))
+    branch_mod b(#DIV($is_sim() ? 1 : 16), .clk(clk))
+    always {
+        led = w.out
+        mode = b.out
+        lim = SimCfg.LIMIT
+    }
+}
+"#
+            .to_owned(),
+        );
+        let project = Project::new(
+            &db,
+            vec![source],
+            Vec::new(),
+            Vec::new(),
+            Some("top".to_owned()),
+        );
+
+        let build = translate(&db, project);
+        assert!(build.diagnostics.is_empty(), "{:#?}", build.diagnostics);
+        assert_sv_clean(&build.files);
+        let build_wave = build
+            .files
+            .iter()
+            .find(|f| f.name == "wave_like__RES_8__CTR_LEN_25__OUT_SIZE_8.sv")
+            .expect("build should specialize wave_like with hardware defaults (RES=8, CTR_LEN=25)");
+        assert!(build_wave.text.contains("logic [24:0] D_ctr_d, D_ctr_q"));
+        let build_branch = build
+            .files
+            .iter()
+            .find(|f| f.name == "branch_mod__DIV_16.sv")
+            .expect("build should specialize branch_mod with DIV=16");
+        assert!(build_branch.text.contains("8'h55"), "{}", build_branch.text);
+        assert!(
+            !build_branch.text.contains("8'hAA"),
+            "{}",
+            build_branch.text
+        );
+        let build_globals = build
+            .files
+            .iter()
+            .find(|f| f.name == "lucid_globals.sv")
+            .expect("lucid_globals.sv");
+        assert!(
+            build_globals.text.contains("G_SimCfg_LIMIT = 7'd100;"),
+            "{}",
+            build_globals.text
+        );
+
+        let sim = translate_with(
+            &db,
+            project,
+            &TranslateOptions {
+                simulation: true,
+                ..Default::default()
+            },
+        );
+        assert!(sim.diagnostics.is_empty(), "{:#?}", sim.diagnostics);
+        assert_sv_clean(&sim.files);
+        let sim_wave = sim
+            .files
+            .iter()
+            .find(|f| f.name == "wave_like__RES_3__CTR_LEN_9__OUT_SIZE_8.sv")
+            .expect("simulation should specialize wave_like with sim defaults (RES=3, CTR_LEN=9)");
+        assert!(sim_wave.text.contains("logic [8:0] D_ctr_d, D_ctr_q"));
+        let sim_branch = sim
+            .files
+            .iter()
+            .find(|f| f.name == "branch_mod__DIV_1.sv")
+            .expect("simulation should specialize branch_mod with DIV=1");
+        assert!(sim_branch.text.contains("8'hAA"), "{}", sim_branch.text);
+        assert!(!sim_branch.text.contains("8'h55"), "{}", sim_branch.text);
+        let sim_globals = sim
+            .files
+            .iter()
+            .find(|f| f.name == "lucid_globals.sv")
+            .expect("lucid_globals.sv");
+        assert!(
+            sim_globals.text.contains("G_SimCfg_LIMIT = 7'd4;"),
+            "{}",
+            sim_globals.text
+        );
     }
 
     #[test]

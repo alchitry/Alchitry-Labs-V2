@@ -13,7 +13,8 @@ use alchitry_library::{Component, ComponentLibrary};
 use lucid_analysis::value::{Bit, BitList, Value, Width};
 use lucid_analysis::{
     AnalysisDatabase, Direction, ExternalModule, ModuleInterface, ModuleRef, ParamInfo, PortInfo,
-    Project, SourceFile, TopInterface, module_signature, parse_file, project_index, top_interface,
+    Project, SourceFile, TopInterface, module_signature_with_sim, parse_file, project_index,
+    top_interface,
 };
 use lucid_syntax::format::format as format_lucid;
 use salsa::Setter as _;
@@ -664,7 +665,7 @@ impl Workspace {
         }
 
         let sv_headers = self.sv_sources(Language::SystemVerilogHeader);
-        let lucid_stubs = self.lucid_stub_specs();
+        let lucid_stubs = self.lucid_stub_specs_with_sim(base_options.simulation);
         if lucid_stubs.is_empty() {
             return lucid_sv::translate_with(&self.db, self.project, &base_options);
         }
@@ -731,6 +732,10 @@ impl Workspace {
     }
 
     pub(crate) fn lucid_stub_specs(&self) -> Vec<LucidStubSpec> {
+        self.lucid_stub_specs_with_sim(false)
+    }
+
+    fn lucid_stub_specs_with_sim(&self, simulation: bool) -> Vec<LucidStubSpec> {
         let index = project_index(&self.db, self.project);
         let extern_files = self.project.extern_files(&self.db);
         let mut specs = Vec::new();
@@ -741,7 +746,7 @@ impl Workspace {
             if extern_files.contains(&module_id.file(&self.db)) {
                 continue;
             }
-            let sig = module_signature(&self.db, self.project, module_id);
+            let sig = module_signature_with_sim(&self.db, self.project, module_id, simulation);
             let params = sig
                 .params
                 .iter()

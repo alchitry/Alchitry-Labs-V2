@@ -59,6 +59,10 @@ pub trait EvalScope {
     fn is_hls(&self) -> bool {
         false
     }
+
+    fn is_sim(&self) -> bool {
+        false
+    }
 }
 
 pub struct Evaluator<'a, S: DiagnosticSink> {

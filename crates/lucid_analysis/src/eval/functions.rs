@@ -217,7 +217,11 @@ impl<S: DiagnosticSink> Evaluator<'_, S> {
                 crate::check::undefined_info(width, true, Constness::Dynamic)
             }
             "is_sim" => ExprInfo::new(
-                Value::Bits(BitList::from_bigint(&BigInt::zero(), 1, false)),
+                Value::Bits(BitList::from_bigint(
+                    &BigInt::from(u8::from(self.scope.is_sim())),
+                    1,
+                    false,
+                )),
                 Constness::Fixed,
             ),
             _ => ExprInfo::poison(),

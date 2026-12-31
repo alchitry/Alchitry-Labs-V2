@@ -77,6 +77,10 @@ impl EvalScope for LoopOverlayScope<'_> {
     fn struct_type(&self, id: u32) -> Option<crate::value::StructType> {
         self.base.struct_type(id)
     }
+
+    fn is_sim(&self) -> bool {
+        self.base.is_sim()
+    }
 }
 
 impl CheckContext<'_> {

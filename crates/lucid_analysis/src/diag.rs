@@ -3,7 +3,7 @@ use std::path::Path;
 use alchitry_diagnostics::{Diagnostic, FileId, sort_and_dedup};
 
 use crate::{
-    check::check_module,
+    check::{check_module, check_module_with_sim},
     db::Db,
     db::Diagnostics,
     db::Project,
@@ -106,8 +106,18 @@ pub fn module_diagnostics_in(
     module: crate::db::ModuleId<'_>,
     env: crate::db::ParamEnv<'_>,
 ) -> Vec<Diagnostic> {
-    let _ = check_module(db, project, module, env);
-    check_module::accumulated::<Diagnostics>(db, project, module, env)
+    module_diagnostics_in_with_sim(db, project, module, env, false)
+}
+
+pub fn module_diagnostics_in_with_sim(
+    db: &dyn Db,
+    project: Project,
+    module: crate::db::ModuleId<'_>,
+    env: crate::db::ParamEnv<'_>,
+    simulation: bool,
+) -> Vec<Diagnostic> {
+    let _ = check_module_with_sim(db, project, module, env, simulation);
+    check_module_with_sim::accumulated::<Diagnostics>(db, project, module, env, simulation)
         .iter()
         .map(|diagnostic| diagnostic.0.clone())
         .collect()

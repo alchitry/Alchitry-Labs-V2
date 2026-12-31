@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use lucid_analysis::{
-    ModuleId, ModuleKind, module_signature, module_types, parse_file,
+    ModuleId, ModuleKind, module_signature_with_sim, module_types_with_sim, parse_file,
     value::{Value, Width},
 };
 use lucid_syntax::ast;
@@ -33,7 +33,7 @@ pub(super) fn emit_sv_wrapper<'a>(
         return None;
     }
     let source = module_id.file(ctx.db);
-    let sig = module_signature(ctx.db, ctx.project, module_id);
+    let sig = module_signature_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
     if sig.kind.is_hls() {
         let parsed = parse_file(ctx.db, source);
         let hls_module = parsed.tree().items().find_map(|item| match item {
@@ -67,7 +67,7 @@ fn emit_rtl_wrapper<'a>(
     specs: &[&Specialization<'a>],
 ) -> String {
     let source = module_id.file(ctx.db);
-    let facts = module_types(ctx.db, ctx.project, module_id);
+    let facts = module_types_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
     let param_names: HashSet<String> = ast_module
         .param_list()
         .map(|parameters| {
@@ -160,8 +160,8 @@ fn emit_hls_wrapper<'a>(
     specs: &[&Specialization<'a>],
 ) -> String {
     let source = module_id.file(ctx.db);
-    let sig = module_signature(ctx.db, ctx.project, module_id);
-    let facts = module_types(ctx.db, ctx.project, module_id);
+    let sig = module_signature_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
+    let facts = module_types_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
     let param_names: HashSet<String> = sig.params.iter().map(|p| p.name.clone()).collect();
     let param_map: HashMap<String, String> = param_names
         .iter()
