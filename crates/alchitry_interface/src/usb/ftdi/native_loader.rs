@@ -2,12 +2,47 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use libloading::Library;
 
 use crate::error::{InterfaceError, Result};
 
 static EXTRACT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone)]
+enum CachedLoadError {
+    Unsupported(String),
+    LibraryLoad(String),
+}
+
+impl CachedLoadError {
+    fn from_error(err: InterfaceError) -> Self {
+        match err {
+            InterfaceError::Unsupported(msg) => Self::Unsupported(msg),
+            other => Self::LibraryLoad(other.to_string()),
+        }
+    }
+
+    fn to_error(&self) -> InterfaceError {
+        match self {
+            Self::Unsupported(msg) => InterfaceError::Unsupported(msg.clone()),
+            Self::LibraryLoad(msg) => InterfaceError::LibraryLoad(msg.clone()),
+        }
+    }
+}
+
+/// Process-wide lock serializing one-time native USB initialization (`dlopen` of bundled FTDI
+/// dylibs and `rusb::Context::new()`).
+///
+/// On macOS, `libftd3xx` and `libftd2xx` run static constructors (`__mod_init_func`) that
+/// initialize an embedded `libusb` and spawn polling/Darwin IOKit event threads while holding the
+/// `dyld` loader lock. Running those initializers concurrently with each other or with
+/// `rusb::Context::new()` can deadlock inside `dyld`/IOKit.
+pub(crate) fn native_usb_init_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
 
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 const D2XX_BYTES: Option<(&str, &[u8])> = Some((
@@ -65,12 +100,33 @@ const D3XX_BYTES: Option<(&str, &[u8])> = Some((
 )))]
 const D3XX_BYTES: Option<(&str, &[u8])> = None;
 
-pub fn load_d2xx_library() -> Result<Library> {
-    load_native_library("ALCHITRY_D2XX_PATH", "d2xx", D2XX_BYTES)
+/// Loads the bundled (or env-overridden) D2XX library once and keeps it loaded for the lifetime
+/// of the process so its embedded native USB state is never torn down mid-process via `dlclose`.
+pub fn load_d2xx_library() -> Result<&'static Library> {
+    static LIB: OnceLock<std::result::Result<Library, CachedLoadError>> = OnceLock::new();
+    let res = LIB.get_or_init(|| {
+        let _guard = native_usb_init_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        load_native_library("ALCHITRY_D2XX_PATH", "d2xx", D2XX_BYTES)
+            .map_err(CachedLoadError::from_error)
+    });
+    res.as_ref().map_err(CachedLoadError::to_error)
 }
 
-pub fn load_d3xx_library() -> Result<Library> {
-    load_native_library("ALCHITRY_D3XX_PATH", "d3xx", D3XX_BYTES)
+/// Loads the bundled (or env-overridden) D3XX library once and keeps it loaded for the lifetime
+/// of the process so `ftd3xx_library_cleanup` (`pthread_join` / `libusb_exit`) is never triggered
+/// mid-process via `dlclose`.
+pub fn load_d3xx_library() -> Result<&'static Library> {
+    static LIB: OnceLock<std::result::Result<Library, CachedLoadError>> = OnceLock::new();
+    let res = LIB.get_or_init(|| {
+        let _guard = native_usb_init_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        load_native_library("ALCHITRY_D3XX_PATH", "d3xx", D3XX_BYTES)
+            .map_err(CachedLoadError::from_error)
+    });
+    res.as_ref().map_err(CachedLoadError::to_error)
 }
 
 fn load_native_library(

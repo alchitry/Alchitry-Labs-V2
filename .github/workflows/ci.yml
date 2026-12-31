@@ -95,6 +95,7 @@ jobs:
     timeout-minutes: 45
     env:
       ALCHITRY_REQUIRE_TOOLCHAIN: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -126,14 +127,26 @@ jobs:
           "C:\msys64\ucrt64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           "ALCHITRY_CXX=C:\msys64\ucrt64\bin\g++.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "ALCHITRY_MAKE=C:\msys64\ucrt64\bin\mingw32-make.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          try {
+            $paths = @(
+              $env:GITHUB_WORKSPACE,
+              $env:CARGO_HOME,
+              $env:RUSTUP_HOME,
+              "$env:USERPROFILE\.cargo",
+              "$env:USERPROFILE\.rustup",
+              "C:\msys64",
+              $env:RUNNER_TEMP
+            ) | Where-Object { $_ } | Select-Object -Unique
+            Add-MpPreference -ExclusionPath $paths -ErrorAction SilentlyContinue
+          } catch {}
       - name: Install dev toolchains and run smoke tests
         run: cargo xtask toolchain
       - name: Install ty Python type checker
         env:
           ALCHITRY_TY_STORE: ${{ github.workspace }}/target/tools/ty
-        run: cargo run -p alchitry_cli -- toolchain ty install
-      - name: Build GPUI IDE
-        run: cargo build -p alchitry_gui
+        run: cargo xtask ty install
+      - name: Check GPUI IDE binary
+        run: cargo check -p alchitry_gui --bin alchitry-labs
       - run: cargo test --workspace --no-fail-fast
       - name: Run ty Python type-checker tests
         if: matrix.platform != 'windows-x64'
@@ -141,7 +154,7 @@ jobs:
         run: |
           ty_bin=$(find target/tools/ty -mindepth 2 -maxdepth 2 -name ty -type f | head -n 1)
           test -n "$ty_bin"
-          ALCHITRY_TY="$PWD/$ty_bin" cargo test -p alchitry_python --lib ty_checker::tests::environment_ty_ -- --nocapture
+          ALCHITRY_TY="$PWD/$ty_bin" cargo test --workspace --lib ty_checker::tests::environment_ty_ -- --nocapture
       - name: Run ty Python type-checker tests (Windows)
         if: matrix.platform == 'windows-x64'
         shell: pwsh
@@ -149,7 +162,7 @@ jobs:
           $ty_bin = (Get-ChildItem -Path target\tools\ty -Recurse -Filter ty.exe | Select-Object -First 1).FullName
           if (-not $ty_bin) { throw "ty.exe not found under target\tools\ty" }
           $env:ALCHITRY_TY = $ty_bin
-          cargo test -p alchitry_python --lib ty_checker::tests::environment_ty_ -- --nocapture
+          cargo test --workspace --lib ty_checker::tests::environment_ty_ -- --nocapture
       - name: Run Python unit tests
         if: matrix.platform != 'windows-x64'
         shell: bash

@@ -19,7 +19,13 @@ pub struct UsbDeviceEntry {
 
 fn shared_context() -> Option<&'static Context> {
     static CTX: OnceLock<Option<Context>> = OnceLock::new();
-    CTX.get_or_init(|| Context::new().ok()).as_ref()
+    CTX.get_or_init(|| {
+        let _guard = crate::usb::ftdi::native_loader::native_usb_init_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        Context::new().ok()
+    })
+    .as_ref()
 }
 
 pub fn has_libusb() -> bool {

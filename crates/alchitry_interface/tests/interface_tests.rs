@@ -265,10 +265,18 @@ fn ffi_struct_layouts_match_c_headers() {
 
 #[test]
 fn bundled_native_libraries_load_cleanly() {
-    alchitry_interface::usb::ftdi::native_loader::load_d2xx_library()
+    let _usb_guard = UsbUtil::lock().lock().unwrap_or_else(|e| e.into_inner());
+    let d2xx = alchitry_interface::usb::ftdi::native_loader::load_d2xx_library()
         .expect("bundled D2XX library should load cleanly");
-    alchitry_interface::usb::ftdi::native_loader::load_d3xx_library()
+    let d2xx_again = alchitry_interface::usb::ftdi::native_loader::load_d2xx_library()
+        .expect("cached D2XX library should stay loaded");
+    assert!(std::ptr::eq(d2xx, d2xx_again));
+
+    let d3xx = alchitry_interface::usb::ftdi::native_loader::load_d3xx_library()
         .expect("bundled D3XX library should load cleanly");
+    let d3xx_again = alchitry_interface::usb::ftdi::native_loader::load_d3xx_library()
+        .expect("cached D3XX library should stay loaded");
+    assert!(std::ptr::eq(d3xx, d3xx_again));
 }
 
 #[test]
@@ -278,6 +286,7 @@ fn d2xx_and_d3xx_device_enumeration_succeeds() {
         return;
     }
 
+    let _usb_guard = UsbUtil::lock().lock().unwrap_or_else(|e| e.into_inner());
     assert!(has_d2xx(), "bundled D2XX library should load cleanly");
     let _ = D2xx::find_devices().expect("D2xx::find_devices should succeed");
     let _ = D3xx::find_devices().expect("D3xx::find_devices should succeed");
@@ -295,6 +304,7 @@ fn libusb_board_detection_succeeds() {
         return;
     }
 
+    let _usb_guard = UsbUtil::lock().lock().unwrap_or_else(|e| e.into_inner());
     assert!(has_libusb(), "libusb should initialize cleanly");
     let _ = UsbUtil::try_detect_attached_boards_with_backend(UsbBackend::LibUsb)
         .expect("libusb board detection should succeed");
