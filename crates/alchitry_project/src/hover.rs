@@ -857,7 +857,21 @@ const SYSTEMVERILOG_ATTRIBUTES: &[AttributeInfo] = &[
         signature: "(* ASYNC_REG = \"TRUE\" *)",
         description: "Marks synchronizer flip-flops that receive asynchronous data so place-and-route keeps stages tightly packed and prevents shift-register inference.",
         values: "\"TRUE\" or \"FALSE\" (or 1 / 0).",
-        applies_to: "register (`logic` / `reg`) declarations.",
+        applies_to: "register (`logic` / `reg`) declarations and synchronizer module instances.",
+    },
+    AttributeInfo {
+        name: "alchitry_cdc_max_delay",
+        signature: "(* alchitry_cdc_max_delay = \"src -> dst, 5ns\" *)",
+        description: "Emits a scoped Vivado `-ref` XDC `set_max_delay -datapath_only` and Synplify SDC `set_max_delay` constraint between two endpoints in the module (omitting the delay defaults to the destination/source clock period).",
+        values: "\"src -> dst\" or \"src -> dst, 5ns\" (or \"from=src, to=dst, max=5ns\"; separate multiple entries with `;`).",
+        applies_to: "SystemVerilog module declarations.",
+    },
+    AttributeInfo {
+        name: "alchitry_false_path",
+        signature: "(* alchitry_false_path = \"src -> dst\" *)",
+        description: "Emits a scoped Vivado `-ref` XDC and Synplify SDC `set_false_path` constraint between two endpoints, or a single-endpoint false path when placed bare (`(* alchitry_false_path *)`): paths through/from/to a port, or destination (`-to`) paths arriving at a register or instance.",
+        values: "none (flag on port/register/instance) or \"src -> dst\" (on module).",
+        applies_to: "SystemVerilog modules, ports, registers, and instances.",
     },
     AttributeInfo {
         name: "keep",

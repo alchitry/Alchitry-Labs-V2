@@ -213,6 +213,32 @@ pub fn resolve_clock_freq_from_constraints(
     })
 }
 
+/// Looks up the constrained frequency (in Hz) for `clock_signal`, checking ACF
+/// `FREQUENCY(...)` constraints first and falling back to native `.xdc`/`.sdc`
+/// `create_clock -period <ns>` constraints when no ACF clock matches.
+pub fn resolve_clock_freq_from_constraints_and_native(
+    clock_signal: &str,
+    constraints: &alchitry_constraints::ConstraintSet,
+    native_clocks: &[alchitry_constraints::NativeClockConstraint],
+) -> Option<u64> {
+    if let Some(hz) = resolve_clock_freq_from_constraints(clock_signal, constraints) {
+        return Some(hz);
+    }
+    let trimmed = clock_signal.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    native_clocks
+        .iter()
+        .find(|clock| clock.port == trimmed && clock.frequency_hz > 0)
+        .or_else(|| {
+            native_clocks.iter().find(|clock| {
+                clock.clock_name.as_deref() == Some(trimmed) && clock.frequency_hz > 0
+            })
+        })
+        .map(|clock| clock.frequency_hz)
+}
+
 /// If `build_dir/debug_manifest.json` exists with an unknown `clock_freq_hz`, attempts
 /// to resolve its clock period from the post-build [`crate::TimingSummary`] (covering
 /// PLL / Clocking Wizard generated clocks not directly constrained in ACF) and updates
@@ -834,6 +860,7 @@ mod tests {
                     instances: Vec::new(),
                     timing_constraints: Vec::new(),
                 }],
+                sv_modules: Vec::new(),
             },
             diagnostics: Vec::new(),
             hls_reports: Vec::new(),
@@ -1616,5 +1643,31 @@ endmodule
         verify_staged_sv_dir_clean(&prepared.source_directory);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_clock_freq_falls_back_to_native_xdc_and_sdc_clocks() {
+        let empty = alchitry_constraints::ConstraintSet::default();
+        let native = alchitry_constraints::parse_native_clock_constraints(
+            "create_clock -name sys_clk -period 12.5 [get_ports {clk_in}]\n\
+             create_clock -period 20.0 [get_ports aux_clk]\n",
+        );
+
+        assert_eq!(
+            super::resolve_clock_freq_from_constraints_and_native("clk_in", &empty, &native),
+            Some(80_000_000)
+        );
+        assert_eq!(
+            super::resolve_clock_freq_from_constraints_and_native("sys_clk", &empty, &native),
+            Some(80_000_000)
+        );
+        assert_eq!(
+            super::resolve_clock_freq_from_constraints_and_native("aux_clk", &empty, &native),
+            Some(50_000_000)
+        );
+        assert_eq!(
+            super::resolve_clock_freq_from_constraints_and_native("missing", &empty, &native),
+            None
+        );
     }
 }

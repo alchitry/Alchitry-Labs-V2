@@ -118,6 +118,7 @@ fn counter_ports() -> Vec<PortShape> {
 
 fn counter_name_map() -> NameMap {
     NameMap {
+        sv_modules: Vec::new(),
         modules: vec![lucid_sv::ModuleName {
             lucid_module: "counter".to_owned(),
             lucid_file: "counter.luc".to_owned(),
@@ -1081,6 +1082,7 @@ b0101 !
 "#,
     );
     let name_map = NameMap {
+        sv_modules: Vec::new(),
         modules: vec![lucid_sv::ModuleName {
             lucid_module: "dut".to_owned(),
             lucid_file: "dut.luc".to_owned(),

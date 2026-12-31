@@ -1618,7 +1618,7 @@ pub fn map_timing_endpoint(
     raw_path: &str,
     name_map: &lucid_sv::NameMap,
 ) -> Option<MappedTimingEndpoint> {
-    if name_map.modules.is_empty() {
+    if name_map.modules.is_empty() && name_map.sv_modules.is_empty() {
         return None;
     }
     let trimmed = raw_path.trim();
@@ -1677,12 +1677,11 @@ pub fn map_timing_endpoint(
     }
 
     // Fallback: match a module or monomorphized specialization name so users
-    // still see the unmangled Lucid module & file instead of `foo__W_16`.
+    // still see the unmangled module & file instead of `foo__W_16`.
     for idx in (0..cleaned.len()).rev() {
         let candidate = cleaned[idx].as_str();
         if let Some(module) = name_map
-            .modules
-            .iter()
+            .all_modules()
             .find(|m| m.sv_module == candidate || m.lucid_module == candidate)
         {
             let prefix = format_hierarchy_prefix(&cleaned[..=idx], name_map);
@@ -1805,7 +1804,7 @@ fn find_signal_in_name_map<'a>(
     // `name_map`, we prefer signals belonging to that module.
     let mut best: Option<(u8, &'a lucid_sv::ModuleName, &'a lucid_sv::SignalName)> = None;
 
-    for module in &name_map.modules {
+    for module in name_map.all_modules() {
         let ancestor_bonus: u8 = if ancestors
             .iter()
             .any(|a| a == &module.sv_module || a == &module.lucid_module)
@@ -1888,7 +1887,7 @@ fn format_hierarchy_prefix(ancestors: &[String], name_map: &lucid_sv::NameMap) -
             continue;
         }
         // Unmangle any monomorphized SV module name appearing in the hierarchy.
-        if let Some(m) = name_map.modules.iter().find(|m| m.sv_module == *seg) {
+        if let Some(m) = name_map.all_modules().find(|m| m.sv_module == *seg) {
             parts.push(m.lucid_module.clone());
         } else {
             parts.push(seg.clone());
@@ -2600,6 +2599,7 @@ lut_1       SB_LUT4  I0  In    1.460   5.000   r   -
                     timing_constraints: Vec::new(),
                 },
             ],
+            sv_modules: Vec::new(),
         };
 
         // 1. Vivado hierarchical HLS register path (`dp/V_prod/out_reg[15]/C` -> `dp/V_acc/out_reg[31]/D`)

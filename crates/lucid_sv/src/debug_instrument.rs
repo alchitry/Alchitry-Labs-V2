@@ -1101,6 +1101,7 @@ mod tests {
                 },
             ],
             name_map: NameMap {
+                sv_modules: Vec::new(),
                 modules: vec![
                     ModuleName {
                         lucid_module: "alchitry_top".into(),

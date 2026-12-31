@@ -492,6 +492,67 @@ impl SvElaborationSession {
         })
     }
 
+    /// Returns elaborated packed/unpacked bit shapes and outer-to-inner dimensions for
+    /// signals declared in `module_name`, used to enrich SV timing source maps.
+    pub fn signal_shapes_for_module(
+        &self,
+        module_name: &str,
+    ) -> HashMap<String, (Vec<u32>, crate::SvTimingShape)> {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.signal_shapes_for_module_inner(module_name)
+        }))
+        .unwrap_or_default()
+    }
+
+    fn signal_shapes_for_module_inner(
+        &self,
+        module_name: &str,
+    ) -> HashMap<String, (Vec<u32>, crate::SvTimingShape)> {
+        let mut out = HashMap::new();
+        if self.stub_by_sv.contains_key(module_name) {
+            return out;
+        }
+        let Some(def_ref) = self.design.definition(module_name) else {
+            return out;
+        };
+        if Some(def_ref.file.index()) == self.stub_file_index {
+            return out;
+        }
+        let Some(body) = self.elaboration.body(def_ref) else {
+            return out;
+        };
+        let (file, scope) = self.elaboration.scope(body);
+        if Some(file.index()) == self.stub_file_index {
+            return out;
+        }
+        let hir = &self.design[file];
+        if hir[scope].kind != ScopeKind::Definition {
+            return out;
+        }
+        for member in &hir[scope].members {
+            let &Member::Declare(symbol_id) = member else {
+                continue;
+            };
+            let sym = &hir[symbol_id];
+            let name = sym.name.text.to_string();
+            if name.is_empty() || out.contains_key(&name) {
+                continue;
+            }
+            if !matches!(
+                sym.kind,
+                SymbolKind::Port(_) | SymbolKind::Net(_) | SymbolKind::Variable(_)
+            ) {
+                continue;
+            }
+            let ty = self.elaboration.type_of(body, symbol_id);
+            if let Some(shape) = ty_to_timing_shape(&ty) {
+                let dims = shape_dims(&shape);
+                out.insert(name, (dims, shape));
+            }
+        }
+        out
+    }
+
     fn collect_children(
         &self,
         hierarchy: &Hierarchy,
@@ -787,6 +848,104 @@ pub(crate) fn format_packed_width_label(packed: &Packed) -> Option<String> {
             Some(name) => format!("<{name}>"),
             None => format!("[{}]", packed.width),
         }),
+    }
+}
+
+fn ty_to_timing_shape(ty: &Ty) -> Option<crate::SvTimingShape> {
+    match ty {
+        Ty::Packed(packed) => packed_to_timing_shape(packed),
+        Ty::Array(arr) => {
+            let len = arr.left.abs_diff(arr.right).checked_add(1)?;
+            let len_u32 = u32::try_from(len).ok()?;
+            if len_u32 == 0 {
+                return None;
+            }
+            let elem = ty_to_timing_shape(&arr.element)?;
+            Some(crate::SvTimingShape::Array {
+                len: len_u32,
+                elem: Box::new(elem),
+            })
+        }
+        Ty::Struct(st) if !st.union => {
+            let mut fields = Vec::with_capacity(st.members.len());
+            for member in &st.members {
+                let shape = ty_to_timing_shape(&member.ty)?;
+                fields.push(crate::SvTimingStructField {
+                    name: member.name.to_string(),
+                    shape,
+                });
+            }
+            (!fields.is_empty()).then_some(crate::SvTimingShape::Struct { fields })
+        }
+        _ => None,
+    }
+}
+
+fn packed_to_timing_shape(packed: &Packed) -> Option<crate::SvTimingShape> {
+    if packed.width == 0 {
+        return None;
+    }
+    match &packed.shape {
+        Shape::Scalar => Some(crate::SvTimingShape::Bits { width: 1 }),
+        Shape::Vector { .. } | Shape::Enum(_) => Some(crate::SvTimingShape::Bits {
+            width: packed.width,
+        }),
+        Shape::Array {
+            left,
+            right,
+            element,
+        } => {
+            let len = left.abs_diff(*right).checked_add(1)?;
+            let len_u32 = u32::try_from(len).ok()?;
+            if len_u32 == 0 {
+                return None;
+            }
+            let elem = packed_to_timing_shape(element)?;
+            Some(crate::SvTimingShape::Array {
+                len: len_u32,
+                elem: Box::new(elem),
+            })
+        }
+        Shape::Struct(st) => {
+            if st.union {
+                return Some(crate::SvTimingShape::Bits {
+                    width: packed.width,
+                });
+            }
+            let mut fields = Vec::with_capacity(st.members.len());
+            for member in &st.members {
+                let shape = ty_to_timing_shape(&member.ty)?;
+                fields.push(crate::SvTimingStructField {
+                    name: member.name.to_string(),
+                    shape,
+                });
+            }
+            if fields.is_empty() {
+                Some(crate::SvTimingShape::Bits {
+                    width: packed.width,
+                })
+            } else {
+                Some(crate::SvTimingShape::Struct { fields })
+            }
+        }
+    }
+}
+
+fn shape_dims(shape: &crate::SvTimingShape) -> Vec<u32> {
+    match shape {
+        crate::SvTimingShape::Bits { width } => vec![(*width).max(1)],
+        crate::SvTimingShape::Array { len, elem } => {
+            let mut dims = vec![*len];
+            dims.extend(shape_dims(elem));
+            dims
+        }
+        crate::SvTimingShape::Struct { fields } => {
+            let total = fields
+                .iter()
+                .filter_map(|f| f.shape.bit_width())
+                .fold(0u32, |acc, w| acc.saturating_add(w));
+            vec![total.max(1)]
+        }
     }
 }
 

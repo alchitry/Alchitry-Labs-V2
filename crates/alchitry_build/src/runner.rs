@@ -33,24 +33,37 @@ pub fn read_build_reports(
     read_build_reports_with_name_map(directory, board, captured_output, None, None)
 }
 
-/// Returns true when the build directory has no `source/name_map.json` or its `name_map.json`
-/// was produced before `SignalShape` metadata was recorded (no signal carries a `shape`).
+/// Returns true when the build directory has no `source/name_map.json`, has no indexed
+/// modules (e.g. a pre-Phase-5 SV-only build), or its `name_map.json` was produced before
+/// `SignalShape` metadata was recorded.
 pub fn build_name_map_needs_shapes(directory: &Path) -> bool {
+    build_name_map_needs_refresh(directory, false)
+}
+
+/// Like [`build_name_map_needs_shapes`], additionally returning `true` when the workspace
+/// contains SystemVerilog sources (`expect_sv_modules == true`) but the on-disk
+/// `source/name_map.json` was generated before `sv_modules` indexing was introduced.
+pub fn build_name_map_needs_refresh(directory: &Path, expect_sv_modules: bool) -> bool {
     let Some(map) = fs::read_to_string(directory.join("source").join("name_map.json"))
         .ok()
         .and_then(|text| serde_json::from_str::<lucid_sv::NameMap>(&text).ok())
     else {
         return true;
     };
-    !map.modules
-        .iter()
+    if map.modules.is_empty() && map.sv_modules.is_empty() {
+        return true;
+    }
+    if expect_sv_modules && map.sv_modules.is_empty() {
+        return true;
+    }
+    !map.all_modules()
         .flat_map(|m| &m.signals)
         .any(|s| s.shape.is_some())
 }
 
-/// Reads build timing/utilization reports, merging missing `SignalShape` metadata from
-/// `live_name_map` into an older on-disk `source/name_map.json` (or using `live_name_map`
-/// directly if no on-disk `name_map.json` exists).
+/// Reads build timing/utilization reports, merging missing `SignalShape` metadata and
+/// `sv_modules` entries from `live_name_map` into an older on-disk `source/name_map.json`
+/// (or using `live_name_map` directly if no on-disk `name_map.json` exists).
 pub fn read_build_reports_with_live_name_map(
     directory: &Path,
     board: Board,
@@ -75,9 +88,25 @@ pub fn read_build_reports_with_live_name_map(
 }
 
 fn enrich_name_map_shapes(target: &mut lucid_sv::NameMap, live: &lucid_sv::NameMap) {
-    for module in &mut target.modules {
-        let Some(live_module) = live
-            .modules
+    enrich_module_list_shapes(&mut target.modules, &live.modules);
+    enrich_module_list_shapes(&mut target.sv_modules, &live.sv_modules);
+    for live_sv in &live.sv_modules {
+        if !target
+            .sv_modules
+            .iter()
+            .any(|existing| existing.sv_module == live_sv.sv_module)
+        {
+            target.sv_modules.push(live_sv.clone());
+        }
+    }
+}
+
+fn enrich_module_list_shapes(
+    target_modules: &mut [lucid_sv::ModuleName],
+    live_modules: &[lucid_sv::ModuleName],
+) {
+    for module in target_modules {
+        let Some(live_module) = live_modules
             .iter()
             .find(|m| m.lucid_module == module.lucid_module || m.sv_module == module.sv_module)
         else {
@@ -670,6 +699,9 @@ mod tests {
             directory: root.to_path_buf(),
             source_directory: root.join("source"),
             constraint_directory: root.join("constraint"),
+            sources: Vec::new(),
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
             board,
             top: "alchitry_top".to_owned(),
             sv_top: "alchitry_top".to_owned(),

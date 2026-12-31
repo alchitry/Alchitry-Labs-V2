@@ -329,9 +329,22 @@ impl BoardBinding {
             }
         }
 
+        let native_clocks = workspace.native_clock_constraints();
         let clock = by_pin
             .get("CLOCK")
             .map(|bit_ref| bit_ref.port.clone())
+            .or_else(|| {
+                native_clocks.iter().find_map(|clock| {
+                    ports
+                        .iter()
+                        .find(|port| {
+                            (port.lucid_name == clock.port || port.sv_name == clock.port)
+                                && port.direction == PortDirection::Input
+                                && port.bits == 1
+                        })
+                        .map(|port| port.sv_name.clone())
+                })
+            })
             .or_else(|| {
                 ["clk", "clock"].into_iter().find_map(|candidate| {
                     ports
@@ -3347,5 +3360,27 @@ endmodule
             ),
             None
         );
+    }
+
+    #[test]
+    fn board_binding_falls_back_to_native_xdc_clock_port() {
+        let mut ws = Workspace::new_empty();
+        ws.set_board(Some(Board::Au));
+        ws.upsert_file(
+            "source/top.sv",
+            "module top (input logic sys_clk, output logic [7:0] led); assign led = 8'd0; endmodule\n",
+            alchitry_project::FileRole::Source,
+        )
+        .unwrap();
+        ws.upsert_file(
+            "constraint/clocks.xdc",
+            "create_clock -name board_clk -period 10.0 [get_ports {sys_clk}]\n",
+            alchitry_project::FileRole::Source,
+        )
+        .unwrap();
+        ws.set_top(Some("top".to_owned()));
+
+        let binding = BoardBinding::from_project(&mut ws).expect("resolve native clock binding");
+        assert_eq!(binding.clock, "sys_clk");
     }
 }

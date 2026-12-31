@@ -32,7 +32,10 @@ use alchitry_interface::debugger::{
 use alchitry_project::{
     DebugConfig, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice, DesignHierarchy,
     HierarchyNode, Language, ResolvedDebugProfile,
-    constraints::{ConstraintFile, ConstraintSet, PortDirection, TopPorts, check_acf},
+    constraints::{
+        ConstraintFile, ConstraintSet, NativeClockConstraint, PortDirection, TopPorts, check_acf,
+        parse_native_clock_constraints,
+    },
 };
 use alchitry_waveform::{MAX_EXPANDABLE_BIT_CHILDREN, ValueRadix, format_time_ps};
 use gpui_kit::{
@@ -172,15 +175,23 @@ struct CachedLiveConstraintsKey {
     top_ports_revision: u64,
     board: Option<Board>,
     acf_revisions: Vec<(FileId, u64)>,
-    has_native_constraint_files: bool,
+    native_revisions: Vec<(FileId, u64)>,
 }
 
 struct CachedLiveConstraints {
     key: CachedLiveConstraintsKey,
     constraints: Rc<Option<ConstraintSet>>,
+    native_clocks: Rc<Vec<NativeClockConstraint>>,
     top_ports: Rc<Option<TopPorts>>,
     has_native_constraint_files: bool,
 }
+
+type LiveConstraints = (
+    Rc<Option<ConstraintSet>>,
+    Rc<Vec<NativeClockConstraint>>,
+    Rc<Option<TopPorts>>,
+    bool,
+);
 
 struct ActiveDebuggerConnection {
     board: Board,
@@ -1388,41 +1399,45 @@ impl HardwareDebuggerPanel {
             .into_any_element()
     }
 
-    fn live_constraints(&mut self) -> (Rc<Option<ConstraintSet>>, Rc<Option<TopPorts>>, bool) {
+    fn live_constraints(&mut self) -> LiveConstraints {
         let generation = self.shared.generation.get();
         let (board, top_ports_revision) = {
             let session = self.shared.session.borrow();
             let Some(session) = session.as_ref() else {
                 self.cached_live_constraints = None;
-                return (Rc::new(None), Rc::new(None), false);
+                return (Rc::new(None), Rc::new(Vec::new()), Rc::new(None), false);
             };
             (session.info.board, session.analysis.top_ports_revision())
         };
-        let (acf_revisions, has_native_constraint_files) = {
+        let (acf_revisions, native_revisions, has_native_constraint_files) = {
             let docs = self.shared.documents.borrow();
             let mut acf_revisions = Vec::new();
-            let mut has_native = false;
+            let mut native_revisions = Vec::new();
             for doc in docs.iter() {
                 match doc.language {
                     Language::Acf => acf_revisions.push((doc.id, doc.revision)),
-                    Language::NativeConstraint(_) => has_native = true,
+                    Language::NativeConstraint(_) => {
+                        native_revisions.push((doc.id, doc.revision));
+                    }
                     _ => {}
                 }
             }
-            (acf_revisions, has_native)
+            let has_native = !native_revisions.is_empty();
+            (acf_revisions, native_revisions, has_native)
         };
         let key = CachedLiveConstraintsKey {
             generation,
             top_ports_revision,
             board,
             acf_revisions,
-            has_native_constraint_files,
+            native_revisions,
         };
         if let Some(cached) = &self.cached_live_constraints
             && cached.key == key
         {
             return (
                 cached.constraints.clone(),
+                cached.native_clocks.clone(),
                 cached.top_ports.clone(),
                 cached.has_native_constraint_files,
             );
@@ -1433,42 +1448,71 @@ impl HardwareDebuggerPanel {
                 .as_ref()
                 .and_then(|session| session.analysis.top_ports())
         };
-        let files: Vec<ConstraintFile> = {
+        let (files, mut native_clocks): (Vec<ConstraintFile>, Vec<NativeClockConstraint>) = {
             let docs = self.shared.documents.borrow();
-            docs.iter()
-                .filter(|doc| doc.language == Language::Acf)
-                .map(|doc| ConstraintFile {
-                    file: doc.id,
-                    path: doc.path.clone(),
-                    text: doc.text.clone(),
-                    library: doc.read_only,
-                })
-                .collect()
+            let mut acf_files = Vec::new();
+            let mut clocks = Vec::new();
+            for doc in docs.iter() {
+                match doc.language {
+                    Language::Acf => acf_files.push(ConstraintFile {
+                        file: doc.id,
+                        path: doc.path.clone(),
+                        text: doc.text.clone(),
+                        library: doc.read_only,
+                    }),
+                    Language::NativeConstraint(format) => {
+                        let is_clock_format = matches!(
+                            format,
+                            alchitry_project::constraints::ConstraintFormat::Xdc
+                                | alchitry_project::constraints::ConstraintFormat::Sdc
+                        );
+                        let supports_board =
+                            board.is_none_or(|b| format.supports_family(b.family()));
+                        if is_clock_format && supports_board {
+                            clocks.extend(parse_native_clock_constraints(&doc.text));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (acf_files, clocks)
         };
         let set = if files.is_empty() {
             None
         } else {
             let (set, _) = check_acf(&files, board, top_ports.as_ref());
+            for block in &set.native {
+                native_clocks.extend(parse_native_clock_constraints(&block.text));
+            }
             Some(set)
         };
         let constraints = Rc::new(set);
+        let native_clocks = Rc::new(native_clocks);
         let top_ports = Rc::new(top_ports);
         self.cached_live_constraints = Some(CachedLiveConstraints {
             key,
             constraints: constraints.clone(),
+            native_clocks: native_clocks.clone(),
             top_ports: top_ports.clone(),
             has_native_constraint_files,
         });
-        (constraints, top_ports, has_native_constraint_files)
+        (
+            constraints,
+            native_clocks,
+            top_ports,
+            has_native_constraint_files,
+        )
     }
 
     fn resolve_clock_freq_hz(&mut self, clock_signal: &str) -> Option<u64> {
-        let (constraints, top_ports, has_native_constraint_files) = self.live_constraints();
+        let (constraints, native_clocks, top_ports, has_native_constraint_files) =
+            self.live_constraints();
         let last_build = self.shared.last_build.borrow();
         let timing = build_timing_summary(last_build.as_ref());
         resolve_selected_clock_freq_hz(
             clock_signal,
             constraints.as_ref().as_ref(),
+            native_clocks.as_slice(),
             top_ports.as_ref().as_ref(),
             has_native_constraint_files,
             timing,
@@ -1486,7 +1530,8 @@ impl HardwareDebuggerPanel {
         let theme = cx.theme().clone();
         let trigger = self.clock_picker_bounds.get();
         let current_clock = self.current_clock_signal();
-        let (live_constraints, top_ports, has_native_constraint_files) = self.live_constraints();
+        let (live_constraints, native_clocks, top_ports, has_native_constraint_files) =
+            self.live_constraints();
         let last_build = self.shared.last_build.borrow();
         let build_timing = build_timing_summary(last_build.as_ref());
         let query = self.clock_search_query.trim().to_ascii_lowercase();
@@ -1540,6 +1585,7 @@ impl HardwareDebuggerPanel {
                 let cand_freq = resolve_selected_clock_freq_hz(
                     &cand.full_path,
                     live_constraints.as_ref().as_ref(),
+                    native_clocks.as_slice(),
                     top_ports.as_ref().as_ref(),
                     has_native_constraint_files,
                     build_timing,
@@ -1547,7 +1593,7 @@ impl HardwareDebuggerPanel {
                 let row_tooltip = match cand_freq {
                     Some(hz) => format!("{} ({})", cand.full_path, format_clock_freq_hz(hz)),
                     None => format!(
-                        "{} — timing unknown (not constrained in .acf or last build timing report)",
+                        "{} — timing unknown (not constrained in .acf/.xdc/.sdc or last build timing report)",
                         cand.full_path
                     ),
                 };
@@ -4224,6 +4270,7 @@ fn build_timing_summary(last_build: Option<&BuildState>) -> Option<&TimingSummar
 fn resolve_selected_clock_freq_hz(
     clock_signal: &str,
     constraints: Option<&ConstraintSet>,
+    native_clocks: &[NativeClockConstraint],
     top_ports: Option<&TopPorts>,
     has_native_constraint_files: bool,
     timing: Option<&TimingSummary>,
@@ -4236,6 +4283,17 @@ fn resolve_selected_clock_freq_hz(
         && let Some(hz) = resolve_clock_freq_from_constraints(trimmed, set)
     {
         return Some(hz);
+    }
+    if let Some(clock) = native_clocks
+        .iter()
+        .find(|clock| clock.port == trimmed && clock.frequency_hz > 0)
+        .or_else(|| {
+            native_clocks.iter().find(|clock| {
+                clock.clock_name.as_deref() == Some(trimmed) && clock.frequency_hz > 0
+            })
+        })
+    {
+        return Some(clock.frequency_hz);
     }
     // If this signal is a top-level ACF pin or top-level input port without a FREQUENCY(...)
     // attribute and the project has no native constraint files or `native { ... }` blocks that
@@ -4900,6 +4958,7 @@ mod tests {
             resolve_selected_clock_freq_hz(
                 "clk",
                 Some(&constrained),
+                &[],
                 top_ports.as_ref(),
                 false,
                 None
@@ -4910,6 +4969,7 @@ mod tests {
             resolve_selected_clock_freq_hz(
                 "rst_n",
                 Some(&constrained),
+                &[],
                 top_ports.as_ref(),
                 false,
                 None
@@ -4917,7 +4977,14 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_selected_clock_freq_hz("", Some(&constrained), top_ports.as_ref(), false, None),
+            resolve_selected_clock_freq_hz(
+                "",
+                Some(&constrained),
+                &[],
+                top_ports.as_ref(),
+                false,
+                None
+            ),
             None
         );
 
@@ -4942,6 +5009,7 @@ mod tests {
             resolve_selected_clock_freq_hz(
                 "u_pll.clk_25m",
                 Some(&constrained),
+                &[],
                 top_ports.as_ref(),
                 false,
                 None
@@ -4952,6 +5020,7 @@ mod tests {
             resolve_selected_clock_freq_hz(
                 "u_pll.clk_25m",
                 Some(&constrained),
+                &[],
                 top_ports.as_ref(),
                 false,
                 Some(&timing)
@@ -4964,6 +5033,7 @@ mod tests {
             resolve_selected_clock_freq_hz(
                 "reset_cond.clk",
                 Some(&constrained),
+                &[],
                 top_ports.as_ref(),
                 false,
                 Some(&timing)
@@ -4988,6 +5058,7 @@ mod tests {
             resolve_selected_clock_freq_hz(
                 "clk",
                 Some(&unconstrained),
+                &[],
                 top_ports.as_ref(),
                 false,
                 Some(&timing)
@@ -4995,8 +5066,30 @@ mod tests {
             None
         );
         assert_eq!(
-            resolve_selected_clock_freq_hz("clk", None, top_ports.as_ref(), false, Some(&timing)),
+            resolve_selected_clock_freq_hz(
+                "clk",
+                None,
+                &[],
+                top_ports.as_ref(),
+                false,
+                Some(&timing)
+            ),
             None
+        );
+
+        // Native .xdc/.sdc `create_clock` resolves pre-build clock frequency without ACF FREQUENCY(...).
+        let native_clocks =
+            super::parse_native_clock_constraints("create_clock -period 12.5 [get_ports {clk}]\n");
+        assert_eq!(
+            resolve_selected_clock_freq_hz(
+                "clk",
+                None,
+                &native_clocks,
+                top_ports.as_ref(),
+                true,
+                None
+            ),
+            Some(80_000_000)
         );
 
         // When native constraint files (e.g. .xdc/.sdc) are present, post-build timing
@@ -5005,6 +5098,7 @@ mod tests {
             resolve_selected_clock_freq_hz(
                 "clk",
                 Some(&unconstrained),
+                &[],
                 top_ports.as_ref(),
                 true,
                 Some(&timing)

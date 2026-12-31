@@ -86,6 +86,8 @@ pub struct BuildInputs {
     pub source_files: Vec<WorkspaceFile>,
     pub constraint_files: Vec<WorkspaceFile>,
     pub ip_cores: Vec<IpCoreInfo>,
+    pub sv_defines: Vec<(String, String)>,
+    pub sv_include_dirs: Vec<PathBuf>,
 }
 
 use crate::alp::IpCoreInfo;
@@ -585,11 +587,64 @@ impl Workspace {
                 .as_ref()
                 .map(|info| info.ip_cores.clone())
                 .unwrap_or_default(),
+            sv_defines: self.sv_defines.clone(),
+            sv_include_dirs: self.sv_include_dirs.clone(),
         }
     }
 
     pub fn translate(&self) -> lucid_sv::Translation {
         self.translate_with(&lucid_sv::TranslateOptions::default())
+    }
+
+    /// Returns primary clock constraints parsed from native `.xdc` / `.sdc` files
+    /// compatible with the selected board (or all native XDC/SDC files when no board is set),
+    /// plus any `native { ... }` blocks declared in `.acf` files.
+    pub fn native_clock_constraints(&self) -> Vec<alchitry_constraints::NativeClockConstraint> {
+        let mut clocks = Vec::new();
+        for file in self.files.values() {
+            if let Language::NativeConstraint(format) = file.language
+                && matches!(
+                    format,
+                    alchitry_constraints::ConstraintFormat::Xdc
+                        | alchitry_constraints::ConstraintFormat::Sdc
+                )
+                && self
+                    .board
+                    .is_none_or(|board| format.supports_family(board.family()))
+            {
+                clocks.extend(alchitry_constraints::parse_native_clock_constraints(
+                    &file.text,
+                ));
+            }
+        }
+        if let Some(cache) = &self.constraint_cache {
+            for block in &cache.set.native {
+                clocks.extend(alchitry_constraints::parse_native_clock_constraints(
+                    &block.text,
+                ));
+            }
+        } else {
+            let acf_files: Vec<alchitry_constraints::ConstraintFile> = self
+                .files
+                .values()
+                .filter(|file| file.language == Language::Acf)
+                .map(|file| alchitry_constraints::ConstraintFile {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                    library: file.role == FileRole::Library,
+                })
+                .collect();
+            if !acf_files.is_empty() {
+                let (set, _) = alchitry_constraints::check_acf(&acf_files, self.board, None);
+                for block in &set.native {
+                    clocks.extend(alchitry_constraints::parse_native_clock_constraints(
+                        &block.text,
+                    ));
+                }
+            }
+        }
+        clocks
     }
 
     /// Returns the HLS target FPGA family derived from the workspace's board.
@@ -602,16 +657,17 @@ impl Workspace {
     }
 
     /// Returns the fastest clock period (in nanoseconds) declared in the
-    /// project's parsed `.acf` constraints, if available.
+    /// project's parsed `.acf` constraints, falling back to native `.xdc` / `.sdc`
+    /// `create_clock -period <ns>` constraints when no `.acf` clock exists.
     pub fn hls_clock_period_ns(&self) -> Option<f64> {
-        let max_hz = if let Some(cache) = &self.constraint_cache {
+        let acf_max_hz = if let Some(cache) = &self.constraint_cache {
             cache
                 .set
                 .pins
                 .iter()
                 .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
                 .filter(|&hz| hz > 0)
-                .max()?
+                .max()
         } else {
             let acf_files: Vec<alchitry_constraints::ConstraintFile> = self
                 .files
@@ -625,16 +681,149 @@ impl Workspace {
                 })
                 .collect();
             if acf_files.is_empty() {
-                return None;
+                None
+            } else {
+                let (set, _) = alchitry_constraints::check_acf(&acf_files, self.board, None);
+                set.pins
+                    .iter()
+                    .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
+                    .filter(|&hz| hz > 0)
+                    .max()
             }
-            let (set, _) = alchitry_constraints::check_acf(&acf_files, self.board, None);
-            set.pins
-                .iter()
-                .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
-                .filter(|&hz| hz > 0)
-                .max()?
         };
-        Some(1_000_000_000.0 / (max_hz as f64))
+        if let Some(max_hz) = acf_max_hz {
+            return Some(1_000_000_000.0 / (max_hz as f64));
+        }
+        self.native_clock_constraints()
+            .into_iter()
+            .map(|c| c.period_ns)
+            .filter(|period| period.is_finite() && *period > 0.0)
+            .min_by(f64::total_cmp)
+    }
+
+    /// Extracts timing source-map and CDC metadata for every non-test SystemVerilog/Verilog
+    /// module in the workspace, ready to merge into `lucid_sv::NameMap.sv_modules`.
+    pub fn sv_timing_name_map_modules(&self) -> Vec<lucid_sv::ModuleName> {
+        let mut sv_sources = Vec::new();
+        let mut sv_headers = Vec::new();
+        for file in self.files.values() {
+            if !matches!(file.role, FileRole::Source | FileRole::Library) {
+                continue;
+            }
+            match file.language {
+                Language::SystemVerilog => sv_sources.push(sv_adapter::SvSource {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                }),
+                Language::SystemVerilogHeader => sv_headers.push(sv_adapter::SvSource {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                }),
+                _ => {}
+            }
+        }
+        if sv_sources.is_empty() {
+            return Vec::new();
+        }
+        let mut extra_sources = Vec::new();
+        if let Some(globals_sv) = &self.cached_lucid_sv_stubs.globals_sv {
+            extra_sources.push(sv_adapter::SvSource {
+                file: FileId(u32::MAX - 3),
+                path: PathBuf::from("lucid_globals.sv"),
+                text: globals_sv.clone(),
+            });
+        }
+        let lucid_by_sv: HashMap<String, String> =
+            lucid_analysis::project_index(&self.db, self.project)
+                .modules
+                .iter()
+                .filter(|(_, mref)| matches!(mref, lucid_analysis::ModuleRef::Lucid(_)))
+                .map(|(lucid_name, _)| (lucid_sv::sv_signal_name(lucid_name), lucid_name.clone()))
+                .collect();
+
+        let project_root = self
+            .project_info
+            .as_ref()
+            .and_then(|info| info.path.parent());
+        let mut include_dirs = Vec::new();
+        let source_root = project_root
+            .map(|root| root.join(crate::SOURCE_DIR))
+            .unwrap_or_else(|| PathBuf::from(crate::SOURCE_DIR));
+        include_dirs.push(source_root);
+        for dir in &self.sv_include_dirs {
+            let resolved = if dir.is_relative() {
+                project_root
+                    .map(|root| root.join(dir))
+                    .unwrap_or_else(|| dir.clone())
+            } else {
+                dir.clone()
+            };
+            if !include_dirs.contains(&resolved) {
+                include_dirs.push(resolved);
+            }
+        }
+
+        let infos = sv_adapter::extract_sv_timing_info(
+            &sv_sources,
+            &sv_headers,
+            &self.sv_defines,
+            &include_dirs,
+            &extra_sources,
+        );
+        infos
+            .into_iter()
+            .map(|info| {
+                let file_str = info.file.display().to_string();
+                let signals = info
+                    .signals
+                    .into_iter()
+                    .map(|sig| lucid_sv::SignalName {
+                        lucid_name: sig.name.clone(),
+                        sv_name: sig.name,
+                        kind: sig.kind,
+                        start: sig.start,
+                        end: sig.end,
+                        shape: sig.shape.map(convert_sv_timing_shape),
+                        dims: sig.dims,
+                    })
+                    .collect();
+                let instances = info
+                    .instances
+                    .into_iter()
+                    .map(|inst| {
+                        let lucid_mod = lucid_by_sv
+                            .get(&inst.module_name)
+                            .cloned()
+                            .unwrap_or_else(|| inst.module_name.clone());
+                        lucid_sv::InstanceName {
+                            lucid_name: inst.instance_name.clone(),
+                            sv_name: inst.instance_name,
+                            lucid_module: lucid_mod,
+                            sv_module: inst.module_name,
+                            array_dims: inst.array_dims,
+                            start: inst.start,
+                            end: inst.end,
+                        }
+                    })
+                    .collect();
+                let timing_constraints = info
+                    .timing_constraints
+                    .into_iter()
+                    .map(convert_sv_cdc_constraint)
+                    .collect();
+                lucid_sv::ModuleName {
+                    lucid_module: info.name.clone(),
+                    lucid_file: file_str.clone(),
+                    sv_module: info.name,
+                    sv_file: file_str,
+                    signals,
+                    instances,
+                    timing_constraints,
+                }
+            })
+            .collect()
     }
 
     pub fn translate_with(&self, options: &lucid_sv::TranslateOptions) -> lucid_sv::Translation {
@@ -2509,9 +2698,129 @@ fn append_unindexed_primitives(
     }
 }
 
+fn convert_sv_timing_shape(shape: sv_adapter::SvTimingShape) -> lucid_sv::SignalShape {
+    match shape {
+        sv_adapter::SvTimingShape::Bits { width } => lucid_sv::SignalShape::Bits { width },
+        sv_adapter::SvTimingShape::Array { len, elem } => lucid_sv::SignalShape::Array {
+            len,
+            elem: Box::new(convert_sv_timing_shape(*elem)),
+        },
+        sv_adapter::SvTimingShape::Struct { fields } => lucid_sv::SignalShape::Struct {
+            fields: fields
+                .into_iter()
+                .map(|field| lucid_sv::StructFieldShape {
+                    name: field.name,
+                    shape: convert_sv_timing_shape(field.shape),
+                })
+                .collect(),
+        },
+    }
+}
+
+fn convert_sv_cdc_endpoint(ep: sv_adapter::SvCdcEndpoint) -> lucid_sv::TimingEndpoint {
+    match ep.kind {
+        sv_adapter::SvCdcEndpointKind::Register => lucid_sv::TimingEndpoint::Register {
+            sv_name: ep.name,
+            indices: ep.indices,
+        },
+        sv_adapter::SvCdcEndpointKind::Port => lucid_sv::TimingEndpoint::Port {
+            sv_name: ep.name,
+            indices: ep.indices,
+        },
+        sv_adapter::SvCdcEndpointKind::Instance => lucid_sv::TimingEndpoint::Instance {
+            sv_name: ep.name,
+            indices: ep.indices,
+        },
+    }
+}
+
+fn convert_sv_cdc_constraint(
+    constraint: sv_adapter::SvCdcConstraint,
+) -> lucid_sv::ModuleTimingConstraint {
+    match constraint {
+        sv_adapter::SvCdcConstraint::AsyncReg { endpoint } => {
+            lucid_sv::ModuleTimingConstraint::AsyncReg {
+                endpoint: convert_sv_cdc_endpoint(endpoint),
+            }
+        }
+        sv_adapter::SvCdcConstraint::CdcMaxDelay { from, to, max_ps } => {
+            lucid_sv::ModuleTimingConstraint::CdcMaxDelay {
+                from: convert_sv_cdc_endpoint(from),
+                to: convert_sv_cdc_endpoint(to),
+                max_ps,
+            }
+        }
+        sv_adapter::SvCdcConstraint::FalsePath { from, to } => {
+            lucid_sv::ModuleTimingConstraint::FalsePath {
+                from: convert_sv_cdc_endpoint(from),
+                to: convert_sv_cdc_endpoint(to),
+            }
+        }
+        sv_adapter::SvCdcConstraint::FalsePathEndpoint { endpoint } => {
+            lucid_sv::ModuleTimingConstraint::FalsePathEndpoint {
+                endpoint: convert_sv_cdc_endpoint(endpoint),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{FileRole, Language, Workspace};
+
+    #[test]
+    fn hls_clock_period_falls_back_to_native_xdc_and_sdc_constraints() {
+        let mut ws = Workspace::new_empty();
+        ws.set_board(Some(super::Board::Au));
+        ws.upsert_file(
+            "constraint/clocks.xdc",
+            "create_clock -name sys_clk -period 12.5 [get_ports {clk}]\n\
+             create_clock -name fast_clk -period 8.0 [get_ports {clk_fast}]\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        assert_eq!(ws.hls_clock_period_ns(), Some(8.0));
+
+        // ACF clock takes precedence when present.
+        ws.upsert_file(
+            "constraint/board.acf",
+            "STANDARD(LVCMOS33) {\n    pin clk CLOCK FREQUENCY(100MHz)\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        assert_eq!(ws.hls_clock_period_ns(), Some(10.0));
+    }
+
+    #[test]
+    fn sv_timing_name_map_resolves_subdirectory_source_includes() {
+        let mut ws = Workspace::new_empty();
+        ws.upsert_file(
+            "source/inc/defs.svh",
+            "`define DATA_W 12\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.upsert_file(
+            "source/rtl/top.sv",
+            "`include \"inc/defs.svh\"\nmodule top(input logic clk, output logic [`DATA_W-1:0] q);\n  always_ff @(posedge clk) q <= q + 1;\nendmodule\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.set_top(Some("top".to_owned()));
+
+        let mods = ws.sv_timing_name_map_modules();
+        let top = mods
+            .iter()
+            .find(|m| m.sv_module == "top")
+            .expect("top sv module");
+        let q = top
+            .signals
+            .iter()
+            .find(|s| s.sv_name == "q")
+            .expect("q signal");
+        assert_eq!(q.shape, Some(lucid_sv::SignalShape::Bits { width: 12 }));
+        assert_eq!(q.dims, vec![12]);
+    }
 
     #[test]
     fn classifies_lucid_systemverilog_and_header_paths() {

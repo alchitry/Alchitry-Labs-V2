@@ -37,11 +37,15 @@ pub(crate) fn vivado_ref_xdcs_with_hierarchy(
     }
     let reachable = reachable_sv_modules(name_map, &seeds);
     let mut by_module: BTreeMap<String, String> = BTreeMap::new();
-    for module in &name_map.modules {
+    for module in name_map.all_modules() {
         if !reachable.contains(module.sv_module.as_str()) || module.timing_constraints.is_empty() {
             continue;
         }
-        let xdc = render_vivado_ref_xdc(module);
+        if by_module.contains_key(&module.sv_module) {
+            continue;
+        }
+        let is_top = module.sv_module == sv_top;
+        let xdc = render_vivado_ref_xdc(module, is_top);
         if !xdc.trim().is_empty() {
             by_module.insert(module.sv_module.clone(), xdc);
         }
@@ -57,18 +61,19 @@ pub(crate) fn icecube_component_sdc(name_map: &NameMap, sv_top: &str) -> String 
 }
 
 /// Like [`icecube_component_sdc`], additionally walking an elaborated SV+Lucid hierarchy rooted at
-/// `sv_top` so Lucid modules instantiated beneath SystemVerilog tops or SV intermediaries emit
-/// their hierarchical SDC paths.
+/// `sv_top` so Lucid and SystemVerilog modules instantiated beneath SystemVerilog tops or SV
+/// intermediaries emit their hierarchical SDC paths.
 pub(crate) fn icecube_component_sdc_with_hierarchy(
     name_map: &NameMap,
     sv_top: &str,
     sv_root: Option<&SvElaboratedModule>,
 ) -> String {
-    let modules_by_sv: HashMap<&str, &ModuleName> = name_map
-        .modules
-        .iter()
-        .map(|module| (module.sv_module.as_str(), module))
-        .collect();
+    let mut modules_by_sv: HashMap<&str, &ModuleName> = HashMap::new();
+    for module in name_map.all_modules() {
+        modules_by_sv
+            .entry(module.sv_module.as_str())
+            .or_insert(module);
+    }
     let mut lines = Vec::new();
     if let Some(root) = sv_root {
         let mut stack = Vec::new();
@@ -87,8 +92,7 @@ pub(crate) fn icecube_component_sdc_with_hierarchy(
     if lines.is_empty() {
         String::new()
     } else {
-        let mut out =
-            String::from("# Auto-generated component CDC constraints from Lucid attributes\n");
+        let mut out = String::from("# Auto-generated component CDC constraints from attributes\n");
         for line in lines {
             out.push_str(&line);
             out.push('\n');
@@ -116,11 +120,12 @@ fn collect_sv_module_names<'a>(children: &'a [SvElaboratedChild], out: &mut Vec<
 }
 
 fn reachable_sv_modules<'a>(name_map: &'a NameMap, seeds: &[&'a str]) -> HashSet<&'a str> {
-    let modules_by_sv: HashMap<&str, &ModuleName> = name_map
-        .modules
-        .iter()
-        .map(|module| (module.sv_module.as_str(), module))
-        .collect();
+    let mut modules_by_sv: HashMap<&str, &ModuleName> = HashMap::new();
+    for module in name_map.all_modules() {
+        modules_by_sv
+            .entry(module.sv_module.as_str())
+            .or_insert(module);
+    }
     let mut visited = HashSet::new();
     let mut pending: Vec<&'a str> = seeds.to_vec();
     while let Some(current) = pending.pop() {
@@ -136,15 +141,22 @@ fn reachable_sv_modules<'a>(name_map: &'a NameMap, seeds: &[&'a str]) -> HashSet
     visited
 }
 
-fn render_vivado_ref_xdc(module: &ModuleName) -> String {
-    let mut out = format!(
-        "# Auto-generated scoped CDC constraints for Lucid module `{}` (SV `{}`)\n",
-        module.lucid_module, module.sv_module
-    );
+fn render_vivado_ref_xdc(module: &ModuleName, is_top: bool) -> String {
+    let mut out = if module.lucid_module == module.sv_module {
+        format!(
+            "# Auto-generated scoped CDC constraints for module `{}`\n",
+            module.sv_module
+        )
+    } else {
+        format!(
+            "# Auto-generated scoped CDC constraints for module `{}` (SV `{}`)\n",
+            module.lucid_module, module.sv_module
+        )
+    };
     for constraint in &module.timing_constraints {
         match constraint {
             ModuleTimingConstraint::AsyncReg { endpoint } => {
-                if let Some(expr) = vivado_cell_query(endpoint) {
+                if let Some(expr) = vivado_cell_query(endpoint, is_top) {
                     out.push_str(&format!(
                         "set _alchitry_async {expr}\n\
                          if {{[llength $_alchitry_async] > 0}} {{ set_property -quiet ASYNC_REG TRUE $_alchitry_async }}\n"
@@ -152,7 +164,7 @@ fn render_vivado_ref_xdc(module: &ModuleName) -> String {
                 }
             }
             ModuleTimingConstraint::CdcMaxDelay { from, to, max_ps } => {
-                let Some(dst_expr) = vivado_cell_query(to) else {
+                let Some(dst_expr) = vivado_cell_query(to, is_top) else {
                     continue;
                 };
                 match from {
@@ -200,7 +212,7 @@ fn render_vivado_ref_xdc(module: &ModuleName) -> String {
                         out.push_str("    }\n}\n");
                     }
                     _ => {
-                        let Some(src_expr) = vivado_cell_query(from) else {
+                        let Some(src_expr) = vivado_cell_query(from, is_top) else {
                             continue;
                         };
                         out.push_str(&format!(
@@ -227,7 +239,7 @@ fn render_vivado_ref_xdc(module: &ModuleName) -> String {
                 }
             }
             ModuleTimingConstraint::FalsePath { from, to } => {
-                let Some(dst_expr) = vivado_cell_query(to) else {
+                let Some(dst_expr) = vivado_cell_query(to, is_top) else {
                     continue;
                 };
                 match from {
@@ -248,7 +260,7 @@ fn render_vivado_ref_xdc(module: &ModuleName) -> String {
                         ));
                     }
                     _ => {
-                        let Some(src_expr) = vivado_cell_query(from) else {
+                        let Some(src_expr) = vivado_cell_query(from, is_top) else {
                             continue;
                         };
                         out.push_str(&format!(
@@ -261,33 +273,130 @@ fn render_vivado_ref_xdc(module: &ModuleName) -> String {
                     }
                 }
             }
+            ModuleTimingConstraint::FalsePathEndpoint { endpoint } => match endpoint {
+                TimingEndpoint::Port { sv_name, indices } => {
+                    let pin_filter = vivado_pin_filter(sv_name, indices);
+                    let port_pat = vivado_port_patterns(sv_name, indices);
+                    out.push_str(&format!(
+                        "set _alchitry_fp_pins [get_pins -quiet -of_objects [current_instance .] -filter {{{pin_filter}}}]\n\
+                         if {{[llength $_alchitry_fp_pins] > 0}} {{\n\
+                             set_false_path -through $_alchitry_fp_pins\n\
+                         }} else {{\n\
+                             set _alchitry_fp_in_ports [get_ports -quiet -filter {{DIRECTION == IN || DIRECTION == INOUT}} {{{port_pat}}}]\n\
+                             if {{[llength $_alchitry_fp_in_ports] > 0}} {{\n\
+                                 set_false_path -from $_alchitry_fp_in_ports\n\
+                             }}\n\
+                             set _alchitry_fp_out_ports [get_ports -quiet -filter {{DIRECTION == OUT || DIRECTION == INOUT}} {{{port_pat}}}]\n\
+                             if {{[llength $_alchitry_fp_out_ports] > 0}} {{\n\
+                                 set_false_path -to $_alchitry_fp_out_ports\n\
+                             }}\n\
+                         }}\n"
+                    ));
+                }
+                _ => {
+                    if let Some(dst_expr) = vivado_cell_query(endpoint, is_top) {
+                        out.push_str(&format!(
+                            "set _alchitry_fp_dst {dst_expr}\n\
+                             if {{[llength $_alchitry_fp_dst] > 0}} {{\n\
+                                 set_false_path -to $_alchitry_fp_dst\n\
+                             }}\n"
+                        ));
+                    }
+                }
+            },
         }
     }
     out
 }
 
-fn vivado_cell_query(endpoint: &TimingEndpoint) -> Option<String> {
+fn vivado_cell_query(endpoint: &TimingEndpoint, is_top: bool) -> Option<String> {
+    let push_pattern = |clauses: &mut Vec<String>, pattern: String| {
+        if !is_top {
+            clauses.push(format!("NAME =~ */{pattern}"));
+        }
+        clauses.push(format!("NAME =~ {pattern}"));
+    };
     match endpoint {
         TimingEndpoint::Register { sv_name, indices } => {
             let idx_pat = vivado_escaped_indices(indices);
-            Some(format!(
-                "[get_cells -quiet -filter {{IS_SEQUENTIAL}} {{{sv_name}_reg{idx_pat} {sv_name}_reg{idx_pat}\\[*\\]}}]"
-            ))
-        }
-        TimingEndpoint::Instance { sv_name, indices } => {
-            if indices.is_empty() {
+            if let Some((scope, leaf)) = sv_name.rsplit_once('.') {
+                let scope_segs: Vec<&str> = scope.split('.').collect();
+                let scope_variants = vivado_scope_variants(&scope_segs);
+                let mut clauses = Vec::new();
+                for prefix in &scope_variants {
+                    push_pattern(&mut clauses, format!("{prefix}/{leaf}_reg{idx_pat}"));
+                    push_pattern(&mut clauses, format!("{prefix}/{leaf}_reg{idx_pat}\\[*\\]"));
+                }
                 Some(format!(
-                    "[get_cells -quiet -hier -filter {{IS_SEQUENTIAL && (NAME =~ */{sv_name}/* || NAME =~ {sv_name}/* || NAME =~ */{sv_name}\\[*\\]/* || NAME =~ {sv_name}\\[*\\]/*)}}]"
+                    "[get_cells -quiet -hier -filter {{IS_SEQUENTIAL && ({})}}]",
+                    clauses.join(" || ")
                 ))
             } else {
-                let idx_pat = vivado_escaped_indices(indices);
                 Some(format!(
-                    "[get_cells -quiet -hier -filter {{IS_SEQUENTIAL && (NAME =~ */{sv_name}{idx_pat}/* || NAME =~ {sv_name}{idx_pat}/*)}}]"
+                    "[get_cells -quiet -filter {{IS_SEQUENTIAL}} {{{sv_name}_reg{idx_pat} {sv_name}_reg{idx_pat}\\[*\\]}}]"
                 ))
             }
         }
+        TimingEndpoint::Instance { sv_name, indices } => {
+            let mut clauses = Vec::new();
+            if let Some((scope, leaf)) = sv_name.rsplit_once('.') {
+                let scope_segs: Vec<&str> = scope.split('.').collect();
+                let scope_variants = vivado_scope_variants(&scope_segs);
+                if indices.is_empty() {
+                    for prefix in &scope_variants {
+                        push_pattern(&mut clauses, format!("{prefix}/{leaf}/*"));
+                        push_pattern(&mut clauses, format!("{prefix}/{leaf}\\[*\\]/*"));
+                    }
+                } else {
+                    let idx_pat = vivado_escaped_indices(indices);
+                    for prefix in &scope_variants {
+                        push_pattern(&mut clauses, format!("{prefix}/{leaf}{idx_pat}/*"));
+                    }
+                }
+            } else if indices.is_empty() {
+                push_pattern(&mut clauses, format!("{sv_name}/*"));
+                push_pattern(&mut clauses, format!("{sv_name}\\[*\\]/*"));
+            } else {
+                let idx_pat = vivado_escaped_indices(indices);
+                push_pattern(&mut clauses, format!("{sv_name}{idx_pat}/*"));
+            }
+            Some(format!(
+                "[get_cells -quiet -hier -filter {{IS_SEQUENTIAL && ({})}}]",
+                clauses.join(" || ")
+            ))
+        }
         TimingEndpoint::Port { .. } => None,
     }
+}
+
+/// Expands generate-block path segments into Vivado glob path prefixes that match both
+/// non-indexed (`generate if`: `gen_blk/...`) and indexed (`generate for`: `gen_blk\[*\]/...`)
+/// hierarchy names. Caps exact expansion at depth 3 to avoid combinatorial blowup.
+fn vivado_scope_variants(segments: &[&str]) -> Vec<String> {
+    if segments.len() > 3 {
+        return vec![
+            segments
+                .iter()
+                .map(|seg| format!("{seg}*"))
+                .collect::<Vec<_>>()
+                .join("/"),
+        ];
+    }
+    let mut acc = vec![String::new()];
+    for seg in segments {
+        let mut next = Vec::with_capacity(acc.len() * 2);
+        for prefix in &acc {
+            for candidate in [(*seg).to_owned(), format!("{seg}\\[*\\]")] {
+                if prefix.is_empty() {
+                    next.push(candidate);
+                } else {
+                    next.push(format!("{prefix}/{candidate}"));
+                }
+            }
+        }
+        acc = next;
+    }
+    acc
 }
 
 fn vivado_escaped_indices(indices: &[u32]) -> String {
@@ -328,6 +437,17 @@ fn emit_module_icecube_sdc(module: &ModuleName, prefix: &str, lines: &mut Vec<St
                 let from_sel = icecube_endpoint_selector(prefix, from);
                 let to_sel = icecube_endpoint_selector(prefix, to);
                 lines.push(format!("set_false_path -from {from_sel} -to {to_sel}"));
+            }
+            ModuleTimingConstraint::FalsePathEndpoint { endpoint } => {
+                let sel = icecube_endpoint_selector(prefix, endpoint);
+                match endpoint {
+                    TimingEndpoint::Port { .. } => {
+                        lines.push(format!("set_false_path -through {sel}"));
+                    }
+                    TimingEndpoint::Register { .. } | TimingEndpoint::Instance { .. } => {
+                        lines.push(format!("set_false_path -to {sel}"));
+                    }
+                }
             }
         }
     }
@@ -412,17 +532,30 @@ fn collect_icecube_sdc_from_sv_children<'a>(
 }
 
 fn join_icecube_prefix(prefix: &str, name: &str, is_array: bool) -> String {
+    let scoped_name = icecube_wildcard_generate_scopes(name);
     if prefix.is_empty() {
         if is_array {
-            format!("{name}*")
+            format!("{scoped_name}*")
         } else {
-            name.to_owned()
+            scoped_name
         }
     } else if is_array {
-        format!("{prefix}.{name}*")
+        format!("{prefix}.{scoped_name}*")
     } else {
-        format!("{prefix}.{name}")
+        format!("{prefix}.{scoped_name}")
     }
+}
+
+fn icecube_wildcard_generate_scopes(sv_name: &str) -> String {
+    let Some((scope, leaf)) = sv_name.rsplit_once('.') else {
+        return sv_name.to_owned();
+    };
+    let wild_scope = scope
+        .split('.')
+        .map(|seg| format!("{seg}*"))
+        .collect::<Vec<_>>()
+        .join(".");
+    format!("{wild_scope}.{leaf}")
 }
 
 fn collect_icecube_sdc<'a>(
@@ -457,14 +590,14 @@ fn icecube_endpoint_selector(prefix: &str, endpoint: &TimingEndpoint) -> String 
     };
     match endpoint {
         TimingEndpoint::Register { sv_name, indices } => {
-            let mut pat = sv_name.clone();
+            let mut pat = icecube_wildcard_generate_scopes(sv_name);
             for idx in indices {
                 pat.push_str(&format!("[{idx}]"));
             }
             format!("[get_cells {{{}*}}]", join(&pat))
         }
         TimingEndpoint::Instance { sv_name, indices } => {
-            let mut pat = sv_name.clone();
+            let mut pat = icecube_wildcard_generate_scopes(sv_name);
             for idx in indices {
                 pat.push_str(&format!("[{idx}]"));
             }
@@ -581,6 +714,7 @@ mod tests {
                     }],
                 },
             ],
+            sv_modules: vec![],
         }
     }
 
@@ -674,5 +808,210 @@ endmodule
             "{sdc}"
         );
         assert!(!sdc.contains("unused_sync"), "{sdc}");
+    }
+
+    #[test]
+    fn sv_native_cdc_attributes_emit_vivado_ref_xdc_and_icecube_sdc() {
+        let name_map = NameMap {
+            modules: Vec::new(),
+            sv_modules: vec![
+                ModuleName {
+                    lucid_module: "sv_top".into(),
+                    lucid_file: "source/sv_top.sv".into(),
+                    sv_module: "sv_top".into(),
+                    sv_file: "source/sv_top.sv".into(),
+                    signals: vec![],
+                    instances: vec![InstanceName {
+                        lucid_name: "u_sync".into(),
+                        sv_name: "u_sync".into(),
+                        lucid_module: "cdc_sync".into(),
+                        sv_module: "cdc_sync".into(),
+                        array_dims: 0,
+                        start: 0,
+                        end: 0,
+                    }],
+                    timing_constraints: vec![ModuleTimingConstraint::FalsePathEndpoint {
+                        endpoint: TimingEndpoint::Port {
+                            sv_name: "async_rst_n".into(),
+                            indices: vec![],
+                        },
+                    }],
+                },
+                ModuleName {
+                    lucid_module: "cdc_sync".into(),
+                    lucid_file: "source/cdc_sync.sv".into(),
+                    sv_module: "cdc_sync".into(),
+                    sv_file: "source/cdc_sync.sv".into(),
+                    signals: vec![],
+                    instances: vec![],
+                    timing_constraints: vec![
+                        ModuleTimingConstraint::AsyncReg {
+                            endpoint: TimingEndpoint::Register {
+                                sv_name: "sync_ff".into(),
+                                indices: vec![],
+                            },
+                        },
+                        ModuleTimingConstraint::CdcMaxDelay {
+                            from: TimingEndpoint::Register {
+                                sv_name: "src_gray".into(),
+                                indices: vec![],
+                            },
+                            to: TimingEndpoint::Register {
+                                sv_name: "sync_ff".into(),
+                                indices: vec![0],
+                            },
+                            max_ps: Some(5_000),
+                        },
+                        ModuleTimingConstraint::FalsePathEndpoint {
+                            endpoint: TimingEndpoint::Register {
+                                sv_name: "meta_ff".into(),
+                                indices: vec![],
+                            },
+                        },
+                    ],
+                },
+            ],
+        };
+
+        let refs = vivado_ref_xdcs(&name_map, "sv_top");
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].0, "cdc_sync");
+        assert!(refs[0].1.contains("set_property -quiet ASYNC_REG TRUE"));
+        assert!(refs[0].1.contains("sync_ff_reg"));
+        assert!(refs[0].1.contains(
+            "set_max_delay -datapath_only -from $_alchitry_src -to $_alchitry_dst 5.000"
+        ));
+        assert!(refs[0].1.contains("meta_ff_reg"));
+        assert!(refs[0].1.contains("set_false_path -to $_alchitry_fp_dst"));
+
+        assert_eq!(refs[1].0, "sv_top");
+        assert!(
+            refs[1]
+                .1
+                .contains("set_false_path -from $_alchitry_fp_in_ports")
+        );
+
+        let sdc = icecube_component_sdc(&name_map, "sv_top");
+        assert!(
+            sdc.contains("set_false_path -through [get_ports {async_rst_n*}]"),
+            "{sdc}"
+        );
+        assert!(
+            sdc.contains("set_max_delay 5.000 -from [get_cells {u_sync.src_gray*}] -to [get_cells {u_sync.sync_ff[0]*}]"),
+            "{sdc}"
+        );
+        assert!(
+            sdc.contains("set_false_path -to [get_cells {u_sync.meta_ff*}]"),
+            "{sdc}"
+        );
+    }
+
+    #[test]
+    fn generate_scoped_sv_cdc_constraints_emit_hier_vivado_and_wildcard_sdc() {
+        let gen_constraints = vec![
+            ModuleTimingConstraint::AsyncReg {
+                endpoint: TimingEndpoint::Register {
+                    sv_name: "gen_lane.sync_ff".into(),
+                    indices: vec![],
+                },
+            },
+            ModuleTimingConstraint::FalsePathEndpoint {
+                endpoint: TimingEndpoint::Register {
+                    sv_name: "gen_lane.meta_ff".into(),
+                    indices: vec![],
+                },
+            },
+            ModuleTimingConstraint::CdcMaxDelay {
+                from: TimingEndpoint::Register {
+                    sv_name: "gen_lane.src_gray".into(),
+                    indices: vec![],
+                },
+                to: TimingEndpoint::Instance {
+                    sv_name: "gen_lane.u_sync".into(),
+                    indices: vec![],
+                },
+                max_ps: Some(5_000),
+            },
+        ];
+        let name_map = NameMap {
+            modules: Vec::new(),
+            sv_modules: vec![
+                ModuleName {
+                    lucid_module: "sv_gen_top".into(),
+                    lucid_file: "source/sv_gen_top.sv".into(),
+                    sv_module: "sv_gen_top".into(),
+                    sv_file: "source/sv_gen_top.sv".into(),
+                    signals: vec![],
+                    instances: vec![InstanceName {
+                        lucid_name: "u_child".into(),
+                        sv_name: "u_child".into(),
+                        lucid_module: "sv_gen_child".into(),
+                        sv_module: "sv_gen_child".into(),
+                        array_dims: 0,
+                        start: 0,
+                        end: 0,
+                    }],
+                    timing_constraints: gen_constraints.clone(),
+                },
+                ModuleName {
+                    lucid_module: "sv_gen_child".into(),
+                    lucid_file: "source/sv_gen_child.sv".into(),
+                    sv_module: "sv_gen_child".into(),
+                    sv_file: "source/sv_gen_child.sv".into(),
+                    signals: vec![],
+                    instances: vec![],
+                    timing_constraints: gen_constraints,
+                },
+            ],
+        };
+
+        let refs = vivado_ref_xdcs(&name_map, "sv_gen_top");
+        assert_eq!(refs.len(), 2);
+        let child_xdc = &refs
+            .iter()
+            .find(|(name, _)| name == "sv_gen_child")
+            .expect("child XDC")
+            .1;
+        let top_xdc = &refs
+            .iter()
+            .find(|(name, _)| name == "sv_gen_top")
+            .expect("top XDC")
+            .1;
+
+        // Top-level XDC is loaded without `-ref`, so it must ONLY emit anchored `NAME =~ ...`
+        // clauses (never `NAME =~ */...`, which would match identically named child blocks).
+        assert!(!top_xdc.contains("NAME =~ */"), "{top_xdc}");
+        assert!(
+            top_xdc.contains("get_cells -quiet -hier -filter")
+                && top_xdc.contains(r"NAME =~ gen_lane/sync_ff_reg")
+                && top_xdc.contains(r"NAME =~ gen_lane\[*\]/sync_ff_reg")
+                && top_xdc.contains(r"NAME =~ gen_lane\[*\]/meta_ff_reg")
+                && top_xdc.contains("set_false_path -to $_alchitry_fp_dst")
+                && top_xdc.contains(r"NAME =~ gen_lane/u_sync/*")
+                && top_xdc.contains(r"NAME =~ gen_lane\[*\]/u_sync/*")
+                && !top_xdc.contains("gen_lane.u_sync"),
+            "{top_xdc}"
+        );
+
+        // Child `-ref` XDC retains `NAME =~ */...` clauses for scoped Vivado hierarchical lookup.
+        assert!(
+            child_xdc.contains(r"NAME =~ */gen_lane/sync_ff_reg")
+                && child_xdc.contains(r"NAME =~ */gen_lane\[*\]/sync_ff_reg")
+                && child_xdc.contains(r"NAME =~ */gen_lane/u_sync/*")
+                && child_xdc.contains(r"NAME =~ */gen_lane\[*\]/u_sync/*"),
+            "{child_xdc}"
+        );
+
+        let sdc = icecube_component_sdc(&name_map, "sv_gen_top");
+        assert!(
+            sdc.contains("set_false_path -to [get_cells {gen_lane*.meta_ff*}]"),
+            "{sdc}"
+        );
+        assert!(
+            sdc.contains(
+                "set_max_delay 5.000 -from [get_cells {gen_lane*.src_gray*}] -to [get_cells {gen_lane*.u_sync.*}]"
+            ),
+            "{sdc}"
+        );
     }
 }

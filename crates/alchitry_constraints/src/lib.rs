@@ -1,6 +1,7 @@
 mod check;
 mod export;
 mod model;
+mod native_clocks;
 
 pub use check::{check_acf, check_coverage, not_checked_diagnostic, unsupported_format_diagnostic};
 pub use export::{
@@ -12,3 +13,4 @@ pub use model::{
     ConstraintSet, IoDelayConstraint, Located, NativeBlock, NativePortType, PinAttributes,
     PinConstraint, PinPull, PortDirection, PortPath, PortType, Selector, TopPort, TopPorts,
 };
+pub use native_clocks::{NativeClockConstraint, parse_native_clock_constraints};

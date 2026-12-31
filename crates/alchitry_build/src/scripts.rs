@@ -22,10 +22,14 @@ pub(super) struct VivadoScriptOptions {
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn vivado_script(
     board: Board,
     top: &str,
     source_directory: &Path,
+    source_files: &[std::path::PathBuf],
+    include_dirs: &[std::path::PathBuf],
+    defines: &[(String, String)],
     constraint_directory: &Path,
     xci_files: &[std::path::PathBuf],
     jobs: Option<usize>,
@@ -34,6 +38,9 @@ pub(super) fn vivado_script(
         board,
         top,
         source_directory,
+        source_files,
+        include_dirs,
+        defines,
         constraint_directory,
         xci_files,
         VivadoScriptOptions {
@@ -43,10 +50,14 @@ pub(super) fn vivado_script(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn vivado_script_with_options(
     board: Board,
     top: &str,
     source_directory: &Path,
+    source_files: &[std::path::PathBuf],
+    include_dirs: &[std::path::PathBuf],
+    defines: &[(String, String)],
     constraint_directory: &Path,
     xci_files: &[std::path::PathBuf],
     options: VivadoScriptOptions,
@@ -62,20 +73,22 @@ pub(super) fn vivado_script_with_options(
         "create_project -in_memory -part {}\nset_property target_language Verilog [current_project]\n",
         board.fpga_part()
     ));
-    let globals = source_directory.join("lucid_globals.sv");
-    script.push_str(&format!(
-        "if {{[file exists {}]}} {{ read_verilog -sv {} }}\n",
-        tcl(&globals),
-        tcl_list(&globals)
-    ));
-    script.push_str(&format!(
-        "set source_files [concat [glob -nocomplain -directory {} *.v] [glob -nocomplain -directory {} *.sv]]\n",
-        tcl(source_directory),
-        tcl(source_directory)
-    ));
-    script.push_str(
-        "foreach source $source_files { if {[file tail $source] ne \"lucid_globals.sv\"} { read_verilog -sv [list $source] } }\n",
-    );
+
+    let hdl_sources: Vec<std::path::PathBuf> = source_files
+        .iter()
+        .filter(|path| is_hdl_source(path))
+        .cloned()
+        .collect();
+    let ordered_sources = sv_adapter::order_sv_source_paths(&hdl_sources);
+    for source in &ordered_sources {
+        let use_sv = should_read_as_systemverilog(source);
+        if use_sv {
+            script.push_str(&format!("read_verilog -sv {}\n", tcl_list(source)));
+        } else {
+            script.push_str(&format!("read_verilog {}\n", tcl_list(source)));
+        }
+    }
+
     if !xci_files.is_empty() {
         for xci in xci_files {
             script.push_str(&format!("read_ip {}\n", tcl_list(xci)));
@@ -93,11 +106,15 @@ pub(super) fn vivado_script_with_options(
             continue;
         }
         if let Some(ref_module) = crate::cdc_constraints::vivado_ref_module_name(&constraint) {
-            script.push_str(&format!(
-                "read_xdc -ref {} {}\n",
-                tcl_text(ref_module),
-                tcl_list(&constraint)
-            ));
+            if ref_module == top {
+                script.push_str(&format!("read_xdc {}\n", tcl_list(&constraint)));
+            } else {
+                script.push_str(&format!(
+                    "read_xdc -ref {} {}\n",
+                    tcl_text(ref_module),
+                    tcl_list(&constraint)
+                ));
+            }
         } else {
             script.push_str(&format!("read_xdc {}\n", tcl_list(&constraint)));
         }
@@ -132,8 +149,35 @@ pub(super) fn vivado_script_with_options(
     let dcp_file = tcl(&project_directory.join("routed.dcp"));
     let bit_file = tcl(&project_directory.join("alchitry.bit"));
 
+    let mut unique_include_dirs = Vec::new();
+    push_unique_path(&mut unique_include_dirs, source_directory);
+    for dir in include_dirs {
+        push_unique_path(&mut unique_include_dirs, dir);
+    }
+    let include_dirs_tcl = unique_include_dirs
+        .iter()
+        .map(|dir| tcl(dir))
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    let mut define_args = String::new();
+    for (key, value) in defines {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        let entry = if value.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{key}={value}")
+        };
+        define_args.push_str(" -verilog_define ");
+        define_args.push_str(&tcl_text(&entry));
+    }
+
     script.push_str(&format!(
-        "synth_design -top {} -part {} -include_dirs [list {}]{synth_extra}\n\
+        "synth_design -top {} -part {} -include_dirs [list {include_dirs_tcl}]{define_args}{synth_extra}\n\
          {opt_cmd}\n\
          {place_cmd}\n\
          {post_place_phys_opt}\n\
@@ -143,7 +187,6 @@ pub(super) fn vivado_script_with_options(
          report_timing_summary -delay_type min_max -report_unconstrained -check_timing_verbose -max_paths 25 -nworst 3 -file {timing_rpt}\n",
         tcl_text(top),
         board.fpga_part(),
-        tcl(source_directory),
     ));
 
     // Helper procs inside TCL for checking timing failure & formatting JSON numbers.
@@ -214,31 +257,26 @@ pub(super) fn icecube_project(
     board: Board,
     top: &str,
     source_files: &[std::path::PathBuf],
+    include_dirs: &[std::path::PathBuf],
+    defines: &[(String, String)],
     constraint_directory: &Path,
 ) -> String {
     let build_directory = constraint_directory
         .parent()
         .unwrap_or(constraint_directory);
     let mut project = String::from("#project files\n");
-    // Packages must be compiled before the modules that import them.
-    let is_globals = |source: &&std::path::PathBuf| {
-        source.file_name().and_then(|name| name.to_str()) == Some("lucid_globals.sv")
-    };
-    let globals = source_files.iter().filter(is_globals);
-    let modules = source_files
+    // Compile `lucid_globals.sv` first, followed by user SV packages in dependency order,
+    // followed by the remaining Verilog/SystemVerilog modules.
+    let hdl_sources: Vec<std::path::PathBuf> = source_files
         .iter()
-        .rev()
-        .filter(|source| !is_globals(source));
-    for source in globals.chain(modules) {
-        if matches!(
-            source.extension().and_then(|extension| extension.to_str()),
-            Some("v" | "sv")
-        ) {
-            project.push_str(&format!(
-                "add_file -verilog -lib work {}\n",
-                synplify_quote(&relative_or_full(source, build_directory))
-            ));
-        }
+        .filter(|path| is_hdl_source(path))
+        .cloned()
+        .collect();
+    for source in sv_adapter::order_sv_source_paths(&hdl_sources) {
+        project.push_str(&format!(
+            "add_file -verilog -lib work {}\n",
+            synplify_quote(&relative_or_full(&source, build_directory))
+        ));
     }
     let constraint_files = constraint_files(constraint_directory, &["sdc"]);
     let alchitry_sdc = constraint_directory.join("alchitry.sdc");
@@ -256,11 +294,57 @@ pub(super) fn icecube_project(
             ));
         }
     }
+
+    let mut synplify_include_dirs = Vec::new();
+    let default_source_dir = build_directory.join(alchitry_project::SOURCE_DIR);
+    push_unique_path(&mut synplify_include_dirs, &default_source_dir);
+    for dir in include_dirs {
+        push_unique_path(&mut synplify_include_dirs, dir);
+    }
+    let include_path_value = synplify_include_dirs
+        .iter()
+        .map(|dir| sanitize_path(&relative_or_full(dir, build_directory)))
+        .collect::<Vec<_>>()
+        .join(";");
+
+    let hdl_define_line = {
+        let entries: Vec<String> = defines
+            .iter()
+            .filter_map(|(key, value)| {
+                let key = key.trim();
+                if key.is_empty() {
+                    return None;
+                }
+                let value = value.trim();
+                let entry = if value.is_empty() {
+                    key.to_owned()
+                } else {
+                    format!("{key}={value}")
+                };
+                if entry.chars().any(char::is_whitespace) {
+                    Some(format!("{{{entry}}}"))
+                } else {
+                    Some(entry)
+                }
+            })
+            .collect();
+        if entries.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "set_option -hdl_define -set {}\n",
+                tcl_double_quote(&entries.join(" "))
+            )
+        }
+    };
+
     project.push_str(&format!(
         "#options\n\
          impl -add alchitry_imp -type fpga\n\
          set_option -vlog_std sysv\n\
          set_option -project_relative_includes 1\n\
+         set_option -include_path {}\n\
+         {hdl_define_line}\
          set_option -technology SBTiCE40\n\
          set_option -part {}\n\
          set_option -package {}\n\
@@ -289,10 +373,42 @@ pub(super) fn icecube_project(
          project -log_file ./alchitry_imp/{top}.srr\n\
          impl -active alchitry_imp\n\
          project -run synthesis -clean\n",
+        tcl_double_quote(&include_path_value),
         board.ice_device().unwrap_or("iCE40HX8K"),
         board.ice_package().unwrap_or("CB132"),
     ));
     project
+}
+
+fn is_hdl_source(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("v") || extension.eq_ignore_ascii_case("sv")
+        })
+}
+
+fn should_read_as_systemverilog(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("sv"))
+    {
+        return true;
+    }
+    fs::read_to_string(path)
+        .ok()
+        .is_some_and(|text| sv_adapter::verilog_file_uses_sv_constructs(&text))
+}
+
+fn push_unique_path(list: &mut Vec<std::path::PathBuf>, candidate: &Path) {
+    let candidate_key = sanitize_path(candidate);
+    if !list
+        .iter()
+        .any(|existing| sanitize_path(existing) == candidate_key)
+    {
+        list.push(candidate.to_path_buf());
+    }
 }
 
 pub(super) fn icecube_pcf_list(directory: &Path, constraint_directory: &Path) -> Option<String> {
@@ -416,17 +532,31 @@ mod tests {
     #[test]
     fn vivado_script_includes_part_top_sources_ip_and_constraints() {
         let xci = vec![PathBuf::from("/build/cores/clk/clk.xci")];
+        let sources = vec![
+            PathBuf::from("/build/source/M_top.sv"),
+            PathBuf::from("/build/source/lucid_globals.sv"),
+        ];
         let vivado = vivado_script(
             Board::Au,
             "M_top",
             Path::new("/build/source"),
+            &sources,
+            &[],
+            &[],
             Path::new("/build/constraint"),
             &xci,
             None,
         );
         assert!(vivado.contains("xc7a35tftg256-1"));
         assert!(vivado.contains("M_top"));
-        assert!(vivado.contains("glob -nocomplain -directory {/build/source} *.v"));
+        assert!(!vivado.contains("glob -nocomplain"));
+        let globals_pos = vivado
+            .find("read_verilog -sv [list {/build/source/lucid_globals.sv}]")
+            .expect("lucid_globals.sv read");
+        let top_pos = vivado
+            .find("read_verilog -sv [list {/build/source/M_top.sv}]")
+            .expect("M_top.sv read");
+        assert!(globals_pos < top_pos);
         assert!(vivado.contains("read_ip [list {/build/cores/clk/clk.xci}]"));
         assert!(vivado.contains("alchitry.xdc"));
         assert!(vivado.contains("-include_dirs [list {/build/source}]"));
@@ -434,12 +564,120 @@ mod tests {
     }
 
     #[test]
+    fn vivado_script_orders_packages_and_preserves_verilog_2001_v_files() {
+        let temp = TempDir::new("vivado-pkg-order");
+        let source_dir = temp.path().join("source");
+        let inc_dir = source_dir.join("inc");
+        let constraint_dir = temp.path().join("constraint");
+        fs::create_dir_all(&inc_dir).unwrap();
+        fs::create_dir_all(&constraint_dir).unwrap();
+
+        let top_sv = source_dir.join("01_top.sv");
+        let mid_pkg = source_dir.join("02_mid_pkg.sv");
+        let base_pkg = source_dir.join("03_base_pkg.sv");
+        let legacy_v = source_dir.join("04_legacy.v");
+        let sv_in_v = source_dir.join("05_sv_in_v.v");
+        let globals = source_dir.join("lucid_globals.sv");
+
+        fs::write(&globals, "package lucid_globals; endpackage\n").unwrap();
+        fs::write(
+            &top_sv,
+            "import mid_pkg::*;\nmodule top(input logic a, output logic y); assign y = a; endmodule\n",
+        )
+        .unwrap();
+        fs::write(
+            &mid_pkg,
+            "package mid_pkg; import base_pkg::*; localparam int X = BASE; endpackage\n",
+        )
+        .unwrap();
+        fs::write(
+            &base_pkg,
+            "package base_pkg; localparam int BASE = 1; endpackage\n",
+        )
+        .unwrap();
+        fs::write(
+            &legacy_v,
+            "module legacy(input wire logic, output wire bit); assign bit = logic; endmodule\n",
+        )
+        .unwrap();
+        fs::write(
+            &sv_in_v,
+            "module modern_v(input logic a, output logic y); always_comb y = a; endmodule\n",
+        )
+        .unwrap();
+
+        let sources = vec![
+            top_sv.clone(),
+            mid_pkg.clone(),
+            base_pkg.clone(),
+            legacy_v.clone(),
+            sv_in_v.clone(),
+            globals.clone(),
+        ];
+        let vivado = vivado_script(
+            Board::Au,
+            "top",
+            &source_dir,
+            &sources,
+            std::slice::from_ref(&inc_dir),
+            &[
+                ("SYNTH".to_owned(), "1".to_owned()),
+                ("FAST".to_owned(), String::new()),
+            ],
+            &constraint_dir,
+            &[],
+            None,
+        );
+
+        let pos = |path: &Path| {
+            let norm = path.to_string_lossy().replace('\\', "/");
+            vivado
+                .find(&norm)
+                .unwrap_or_else(|| panic!("missing {norm} in:\n{vivado}"))
+        };
+        assert!(pos(&globals) < pos(&base_pkg));
+        assert!(pos(&base_pkg) < pos(&mid_pkg));
+        assert!(pos(&mid_pkg) < pos(&top_sv));
+
+        let legacy_norm = legacy_v.to_string_lossy().replace('\\', "/");
+        assert!(
+            vivado.contains(&format!("read_verilog [list {{{legacy_norm}}}]\n")),
+            "pure Verilog-2001 .v should omit -sv:\n{vivado}"
+        );
+        let sv_in_v_norm = sv_in_v.to_string_lossy().replace('\\', "/");
+        assert!(
+            vivado.contains(&format!("read_verilog -sv [list {{{sv_in_v_norm}}}]\n")),
+            ".v using SV constructs should pass -sv:\n{vivado}"
+        );
+        let src_norm = source_dir.to_string_lossy().replace('\\', "/");
+        let inc_norm = inc_dir.to_string_lossy().replace('\\', "/");
+        assert!(
+            vivado.contains(&format!(
+                "-include_dirs [list {{{src_norm}}} {{{inc_norm}}}]"
+            )),
+            "{vivado}"
+        );
+        assert!(
+            vivado.contains("-verilog_define {SYNTH=1} -verilog_define {FAST}"),
+            "{vivado}"
+        );
+    }
+
+    #[test]
     fn icecube_project_includes_device_top_sources_and_result_paths() {
         let sources = vec![PathBuf::from("/build/source/M_top.sv")];
-        let prj = icecube_project(Board::Cu, "M_top", &sources, Path::new("/build/constraint"));
+        let prj = icecube_project(
+            Board::Cu,
+            "M_top",
+            &sources,
+            &[],
+            &[],
+            Path::new("/build/constraint"),
+        );
         assert!(prj.contains("iCE40HX8K"));
         assert!(prj.contains("M_top"));
         assert!(prj.contains("set_option -technology SBTiCE40"));
+        assert!(prj.contains("set_option -include_path \"source\""));
         assert!(prj.contains("add_file -verilog -lib work \"source/M_top.sv\""));
         assert!(prj.contains("project -result_file ./alchitry_imp/M_top.edf"));
     }
@@ -451,19 +689,39 @@ mod tests {
     }
 
     #[test]
-    fn icecube_project_adds_lucid_globals_before_modules_and_filters_non_hdl_files() {
-        let sources = vec![
-            PathBuf::from("/build/source/alchitry_top.sv"),
-            PathBuf::from("/build/source/lucid_globals.sv"),
-            PathBuf::from("/build/source/uart_tx.sv"),
-            PathBuf::from("/build/source/name_map.json"),
-            PathBuf::from("/build/source/legacy.v"),
-        ];
+    fn icecube_project_adds_lucid_globals_and_packages_before_modules_and_filters_non_hdl_files() {
+        let temp = TempDir::new("icecube-pkg-order");
+        let source_dir = temp.path().join("source");
+        let inc_dir = source_dir.join("common");
+        let constraint_dir = temp.path().join("constraint");
+        fs::create_dir_all(&inc_dir).unwrap();
+        fs::create_dir_all(&constraint_dir).unwrap();
+
+        let top = source_dir.join("alchitry_top.sv");
+        let globals = source_dir.join("lucid_globals.sv");
+        let pkg_a = source_dir.join("z_pkg_a.sv");
+        let pkg_b = source_dir.join("a_pkg_b.sv");
+        let legacy = source_dir.join("legacy.v");
+        let name_map = source_dir.join("name_map.json");
+        fs::write(&globals, "package lucid_globals; endpackage\n").unwrap();
+        fs::write(&pkg_a, "package pkg_a; localparam int W = 8; endpackage\n").unwrap();
+        fs::write(
+            &pkg_b,
+            "package pkg_b; import pkg_a::*; localparam int W2 = W; endpackage\n",
+        )
+        .unwrap();
+        fs::write(&top, "import pkg_b::*;\nmodule alchitry_top(); endmodule\n").unwrap();
+        fs::write(&legacy, "module legacy(); endmodule\n").unwrap();
+        fs::write(&name_map, "{}").unwrap();
+
+        let sources = vec![top, globals, pkg_b, pkg_a, name_map, legacy];
         let prj = icecube_project(
             Board::Cu,
             "alchitry_top",
             &sources,
-            Path::new("/build/constraint"),
+            &[source_dir, inc_dir],
+            &[("BOARD_CU".to_owned(), "1".to_owned())],
+            &constraint_dir,
         );
         let files = prj
             .lines()
@@ -473,10 +731,19 @@ mod tests {
             files,
             [
                 "add_file -verilog -lib work \"source/lucid_globals.sv\"",
-                "add_file -verilog -lib work \"source/legacy.v\"",
-                "add_file -verilog -lib work \"source/uart_tx.sv\"",
+                "add_file -verilog -lib work \"source/z_pkg_a.sv\"",
+                "add_file -verilog -lib work \"source/a_pkg_b.sv\"",
                 "add_file -verilog -lib work \"source/alchitry_top.sv\"",
+                "add_file -verilog -lib work \"source/legacy.v\"",
             ]
+        );
+        assert!(
+            prj.contains("set_option -include_path \"source;source/common\""),
+            "{prj}"
+        );
+        assert!(
+            prj.contains("set_option -hdl_define -set \"BOARD_CU=1\""),
+            "{prj}"
         );
     }
 
@@ -489,7 +756,7 @@ mod tests {
         fs::write(constraint_dir.join("alchitry.sdc"), "").unwrap();
         fs::write(constraint_dir.join("zz_last.sdc"), "").unwrap();
 
-        let prj = icecube_project(Board::Cu, "top", &[], &constraint_dir);
+        let prj = icecube_project(Board::Cu, "top", &[], &[], &[], &constraint_dir);
         let constraints: Vec<_> = prj
             .lines()
             .filter(|line| line.starts_with("add_file -constraint"))
@@ -514,6 +781,9 @@ mod tests {
             Board::AuV2T35,
             "alchitry_top",
             Path::new("/build/source"),
+            &[],
+            &[],
+            &[],
             Path::new("/build/constraint"),
             &xci,
             None,
@@ -545,6 +815,9 @@ mod tests {
             Board::Au,
             "alchitry_top",
             Path::new("/build/source"),
+            &[],
+            &[],
+            &[],
             Path::new("/build/constraint"),
             &[],
             None,
@@ -559,6 +832,7 @@ mod tests {
     fn vivado_script_quotes_paths_with_spaces_as_single_tcl_list_items() {
         let source_directory = Path::new("/tmp/space test/My Project/source");
         let constraint_directory = Path::new("/tmp/space test/My Project/constraints");
+        let sources = vec![source_directory.join("alchitry_top.sv")];
         let xci = vec![PathBuf::from(
             "/tmp/space test/My Project/cores/clock wizard/clock wizard.xci",
         )];
@@ -566,12 +840,17 @@ mod tests {
             Board::Au,
             "alchitry_top",
             source_directory,
+            &sources,
+            &[],
+            &[],
             constraint_directory,
             &xci,
             None,
         );
 
-        assert!(vivado.contains("read_verilog -sv [list $source]"));
+        assert!(vivado.contains(
+            "read_verilog -sv [list {/tmp/space test/My Project/source/alchitry_top.sv}]"
+        ));
         assert!(vivado.contains(
             "read_ip [list {/tmp/space test/My Project/cores/clock wizard/clock wizard.xci}]"
         ));
@@ -593,22 +872,41 @@ mod tests {
         fs::create_dir_all(&constraint_directory).unwrap();
         let generated = constraint_directory.join("alchitry.xdc");
         let xdc = constraint_directory.join("user.xdc");
+        let top_ref = constraint_directory.join("alchitry_ref_M_top.xdc");
+        let sub_ref = constraint_directory.join("alchitry_ref_cdc_sync.xdc");
         fs::write(&generated, "# generated\n").unwrap();
         fs::write(&xdc, "set_property PACKAGE_PIN A1 [get_ports clk]\n").unwrap();
+        fs::write(&top_ref, "# top cdc\n").unwrap();
+        fs::write(&sub_ref, "# sub cdc\n").unwrap();
 
         let vivado = vivado_script(
             Board::Au,
             "M_top",
             Path::new("/build/source"),
+            &[],
+            &[],
+            &[],
             &constraint_directory,
             &[],
             None,
         );
 
         let expected_xdc = xdc.to_string_lossy().replace('\\', "/");
+        let expected_top_ref = top_ref.to_string_lossy().replace('\\', "/");
+        let expected_sub_ref = sub_ref.to_string_lossy().replace('\\', "/");
         assert!(vivado.contains(&format!("read_xdc [list {{{expected_xdc}}}]")));
+        assert!(
+            vivado.contains(&format!("read_xdc [list {{{expected_top_ref}}}]\n")),
+            "top-level CDC XDC must omit -ref:\n{vivado}"
+        );
+        assert!(
+            vivado.contains(&format!(
+                "read_xdc -ref {{cdc_sync}} [list {{{expected_sub_ref}}}]\n"
+            )),
+            "submodule CDC XDC must pass -ref:\n{vivado}"
+        );
         assert_eq!(vivado.matches("alchitry.xdc").count(), 2);
-        assert_eq!(vivado.matches("read_xdc").count(), 2);
+        assert_eq!(vivado.matches("read_xdc").count(), 4);
     }
 
     #[test]
@@ -624,7 +922,7 @@ mod tests {
         )
         .unwrap();
 
-        let icecube_prj = icecube_project(Board::Cu, "M_top", &[], &constraint_directory);
+        let icecube_prj = icecube_project(Board::Cu, "M_top", &[], &[], &[], &constraint_directory);
         let icecube_pcf = icecube_pcf_list(temp.path(), &constraint_directory);
 
         assert!(icecube_prj.contains("constraint/user.sdc"));
@@ -652,6 +950,9 @@ mod tests {
             Board::Au,
             "M_top",
             Path::new("/build/source"),
+            &[],
+            &[],
+            &[],
             Path::new("/build/constraint"),
             &[],
             VivadoScriptOptions::default(),
@@ -680,6 +981,9 @@ mod tests {
             Board::Au,
             "M_top",
             Path::new("/build/source"),
+            &[],
+            &[],
+            &[],
             Path::new("/build/constraint"),
             &[],
             VivadoScriptOptions {

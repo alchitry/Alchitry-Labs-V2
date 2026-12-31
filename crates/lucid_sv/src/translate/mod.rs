@@ -596,8 +596,32 @@ fn translate_with_plan(
             .collect();
         if let Some(wrapper_text) = wrapper::emit_sv_wrapper(&ctx, module_id, lucid_name, &specs) {
             let wrapper_sv_name = module_name(lucid_name);
+            let wrapper_file = format!("{wrapper_sv_name}.sv");
+            let lucid_file = module_id.file(db).path(db).display().to_string();
+            let wrapper_instances = specs
+                .iter()
+                .enumerate()
+                .map(|(idx, spec)| crate::InstanceName {
+                    lucid_name: format!("gen_m{idx}.u_mono"),
+                    sv_name: format!("gen_m{idx}.u_mono"),
+                    lucid_module: spec.lucid_name.clone(),
+                    sv_module: spec.sv_name.clone(),
+                    array_dims: 0,
+                    start: 0,
+                    end: 0,
+                })
+                .collect();
+            result.name_map.sv_modules.push(ModuleName {
+                lucid_module: lucid_name.clone(),
+                lucid_file,
+                sv_module: wrapper_sv_name,
+                sv_file: wrapper_file.clone(),
+                signals: Vec::new(),
+                instances: wrapper_instances,
+                timing_constraints: Vec::new(),
+            });
             result.files.push(SvFile {
-                name: format!("{wrapper_sv_name}.sv"),
+                name: wrapper_file,
                 text: wrapper_text,
             });
         }

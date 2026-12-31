@@ -2324,6 +2324,14 @@ fn attribute_completions() -> Vec<SvCompletionItem> {
             "Mark synchronizer flip-flops for CDC placement (`ASYNC_REG = \"TRUE\"`)",
         ),
         (
+            "alchitry_cdc_max_delay",
+            "Emit scoped CDC max-delay constraint (`alchitry_cdc_max_delay = \"src -> dst, 5ns\"`)",
+        ),
+        (
+            "alchitry_false_path",
+            "Emit scoped false-path constraint (`alchitry_false_path = \"src -> dst\"` or bare on signal/port)",
+        ),
+        (
             "keep",
             "Prevent synthesis optimization from removing a net (`keep = \"true\"`)",
         ),

@@ -172,10 +172,15 @@ impl WorkspaceShell {
                                 session.info.path.parent().unwrap_or_else(|| Path::new("."));
                             let build_directory = project_directory.join("build");
                             build_directory.is_dir().then(|| {
-                                let live_name_map =
-                                    alchitry_build::build_name_map_needs_shapes(&build_directory)
-                                        .then(|| session.analysis.pending_name_map())
-                                        .flatten();
+                                let has_sv = session.info.files.iter().any(|file| {
+                                    file.language == alchitry_project::Language::SystemVerilog
+                                });
+                                let live_name_map = alchitry_build::build_name_map_needs_refresh(
+                                    &build_directory,
+                                    has_sv,
+                                )
+                                .then(|| session.analysis.pending_name_map())
+                                .flatten();
                                 let reports = alchitry_build::read_build_reports_with_live_name_map(
                                     &build_directory,
                                     board,

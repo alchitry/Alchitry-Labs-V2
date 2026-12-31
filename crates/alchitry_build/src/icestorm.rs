@@ -65,7 +65,16 @@ pub(crate) fn build(
     let pcf_text = merged_pcf(&prepared.constraint_directory)?;
     fs::write(&pcf, pcf_text)?;
     let script_path = prepared.directory.join("yosys.ys");
-    fs::write(&script_path, yosys_script(&prepared.sv_top, &inputs))?;
+    fs::write(
+        &script_path,
+        yosys_script(
+            &prepared.sv_top,
+            &inputs,
+            &prepared.directory,
+            &prepared.include_dirs,
+            &prepared.defines,
+        ),
+    )?;
 
     output("Starting Yosys (slang)...");
     let mut yosys = toolchain.command(Tool::Yosys);
@@ -204,12 +213,40 @@ fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
             files.push(path);
         }
     }
-    files.sort();
-    Ok(files)
+    Ok(sv_adapter::order_sv_source_paths(&files))
 }
 
-fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
+fn yosys_script(
+    top: &str,
+    inputs: &[PathBuf],
+    build_directory: &Path,
+    include_dirs: &[PathBuf],
+    defines: &[(String, String)],
+) -> String {
     let mut script = format!("read_slang -top {top} -I {SOURCE_DIR}");
+    let mut seen_includes = vec![SOURCE_DIR.to_owned()];
+    for dir in include_dirs {
+        let rel = dir.strip_prefix(build_directory).unwrap_or(dir);
+        let formatted = rel.to_string_lossy().replace('\\', "/");
+        if !formatted.is_empty() && !seen_includes.iter().any(|existing| existing == &formatted) {
+            seen_includes.push(formatted.clone());
+            script.push_str(" -I ");
+            script.push_str(&yosys_arg(&formatted));
+        }
+    }
+    for (key, value) in defines {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        script.push_str(" -D ");
+        if value.is_empty() {
+            script.push_str(&yosys_arg(key));
+        } else {
+            script.push_str(&yosys_arg(&format!("{key}={value}")));
+        }
+    }
     for input in inputs {
         script.push(' ');
         script.push_str(SOURCE_DIR);
@@ -222,6 +259,33 @@ fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
     script.push_str(top);
     script.push_str(" -json alchitry.json\n");
     script
+}
+
+fn yosys_arg(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect();
+    let needs_quotes = sanitized.is_empty()
+        || sanitized
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | ';' | '#' | '\\'));
+    if !needs_quotes {
+        return sanitized;
+    }
+    let mut out = String::with_capacity(sanitized.len() + 2);
+    out.push('"');
+    for ch in sanitized.chars() {
+        match ch {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn yosys_escape(value: &str) -> String {
@@ -303,32 +367,9 @@ fn append_lines(output: &mut String, text: &str) {
 }
 
 fn parse_clock_constraints(text: &str) -> Vec<(String, f64)> {
-    text.lines()
-        .filter_map(|line| {
-            if line.trim_start().starts_with('#') {
-                return None;
-            }
-            let period = line
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .find(|window| window[0] == "-period")
-                .and_then(|window| window[1].trim_end_matches(';').parse::<f64>().ok())?;
-            if !period.is_finite() || period <= 0.0 {
-                return None;
-            }
-            let port_text = line.split_once("get_ports")?.1;
-            let end = port_text.find(']')?;
-            let port = port_text[..end]
-                .trim()
-                .trim_start_matches('[')
-                .trim()
-                .trim_matches(['{', '}', '"', '\'']);
-            if port.is_empty() {
-                return None;
-            }
-            Some((port.to_owned(), 1000.0 / period))
-        })
+    alchitry_constraints::parse_native_clock_constraints(text)
+        .into_iter()
+        .map(|clock| (clock.port, 1000.0 / clock.period_ns))
         .collect()
 }
 
@@ -396,9 +437,11 @@ mod tests {
     fn parses_clock_constraints_edge_cases_and_ignores_invalid_entries() {
         let sdc = "\
 # create_clock -period 10 [get_ports commented]
-create_clock -period 5.0; [get_ports {clk}]
+create_clock -period 5.0 [get_ports {clk}];
 create_clock -period 20 [get_ports \"data_clk\"]
-create_clock -period 25 [get_ports 'aux_clk']
+create_clock -period 25 \\
+    [get_ports 'aux_clk']
+create_generated_clock -divide_by 2 -source [get_ports clk] [get_pins u_div/q]
 create_clock -period 0 [get_ports zero]
 create_clock -period -5 [get_ports neg]
 create_clock -period NaN [get_ports nan_clk]
@@ -425,8 +468,24 @@ create_clock -period 10 [get_ports unclosed
                 PathBuf::from("build/source/a.sv"),
                 PathBuf::from(r"build/source/my mod.sv"),
             ],
+            Path::new("build"),
+            &[
+                PathBuf::from("build/source"),
+                PathBuf::from("build/source/inc"),
+                PathBuf::from("build/source/my inc"),
+            ],
+            &[
+                ("USE_FAST".to_owned(), "1".to_owned()),
+                ("INIT_VAL".to_owned(), "8'h5A".to_owned()),
+                ("MSG".to_owned(), "a;b".to_owned()),
+            ],
         );
-        assert!(script.contains("read_slang -top alchitry_top -I source"));
+        assert!(
+            script.contains(
+                "read_slang -top alchitry_top -I source -I source/inc -I \"source/my inc\" -D USE_FAST=1 -D \"INIT_VAL=8'h5A\" -D \"MSG=a;b\""
+            ),
+            "{script}"
+        );
         assert!(script.contains("source/a.sv"));
         assert!(script.contains(r"source/my\ mod.sv"));
         assert!(script.contains("synth_ice40 -top alchitry_top -json alchitry.json"));

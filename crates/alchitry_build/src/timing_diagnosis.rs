@@ -16,6 +16,50 @@ pub fn diagnose_timing_summary(summary: &mut TimingSummary) {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EndpointLanguage {
+    Lucid,
+    SystemVerilog,
+    Mixed,
+}
+
+fn classify_file_language(file: &str) -> Option<EndpointLanguage> {
+    let lower = file.to_ascii_lowercase();
+    if lower.ends_with(".sv")
+        || lower.ends_with(".v")
+        || lower.ends_with(".svh")
+        || lower.ends_with(".vh")
+    {
+        Some(EndpointLanguage::SystemVerilog)
+    } else if lower.ends_with(".luc") {
+        Some(EndpointLanguage::Lucid)
+    } else {
+        None
+    }
+}
+
+fn path_endpoint_language(path: &TimingPath) -> EndpointLanguage {
+    let mut saw_sv = false;
+    let mut saw_lucid = false;
+    for loc in [path.source_lucid.as_ref(), path.destination_lucid.as_ref()]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(file) = loc.file.as_deref() {
+            match classify_file_language(file) {
+                Some(EndpointLanguage::SystemVerilog) => saw_sv = true,
+                Some(EndpointLanguage::Lucid) => saw_lucid = true,
+                _ => {}
+            }
+        }
+    }
+    match (saw_sv, saw_lucid) {
+        (true, false) => EndpointLanguage::SystemVerilog,
+        (true, true) => EndpointLanguage::Mixed,
+        _ => EndpointLanguage::Lucid,
+    }
+}
+
 pub fn diagnose_path(
     path: &TimingPath,
     toolchain: TimingToolchain,
@@ -26,10 +70,22 @@ pub fn diagnose_path(
         toolchain,
         TimingToolchain::NextpnrIce40 | TimingToolchain::IceCube2
     );
+    let lang = path_endpoint_language(path);
 
     // 1. Check type-specific root causes
     match path.check_type {
         TimingCheckType::Hold | TimingCheckType::Removal if path.is_failing() => {
+            let suggestion = match lang {
+                EndpointLanguage::Lucid => {
+                    "Check for fabric-generated or gated clocks (driving a dff .clk from logic or another dff.q instead of an MMCM/PLL/BUFG) or excessive clock skew."
+                }
+                EndpointLanguage::SystemVerilog => {
+                    "Check for fabric-generated or gated clocks (driving an `always_ff` clock from logic or another register instead of an MMCM/PLL/BUFG) or excessive clock skew."
+                }
+                EndpointLanguage::Mixed => {
+                    "Check for fabric-generated or gated clocks (driving a register clock from logic or another flip-flop instead of an MMCM/PLL/BUFG) or excessive clock skew."
+                }
+            };
             diagnoses.push(TimingDiagnosis {
                 kind: TimingDiagnosisKind::HoldViolation,
                 badge: "Hold violation".to_owned(),
@@ -37,8 +93,7 @@ pub fn diagnose_path(
                     "Hold check failed (slack {:.3} ns). Data arrived too quickly at the destination register.",
                     path.slack_ns.unwrap_or(0.0)
                 ),
-                suggestion: "Check for fabric-generated or gated clocks (driving a dff .clk from logic or another dff.q instead of an MMCM/PLL/BUFG) or excessive clock skew."
-                    .to_owned(),
+                suggestion: suggestion.to_owned(),
             });
         }
         TimingCheckType::PulseWidth if path.is_failing() => {
@@ -87,6 +142,11 @@ pub fn diagnose_path(
             .is_some_and(|levels| levels >= deep_levels_threshold)
     {
         let levels = path.logic_levels.unwrap_or(0);
+        let stage_noun = match lang {
+            EndpointLanguage::Lucid => "pipeline `dff` stage",
+            EndpointLanguage::SystemVerilog => "pipeline register (`always_ff`) stage",
+            EndpointLanguage::Mixed => "pipeline register stage",
+        };
         diagnoses.push(TimingDiagnosis {
             kind: TimingDiagnosisKind::LogicBound,
             badge: "Logic-bound".to_owned(),
@@ -95,7 +155,7 @@ pub fn diagnose_path(
                 path.logic_delay_ns.unwrap_or(0.0)
             ),
             suggestion: format!(
-                "Insert a pipeline `dff` stage between `{}` and `{}`, or simplify wide mux/conditional chains.",
+                "Insert a {stage_noun} between `{}` and `{}`, or simplify wide mux/conditional chains.",
                 path.display_source(),
                 path.display_destination()
             ),
@@ -150,12 +210,19 @@ pub fn diagnose_path(
         .max_by_key(|(fo, _)| *fo)
         .filter(|(fo, _)| *fo >= fanout_threshold)
     {
+        let suggestion = match lang {
+            EndpointLanguage::Lucid => {
+                "Remove unnecessary synchronous resets on datapath `dff`s, duplicate control registers, or enable High Effort optimization."
+            }
+            EndpointLanguage::SystemVerilog | EndpointLanguage::Mixed => {
+                "Remove unnecessary synchronous resets on datapath registers, duplicate control registers, or enable High Effort optimization."
+            }
+        };
         diagnoses.push(TimingDiagnosis {
             kind: TimingDiagnosisKind::HighFanout,
             badge: format!("High fanout ({max_fo})"),
             message: format!("Net `{net_name}` drives {max_fo} loads along this critical path."),
-            suggestion: "Remove unnecessary synchronous resets on datapath `dff`s, duplicate control registers, or enable High Effort optimization."
-                .to_owned(),
+            suggestion: suggestion.to_owned(),
         });
     }
 
@@ -167,13 +234,20 @@ pub fn diagnose_path(
         })
     });
     if has_bram && path.logic_levels.is_some_and(|levels| levels >= 3) {
+        let suggestion = match lang {
+            EndpointLanguage::Lucid => {
+                "Register the RAM read output in a dedicated `dff` (or enable the BRAM output register) before processing the read data."
+            }
+            EndpointLanguage::SystemVerilog | EndpointLanguage::Mixed => {
+                "Register the RAM read output in a dedicated register (or enable the BRAM output register) before processing the read data."
+            }
+        };
         diagnoses.push(TimingDiagnosis {
             kind: TimingDiagnosisKind::UnregisteredBram,
             badge: "Unregistered BRAM output".to_owned(),
             message: "Block RAM output feeds directly into multi-level combinational logic."
                 .to_owned(),
-            suggestion: "Register the RAM read output in a dedicated `dff` (or enable the BRAM output register) before processing the read data."
-                .to_owned(),
+            suggestion: suggestion.to_owned(),
         });
     }
 
@@ -196,7 +270,8 @@ pub fn diagnose_path(
 mod tests {
     use super::diagnose_path;
     use crate::timing_model::{
-        TimingCheckType, TimingDiagnosisKind, TimingHop, TimingHopKind, TimingPath, TimingToolchain,
+        ResolvedEndpointConfidence, ResolvedLucidLocation, TimingCheckType, TimingDiagnosisKind,
+        TimingHop, TimingHopKind, TimingPath, TimingToolchain,
     };
 
     #[test]
@@ -251,5 +326,63 @@ mod tests {
         let kinds: Vec<_> = diagnoses.iter().map(|d| d.kind).collect();
         assert!(kinds.contains(&TimingDiagnosisKind::HoldViolation));
         assert!(kinds.contains(&TimingDiagnosisKind::CrossClockDomain));
+    }
+
+    #[test]
+    fn uses_sv_register_terminology_for_systemverilog_endpoints() {
+        let sv_loc = |file: &str, sig: &str| ResolvedLucidLocation {
+            display: sig.to_owned(),
+            module: Some("alu".to_owned()),
+            instance_path: Vec::new(),
+            signal: Some(sig.to_owned()),
+            bit_index: None,
+            file: Some(file.to_owned()),
+            start: Some(10),
+            end: Some(14),
+            confidence: ResolvedEndpointConfidence::Exact,
+        };
+        let path = TimingPath {
+            check_type: TimingCheckType::Hold,
+            slack_ns: Some(-0.3),
+            data_path_delay_ns: Some(10.0),
+            logic_delay_ns: Some(7.0),
+            route_delay_ns: Some(3.0),
+            logic_levels: Some(10),
+            max_fanout: Some(128),
+            source: "a_reg[0]/C".to_owned(),
+            destination: "b_reg[0]/D".to_owned(),
+            source_lucid: Some(sv_loc("source/alu.sv", "a")),
+            destination_lucid: Some(sv_loc("source/alu.sv", "b")),
+            hops: vec![
+                TimingHop {
+                    kind: TimingHopKind::Logic,
+                    cell_type: Some("RAMB36E1".to_owned()),
+                    resource: "u_ram".to_owned(),
+                    ..TimingHop::default()
+                },
+                TimingHop {
+                    kind: TimingHopKind::Route,
+                    resource: "rst_net".to_owned(),
+                    fanout: Some(128),
+                    ..TimingHop::default()
+                },
+            ],
+            ..TimingPath::default()
+        };
+
+        let diagnoses = diagnose_path(&path, TimingToolchain::Vivado, false);
+        assert!(
+            diagnoses.iter().all(|d| !d.suggestion.contains("dff")),
+            "SV diagnoses should not suggest Lucid `dff`: {diagnoses:#?}"
+        );
+        assert!(diagnoses.iter().any(
+            |d| d.kind == TimingDiagnosisKind::LogicBound && d.suggestion.contains("always_ff")
+        ));
+        assert!(
+            diagnoses
+                .iter()
+                .any(|d| d.kind == TimingDiagnosisKind::HoldViolation
+                    && d.suggestion.contains("always_ff"))
+        );
     }
 }

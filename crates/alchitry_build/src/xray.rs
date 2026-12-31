@@ -96,7 +96,16 @@ pub(crate) fn build(
     let xdc_text = merged_xdc(&prepared.constraint_directory)?;
     fs::write(&xdc, sanitize_xdc(&xdc_text))?;
     let script_path = prepared.directory.join("yosys.ys");
-    fs::write(&script_path, yosys_script(&prepared.sv_top, &inputs))?;
+    fs::write(
+        &script_path,
+        yosys_script(
+            &prepared.sv_top,
+            &inputs,
+            &prepared.directory,
+            &prepared.include_dirs,
+            &prepared.defines,
+        ),
+    )?;
 
     output("Starting Yosys (slang, Xilinx 7-series)...");
     let mut yosys = toolchain.command(Tool::Yosys);
@@ -300,11 +309,16 @@ fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
             files.push(path);
         }
     }
-    files.sort();
-    Ok(files)
+    Ok(sv_adapter::order_sv_source_paths(&files))
 }
 
-fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
+fn yosys_script(
+    top: &str,
+    inputs: &[PathBuf],
+    build_directory: &Path,
+    include_dirs: &[PathBuf],
+    defines: &[(String, String)],
+) -> String {
     // Pass `--target xilinx` so `read_slang` loads Yosys's Xilinx 7-series
     // primitive libraries (`+/xilinx/cells_sim.v` and `+/xilinx/cells_xtra.v`)
     // directly into Slang's blackbox library with their parameter declarations
@@ -312,6 +326,29 @@ fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
     // `read_verilog -lib` imports parameterless RTLIL blackboxes into Slang
     // and rejects parameterized primitive instantiations.
     let mut script = format!("read_slang --target xilinx -top {top} -I {SOURCE_DIR}");
+    let mut seen_includes = vec![SOURCE_DIR.to_owned()];
+    for dir in include_dirs {
+        let rel = dir.strip_prefix(build_directory).unwrap_or(dir);
+        let formatted = rel.to_string_lossy().replace('\\', "/");
+        if !formatted.is_empty() && !seen_includes.iter().any(|existing| existing == &formatted) {
+            seen_includes.push(formatted.clone());
+            script.push_str(" -I ");
+            script.push_str(&yosys_arg(&formatted));
+        }
+    }
+    for (key, value) in defines {
+        let key = key.trim();
+        if key.is_empty() {
+            continue;
+        }
+        let value = value.trim();
+        script.push_str(" -D ");
+        if value.is_empty() {
+            script.push_str(&yosys_arg(key));
+        } else {
+            script.push_str(&yosys_arg(&format!("{key}={value}")));
+        }
+    }
     for input in inputs {
         script.push(' ');
         script.push_str(SOURCE_DIR);
@@ -324,6 +361,33 @@ fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
     script.push_str(top);
     script.push_str(" -flatten -arch xc7\nwrite_json alchitry.json\n");
     script
+}
+
+fn yosys_arg(value: &str) -> String {
+    let sanitized: String = value
+        .chars()
+        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
+        .collect();
+    let needs_quotes = sanitized.is_empty()
+        || sanitized
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | ';' | '#' | '\\'));
+    if !needs_quotes {
+        return sanitized;
+    }
+    let mut out = String::with_capacity(sanitized.len() + 2);
+    out.push('"');
+    for ch in sanitized.chars() {
+        match ch {
+            '\\' | '"' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn yosys_escape(value: &str) -> String {
@@ -574,10 +638,19 @@ mod tests {
                 PathBuf::from("top.sv"),
                 PathBuf::from("module with space.sv"),
             ],
+            Path::new("/build"),
+            &[
+                PathBuf::from("/build/source"),
+                PathBuf::from("/build/source/inc"),
+            ],
+            &[
+                ("TARGET_XC7".to_owned(), "1".to_owned()),
+                ("INIT_VAL".to_owned(), "8'h5A".to_owned()),
+            ],
         );
-        assert!(
-            script.starts_with("read_slang --target xilinx -top hello_top -I source source/top.sv")
-        );
+        assert!(script.starts_with(
+            "read_slang --target xilinx -top hello_top -I source -I source/inc -D TARGET_XC7=1 -D \"INIT_VAL=8'h5A\" source/top.sv"
+        ));
         assert!(script.contains("source/module\\ with\\ space.sv"));
         assert!(script.contains("synth_xilinx -top hello_top -flatten -arch xc7"));
         assert!(script.ends_with("write_json alchitry.json\n"));

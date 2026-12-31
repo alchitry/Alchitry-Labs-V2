@@ -274,9 +274,19 @@ impl AnalysisController {
     }
 
     pub fn pending_name_map(&self) -> Option<alchitry_build::NameMap> {
-        self.pending_worker
-            .as_ref()
-            .map(|worker| worker.workspace.translate().name_map)
+        self.pending_worker.as_ref().map(|worker| {
+            let mut name_map = worker.workspace.translate().name_map;
+            let mut seen: std::collections::HashSet<String> = name_map
+                .all_modules()
+                .map(|m| m.sv_module.clone())
+                .collect();
+            for sv_mod in worker.workspace.sv_timing_name_map_modules() {
+                if seen.insert(sv_mod.sv_module.clone()) {
+                    name_map.sv_modules.push(sv_mod);
+                }
+            }
+            name_map
+        })
     }
 
     /// Starts the analysis worker on a dedicated GPUI scheduler session.

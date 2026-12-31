@@ -35,7 +35,12 @@ pub use signals::{
     SvElaboratedChild, SvElaboratedModule, SvElaborationSession, SvSignalInfo, SvSignalKind,
     extract_sv_module_signals,
 };
-pub use structure::{SvInstanceSummary, SvModuleSummary, extract_module_summaries};
+pub use structure::{
+    SvCdcConstraint, SvCdcEndpoint, SvCdcEndpointKind, SvInstanceSummary, SvModuleSummary,
+    SvModuleTimingInfo, SvTimingInstance, SvTimingShape, SvTimingSignal, SvTimingStructField,
+    extract_module_summaries, extract_sv_timing_info, order_sv_source_paths, order_sv_sources,
+    verilog_file_uses_sv_constructs,
+};
 
 /// Returns all module names declared in `text` via `astli` syntax parsing.
 pub fn extract_module_names(path: &Path, text: &str) -> Vec<String> {

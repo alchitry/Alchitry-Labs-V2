@@ -59,14 +59,16 @@ pub(crate) fn prepare_with_config(
     let mut source_list = staged.sources;
 
     let constraint_set = workspace.constraint_set();
+    let native_clocks = workspace.native_clock_constraints();
 
     if let Some(alp_path) = workspace.project_info().map(|info| info.path.clone()) {
         match alchitry_project::DebugConfig::try_load_sidecar(&alp_path) {
             Ok(Some(debug_cfg)) if debug_cfg.enabled => {
                 let resolved_clock_freq_hz = debug_cfg.domains.first().and_then(|domain| {
-                    crate::debug_build::resolve_clock_freq_from_constraints(
+                    crate::debug_build::resolve_clock_freq_from_constraints_and_native(
                         &domain.clock,
                         &constraint_set,
+                        &native_clocks,
                     )
                 });
                 let mut staged_sv_files = Vec::new();
@@ -142,7 +144,16 @@ pub(crate) fn prepare_with_config(
         xci_files.extend(stage_ip_core(core, &cores_directory)?);
     }
 
-    let cdc_sv_root = elaborate_cdc_hierarchy(&source_directory, &inputs, &translation, &sv_top);
+    let project_root = workspace
+        .project_info()
+        .and_then(|info| info.path.parent().map(Path::to_path_buf));
+    let cdc_sv_root = elaborate_cdc_hierarchy(
+        &source_directory,
+        project_root.as_deref(),
+        &inputs,
+        &translation,
+        &sv_top,
+    );
 
     if board.family() == FpgaFamily::Artix7 {
         fs::write(
@@ -199,7 +210,7 @@ pub(crate) fn prepare_with_config(
             )?;
         }
     }
-    source_list.sort();
+    source_list = sv_adapter::order_sv_source_paths(&source_list);
     xci_files.sort();
     let vivado_options = match config {
         Some(cfg) => scripts::VivadoScriptOptions {
@@ -217,6 +228,9 @@ pub(crate) fn prepare_with_config(
                 board,
                 &sv_top,
                 &source_directory,
+                &source_list,
+                &staged.include_dirs,
+                &staged.defines,
                 &constraint_directory,
                 &xci_files,
                 vivado_options,
@@ -227,7 +241,14 @@ pub(crate) fn prepare_with_config(
         let project = directory.join("alchitry_syn.prj");
         fs::write(
             &project,
-            scripts::icecube_project(board, &sv_top, &source_list, &constraint_directory),
+            scripts::icecube_project(
+                board,
+                &sv_top,
+                &source_list,
+                &staged.include_dirs,
+                &staged.defines,
+                &constraint_directory,
+            ),
         )?;
         project
     };
@@ -235,6 +256,9 @@ pub(crate) fn prepare_with_config(
         directory,
         source_directory,
         constraint_directory,
+        sources: source_list,
+        include_dirs: staged.include_dirs,
+        defines: staged.defines,
         board,
         top,
         sv_top,
@@ -262,7 +286,7 @@ pub fn stage_sources(
         simulation: false,
         ..Default::default()
     };
-    let translation = workspace.translate_with(&options);
+    let mut translation = workspace.translate_with(&options);
     let errors = translation
         .diagnostics
         .iter()
@@ -273,6 +297,17 @@ pub fn stage_sources(
         return Err(BuildError::Translation(errors));
     }
 
+    let mut seen_sv_modules: HashSet<String> = translation
+        .name_map
+        .all_modules()
+        .map(|module| module.sv_module.clone())
+        .collect();
+    for sv_module in workspace.sv_timing_name_map_modules() {
+        if seen_sv_modules.insert(sv_module.sv_module.clone()) {
+            translation.name_map.sv_modules.push(sv_module);
+        }
+    }
+
     let directory = directory.as_ref();
     let source_directory = directory.join(SOURCE_DIR);
     reset_directory(&source_directory)?;
@@ -280,6 +315,8 @@ pub fn stage_sources(
         .project_info()
         .and_then(|info| info.path.parent().map(Path::to_path_buf));
     let mut sources = Vec::new();
+    let mut include_dirs = vec![source_directory.clone()];
+    let mut include_seen = HashSet::from([source_directory.clone()]);
     for file in &inputs.source_files {
         match file.language {
             Language::Lucid => continue,
@@ -288,6 +325,9 @@ pub fn stage_sources(
                 let destination = source_directory.join(rel);
                 if let Some(parent) = destination.parent() {
                     fs::create_dir_all(parent)?;
+                    if include_seen.insert(parent.to_path_buf()) {
+                        include_dirs.push(parent.to_path_buf());
+                    }
                 }
                 fs::write(&destination, &file.text)?;
             }
@@ -305,11 +345,26 @@ pub fn stage_sources(
         }
     }
 
+    for dir in &inputs.sv_include_dirs {
+        let resolved = if dir.is_relative() {
+            project_root
+                .as_deref()
+                .map(|root| root.join(dir))
+                .unwrap_or_else(|| dir.clone())
+        } else {
+            dir.clone()
+        };
+        if include_seen.insert(resolved.clone()) {
+            include_dirs.push(resolved);
+        }
+    }
+
     for generated in &translation.files {
         let destination = source_directory.join(&generated.name);
         fs::write(&destination, &generated.text)?;
         sources.push(destination);
     }
+    sources = sv_adapter::order_sv_source_paths(&sources);
     let name_map = translation
         .name_map_json()
         .map_err(|error| BuildError::Io(std::io::Error::other(error.to_string())))?;
@@ -318,6 +373,8 @@ pub fn stage_sources(
     Ok(StagedSources {
         source_directory,
         sources,
+        include_dirs,
+        defines: inputs.sv_defines,
         translation,
     })
 }
@@ -643,14 +700,14 @@ fn staged_header_relative_path(path: &Path, project_root: Option<&Path>) -> Path
 /// instantiating `reset_conditioner` or `async_fifo`).
 fn elaborate_cdc_hierarchy(
     source_directory: &Path,
+    project_root: Option<&Path>,
     inputs: &alchitry_project::BuildInputs,
     translation: &lucid_sv::Translation,
     sv_top: &str,
 ) -> Option<sv_adapter::SvElaboratedModule> {
     let has_cdc = translation
         .name_map
-        .modules
-        .iter()
+        .all_modules()
         .any(|module| !module.timing_constraints.is_empty());
     if !has_cdc {
         return None;
@@ -709,7 +766,35 @@ fn elaborate_cdc_hierarchy(
         next_id = next_id.saturating_add(1);
     }
 
-    let session = sv_adapter::SvElaborationSession::new(&sv_sources, &sv_headers, &[])?;
+    let mut include_dirs = Vec::new();
+    let source_root = project_root
+        .map(|root| root.join(SOURCE_DIR))
+        .unwrap_or_else(|| PathBuf::from(SOURCE_DIR));
+    include_dirs.push(source_root);
+    for dir in &inputs.sv_include_dirs {
+        let resolved = if dir.is_relative() {
+            project_root
+                .map(|root| root.join(dir))
+                .unwrap_or_else(|| dir.clone())
+        } else {
+            dir.clone()
+        };
+        if !include_dirs.contains(&resolved) {
+            include_dirs.push(resolved);
+        }
+    }
+    if !include_dirs.contains(&source_directory.to_path_buf()) {
+        include_dirs.push(source_directory.to_path_buf());
+    }
+
+    let session = sv_adapter::SvElaborationSession::new_with_config(
+        &sv_sources,
+        &sv_headers,
+        &[],
+        &inputs.sv_defines,
+        &include_dirs,
+        &[],
+    )?;
     session.elaborate_module(sv_top, &[])
 }
 
@@ -1534,6 +1619,238 @@ STANDARD(LVCMOS33) {
             );
             let content = std::fs::read_to_string(&cdc_path).unwrap();
             assert!(content.contains("D_stage_q"), "{content}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn prepare_stages_sv_packages_headers_cdc_and_timing_name_map() {
+        let base_pkg = "package base_pkg; localparam int W = 8; endpackage\n";
+        let mid_pkg = "package mid_pkg; import base_pkg::*; localparam int W2 = W; endpackage\n";
+        let header = "`define INIT_VAL 8'h5A\n";
+        let legacy_v = "module legacy_buf(input wire d, output wire q); assign q = d; endmodule\n";
+        let sv_sync = r#"
+module sv_cdc_sync (
+    input  logic clk,
+    (* alchitry_false_path *) input logic async_in,
+    output logic sync_out
+);
+    (* ASYNC_REG = "TRUE" *) logic [1:0] sync_ff;
+    always_ff @(posedge clk) begin
+        sync_ff <= {sync_ff[0], async_in};
+    end
+    assign sync_out = sync_ff[1];
+endmodule
+"#;
+        let sv_top = r#"
+`include "inc/defs.svh"
+import mid_pkg::*;
+module sv_top (
+    input  logic clk,
+    input  logic rst_n,
+    output logic [W2-1:0] led
+);
+    logic rst_sync;
+    logic buf_out;
+    sv_cdc_sync u_sync (.clk(clk), .async_in(rst_n), .sync_out(rst_sync));
+    legacy_buf u_buf (.d(rst_sync), .q(buf_out));
+    logic [7:0] acc;
+    always_ff @(posedge clk) begin
+        if (buf_out) acc <= `INIT_VAL;
+        else acc <= acc + 8'd1;
+    end
+    assign led = acc;
+endmodule
+"#;
+        let acf = "\
+STANDARD(LVCMOS33) {
+    pin clk CLOCK
+    pin rst_n RESET
+    pin led[0] LED0
+    pin led[1] LED1
+    pin led[2] LED2
+    pin led[3] LED3
+    pin led[4] LED4
+    pin led[5] LED5
+    pin led[6] LED6
+    pin led[7] LED7
+}
+";
+        let xdc = "create_clock -name sys_clk -period 10.0 [get_ports {clk}]\n";
+        let sdc = "create_clock -name sys_clk -period 10.0 [get_ports {clk}]\n";
+
+        for (board, expect_cdc_file) in [
+            (Board::AuV2T35, "alchitry_ref_sv_cdc_sync.xdc"),
+            (Board::CuV2, "alchitry_components.sdc"),
+        ] {
+            let mut ws = Workspace::new_empty();
+            ws.set_board(Some(board));
+            ws.set_top(Some("sv_top".to_owned()));
+            ws.upsert_file("source/inc/defs.svh", header, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("source/z_base_pkg.sv", base_pkg, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("source/a_mid_pkg.sv", mid_pkg, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("source/legacy_buf.v", legacy_v, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("source/sv_cdc_sync.sv", sv_sync, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("source/00_sv_top.sv", sv_top, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("constraint/pins.acf", acf, FileRole::Source)
+                .unwrap();
+            if board == Board::AuV2T35 {
+                ws.upsert_file("constraint/clocks.xdc", xdc, FileRole::Source)
+                    .unwrap();
+            } else {
+                ws.upsert_file("constraint/clocks.sdc", sdc, FileRole::Source)
+                    .unwrap();
+            }
+
+            let dir = std::env::temp_dir().join(format!(
+                "alchitry_sv_full_stage_{}_{board:?}",
+                std::process::id(),
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let prepared = super::prepare(&mut ws, &dir).expect("prepare should succeed");
+
+            // Subdirectory header preserved & included
+            assert!(prepared.source_directory.join("inc/defs.svh").is_file());
+            assert!(
+                prepared
+                    .include_dirs
+                    .contains(&prepared.source_directory.join("inc"))
+            );
+
+            // Package ordering in script
+            let script = std::fs::read_to_string(&prepared.script).unwrap();
+            let base_pos = script.find("z_base_pkg.sv").expect("base_pkg in script");
+            let mid_pos = script.find("a_mid_pkg.sv").expect("mid_pkg in script");
+            let top_pos = script.find("00_sv_top.sv").expect("top in script");
+            assert!(base_pos < mid_pos && mid_pos < top_pos, "{script}");
+
+            if board == Board::AuV2T35 {
+                assert!(
+                    script.contains("read_verilog [list {") && script.contains("legacy_buf.v}]"),
+                    "legacy Verilog-2001 .v should omit -sv:\n{script}"
+                );
+                assert!(script.contains("/source/inc}"), "{script}");
+            } else {
+                assert!(
+                    script.contains("set_option -include_path \"source;source/inc\""),
+                    "{script}"
+                );
+            }
+
+            // SV CDC constraints emitted
+            let cdc_path = prepared.constraint_directory.join(expect_cdc_file);
+            assert!(
+                cdc_path.is_file(),
+                "expected SV CDC file {} for {board:?}",
+                cdc_path.display()
+            );
+            let cdc_text = std::fs::read_to_string(&cdc_path).unwrap();
+            assert!(cdc_text.contains("async_in"), "{cdc_text}");
+
+            // name_map.json includes SV modules and resolves SV timing endpoints
+            let name_map_json =
+                std::fs::read_to_string(prepared.source_directory.join("name_map.json")).unwrap();
+            let parsed_map: lucid_sv::NameMap = serde_json::from_str(&name_map_json).unwrap();
+            assert!(parsed_map.modules.is_empty());
+            assert!(
+                parsed_map
+                    .sv_modules
+                    .iter()
+                    .any(|m| m.sv_module == "sv_top")
+            );
+            let resolver = crate::timing_map::NameMapResolver::new(&parsed_map, Some("sv_top"));
+            let resolved = resolver
+                .resolve("u_sync/sync_ff_reg[1]/C")
+                .expect("resolve SV submodule register");
+            assert_eq!(resolved.display, "u_sync.sync_ff[1]");
+            assert_eq!(resolved.file.as_deref(), Some("source/sv_cdc_sync.sv"));
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn prepare_elaborates_cdc_hierarchy_when_sv_top_in_subdir_includes_header_under_source() {
+        let lucid_sync = r#"
+#[false_path(in -> stage)]
+module my_sync (
+    input clk,
+    input in,
+    output out
+) {
+    #[async_reg]
+    dff stage[2](.clk(clk))
+    always {
+        stage.d = c{stage.q[0], in}
+        out = stage.q[1]
+    }
+}
+"#;
+        let sv_top = r#"
+`include "inc/cfg.svh"
+module sv_top (
+    input  logic clk,
+    input  logic rst_n,
+    output logic led
+);
+    `ifdef USE_SYNC
+    my_sync u_sync (.clk(clk), .in(rst_n), .out(led));
+    `else
+    assign led = rst_n;
+    `endif
+endmodule
+"#;
+        let acf = "\
+STANDARD(LVCMOS33) {
+    pin clk CLOCK FREQUENCY(100MHz)
+    pin rst_n RESET
+    pin led LED0
+}
+";
+        for (board, expected_file, expected_snippet) in [
+            (Board::AuV2T35, "alchitry_ref_my_sync.xdc", "ASYNC_REG"),
+            (Board::CuV2, "alchitry_components.sdc", "u_sync"),
+        ] {
+            let mut ws = Workspace::new_empty();
+            ws.set_board(Some(board));
+            ws.set_top(Some("sv_top".to_owned()));
+            ws.upsert_file(
+                "source/inc/cfg.svh",
+                "`define USE_SYNC 1\n",
+                FileRole::Source,
+            )
+            .unwrap();
+            ws.upsert_file("source/my_sync.luc", lucid_sync, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("source/rtl/sv_top.sv", sv_top, FileRole::Source)
+                .unwrap();
+            ws.upsert_file("constraint/pins.acf", acf, FileRole::Source)
+                .unwrap();
+
+            let dir = std::env::temp_dir().join(format!(
+                "alchitry_sv_subdir_cdc_stage_{}_{board:?}",
+                std::process::id(),
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let prepared = super::prepare(&mut ws, &dir).expect("prepare should succeed");
+            let cdc_path = prepared.constraint_directory.join(expected_file);
+            assert!(
+                cdc_path.is_file(),
+                "expected CDC constraint file {} after resolving `include \"inc/cfg.svh\"` from source/rtl/sv_top.sv",
+                cdc_path.display()
+            );
+            let content = std::fs::read_to_string(&cdc_path).unwrap();
+            assert!(
+                content.contains(expected_snippet),
+                "expected {expected_snippet:?} in {} for {board:?}, got:\n{content}",
+                cdc_path.display()
+            );
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
