@@ -7,6 +7,7 @@ mod python_tests;
 mod regressions;
 mod simple;
 mod sv_bench;
+mod sv_parity;
 
 use std::{
     fs,

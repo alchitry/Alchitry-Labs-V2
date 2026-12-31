@@ -1,15 +1,14 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::Arc,
 };
 
 use alchitry_diagnostics::FileId;
-use alchitry_project::Language;
+use alchitry_project::{Language, SvSource, extract_sv_waveform_index};
 use alchitry_sim::NameMap;
 use alchitry_waveform::{EnumStateTable, WaveSignal};
 use lucid_syntax::ast;
-use regex::Regex;
 
 use crate::services::document::DocumentStore;
 
@@ -36,17 +35,22 @@ struct ModuleSourceInfo {
     declarations: HashMap<String, DeclSite>,
 }
 
-/// Extracted FSM/enum state tables and signal declaration locations across project HDL sources.
+/// Extracted FSM/enum state tables, signedness metadata, and signal declaration locations across
+/// project HDL sources.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ProjectWaveformIndex {
-    /// `(module_name, base_signal_name)` -> decoded state table.
+    /// `(module_name, base_or_gen_signal_name)` -> decoded state table.
     fsm_by_module_signal: HashMap<(String, String), Arc<EnumStateTable>>,
     /// Unambiguous fallback `base_signal_name` -> state table (only when every module with that
     /// signal name uses the same enum table).
     fsm_by_signal_unique: HashMap<String, Arc<EnumStateTable>>,
-    /// `(parent_module, inst_name)` -> child module type name.
+    /// `(module_name, base_or_gen_signal_name)` pairs known to be signed in HDL sources.
+    signed_by_module_signal: HashSet<(String, String)>,
+    /// Unambiguous fallback `base_signal_name`s where every indexed declaration is signed.
+    signed_by_signal_unique: HashSet<String>,
+    /// `(parent_module, inst_name_or_gen_qualified_inst)` -> child module type name.
     module_instances: HashMap<(String, String), String>,
-    /// Unambiguous `inst_name` -> child module type name.
+    /// Unambiguous `inst_name` (or `gen_prefix.inst_name`) -> child module type name.
     global_instances: HashMap<String, String>,
     /// All known Lucid/SV module names.
     known_modules: HashSet<String>,
@@ -85,11 +89,16 @@ impl ProjectWaveformIndex {
     pub(crate) fn from_sources(docs: &[SourceDocRef<'_>]) -> Self {
         let mut index = Self::default();
 
-        // Pass 1: collect global Lucid enums and SV typedef enums across all documents.
+        // Pass 1: collect global Lucid enums and gather SystemVerilog sources/headers.
         let mut global_lucid_enums: HashMap<(String, String), Arc<EnumStateTable>> = HashMap::new();
-        let mut global_sv_typedefs: HashMap<String, Arc<EnumStateTable>> = HashMap::new();
+        let mut sv_sources: Vec<SvSource> = Vec::new();
+        let mut sv_headers: Vec<SvSource> = Vec::new();
+        let mut sv_include_dirs: Vec<PathBuf> = Vec::new();
+        let mut seen_include_dirs: HashSet<PathBuf> = HashSet::new();
+        let mut docs_by_id: HashMap<FileId, &SourceDocRef<'_>> = HashMap::new();
 
         for doc in docs {
+            docs_by_id.insert(doc.id, doc);
             match doc.language {
                 Language::Lucid => {
                     let parsed = lucid_syntax::parse(doc.text);
@@ -108,39 +117,65 @@ impl ProjectWaveformIndex {
                         }
                     }
                 }
-                Language::SystemVerilog | Language::SystemVerilogHeader => {
-                    collect_sv_typedef_enums(doc.text, &mut global_sv_typedefs);
+                Language::SystemVerilog => {
+                    if let Some(parent) = doc.path.parent()
+                        && !parent.as_os_str().is_empty()
+                        && seen_include_dirs.insert(parent.to_path_buf())
+                    {
+                        sv_include_dirs.push(parent.to_path_buf());
+                    }
+                    sv_sources.push(SvSource {
+                        file: doc.id,
+                        path: doc.path.to_path_buf(),
+                        text: doc.text.to_owned(),
+                    });
+                }
+                Language::SystemVerilogHeader => {
+                    if let Some(parent) = doc.path.parent()
+                        && !parent.as_os_str().is_empty()
+                        && seen_include_dirs.insert(parent.to_path_buf())
+                    {
+                        sv_include_dirs.push(parent.to_path_buf());
+                    }
+                    sv_headers.push(SvSource {
+                        file: doc.id,
+                        path: doc.path.to_path_buf(),
+                        text: doc.text.to_owned(),
+                    });
                 }
                 _ => {}
             }
         }
 
-        // Pass 2: index modules, FSM signal bindings, submodule instances, and declaration sites.
+        // Pass 2: index Lucid modules via Lucid AST and SV modules via astli + SvElaborationSession.
         let mut signal_table_candidates: HashMap<String, Vec<Arc<EnumStateTable>>> = HashMap::new();
+        let mut signal_signed_candidates: HashMap<String, (usize, usize)> = HashMap::new();
         let mut inst_candidates: HashMap<String, HashSet<String>> = HashMap::new();
 
         for doc in docs {
-            match doc.language {
-                Language::Lucid => {
-                    index_lucid_document(
-                        doc,
-                        &global_lucid_enums,
-                        &mut index,
-                        &mut signal_table_candidates,
-                        &mut inst_candidates,
-                    );
-                }
-                Language::SystemVerilog | Language::SystemVerilogHeader => {
-                    index_sv_document(
-                        doc,
-                        &global_sv_typedefs,
-                        &mut index,
-                        &mut signal_table_candidates,
-                        &mut inst_candidates,
-                    );
-                }
-                _ => {}
+            if doc.language == Language::Lucid {
+                index_lucid_document(
+                    doc,
+                    &global_lucid_enums,
+                    &mut index,
+                    &mut signal_table_candidates,
+                    &mut signal_signed_candidates,
+                    &mut inst_candidates,
+                );
             }
+        }
+
+        if !sv_sources.is_empty() || !sv_headers.is_empty() {
+            let sv_modules =
+                extract_sv_waveform_index(&sv_sources, &sv_headers, &[], &sv_include_dirs);
+            index_sv_modules(
+                sv_modules,
+                &docs_by_id,
+                &mut index,
+                &mut signal_table_candidates,
+                &mut signal_signed_candidates,
+                &mut inst_candidates,
+            );
         }
 
         for (sig_name, tables) in signal_table_candidates {
@@ -148,6 +183,12 @@ impl ProjectWaveformIndex {
                 && tables.iter().all(|t| t == first)
             {
                 index.fsm_by_signal_unique.insert(sig_name, first.clone());
+            }
+        }
+
+        for (sig_name, (signed_count, total_count)) in signal_signed_candidates {
+            if signed_count > 0 && signed_count == total_count {
+                index.signed_by_signal_unique.insert(sig_name);
             }
         }
 
@@ -160,6 +201,64 @@ impl ProjectWaveformIndex {
         }
 
         index
+    }
+
+    /// Returns whether HDL source analysis marks this waveform signal as signed.
+    pub(crate) fn is_signal_signed(
+        &self,
+        signal: &WaveSignal,
+        target_module: Option<&str>,
+    ) -> bool {
+        if signal.signed {
+            return true;
+        }
+        let (scopes, candidates) = extract_scope_and_signal_candidates(signal);
+        let (module_candidates, gen_prefix) =
+            self.resolve_candidate_modules_with_gen(&scopes, target_module);
+        let lookup_candidates = with_gen_prefix_candidates(&candidates, gen_prefix.as_deref());
+
+        for module in &module_candidates {
+            if let Some(prefix) = gen_prefix.as_deref() {
+                let scoped: Vec<String> =
+                    candidates.iter().map(|c| format!("{prefix}.{c}")).collect();
+                for sig_name in &scoped {
+                    if self
+                        .signed_by_module_signal
+                        .contains(&(module.clone(), sig_name.clone()))
+                    {
+                        return true;
+                    }
+                }
+                if let Some(info) = self.modules.get(module)
+                    && scoped
+                        .iter()
+                        .any(|sig_name| info.declarations.contains_key(sig_name))
+                {
+                    // Shadowed generate-local declaration found in innermost module; do not fall through.
+                    return false;
+                }
+            }
+            for sig_name in &candidates {
+                if self
+                    .signed_by_module_signal
+                    .contains(&(module.clone(), sig_name.clone()))
+                {
+                    return true;
+                }
+            }
+            if let Some(info) = self.modules.get(module)
+                && candidates
+                    .iter()
+                    .any(|sig_name| info.declarations.contains_key(sig_name))
+            {
+                // Declaration found in innermost resolved module; do not fall through to parent modules.
+                return false;
+            }
+        }
+
+        lookup_candidates
+            .iter()
+            .any(|sig_name| self.signed_by_signal_unique.contains(sig_name))
     }
 
     /// Resolves an FSM/enum state table for a waveform signal, if one matches.
@@ -179,9 +278,32 @@ impl ProjectWaveformIndex {
             table.states.iter().all(|(v, _)| *v <= max_val)
         };
         let (scopes, candidates) = extract_scope_and_signal_candidates(signal);
-        let module_candidates = self.resolve_candidate_modules(&scopes, target_module);
+        let (module_candidates, gen_prefix) =
+            self.resolve_candidate_modules_with_gen(&scopes, target_module);
+        let lookup_candidates = with_gen_prefix_candidates(&candidates, gen_prefix.as_deref());
 
         for module in &module_candidates {
+            if let Some(prefix) = gen_prefix.as_deref() {
+                let scoped: Vec<String> =
+                    candidates.iter().map(|c| format!("{prefix}.{c}")).collect();
+                for sig_name in &scoped {
+                    if let Some(table) = self
+                        .fsm_by_module_signal
+                        .get(&(module.clone(), sig_name.clone()))
+                        && fits_width(table)
+                    {
+                        return Some(table.clone());
+                    }
+                }
+                if let Some(info) = self.modules.get(module)
+                    && scoped
+                        .iter()
+                        .any(|sig_name| info.declarations.contains_key(sig_name))
+                {
+                    // Shadowed generate-local declaration found in innermost module; do not fall through.
+                    return None;
+                }
+            }
             for sig_name in &candidates {
                 if let Some(table) = self
                     .fsm_by_module_signal
@@ -191,10 +313,18 @@ impl ProjectWaveformIndex {
                     return Some(table.clone());
                 }
             }
+            if let Some(info) = self.modules.get(module)
+                && candidates
+                    .iter()
+                    .any(|sig_name| info.declarations.contains_key(sig_name))
+            {
+                // Declaration found in innermost resolved module; do not fall through to parent modules.
+                return None;
+            }
         }
 
         // Fallback to unambiguous unique match if scope hierarchy was wrapped/renamed.
-        for sig_name in &candidates {
+        for sig_name in &lookup_candidates {
             if let Some(table) = self.fsm_by_signal_unique.get(sig_name)
                 && fits_width(table)
             {
@@ -214,21 +344,23 @@ impl ProjectWaveformIndex {
         documents: &DocumentStore,
     ) -> Option<SignalSourceLocation> {
         let (scopes, candidates) = extract_scope_and_signal_candidates(signal);
-        let module_candidates = self.resolve_candidate_modules(&scopes, target_module);
+        let (module_candidates, gen_prefix) =
+            self.resolve_candidate_modules_with_gen(&scopes, target_module);
+        let lookup_candidates = with_gen_prefix_candidates(&candidates, gen_prefix.as_deref());
 
-        // 1. Try NameMap exact byte offsets when available.
+        // 1. Try NameMap exact byte offsets when available (both Lucid and native SV modules).
         if let Some(map) = name_map {
             for module_name in &module_candidates {
                 if let Some(mod_entry) = map
-                    .modules
-                    .iter()
+                    .all_modules()
                     .find(|m| m.lucid_module == *module_name || m.sv_module == *module_name)
                 {
                     let matched_sig = mod_entry.signals.iter().find(|s| {
                         s.lucid_name == signal.name
                             || s.sv_name == signal.name
-                            || candidates.iter().any(|c| {
+                            || lookup_candidates.iter().any(|c| {
                                 s.lucid_name == *c
+                                    || s.sv_name == *c
                                     || s.lucid_name.strip_suffix(".q") == Some(c.as_str())
                                     || s.lucid_name.strip_suffix(".d") == Some(c.as_str())
                             })
@@ -252,12 +384,12 @@ impl ProjectWaveformIndex {
             }
         }
 
-        // 2. Try AST-indexed module + signal declarations.
+        // 2. Try AST-indexed module + signal declarations (trying generate-qualified names first).
         for module_name in &module_candidates {
             let Some(info) = self.modules.get(module_name) else {
                 continue;
             };
-            for sig_name in &candidates {
+            for sig_name in &lookup_candidates {
                 if let Some(&site) = info.declarations.get(sig_name) {
                     return Some(SignalSourceLocation {
                         path: info.path.clone(),
@@ -273,23 +405,28 @@ impl ProjectWaveformIndex {
         if scopes.len() >= 2 {
             let parent_scopes = &scopes[..scopes.len() - 1];
             let struct_base = strip_array_indices(scopes[scopes.len() - 1]);
-            let parent_modules = self.resolve_candidate_modules(parent_scopes, target_module);
+            let (parent_modules, parent_gen) =
+                self.resolve_candidate_modules_with_gen(parent_scopes, target_module);
+            let struct_candidates =
+                with_gen_prefix_candidates(&[struct_base.to_owned()], parent_gen.as_deref());
             for module_name in &parent_modules {
-                if let Some(info) = self.modules.get(module_name)
-                    && let Some(&site) = info.declarations.get(struct_base)
-                {
-                    return Some(SignalSourceLocation {
-                        path: info.path.clone(),
-                        file_id: Some(info.file_id),
-                        offset: site.offset,
-                        line_1_based: site.line_1_based,
-                    });
+                if let Some(info) = self.modules.get(module_name) {
+                    for cand in &struct_candidates {
+                        if let Some(&site) = info.declarations.get(cand) {
+                            return Some(SignalSourceLocation {
+                                path: info.path.clone(),
+                                file_id: Some(info.file_id),
+                                offset: site.offset,
+                                line_1_based: site.line_1_based,
+                            });
+                        }
+                    }
                 }
             }
         }
 
         // 4. Unique declaration across project when scope couldn't be resolved.
-        for sig_name in &candidates {
+        for sig_name in &lookup_candidates {
             let mut matches = self
                 .modules
                 .values()
@@ -321,11 +458,11 @@ impl ProjectWaveformIndex {
         None
     }
 
-    fn resolve_candidate_modules(
+    fn resolve_candidate_modules_with_gen(
         &self,
         scopes: &[&str],
         target_module: Option<&str>,
-    ) -> Vec<String> {
+    ) -> (Vec<String>, Option<String>) {
         let mut results = Vec::new();
         let mut push_unique = |name: String| {
             if !results.contains(&name) {
@@ -333,32 +470,60 @@ impl ProjectWaveformIndex {
             }
         };
 
-        // Walk the scope chain from root -> leaf using module_instances & known_modules.
+        // Walk the scope chain from root -> leaf using module_instances & known_modules,
+        // preserving unrecognized intermediate segments as potential SV `generate` block labels.
         let mut current_module: Option<String> = None;
+        let mut gen_segments: Vec<&str> = Vec::new();
         for (idx, &raw_seg) in scopes.iter().enumerate() {
             let seg = strip_array_indices(raw_seg);
             if idx == 0 {
                 if self.known_modules.contains(seg) {
                     current_module = Some(seg.to_owned());
+                    gen_segments.clear();
                 } else if let Some(target) = target_module
                     && self.known_modules.contains(target)
                 {
                     current_module = Some(target.to_owned());
+                    gen_segments.clear();
                 } else if let Some(child) = self.global_instances.get(seg) {
                     current_module = Some(child.clone());
+                    gen_segments.clear();
                 }
             } else if let Some(parent) = &current_module {
-                if let Some(child) = self.module_instances.get(&(parent.clone(), seg.to_owned())) {
+                let gen_qualified =
+                    (!gen_segments.is_empty()).then(|| format!("{}.{seg}", gen_segments.join(".")));
+                if let Some(qualified) = gen_qualified.as_ref()
+                    && let Some(child) = self
+                        .module_instances
+                        .get(&(parent.clone(), qualified.clone()))
+                {
                     current_module = Some(child.clone());
+                    gen_segments.clear();
+                } else if let Some(child) =
+                    self.module_instances.get(&(parent.clone(), seg.to_owned()))
+                {
+                    current_module = Some(child.clone());
+                    gen_segments.clear();
                 } else if self.known_modules.contains(seg) {
                     current_module = Some(seg.to_owned());
+                    gen_segments.clear();
+                } else if let Some(qualified) = gen_qualified.as_ref()
+                    && let Some(child) = self.global_instances.get(qualified)
+                {
+                    current_module = Some(child.clone());
+                    gen_segments.clear();
                 } else if let Some(child) = self.global_instances.get(seg) {
                     current_module = Some(child.clone());
+                    gen_segments.clear();
+                } else if !seg.is_empty() {
+                    gen_segments.push(seg);
                 }
             } else if self.known_modules.contains(seg) {
                 current_module = Some(seg.to_owned());
+                gen_segments.clear();
             } else if let Some(child) = self.global_instances.get(seg) {
                 current_module = Some(child.clone());
+                gen_segments.clear();
             }
         }
 
@@ -384,8 +549,25 @@ impl ProjectWaveformIndex {
             push_unique(target.to_owned());
         }
 
-        results
+        let trailing_gen = (!gen_segments.is_empty()).then(|| gen_segments.join("."));
+        (results, trailing_gen)
     }
+}
+
+fn with_gen_prefix_candidates(candidates: &[String], gen_prefix: Option<&str>) -> Vec<String> {
+    let Some(prefix) = gen_prefix else {
+        return candidates.to_vec();
+    };
+    let mut out = Vec::with_capacity(candidates.len() * 2);
+    for c in candidates {
+        out.push(format!("{prefix}.{c}"));
+    }
+    for c in candidates {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
 }
 
 fn find_doc_for_name_map_file<'a>(
@@ -608,11 +790,26 @@ fn base_signal_from_signal(sig: &ast::Signal) -> Option<String> {
     }
 }
 
+fn record_signed_candidate(
+    signal_signed_candidates: &mut HashMap<String, (usize, usize)>,
+    sig_name: &str,
+    signed: bool,
+) {
+    let entry = signal_signed_candidates
+        .entry(sig_name.to_owned())
+        .or_default();
+    if signed {
+        entry.0 += 1;
+    }
+    entry.1 += 1;
+}
+
 fn index_lucid_document(
     doc: &SourceDocRef<'_>,
     global_enums: &HashMap<(String, String), Arc<EnumStateTable>>,
     index: &mut ProjectWaveformIndex,
     signal_table_candidates: &mut HashMap<String, Vec<Arc<EnumStateTable>>>,
+    signal_signed_candidates: &mut HashMap<String, (usize, usize)>,
     inst_candidates: &mut HashMap<String, HashSet<String>>,
 ) {
     let parsed = lucid_syntax::parse(doc.text);
@@ -656,6 +853,13 @@ fn index_lucid_document(
                 let port_name = name_node.text();
                 let offset = usize::from(name_node.syntax().text_range().start());
                 declarations.insert(port_name.clone(), decl_site(doc.text, offset));
+                let is_signed = port.is_signed();
+                if is_signed {
+                    index
+                        .signed_by_module_signal
+                        .insert((module_name.clone(), port_name.clone()));
+                }
+                record_signed_candidate(signal_signed_candidates, &port_name, is_signed);
                 if let Some(width) = port.width()
                     && let Some(table) = enum_from_signal_width(&width, &local_enums, global_enums)
                 {
@@ -673,6 +877,13 @@ fn index_lucid_document(
                 let dff_name = name_node.text();
                 let offset = usize::from(name_node.syntax().text_range().start());
                 declarations.insert(dff_name.clone(), decl_site(doc.text, offset));
+                let is_signed = dff.is_signed();
+                if is_signed {
+                    index
+                        .signed_by_module_signal
+                        .insert((module_name.clone(), dff_name.clone()));
+                }
+                record_signed_candidate(signal_signed_candidates, &dff_name, is_signed);
 
                 let mut matched = dff
                     .width()
@@ -704,6 +915,13 @@ fn index_lucid_document(
                 let sig_name = name_node.text();
                 let offset = usize::from(name_node.syntax().text_range().start());
                 declarations.insert(sig_name.clone(), decl_site(doc.text, offset));
+                let is_signed = sig.is_signed();
+                if is_signed {
+                    index
+                        .signed_by_module_signal
+                        .insert((module_name.clone(), sig_name.clone()));
+                }
+                record_signed_candidate(signal_signed_candidates, &sig_name, is_signed);
 
                 let matched = sig
                     .width()
@@ -828,305 +1046,100 @@ fn index_lucid_document(
     }
 }
 
-// --- SystemVerilog extraction helpers ---
-
-static SV_TYPEDEF_ENUM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)\btypedef\s+enum\b[^{;]*\{([^}]*)\}\s*([A-Za-z_][A-Za-z0-9_]*)\s*;").unwrap()
-});
-static SV_ANON_ENUM_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)(?:^|[^A-Za-z0-9_])enum\b[^{;]*\{([^}]*)\}\s*([A-Za-z_][A-Za-z0-9_,\s]*?)\s*;")
-        .unwrap()
-});
-static SV_MODULE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?s)\bmodule\s+([A-Za-z_][A-Za-z0-9_]*)\b(.*?)\bendmodule\b").unwrap()
-});
-static SV_DECL_LINE_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\b(?:input|output|inout|logic|reg|wire|bit|int|integer)\b(?:\s+(?:wire|reg|logic|signed|unsigned))*\s*(?:\[[^\]]+\]\s*)*([A-Za-z_][A-Za-z0-9_]*)",
-    )
-    .unwrap()
-});
-static SV_INST_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s+(?:#\s*\([^;]*?\)\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*\(",
-    )
-    .unwrap()
-});
-
-/// Replaces `// ...` and `/* ... */` comments with spaces/newlines of identical byte length so
-/// regex matches ignore commented code while preserving exact byte offsets.
-fn mask_sv_comments(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = bytes.to_vec();
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                out[i] = b' ';
-                i += 1;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            out[i] = b' ';
-            out[i + 1] = b' ';
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                if bytes[i] != b'\n' {
-                    out[i] = b' ';
-                }
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                out[i] = b' ';
-                out[i + 1] = b' ';
-                i += 2;
-            }
-        } else {
-            i += 1;
-        }
-    }
-    String::from_utf8(out).unwrap_or_else(|_| text.to_owned())
-}
-
-fn parse_sv_enum_literal(raw: &str) -> Option<u64> {
-    let clean: String = raw.trim().chars().filter(|&ch| ch != '_').collect();
-    if let Some((_, rest)) = clean.split_once('\'') {
-        let mut chars = rest.chars();
-        let base_ch = chars.next()?;
-        let digits = chars.as_str();
-        return match base_ch.to_ascii_lowercase() {
-            'd' => digits.parse::<u64>().ok(),
-            'h' => u64::from_str_radix(digits, 16).ok(),
-            'b' => u64::from_str_radix(digits, 2).ok(),
-            'o' => u64::from_str_radix(digits, 8).ok(),
-            _ => None,
-        };
-    }
-    if let Some(hex) = clean
-        .strip_prefix("0x")
-        .or_else(|| clean.strip_prefix("0X"))
-    {
-        return u64::from_str_radix(hex, 16).ok();
-    }
-    clean.parse::<u64>().ok()
-}
-
-fn parse_sv_enum_body(enum_name: &str, body: &str) -> Option<EnumStateTable> {
-    let mut states = Vec::new();
-    let mut next_val: u64 = 0;
-    for item in body.split(',') {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let (name_part, val) = if let Some((lhs, rhs)) = trimmed.split_once('=') {
-            let parsed = parse_sv_enum_literal(rhs).unwrap_or(next_val);
-            (lhs.trim(), parsed)
-        } else {
-            (trimmed, next_val)
-        };
-        let ident = name_part
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .next()
-            .unwrap_or("");
-        if !ident.is_empty() {
-            states.push((val, ident.to_owned()));
-            next_val = val.saturating_add(1);
-        }
-    }
-    if states.is_empty() {
-        None
-    } else {
-        Some(EnumStateTable::new(enum_name, states))
-    }
-}
-
-fn collect_sv_typedef_enums(text: &str, out: &mut HashMap<String, Arc<EnumStateTable>>) {
-    let masked = mask_sv_comments(text);
-    for caps in SV_TYPEDEF_ENUM_RE.captures_iter(&masked) {
-        let body = &caps[1];
-        let type_name = &caps[2];
-        if let Some(table) = parse_sv_enum_body(type_name, body) {
-            out.insert(type_name.to_owned(), Arc::new(table));
-        }
-    }
-}
-
-fn is_sv_keyword_not_module(word: &str) -> bool {
-    matches!(
-        word,
-        "module"
-            | "endmodule"
-            | "input"
-            | "output"
-            | "inout"
-            | "logic"
-            | "reg"
-            | "wire"
-            | "bit"
-            | "int"
-            | "integer"
-            | "parameter"
-            | "localparam"
-            | "typedef"
-            | "enum"
-            | "struct"
-            | "always"
-            | "always_ff"
-            | "always_comb"
-            | "always_latch"
-            | "initial"
-            | "assign"
-            | "if"
-            | "else"
-            | "case"
-            | "casex"
-            | "casez"
-            | "for"
-            | "while"
-            | "begin"
-            | "end"
-            | "function"
-            | "task"
-            | "generate"
-            | "genvar"
-    )
-}
-
-fn index_sv_document(
-    doc: &SourceDocRef<'_>,
-    global_typedefs: &HashMap<String, Arc<EnumStateTable>>,
+/// Integrates AST + CTFE-extracted SystemVerilog module metadata into [`ProjectWaveformIndex`].
+fn index_sv_modules(
+    sv_modules: Vec<alchitry_project::SvWaveformModuleInfo>,
+    docs_by_id: &HashMap<FileId, &SourceDocRef<'_>>,
     index: &mut ProjectWaveformIndex,
     signal_table_candidates: &mut HashMap<String, Vec<Arc<EnumStateTable>>>,
+    signal_signed_candidates: &mut HashMap<String, (usize, usize)>,
     inst_candidates: &mut HashMap<String, HashSet<String>>,
 ) {
-    let masked = mask_sv_comments(doc.text);
-    for caps in SV_MODULE_RE.captures_iter(&masked) {
-        let Some(name_match) = caps.get(1) else {
+    for sv_mod in sv_modules {
+        let Some(doc) = docs_by_id.get(&sv_mod.file) else {
             continue;
         };
-        let Some(body_match) = caps.get(2) else {
-            continue;
-        };
-        let module_name = name_match.as_str().to_owned();
-        let body_start = body_match.start();
-        let body_text = body_match.as_str();
-
+        let module_name = sv_mod.name;
         index.known_modules.insert(module_name.clone());
+
         let mut declarations: HashMap<String, DeclSite> = HashMap::new();
-        let mut local_typedefs = global_typedefs.clone();
+        let mut seen_decl_for_signed_vote: HashSet<String> = HashSet::new();
+        let signed_from_meta: HashSet<String> = sv_mod.signed_signals.into_iter().collect();
 
-        // Local typedef enums inside the module.
-        for td in SV_TYPEDEF_ENUM_RE.captures_iter(body_text) {
-            let td_body = &td[1];
-            let td_name = &td[2];
-            if let Some(table) = parse_sv_enum_body(td_name, td_body) {
-                local_typedefs.insert(td_name.to_owned(), Arc::new(table));
+        for decl in sv_mod.declarations {
+            let is_signed = decl.signed || signed_from_meta.contains(&decl.name);
+            declarations
+                .entry(decl.name.clone())
+                .or_insert_with(|| decl_site(doc.text, decl.offset));
+            if is_signed {
+                index
+                    .signed_by_module_signal
+                    .insert((module_name.clone(), decl.name.clone()));
+            }
+            if seen_decl_for_signed_vote.insert(decl.name.clone()) {
+                record_signed_candidate(signal_signed_candidates, &decl.name, is_signed);
+            }
+        }
+        for sig_name in signed_from_meta {
+            index
+                .signed_by_module_signal
+                .insert((module_name.clone(), sig_name.clone()));
+            if seen_decl_for_signed_vote.insert(sig_name.clone()) {
+                record_signed_candidate(signal_signed_candidates, &sig_name, true);
             }
         }
 
-        // Anonymous `enum { ... } state, next_state;`
-        for anon in SV_ANON_ENUM_RE.captures_iter(body_text) {
-            let whole = anon.get(0).unwrap();
-            let prefix = &body_text[..whole.start()];
-            if prefix.trim_end().ends_with("typedef") {
-                continue;
-            }
-            let enum_body = &anon[1];
-            let vars_match = anon.get(2).unwrap();
-            if let Some(table) = parse_sv_enum_body("enum", enum_body) {
-                let table = Arc::new(table);
-                for var_part in vars_match.as_str().split(',') {
-                    let var_name = var_part.trim();
-                    if !var_name.is_empty()
-                        && var_name
-                            .chars()
-                            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                    {
-                        let rel = vars_match.as_str().find(var_name).unwrap_or(0);
-                        let abs_offset = body_start + vars_match.start() + rel;
-                        declarations
-                            .entry(var_name.to_owned())
-                            .or_insert_with(|| decl_site(doc.text, abs_offset));
-                        index
-                            .fsm_by_module_signal
-                            .insert((module_name.clone(), var_name.to_owned()), table.clone());
-                        signal_table_candidates
-                            .entry(var_name.to_owned())
-                            .or_default()
-                            .push(table.clone());
-                    }
-                }
-            }
-        }
-
-        // Variables typed with any known `typedef enum` name.
-        for (type_name, table) in &local_typedefs {
-            if let Ok(re) = Regex::new(&format!(
-                r"\b{}\s+([A-Za-z_][A-Za-z0-9_,\s]*?)\s*[;,)=]",
-                regex::escape(type_name)
-            )) {
-                for m in re.captures_iter(body_text) {
-                    let vars_match = m.get(1).unwrap();
-                    for var_part in vars_match.as_str().split(',') {
-                        let var_name = var_part.trim();
-                        if !var_name.is_empty()
-                            && !is_sv_keyword_not_module(var_name)
-                            && var_name
-                                .chars()
-                                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
-                        {
-                            let rel = vars_match.as_str().find(var_name).unwrap_or(0);
-                            let abs_offset = body_start + vars_match.start() + rel;
-                            declarations
-                                .entry(var_name.to_owned())
-                                .or_insert_with(|| decl_site(doc.text, abs_offset));
-                            index
-                                .fsm_by_module_signal
-                                .insert((module_name.clone(), var_name.to_owned()), table.clone());
-                            signal_table_candidates
-                                .entry(var_name.to_owned())
-                                .or_default()
-                                .push(table.clone());
-                        }
-                    }
-                }
-            }
-        }
-
-        // Standard port & variable declarations for Jump to Source.
-        for decl in SV_DECL_LINE_RE.captures_iter(body_text) {
-            if let Some(ident) = decl.get(1) {
-                let name = ident.as_str();
-                if !is_sv_keyword_not_module(name) {
-                    let abs_offset = body_start + ident.start();
-                    declarations
-                        .entry(name.to_owned())
-                        .or_insert_with(|| decl_site(doc.text, abs_offset));
-                }
-            }
-        }
-
-        // Simple module instantiations (`child_mod u_child (...)`).
-        for inst in SV_INST_RE.captures_iter(body_text) {
-            let mod_type = &inst[1];
-            let inst_name = &inst[2];
-            if is_sv_keyword_not_module(mod_type) || is_sv_keyword_not_module(inst_name) {
-                continue;
-            }
-            if local_typedefs.contains_key(mod_type) {
-                continue;
-            }
-            index.module_instances.insert(
-                (module_name.clone(), inst_name.to_owned()),
-                mod_type.to_owned(),
-            );
-            inst_candidates
-                .entry(inst_name.to_owned())
+        for (sig_name, ev) in sv_mod.fsm_signals {
+            let table = Arc::new(EnumStateTable::new(ev.name, ev.states));
+            index
+                .fsm_by_module_signal
+                .insert((module_name.clone(), sig_name.clone()), table.clone());
+            signal_table_candidates
+                .entry(sig_name)
                 .or_default()
-                .insert(mod_type.to_owned());
+                .push(table);
+        }
+
+        let mut gen_bare_instances: HashMap<String, HashSet<String>> = HashMap::new();
+        for inst in sv_mod.instances {
+            if inst.gen_prefix.is_empty() {
+                index.module_instances.insert(
+                    (module_name.clone(), inst.instance_name.clone()),
+                    inst.module_name.clone(),
+                );
+                inst_candidates
+                    .entry(inst.instance_name)
+                    .or_default()
+                    .insert(inst.module_name);
+            } else {
+                let qualified = format!("{}.{}", inst.gen_prefix.join("."), inst.instance_name);
+                index.module_instances.insert(
+                    (module_name.clone(), qualified.clone()),
+                    inst.module_name.clone(),
+                );
+                inst_candidates
+                    .entry(qualified)
+                    .or_default()
+                    .insert(inst.module_name.clone());
+                inst_candidates
+                    .entry(inst.instance_name.clone())
+                    .or_default()
+                    .insert(inst.module_name.clone());
+                gen_bare_instances
+                    .entry(inst.instance_name)
+                    .or_default()
+                    .insert(inst.module_name);
+            }
+        }
+        for (bare_inst, target_mods) in gen_bare_instances {
+            if target_mods.len() == 1
+                && let Some(only_mod) = target_mods.into_iter().next()
+            {
+                index
+                    .module_instances
+                    .entry((module_name.clone(), bare_inst))
+                    .or_insert(only_mod);
+            }
         }
 
         index.modules.insert(
@@ -1134,7 +1147,7 @@ fn index_sv_document(
             ModuleSourceInfo {
                 file_id: doc.id,
                 path: doc.path.to_path_buf(),
-                module_site: decl_site(doc.text, name_match.start()),
+                module_site: decl_site(doc.text, sv_mod.module_offset),
                 declarations,
             },
         );
@@ -1358,5 +1371,294 @@ endmodule
         assert_eq!(arr_loc.file_id, Some(FileId(10)));
         assert_eq!(arr_loc.line_1_based, 6);
         assert_eq!(&tx_src[arr_loc.offset..arr_loc.offset + 7], "payload");
+    }
+
+    #[test]
+    fn extracts_sv_one_hot_enums_localparam_fsms_pkg_namespacing_generate_paths_and_signedness() {
+        let pkg_a = r#"package pkg_a;
+    typedef enum logic [3:0] {
+        A_IDLE = 4'b0001 << 0,
+        A_SEND = 4'b0001 << 1,
+        A_DONE = 4'b0001 << 2
+    } state_t;
+endpackage
+"#;
+        let pkg_b = r#"package pkg_b;
+    typedef enum logic [1:0] {
+        B_INIT = 2'd0,
+        B_WAIT = 2'd1
+    } state_t;
+endpackage
+"#;
+        let sub_src = r#"module sub_leaf (
+    input logic clk,
+    output logic signed [7:0] delta
+);
+    logic [7:0] cnt;
+endmodule
+"#;
+        let top_src = r#"module sv_top (
+    input logic clk,
+    input logic signed [15:0] sample_in
+);
+    typedef struct packed {
+        logic [3:0] hdr;
+        logic [3:0] payload;
+    } pkt_t;
+
+    pkg_a::state_t tx_state;
+    pkg_b::state_t rx_state;
+
+    localparam logic [1:0] LP_IDLE = 2'd0;
+    localparam logic [1:0] LP_BUSY = 2'd1;
+    localparam logic [1:0] LP_ERR  = 2'd2;
+
+    logic [1:0] lp_fsm;
+    logic [7:0] a, b, c;
+    pkt_t pkt_bus;
+    int signed_cnt;
+
+    always_ff @(posedge clk) begin
+        case (lp_fsm)
+            LP_IDLE: lp_fsm <= LP_BUSY;
+            LP_BUSY: lp_fsm <= LP_ERR;
+            default: lp_fsm <= LP_IDLE;
+        endcase
+    end
+
+    sub_leaf u0 (.clk(clk), .delta()), u1 (.clk(clk), .delta());
+
+    generate
+        if (1) begin : gen_a
+            logic [7:0] tmp;
+            sub_leaf u_sub (.clk(clk), .delta());
+        end
+        if (1) begin : gen_b
+            logic [7:0] tmp;
+        end
+    endgenerate
+endmodule
+"#;
+
+        let index = ProjectWaveformIndex::from_sources(&[
+            SourceDocRef {
+                id: FileId(1),
+                path: Path::new("/proj/source/pkg_a.sv"),
+                language: Language::SystemVerilog,
+                text: pkg_a,
+            },
+            SourceDocRef {
+                id: FileId(2),
+                path: Path::new("/proj/source/pkg_b.sv"),
+                language: Language::SystemVerilog,
+                text: pkg_b,
+            },
+            SourceDocRef {
+                id: FileId(3),
+                path: Path::new("/proj/source/sub_leaf.sv"),
+                language: Language::SystemVerilog,
+                text: sub_src,
+            },
+            SourceDocRef {
+                id: FileId(4),
+                path: Path::new("/proj/source/sv_top.sv"),
+                language: Language::SystemVerilog,
+                text: top_src,
+            },
+        ]);
+        let empty_docs = DocumentStore::default();
+
+        // One-hot package enum `pkg_a::state_t` with shift expressions.
+        let mut tx_sig = dummy_signal("tx_state", "sv_top.tx_state");
+        tx_sig.bits = 4;
+        let tx_table = index
+            .resolve_fsm_table(&tx_sig, Some("sv_top"))
+            .expect("expected pkg_a::state_t table");
+        assert_eq!(tx_table.decode(1), Some("A_IDLE"));
+        assert_eq!(tx_table.decode(2), Some("A_SEND"));
+        assert_eq!(tx_table.decode(4), Some("A_DONE"));
+
+        // Distinct `pkg_b::state_t` does NOT collide with `pkg_a::state_t`.
+        let rx_sig = dummy_signal("rx_state", "sv_top.rx_state");
+        let rx_table = index
+            .resolve_fsm_table(&rx_sig, Some("sv_top"))
+            .expect("expected pkg_b::state_t table");
+        assert_eq!(rx_table.decode(0), Some("B_INIT"));
+        assert_eq!(rx_table.decode(1), Some("B_WAIT"));
+
+        // Usage-inferred `localparam` FSM from `case (lp_fsm)`.
+        let lp_sig = dummy_signal("lp_fsm", "sv_top.lp_fsm");
+        let lp_table = index
+            .resolve_fsm_table(&lp_sig, Some("sv_top"))
+            .expect("expected localparam FSM table");
+        assert_eq!(lp_table.decode(0), Some("LP_IDLE"));
+        assert_eq!(lp_table.decode(1), Some("LP_BUSY"));
+        assert_eq!(lp_table.decode(2), Some("LP_ERR"));
+
+        // Multi-var decl (`logic [7:0] a, b, c;`) and typedef var (`pkt_t pkt_bus;`).
+        for var_name in ["a", "b", "c", "pkt_bus"] {
+            let sig = dummy_signal(var_name, &format!("sv_top.{var_name}"));
+            let loc = index
+                .resolve_signal_source(&sig, Some("sv_top"), None, &empty_docs)
+                .unwrap_or_else(|| panic!("expected source for {var_name}"));
+            assert_eq!(loc.file_id, Some(FileId(4)));
+            assert_eq!(&top_src[loc.offset..loc.offset + var_name.len()], var_name);
+        }
+
+        // Multi-instance line (`sub_leaf u0 (...), u1 (...);`).
+        for inst in ["u0", "u1"] {
+            let sig = dummy_signal("cnt", &format!("sv_top.{inst}.cnt"));
+            let loc = index
+                .resolve_signal_source(&sig, Some("sv_top"), None, &empty_docs)
+                .unwrap_or_else(|| panic!("expected source for {inst}.cnt"));
+            assert_eq!(loc.file_id, Some(FileId(3)));
+            assert_eq!(&sub_src[loc.offset..loc.offset + 3], "cnt");
+        }
+
+        // Generate-block scoped declarations resolve to their distinct declaration lines.
+        let gen_a_tmp = dummy_signal("tmp", "sv_top.gen_a.tmp");
+        let gen_b_tmp = dummy_signal("tmp", "sv_top.gen_b.tmp");
+        let loc_a = index
+            .resolve_signal_source(&gen_a_tmp, Some("sv_top"), None, &empty_docs)
+            .expect("gen_a.tmp source");
+        let loc_b = index
+            .resolve_signal_source(&gen_b_tmp, Some("sv_top"), None, &empty_docs)
+            .expect("gen_b.tmp source");
+        assert_ne!(
+            loc_a.line_1_based, loc_b.line_1_based,
+            "gen_a.tmp and gen_b.tmp should resolve to distinct source lines"
+        );
+
+        // Child module instantiated inside a generate block (`sv_top.gen_a.u_sub.delta`).
+        let gen_sub_delta = dummy_signal("delta", "sv_top.gen_a.u_sub.delta");
+        let loc_sub = index
+            .resolve_signal_source(&gen_sub_delta, Some("sv_top"), None, &empty_docs)
+            .expect("gen_a.u_sub.delta source");
+        assert_eq!(loc_sub.file_id, Some(FileId(3)));
+        assert_eq!(&sub_src[loc_sub.offset..loc_sub.offset + 5], "delta");
+
+        // Signedness tracking across ports, `int` locals, and child modules.
+        assert!(index.is_signal_signed(
+            &dummy_signal("sample_in", "sv_top.sample_in"),
+            Some("sv_top")
+        ));
+        assert!(index.is_signal_signed(
+            &dummy_signal("signed_cnt", "sv_top.signed_cnt"),
+            Some("sv_top")
+        ));
+        assert!(index.is_signal_signed(&gen_sub_delta, Some("sv_top")));
+        assert!(!index.is_signal_signed(&dummy_signal("a", "sv_top.a"), Some("sv_top")));
+    }
+
+    #[test]
+    fn sv_generate_local_shadows_module_scope_signedness_and_fsm_table() {
+        let child_src = r#"
+module child_shadow (
+    input logic clk
+);
+    logic [7:0] tmp;
+    logic [1:0] st;
+
+    generate
+        if (1) begin : gen_c
+            logic [7:0] tmp;
+            logic [1:0] st;
+        end
+    endgenerate
+endmodule
+"#;
+        let top_src = r#"
+module sv_shadow (
+    input logic clk
+);
+    typedef enum logic [1:0] { TOP_A = 2'd0, TOP_B = 2'd1 } top_state_t;
+    logic signed [7:0] tmp;
+    top_state_t st;
+
+    child_shadow u_child (.clk(clk));
+
+    generate
+        if (1) begin : gen_a
+            logic signed [7:0] tmp;
+            typedef enum logic [1:0] { GA_0 = 2'd0, GA_1 = 2'd1 } ga_t;
+            ga_t st;
+        end
+        if (1) begin : gen_b
+            logic [7:0] tmp;
+            logic [1:0] st;
+        end
+    endgenerate
+endmodule
+"#;
+        let index = ProjectWaveformIndex::from_sources(&[
+            SourceDocRef {
+                id: FileId(1),
+                path: Path::new("/proj/source/child_shadow.sv"),
+                language: Language::SystemVerilog,
+                text: child_src,
+            },
+            SourceDocRef {
+                id: FileId(2),
+                path: Path::new("/proj/source/sv_shadow.sv"),
+                language: Language::SystemVerilog,
+                text: top_src,
+            },
+        ]);
+
+        let top_tmp = dummy_signal("tmp", "sv_shadow.tmp");
+        let gen_a_tmp = dummy_signal("tmp", "sv_shadow.gen_a.tmp");
+        let gen_b_tmp = dummy_signal("tmp", "sv_shadow.gen_b.tmp");
+        let child_tmp = dummy_signal("tmp", "sv_shadow.u_child.tmp");
+        let child_gen_tmp = dummy_signal("tmp", "sv_shadow.u_child.gen_c.tmp");
+        assert!(index.is_signal_signed(&top_tmp, Some("sv_shadow")));
+        assert!(index.is_signal_signed(&gen_a_tmp, Some("sv_shadow")));
+        assert!(
+            !index.is_signal_signed(&gen_b_tmp, Some("sv_shadow")),
+            "unsigned generate-local `gen_b.tmp` must not inherit module-scope signed `tmp`"
+        );
+        assert!(
+            !index.is_signal_signed(&child_tmp, Some("sv_shadow")),
+            "unsigned child-module `u_child.tmp` must not inherit parent signed `tmp`"
+        );
+        assert!(
+            !index.is_signal_signed(&child_gen_tmp, Some("sv_shadow")),
+            "unsigned child generate-local `u_child.gen_c.tmp` must not inherit parent signed `tmp`"
+        );
+
+        let top_st = dummy_signal("st", "sv_shadow.st");
+        let gen_a_st = dummy_signal("st", "sv_shadow.gen_a.st");
+        let gen_b_st = dummy_signal("st", "sv_shadow.gen_b.st");
+        let child_st = dummy_signal("st", "sv_shadow.u_child.st");
+        let child_gen_st = dummy_signal("st", "sv_shadow.u_child.gen_c.st");
+        assert_eq!(
+            index
+                .resolve_fsm_table(&top_st, Some("sv_shadow"))
+                .and_then(|t| t.decode(0).map(str::to_owned)),
+            Some("TOP_A".to_owned())
+        );
+        assert_eq!(
+            index
+                .resolve_fsm_table(&gen_a_st, Some("sv_shadow"))
+                .and_then(|t| t.decode(1).map(str::to_owned)),
+            Some("GA_1".to_owned())
+        );
+        assert!(
+            index
+                .resolve_fsm_table(&gen_b_st, Some("sv_shadow"))
+                .is_none(),
+            "plain generate-local `gen_b.st` must not inherit module-scope enum `st`"
+        );
+        assert!(
+            index
+                .resolve_fsm_table(&child_st, Some("sv_shadow"))
+                .is_none(),
+            "plain child-module `u_child.st` must not inherit parent enum `st`"
+        );
+        assert!(
+            index
+                .resolve_fsm_table(&child_gen_st, Some("sv_shadow"))
+                .is_none(),
+            "plain child generate-local `u_child.gen_c.st` must not inherit parent enum `st`"
+        );
     }
 }

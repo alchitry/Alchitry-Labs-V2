@@ -438,8 +438,18 @@ fn child_has_probeable_port(
     }
 }
 
+/// Returns true when `node` represents a `generate for` loop block or arrayed instance
+/// that `sv_adapter::plan_sv_instrumentation` cannot currently tap into.
+fn is_unsupported_probe_container(node: &HierarchyNode) -> bool {
+    if node.is_generate_block {
+        node.instance_name.contains('[')
+    } else {
+        !node.array_dims.is_empty()
+    }
+}
+
 /// Finds all child module instances named `target_instance` directly under `node`
-/// or inside its active generate-block scopes, returning `(child_node, full_child_prefix)`.
+/// or inside its active non-loop generate-block scopes, returning `(child_node, full_child_prefix)`.
 fn find_child_instances_through_generate<'a>(
     node: &'a HierarchyNode,
     prefix: &str,
@@ -447,7 +457,7 @@ fn find_child_instances_through_generate<'a>(
     out: &mut Vec<(&'a HierarchyNode, String)>,
 ) {
     for child in &node.children {
-        if child.is_cycle {
+        if child.is_cycle || is_unsupported_probe_container(child) {
             continue;
         }
         let seg = child_instance_segment(child);
@@ -474,7 +484,7 @@ fn collect_matching_instance_paths(
     seen: &mut HashSet<String>,
     out: &mut Vec<String>,
 ) {
-    if node.is_cycle || depth > MAX_HIERARCHY_DEPTH {
+    if node.is_cycle || depth > MAX_HIERARCHY_DEPTH || is_unsupported_probe_container(node) {
         return;
     }
 
@@ -966,5 +976,73 @@ endmodule
         assert!(resolve_at(&fx, "source/sub_sv.sv", "localparam int OFFSET", 16).is_none());
         assert!(resolve_at(&fx, "source/sub_sv.sv", "int loop_idx", 5).is_none());
         assert!(resolve_at(&fx, "source/sub_sv.sv", "mem_arr[0]", 2).is_none());
+    }
+
+    #[test]
+    fn resolves_sv_packed_struct_fields_and_skips_arrayed_and_generate_for_instances() {
+        let leaf_sv = r#"
+module leaf_sv (
+    input  logic       clk,
+    output logic [7:0] out_val
+);
+    typedef struct packed {
+        logic [3:0] hdr;
+        logic [3:0] payload;
+    } pkt_t;
+
+    pkt_t cur_pkt;
+    always_ff @(posedge clk) begin
+        cur_pkt.hdr <= cur_pkt.payload;
+        cur_pkt.payload <= cur_pkt.hdr + 4'd1;
+    end
+    assign out_val = {cur_pkt.hdr, cur_pkt.payload};
+endmodule
+"#;
+        let top_sv = r#"
+module top_sv (
+    input  logic       clk,
+    output logic [7:0] led
+);
+    logic [7:0] ok_val;
+    logic [7:0] arr_val [0:1];
+    logic [7:0] loop_val [0:1];
+
+    leaf_sv u_ok (.clk(clk), .out_val(ok_val));
+    leaf_sv u_arr [0:1] (.clk(clk), .out_val(arr_val));
+
+    for (genvar i = 0; i < 2; i = i + 1) begin : g_loop
+        leaf_sv u_loop (.clk(clk), .out_val(loop_val[i]));
+    end
+
+    assign led = ok_val ^ arr_val[0] ^ loop_val[0];
+endmodule
+"#;
+        let fx = build_fixture(
+            &[("source/leaf_sv.sv", leaf_sv), ("source/top_sv.sv", top_sv)],
+            "top_sv",
+        );
+
+        // Clicking `.hdr` or `.payload` on packed struct resolves to the field path,
+        // and ONLY includes the supported non-arrayed, non-loop instance `u_ok`!
+        assert_eq!(
+            resolve_at(&fx, "source/leaf_sv.sv", "cur_pkt.hdr <=", 8).map(|t| t.paths),
+            Some(vec!["u_ok.cur_pkt.hdr".to_owned()])
+        );
+        assert_eq!(
+            resolve_at(&fx, "source/leaf_sv.sv", "cur_pkt.payload;", 9).map(|t| t.paths),
+            Some(vec!["u_ok.cur_pkt.payload".to_owned()])
+        );
+        // Clicking the whole struct still resolves to the struct itself under `u_ok` only.
+        assert_eq!(
+            resolve_at(&fx, "source/leaf_sv.sv", "cur_pkt.hdr <=", 2).map(|t| t.paths),
+            Some(vec!["u_ok.cur_pkt".to_owned()])
+        );
+        // Clicking `.out_val` on arrayed or generate-for instances in top_sv returns None.
+        assert!(resolve_at(&fx, "source/top_sv.sv", ".out_val(arr_val)", 2).is_none());
+        assert!(resolve_at(&fx, "source/top_sv.sv", ".out_val(loop_val[i])", 2).is_none());
+        assert_eq!(
+            resolve_at(&fx, "source/top_sv.sv", ".out_val(ok_val)", 2).map(|t| t.paths),
+            Some(vec!["u_ok.out_val".to_owned()])
+        );
     }
 }

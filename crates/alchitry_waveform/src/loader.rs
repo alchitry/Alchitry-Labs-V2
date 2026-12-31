@@ -257,6 +257,34 @@ fn collect_eager_root_signal_refs(
             }
         }
     }
+    let parent_is_hls = module_lookup.is_some_and(|l| l.is_hls);
+    if options.style == ScopeStyle::Testbench
+        && !options.ports.is_empty()
+        && let Some(dut_scope_ref) = select_testbench_dut_scope(
+            hierarchy,
+            root_scope,
+            parent_is_hls,
+            name_lookup,
+            options.ports,
+        )
+    {
+        let dut_scope = &hierarchy[dut_scope_ref];
+        let mut var_by_name: HashMap<&str, VarRef> = HashMap::new();
+        for var_ref in dut_scope.vars(hierarchy) {
+            let name = hierarchy[var_ref].name(hierarchy);
+            if !is_internal_simulator_var(name) {
+                var_by_name.entry(name).or_insert(var_ref);
+            }
+        }
+        for port in options.ports {
+            if let Some(&var_ref) = var_by_name
+                .get(port.sv_name.as_str())
+                .or_else(|| var_by_name.get(port.lucid_name.as_str()))
+            {
+                push_var(var_ref);
+            }
+        }
+    }
     out
 }
 
@@ -386,6 +414,22 @@ fn build_name_lookup(name_map: &NameMap) -> DesignNameLookup<'_> {
         };
         by_module.insert(module.sv_module.as_str(), lookup);
     }
+    for module in &name_map.sv_modules {
+        if by_module.contains_key(module.sv_module.as_str()) {
+            continue;
+        }
+        let mut by_sv_name = HashMap::new();
+        for signal in &module.signals {
+            by_sv_name.insert(signal.sv_name.as_str(), signal);
+        }
+        let lookup = ModuleNameLookup {
+            lucid_module: module.lucid_module.as_str(),
+            sv_module: module.sv_module.as_str(),
+            is_hls: false,
+            by_sv_name,
+        };
+        by_module.insert(module.sv_module.as_str(), lookup);
+    }
     DesignNameLookup { by_module }
 }
 
@@ -402,7 +446,7 @@ impl<'a> DesignNameLookup<'a> {
         }
         // VCD files omit module type names (`scope.component()` is None) and only
         // record instance names (e.g. `u_gcd` for `gcd__WIDTH_16`). Match such
-        // scopes by verifying that every mapped SV signal of a known module is
+        // scopes by verifying that mapped SV signals of a known module are
         // present in this scope (or in its synthetic `u_core` child for pipelines).
         if scope.component(hierarchy).is_none() {
             let scope_vars: HashSet<&str> = scope
@@ -418,28 +462,49 @@ impl<'a> DesignNameLookup<'a> {
                 .flat_map(|child_ref| hierarchy[child_ref].vars(hierarchy))
                 .map(|v| hierarchy[v].name(hierarchy))
                 .collect();
-            let mut best: Option<(usize, &ModuleNameLookup<'a>)> = None;
+            let mut best: Option<((bool, usize), &ModuleNameLookup<'a>)> = None;
             for lookup in self.by_module.values() {
                 if lookup.by_sv_name.is_empty() {
                     continue;
                 }
-                let all_present = lookup.by_sv_name.values().all(|sig| {
-                    scope_vars.contains(sig.sv_name.as_str())
-                        || (sig.kind == "Var" && core_vars.contains(sig.sv_name.as_str()))
-                });
-                if !all_present {
+                let mut direct_total = 0usize;
+                let mut matched = 0usize;
+                let mut distinctive = false;
+                for sig in lookup.by_sv_name.values() {
+                    // Signals declared inside nested `generate` blocks live in child VCD scopes,
+                    // not directly under this module's `scope_vars`.
+                    if sig.sv_name.contains('.') {
+                        continue;
+                    }
+                    direct_total += 1;
+                    let present = scope_vars.contains(sig.sv_name.as_str())
+                        || (sig.kind == "Var" && core_vars.contains(sig.sv_name.as_str()));
+                    if present {
+                        matched += 1;
+                        if sig.kind == "Var"
+                            || sig.sv_name.starts_with("_c_")
+                            || sig.sv_name.starts_with("D_")
+                            || !matches!(sig.lucid_name.as_str(), "clk" | "rst" | "in" | "out")
+                        {
+                            distinctive = true;
+                        }
+                    }
+                }
+                if direct_total == 0 || matched == 0 || !distinctive {
                     continue;
                 }
-                // Require at least one distinctive non-generic signal (or >= 3 matched signals)
-                // so tiny primitive cells like `std_reg` never false-match a user module.
-                let score = lookup.by_sv_name.len();
-                let distinctive = lookup.by_sv_name.values().any(|sig| {
-                    sig.kind == "Var"
-                        || sig.sv_name.starts_with("_c_")
-                        || sig.sv_name.starts_with("D_")
-                        || !matches!(sig.lucid_name.as_str(), "clk" | "rst" | "in" | "out")
-                });
-                if distinctive && best.is_none_or(|(best_score, _)| score > best_score) {
+                // Small modules require every direct signal to match (preventing tiny primitives
+                // like `std_reg` from false-matching user modules). Larger modules allow strong
+                // majority coverage (>= 3 matched and >= 60%) so SV modules still resolve when a
+                // simulator optimizes away an unused wire or omits a local variable from VCD.
+                let exact = matched == direct_total;
+                let matches_scope = if direct_total <= 3 {
+                    exact
+                } else {
+                    exact || (matched >= 3 && matched * 5 >= direct_total * 3)
+                };
+                let score = (exact, matched);
+                if matches_scope && best.is_none_or(|(best_score, _)| score > best_score) {
                     best = Some((score, lookup));
                 }
             }
@@ -638,13 +703,28 @@ fn build_root_groups(
         });
     }
 
-    // Submodules under root scope (collapsed by default -> decoded lazily on first access).
+    // Submodules under root scope (collapsed by default -> decoded lazily on first access,
+    // except a matched SV testbench DUT's Ports subgroup which is expanded and eagerly loaded).
     let parent_is_hls = module_lookup.is_some_and(|l| l.is_hls);
+    let dut_scope_for_ports = if options.style == ScopeStyle::Testbench && !options.ports.is_empty()
+    {
+        select_testbench_dut_scope(
+            hierarchy,
+            root_scope,
+            parent_is_hls,
+            name_lookup,
+            options.ports,
+        )
+    } else {
+        None
+    };
+
     let mut submodules = Vec::new();
     for child_scope_ref in root_scope.scopes(hierarchy) {
         if should_skip_hls_child_scope(hierarchy, child_scope_ref, parent_is_hls, name_lookup) {
             continue;
         }
+        let child_ports = (dut_scope_for_ports == Some(child_scope_ref)).then_some(options.ports);
         let child_group = build_submodule_group(
             wave,
             lazy_source,
@@ -653,18 +733,19 @@ fn build_root_groups(
             "sub",
             time_table_ps,
             name_lookup,
+            child_ports,
         );
         if !group_is_empty(&child_group) {
-            submodules.push(child_group);
+            submodules.push((child_scope_ref, child_group));
         }
     }
     if !submodules.is_empty() {
         // For SV testbenches that have a single DUT child and few top signals, show the DUT group
-        // right at top level (collapsed unless top has no signals) for super clean navigation.
+        // right at top level (collapsed unless top has no signals or ports were matched) for clean navigation.
         if options.style == ScopeStyle::Testbench {
             let expand_first = groups.first().is_none_or(|g| g.signals.is_empty());
-            for (idx, mut sub) in submodules.into_iter().enumerate() {
-                if idx == 0 && expand_first {
+            for (idx, (scope_ref, mut sub)) in submodules.into_iter().enumerate() {
+                if (idx == 0 && expand_first) || dut_scope_for_ports == Some(scope_ref) {
                     sub.default_expanded = true;
                 }
                 groups.push(sub);
@@ -675,12 +756,43 @@ fn build_root_groups(
                 label: "Submodules".to_owned(),
                 default_expanded: false,
                 signals: Vec::new(),
-                subgroups: submodules,
+                subgroups: submodules.into_iter().map(|(_, g)| g).collect(),
             });
         }
     }
 
     groups
+}
+
+fn select_testbench_dut_scope(
+    hierarchy: &Hierarchy,
+    root_scope: &Scope,
+    parent_is_hls: bool,
+    name_lookup: Option<&DesignNameLookup<'_>>,
+    ports: &[PortShape],
+) -> Option<ScopeRef> {
+    let mut best: Option<(ScopeRef, usize)> = None;
+    for child_scope_ref in root_scope.scopes(hierarchy) {
+        if should_skip_hls_child_scope(hierarchy, child_scope_ref, parent_is_hls, name_lookup) {
+            continue;
+        }
+        let child = &hierarchy[child_scope_ref];
+        let var_names: HashSet<&str> = child
+            .vars(hierarchy)
+            .map(|v| hierarchy[v].name(hierarchy))
+            .collect();
+        let matched = ports
+            .iter()
+            .filter(|port| {
+                var_names.contains(port.sv_name.as_str())
+                    || var_names.contains(port.lucid_name.as_str())
+            })
+            .count();
+        if matched > 0 && best.is_none_or(|(_, best_count)| matched > best_count) {
+            best = Some((child_scope_ref, matched));
+        }
+    }
+    best.map(|(scope, _)| scope)
 }
 
 fn should_skip_hls_child_scope(
@@ -768,6 +880,7 @@ fn append_hls_core_vars(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_submodule_group(
     wave: &wellen::simple::Waveform,
     lazy_source: &Arc<LazyWaveSource>,
@@ -776,6 +889,7 @@ fn build_submodule_group(
     id_prefix: &str,
     time_table_ps: &[u64],
     name_lookup: Option<&DesignNameLookup<'_>>,
+    dut_ports: Option<&[PortShape]>,
 ) -> WaveGroup {
     let hierarchy = wave.hierarchy();
     let scope = &hierarchy[scope_ref];
@@ -788,6 +902,7 @@ fn build_submodule_group(
     let group_id = format!("{id_prefix}/{scope_name}");
 
     let mut vars = Vec::new();
+    let mut var_by_name: HashMap<String, VarRef> = HashMap::new();
     let mut seen_names = HashSet::new();
     for var_ref in scope.vars(hierarchy) {
         let name = hierarchy[var_ref].name(hierarchy);
@@ -795,37 +910,143 @@ fn build_submodule_group(
             continue;
         }
         if seen_names.insert(name.to_owned()) {
+            var_by_name.insert(name.to_owned(), var_ref);
             vars.push(var_ref);
         }
     }
 
-    let empty = HashSet::new();
-    let mut signals = build_scope_signals(
-        wave,
-        Some(lazy_source),
-        &vars,
-        &empty,
-        &full_scope_path,
-        &group_id,
-        time_table_ps,
-        module_lookup,
-        true,
-    );
     let is_hls = module_lookup.is_some_and(|l| l.is_hls);
-    if is_hls {
-        append_hls_core_vars(
+    let mut signals = Vec::new();
+    let mut subgroups = Vec::new();
+
+    if let Some(ports) = dut_ports
+        && !ports.is_empty()
+    {
+        let mut consumed = HashSet::new();
+        let mut port_signals = Vec::new();
+        for port in ports {
+            let var_ref = var_by_name
+                .get(&port.sv_name)
+                .or_else(|| var_by_name.get(&port.lucid_name))
+                .copied();
+            let Some(var_ref) = var_ref else {
+                continue;
+            };
+            consumed.insert(var_ref);
+            let var = &hierarchy[var_ref];
+            let actual_bits = var.length(hierarchy).unwrap_or(port.bits).max(1);
+            let transitions = decode_signal(wave, var.signal_ref(), actual_bits, time_table_ps);
+            let mut role = match port.direction.as_str() {
+                "input" => SignalRole::Input,
+                "output" => SignalRole::Output,
+                "inout" => SignalRole::InOut,
+                _ => SignalRole::Internal,
+            };
+            let is_clock = actual_bits == 1 && is_clock_signal(&port.lucid_name, &transitions);
+            if is_clock {
+                role = SignalRole::Clock;
+            }
+            let default_radix = default_radix_for(actual_bits, port.signed);
+            let id = format!("{group_id}/ports/{}", port.lucid_name);
+            let full_path = format!("{full_scope_path}.{}", port.lucid_name);
+            // Only expand struct/array layouts when the waveform's actual bit width matches
+            // the default-parameter port layout (SV testbenches may override DUT parameters).
+            let children = if actual_bits == port.bits {
+                expand_layout_children(
+                    &id,
+                    &full_path,
+                    &port.lucid_name,
+                    &port.layout,
+                    0,
+                    port.bits,
+                    port.signed,
+                    role,
+                    &transitions,
+                )
+            } else {
+                Vec::new()
+            };
+            port_signals.push(WaveSignal {
+                id,
+                name: port.lucid_name.clone(),
+                full_path,
+                bits: actual_bits,
+                signed: port.signed,
+                role,
+                is_clock,
+                default_radix,
+                transitions,
+                children,
+            });
+        }
+        if !port_signals.is_empty() {
+            subgroups.push(WaveGroup {
+                id: format!("{group_id}/ports"),
+                label: "Ports".to_owned(),
+                default_expanded: true,
+                signals: port_signals,
+                subgroups: Vec::new(),
+            });
+        }
+        let mut internal_signals = build_scope_signals(
             wave,
             Some(lazy_source),
-            scope,
+            &vars,
+            &consumed,
+            &full_scope_path,
+            &format!("{group_id}/internal"),
+            time_table_ps,
+            module_lookup,
+            true,
+        );
+        if is_hls {
+            append_hls_core_vars(
+                wave,
+                Some(lazy_source),
+                scope,
+                &full_scope_path,
+                &format!("{group_id}/internal"),
+                time_table_ps,
+                module_lookup,
+                &mut internal_signals,
+            );
+        }
+        if !internal_signals.is_empty() {
+            subgroups.push(WaveGroup {
+                id: format!("{group_id}/internal"),
+                label: "Internal (DFF / Sig)".to_owned(),
+                default_expanded: false,
+                signals: internal_signals,
+                subgroups: Vec::new(),
+            });
+        }
+    } else {
+        let empty = HashSet::new();
+        signals = build_scope_signals(
+            wave,
+            Some(lazy_source),
+            &vars,
+            &empty,
             &full_scope_path,
             &group_id,
             time_table_ps,
             module_lookup,
-            &mut signals,
+            true,
         );
+        if is_hls {
+            append_hls_core_vars(
+                wave,
+                Some(lazy_source),
+                scope,
+                &full_scope_path,
+                &group_id,
+                time_table_ps,
+                module_lookup,
+                &mut signals,
+            );
+        }
     }
 
-    let mut subgroups = Vec::new();
     for child in scope.scopes(hierarchy) {
         if should_skip_hls_child_scope(hierarchy, child, is_hls, name_lookup) {
             continue;
@@ -838,6 +1059,7 @@ fn build_submodule_group(
             &group_id,
             time_table_ps,
             name_lookup,
+            None,
         );
         if !group_is_empty(&sub) {
             subgroups.push(sub);
@@ -903,7 +1125,8 @@ fn build_scope_signals(
         } else {
             role_from_var_and_map(var.direction(), mapped)
         };
-        let signed = false;
+        let signed =
+            mapped.is_some_and(|sig| sig.signed) || var.var_type() == wellen::VarType::Integer;
         let default_radix = default_radix_for(bits, signed);
 
         raw_signals.push(WaveSignal {

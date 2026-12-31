@@ -222,22 +222,24 @@ pub fn resolve_sv_probe_at_offset(path: &Path, text: &str, offset: usize) -> Opt
         }
     }
 
-    // 3. Reject if clicking the member name in `a.b` or `pkg::b` (where token is right after `.` or `::`).
-    if is_member_or_scope_rhs(&token) {
-        return None;
-    }
+    // 3. Reject package/scope right-hand side (`pkg::item`), and resolve struct member chains (`pkt.hdr`, `pkt.a.b`).
+    let (root_ident, target_path) = match resolve_member_chain(&token) {
+        MemberChain::ScopeRhs => return None,
+        MemberChain::Plain => (ident.clone(), ident),
+        MemberChain::FieldChain { root, full_path } => (root, full_path),
+    };
 
     // 4. Reject if shadowed by an enclosing procedural block / function / task / for-loop local decl.
-    if is_shadowed_by_local_sv_decl(&token, &ident) {
+    if is_shadowed_by_local_sv_decl(&token, &root_ident) {
         return None;
     }
 
-    // 5. Collect module-level declared ports/nets/variables and confirm `ident` is one of them.
+    // 5. Collect module-level declared ports/nets/variables and confirm the root signal is one of them.
     let module_signals = collect_module_signal_names(&module);
-    if module_signals.contains(&ident) {
+    if module_signals.contains(&root_ident) {
         return Some(SvProbeHit {
             module_name,
-            kind: SvLocalProbeKind::OwnSignal(ident),
+            kind: SvLocalProbeKind::OwnSignal(target_path),
         });
     }
 
@@ -264,16 +266,63 @@ fn clean_ident(token: &SyntaxToken) -> String {
     text.strip_prefix('\\').unwrap_or(text).to_owned()
 }
 
-fn is_member_or_scope_rhs(token: &SyntaxToken) -> bool {
+enum MemberChain {
+    Plain,
+    ScopeRhs,
+    FieldChain { root: String, full_path: String },
+}
+
+fn prev_non_trivia(token: &SyntaxToken) -> Option<SyntaxToken> {
     let mut prev = token.prev_token();
     while let Some(tok) = prev {
-        if tok.kind().is_trivia() {
-            prev = tok.prev_token();
-            continue;
+        if !tok.kind().is_trivia() {
+            return Some(tok);
         }
-        return matches!(tok.kind(), SyntaxKind::DOT | SyntaxKind::COLON_COLON);
+        prev = tok.prev_token();
     }
-    false
+    None
+}
+
+fn resolve_member_chain(token: &SyntaxToken) -> MemberChain {
+    let Some(first_prev) = prev_non_trivia(token) else {
+        return MemberChain::Plain;
+    };
+    if first_prev.kind() == SyntaxKind::COLON_COLON {
+        return MemberChain::ScopeRhs;
+    }
+    if first_prev.kind() != SyntaxKind::DOT {
+        return MemberChain::Plain;
+    }
+
+    let mut segments = vec![clean_ident(token)];
+    let mut dot = first_prev;
+    loop {
+        let Some(lhs) = prev_non_trivia(&dot) else {
+            return MemberChain::ScopeRhs;
+        };
+        if !matches!(lhs.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT) {
+            return MemberChain::ScopeRhs;
+        }
+        let seg = clean_ident(&lhs);
+        if seg.is_empty() {
+            return MemberChain::ScopeRhs;
+        }
+        segments.push(seg);
+        match prev_non_trivia(&lhs) {
+            Some(prev) if prev.kind() == SyntaxKind::DOT => {
+                dot = prev;
+            }
+            Some(prev) if prev.kind() == SyntaxKind::COLON_COLON => {
+                return MemberChain::ScopeRhs;
+            }
+            _ => break,
+        }
+    }
+
+    segments.reverse();
+    let root = segments[0].clone();
+    let full_path = segments.join(".");
+    MemberChain::FieldChain { root, full_path }
 }
 
 fn is_shadowed_by_local_sv_decl(token: &SyntaxToken, ident: &str) -> bool {
@@ -448,5 +497,53 @@ endmodule
         assert!(hit_at(src, "local_tmp = LIMIT", 2).is_none());
         assert!(hit_at(src, "module top", 8).is_none());
         assert!(hit_at(src, "u_sub (", 1).is_none());
+    }
+
+    #[test]
+    fn resolves_packed_struct_member_chains_and_rejects_package_scope_rhs() {
+        let src = r#"
+module top (
+    input logic clk,
+    output logic [3:0] out_hdr
+);
+    typedef struct packed {
+        logic [3:0] tag;
+    } inner_t;
+    typedef struct packed {
+        inner_t inner;
+        logic [3:0] hdr;
+    } pkt_t;
+
+    pkt_t pkt;
+
+    always_ff @(posedge clk) begin
+        pkt.hdr <= my_pkg::INIT_HDR;
+        pkt.inner.tag <= pkt.hdr;
+    end
+    assign out_hdr = pkt.inner.tag;
+endmodule
+"#;
+        assert_eq!(
+            hit_at(src, "pkt.hdr <=", 5),
+            Some(SvProbeHit {
+                module_name: "top".into(),
+                kind: SvLocalProbeKind::OwnSignal("pkt.hdr".into()),
+            })
+        );
+        assert_eq!(
+            hit_at(src, "pkt.inner.tag <=", 5),
+            Some(SvProbeHit {
+                module_name: "top".into(),
+                kind: SvLocalProbeKind::OwnSignal("pkt.inner".into()),
+            })
+        );
+        assert_eq!(
+            hit_at(src, "pkt.inner.tag <=", 11),
+            Some(SvProbeHit {
+                module_name: "top".into(),
+                kind: SvLocalProbeKind::OwnSignal("pkt.inner.tag".into()),
+            })
+        );
+        assert!(hit_at(src, "my_pkg::INIT_HDR", 10).is_none());
     }
 }

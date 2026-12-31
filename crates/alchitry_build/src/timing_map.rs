@@ -1142,6 +1142,7 @@ mod tests {
                             end: 23,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "cnt.q".to_owned(),
@@ -1151,6 +1152,7 @@ mod tests {
                             end: 53,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: vec![
@@ -1198,6 +1200,7 @@ mod tests {
                             end: 33,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "res.q".to_owned(),
@@ -1207,6 +1210,7 @@ mod tests {
                             end: 48,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: Vec::new(),
@@ -1308,6 +1312,7 @@ mod tests {
                         end: 48,
                         shape: None,
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: Vec::new(),
                     timing_constraints: Vec::new(),
@@ -1326,6 +1331,7 @@ mod tests {
                             end: 14,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "out".to_owned(),
@@ -1335,6 +1341,7 @@ mod tests {
                             end: 23,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: Vec::new(),
@@ -1354,6 +1361,7 @@ mod tests {
                             end: 55,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "out".to_owned(),
@@ -1363,6 +1371,7 @@ mod tests {
                             end: 63,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: vec![
@@ -1523,6 +1532,7 @@ mod tests {
                             end: 34,
                             shape: Some(nested_array_shape),
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "pmin.q".to_owned(),
@@ -1532,6 +1542,7 @@ mod tests {
                             end: 44,
                             shape: Some(p2d_shape),
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: Vec::new(),
@@ -1709,6 +1720,7 @@ mod tests {
                             end: 4,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "y".to_owned(),
@@ -1718,6 +1730,7 @@ mod tests {
                             end: 6,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: vec![],
@@ -1736,6 +1749,7 @@ mod tests {
                         end: 54,
                         shape: Some(SignalShape::Bits { width: 1 }),
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: vec![
                         InstanceName {
@@ -1782,6 +1796,7 @@ mod tests {
                             end: 179,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "acc".to_owned(),
@@ -1791,6 +1806,7 @@ mod tests {
                             end: 143,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: vec![],
@@ -1809,6 +1825,7 @@ mod tests {
                         end: 243,
                         shape: None,
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: vec![],
                     timing_constraints: vec![],
@@ -1826,6 +1843,7 @@ mod tests {
                         end: 89,
                         shape: None,
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: vec![],
                     timing_constraints: vec![],
@@ -1945,6 +1963,7 @@ mod tests {
                     end: 113,
                     shape: Some(SignalShape::Bits { width: 16 }),
                     dims: vec![16],
+                    signed: false,
                 }],
                 instances: Vec::new(),
                 timing_constraints: Vec::new(),
@@ -1981,6 +2000,7 @@ mod tests {
                         end: 45,
                         shape: Some(pkt_shape),
                         dims: vec![12],
+                        signed: false,
                     }],
                     instances: Vec::new(),
                     timing_constraints: Vec::new(),
@@ -1998,6 +2018,7 @@ mod tests {
                         end: 29,
                         shape: Some(SignalShape::Bits { width: 8 }),
                         dims: vec![8],
+                        signed: false,
                     }],
                     instances: vec![
                         InstanceName {
@@ -2113,6 +2134,7 @@ mod tests {
                     end: 94,
                     shape: Some(SignalShape::Bits { width: 16 }),
                     dims: vec![16],
+                    signed: false,
                 }],
                 instances: Vec::new(),
                 timing_constraints: Vec::new(),

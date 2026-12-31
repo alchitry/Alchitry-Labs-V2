@@ -846,6 +846,7 @@ mod tests {
                             end: 0,
                             shape: None,
                             dims: vec![8],
+                            signed: false,
                         },
                         lucid_sv::SignalName {
                             lucid_name: "state.q".into(),
@@ -855,6 +856,7 @@ mod tests {
                             end: 0,
                             shape: None,
                             dims: vec![4],
+                            signed: false,
                         },
                     ],
                     instances: Vec::new(),

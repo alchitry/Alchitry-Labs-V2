@@ -39,7 +39,7 @@ use alchitry_project::{
 };
 use alchitry_waveform::{MAX_EXPANDABLE_BIT_CHILDREN, ValueRadix, format_time_ps};
 use gpui_kit::{
-    base::{StyledExt as _, TestSupportExt as _},
+    base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
         ActiveTheme, Icon, IconName, Selectable as _, Sizable,
         dock::{BasePanel, Panel, PanelControl, PanelEvent, TabGroup},
@@ -77,7 +77,7 @@ use crate::{
 
 const RAM_DEPTH_OPTIONS: &[u32] = &[256, 512, 1024, 2048, 4096, 8192, 16384, 32768];
 const PRE_TRIGGER_PRESETS: &[u8] = &[0, 25, 50, 75, 90];
-const MAX_HIERARCHY_DEPTH: usize = 6;
+const MAX_HIERARCHY_DEPTH: usize = 32;
 const FULL_CAPTURE_WARN_BITS: u32 = 128;
 const BW_DANGER_PCT: f32 = 88.0;
 const BW_WARN_PCT: f32 = 65.0;
@@ -151,6 +151,7 @@ struct SignalTreeLeaf {
     kind_label: &'static str,
     width_hint: Option<String>,
     width_bits: Option<u32>,
+    unsupported_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -158,6 +159,7 @@ struct SignalTreeNode {
     node_id: String,
     instance_label: String,
     module_name: String,
+    unsupported_reason: Option<&'static str>,
     signals: Vec<SignalTreeLeaf>,
     children: Vec<SignalTreeNode>,
 }
@@ -167,6 +169,13 @@ struct ClockCandidate {
     full_path: String,
     kind_label: &'static str,
     likely_clock: bool,
+}
+
+#[derive(Clone, Debug)]
+struct ResetCandidate {
+    full_path: String,
+    kind_label: &'static str,
+    likely_reset: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -233,6 +242,8 @@ pub(crate) struct HardwareDebuggerPanel {
     clock_picker_scroll: SmoothScrollHandle,
     signal_filter_input: Entity<InputState>,
     signal_filter: String,
+    manual_probe_input: Entity<InputState>,
+    manual_probe_expr: String,
     cached_hierarchy_rev: u64,
     cached_signal_tree: Option<SignalTreeNode>,
     cached_live_constraints: Option<CachedLiveConstraints>,
@@ -384,6 +395,10 @@ impl HardwareDebuggerPanel {
             cx.new(|cx| InputState::new(window, cx).placeholder("Search 1-bit design signals…"));
         let signal_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter project signals…"));
+        let manual_probe_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add expression (e.g. mem[0], pkt.hdr, bus[7:0])…")
+        });
         let holdoff_input = cx.new(|cx| {
             let mut state = InputState::new(window, cx).placeholder("0");
             state.set_value("0", window, cx);
@@ -414,6 +429,20 @@ impl HardwareDebuggerPanel {
                     this.signal_filter = input.read(cx).value().to_string();
                     cx.notify();
                 }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &manual_probe_input,
+            window,
+            |this, input, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.manual_probe_expr = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.submit_manual_probe_expr(window, cx);
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
             },
         ));
         subscriptions.push(cx.subscribe_in(
@@ -471,6 +500,8 @@ impl HardwareDebuggerPanel {
             clock_picker_scroll: SmoothScrollHandle::default(),
             signal_filter_input,
             signal_filter: String::new(),
+            manual_probe_input,
+            manual_probe_expr: String::new(),
             cached_hierarchy_rev: u64::MAX,
             cached_signal_tree: None,
             cached_live_constraints: None,
@@ -678,6 +709,14 @@ impl HardwareDebuggerPanel {
         &mut self.config.domains[0]
     }
 
+    fn current_reset_signal(&self) -> Option<String> {
+        self.config
+            .domains
+            .first()
+            .and_then(|d| d.reset.clone())
+            .filter(|s| !s.trim().is_empty())
+    }
+
     fn set_clock_signal(&mut self, clock: String, cx: &mut Context<Self>) {
         let domain = self.ensure_primary_domain();
         if domain.clock != clock {
@@ -685,6 +724,31 @@ impl HardwareDebuggerPanel {
             domain.clock_freq_hz = None;
             self.save_debug_config(cx);
         }
+    }
+
+    fn set_reset_signal(&mut self, reset: Option<String>, cx: &mut Context<Self>) {
+        let normalized = reset.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let domain = self.ensure_primary_domain();
+        if domain.reset != normalized {
+            domain.reset = normalized;
+            self.save_debug_config(cx);
+        }
+    }
+
+    fn submit_manual_probe_expr(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_project_info().is_none() {
+            return;
+        }
+        let expr = self.manual_probe_expr.trim().to_owned();
+        if expr.is_empty() {
+            return;
+        }
+        self.add_probe_signal(expr, cx);
+        self.manual_probe_expr.clear();
+        self.manual_probe_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+        });
+        cx.notify();
     }
 
     fn save_debug_config(&mut self, cx: &mut Context<Self>) {
@@ -1846,7 +1910,7 @@ impl HardwareDebuggerPanel {
                 format_clock_freq_hz(hz)
             ),
             None if clock_timing_unknown => format!(
-                "Capture clock: {current_clock} (timing unknown) — constrain with FREQUENCY(...) in .acf or build to detect PLL/generated clocks"
+                "Capture clock: {current_clock} (timing unknown) — constrain in .acf/.xdc/.sdc or build to detect PLL/generated clocks"
             ),
             None => "Select capture clock from 1-bit signals in the design".to_owned(),
         };
@@ -1880,6 +1944,102 @@ impl HardwareDebuggerPanel {
                         cx.notify();
                     })),
             );
+
+        // 2. Optional Reset signal selector dropdown (`DebugProbeDomain.reset`)
+        let current_reset = self.current_reset_signal();
+        let reset_label = match current_reset.as_deref() {
+            Some(rst) => format!("Rst: {rst}"),
+            None => "Rst: None".to_owned(),
+        };
+        let reset_tooltip = match current_reset.as_deref() {
+            Some(rst) => format!(
+                "Capture domain reset: {rst} — click to change or clear (None uses auto reset)"
+            ),
+            None => {
+                "Optional capture domain reset signal (None lets the debugger core run without tapping a reset signal)"
+                    .to_owned()
+            }
+        };
+        let reset_candidates = self
+            .cached_signal_tree
+            .as_ref()
+            .map(collect_reset_candidates)
+            .unwrap_or_default();
+        let current_reset_for_menu = current_reset.clone();
+        let panel_for_reset = cx.entity();
+        let reset_picker = dropdown_button("dbg-reset-picker", reset_label, cx)
+            .small()
+            .flex_shrink_0()
+            .disabled_flat(clock_disabled)
+            .tooltip(reset_tooltip)
+            .dropdown_menu(move |mut menu, _, _| {
+                menu = menu.max_h(px(320.0)).scrollable(true);
+                let panel_clear = panel_for_reset.clone();
+                menu = menu.item(
+                    PopupMenuItem::new("None (auto)")
+                        .checked(current_reset_for_menu.is_none())
+                        .on_click(move |_, _, cx| {
+                            panel_clear.update(cx, |this, cx| {
+                                this.set_reset_signal(None, cx);
+                            });
+                        }),
+                );
+
+                let detected: Vec<&ResetCandidate> =
+                    reset_candidates.iter().filter(|c| c.likely_reset).collect();
+                let others: Vec<&ResetCandidate> = reset_candidates
+                    .iter()
+                    .filter(|c| !c.likely_reset)
+                    .collect();
+
+                if !detected.is_empty() {
+                    menu = menu
+                        .separator()
+                        .item(PopupMenuItem::new("Detected Resets").disabled(true));
+                    for cand in detected {
+                        let panel = panel_for_reset.clone();
+                        let path = cand.full_path.clone();
+                        let is_selected = current_reset_for_menu.as_deref() == Some(path.as_str());
+                        menu = menu.item(
+                            PopupMenuItem::new(format!(
+                                "{}  ({})",
+                                cand.full_path, cand.kind_label
+                            ))
+                            .checked(is_selected)
+                            .on_click(move |_, _, cx| {
+                                panel.update(cx, |this, cx| {
+                                    this.set_reset_signal(Some(path.clone()), cx);
+                                });
+                            }),
+                        );
+                    }
+                }
+
+                if !others.is_empty() {
+                    menu = menu
+                        .separator()
+                        .item(PopupMenuItem::new("Other 1-bit Signals").disabled(true));
+                    for cand in others {
+                        let panel = panel_for_reset.clone();
+                        let path = cand.full_path.clone();
+                        let is_selected = current_reset_for_menu.as_deref() == Some(path.as_str());
+                        menu = menu.item(
+                            PopupMenuItem::new(format!(
+                                "{}  ({})",
+                                cand.full_path, cand.kind_label
+                            ))
+                            .checked(is_selected)
+                            .on_click(move |_, _, cx| {
+                                panel.update(cx, |this, cx| {
+                                    this.set_reset_signal(Some(path.clone()), cx);
+                                });
+                            }),
+                        );
+                    }
+                }
+
+                menu
+            });
 
         // 3. RAM Depth single-select dropdown (NOT a multi-slider)
         let current_ram_depth = self.config.ram_depth;
@@ -2053,7 +2213,7 @@ impl HardwareDebuggerPanel {
                         .text_xs()
                         .text_color(theme.warning)
                         .child(format!(
-                            "Clock timing for '{current_clock}' is unknown — constrain it with FREQUENCY(...) in .acf (or build to detect PLL/generated clocks), otherwise captures will display in cycles."
+                            "Clock timing for '{current_clock}' is unknown — constrain it in .acf/.xdc/.sdc (or build to detect PLL/generated clocks), otherwise captures will display in cycles."
                         )),
                 )
         });
@@ -2086,6 +2246,7 @@ impl HardwareDebuggerPanel {
                 .p_2()
         };
         let selected_clock = self.current_clock_signal();
+        let selected_reset = current_reset.clone();
 
         if visible_tree_rows.is_empty() {
             tree_rows = tree_rows.child(
@@ -2094,7 +2255,7 @@ impl HardwareDebuggerPanel {
                     .text_xs()
                     .text_color(theme.muted_foreground)
                     .child(if project_info.is_none() {
-                        "Open a Lucid project to browse signals."
+                        "Open a project to browse signals."
                     } else {
                         "No matching signals in the current design hierarchy."
                     }),
@@ -2114,6 +2275,7 @@ impl HardwareDebuggerPanel {
                         signal_count,
                         child_count,
                         probed_count,
+                        unsupported_reason,
                     } => {
                         let idx = node_idx;
                         node_idx += 1;
@@ -2128,18 +2290,20 @@ impl HardwareDebuggerPanel {
                             (0, c) => format!("{c} inst"),
                             (s, c) => format!("{s} sig · {c} inst"),
                         };
-                        let collapsed_tooltip =
-                            if !show_summary || (has_distinct_type && !show_type) {
-                                let header = if has_distinct_type {
-                                    format!("{instance_label} : {module_name}")
-                                } else {
-                                    instance_label.clone()
-                                };
-                                Some(format!("{header} · {summary}"))
+                        let row_tooltip = if let Some(reason) = unsupported_reason {
+                            Some(reason.to_owned())
+                        } else if !show_summary || (has_distinct_type && !show_type) {
+                            let header = if has_distinct_type {
+                                format!("{instance_label} : {module_name}")
                             } else {
-                                None
+                                instance_label.clone()
                             };
-                        let show_right = probed_count > 0 || show_summary;
+                            Some(format!("{header} · {summary}"))
+                        } else {
+                            None
+                        };
+                        let show_right =
+                            probed_count > 0 || unsupported_reason.is_some() || show_summary;
                         let mut module_row = div()
                             .id(("dbg-tree-node", idx))
                             .test_support()
@@ -2179,7 +2343,11 @@ impl HardwareDebuggerPanel {
                                             .text_xs()
                                             .font_semibold()
                                             .whitespace_nowrap()
-                                            .text_color(theme.foreground)
+                                            .text_color(if unsupported_reason.is_some() {
+                                                theme.muted_foreground
+                                            } else {
+                                                theme.foreground
+                                            })
                                             .child(instance_label),
                                     )
                                     .when(show_type, |el| {
@@ -2200,6 +2368,18 @@ impl HardwareDebuggerPanel {
                                         .items_center()
                                         .gap_1p5()
                                         .flex_shrink_0()
+                                        .when(unsupported_reason.is_some(), |el| {
+                                            el.child(
+                                                div()
+                                                    .px_1p5()
+                                                    .rounded_sm()
+                                                    .bg(theme.warning.alpha(0.14))
+                                                    .text_xs()
+                                                    .whitespace_nowrap()
+                                                    .text_color(theme.warning)
+                                                    .child("unsupported"),
+                                            )
+                                        })
                                         .when(probed_count > 0, |el| {
                                             el.child(
                                                 div()
@@ -2224,7 +2404,7 @@ impl HardwareDebuggerPanel {
                                         }),
                                 )
                             });
-                        if let Some(tip) = collapsed_tooltip {
+                        if let Some(tip) = row_tooltip {
                             module_row = module_row
                                 .tooltip(move |window, cx| labs_tooltip(tip.clone(), window, cx));
                         }
@@ -2237,108 +2417,136 @@ impl HardwareDebuggerPanel {
                         width_hint,
                         depth,
                         checked,
+                        unsupported_reason,
                     } => {
                         let idx = sig_idx;
                         sig_idx += 1;
                         let is_clock = full_path == selected_clock;
+                        let is_reset = selected_reset.as_deref() == Some(full_path.as_str());
+                        let is_disabled = unsupported_reason.is_some() && !checked;
                         let check_path = full_path.clone();
                         let row_path = full_path;
-                        tree_rows = tree_rows.child(
-                            div()
-                                .id(("dbg-signal-row", idx))
-                                .test_support()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
-                                .pl(px(depth as f32 * 16.0 + 20.0))
-                                .pr_2()
-                                .py_0p5()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .hover(move |el| el.bg(hover_bg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.set_probe_signal_selected(&row_path, !checked, cx);
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .flex_shrink_0()
-                                        .child(
-                                            Checkbox::new(("dbg-signal-check", idx))
-                                                .checked(checked)
-                                                .accessibility_label(format!(
-                                                    "Probe signal {check_path}"
-                                                ))
-                                                .on_click(cx.listener(
-                                                    move |this, next_checked: &bool, _, cx| {
-                                                        cx.stop_propagation();
+                        let mut signal_row = div()
+                            .id(("dbg-signal-row", idx))
+                            .test_support()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pl(px(depth as f32 * 16.0 + 20.0))
+                            .pr_2()
+                            .py_0p5()
+                            .rounded_sm()
+                            .when(is_disabled, |el| el.opacity(0.55))
+                            .when(!is_disabled, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |el| el.bg(hover_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_probe_signal_selected(&row_path, !checked, cx);
+                                    }))
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Checkbox::new(("dbg-signal-check", idx))
+                                            .checked(checked)
+                                            .disabled(is_disabled)
+                                            .accessibility_label(format!(
+                                                "Probe signal {check_path}"
+                                            ))
+                                            .on_click(cx.listener(
+                                                move |this, next_checked: &bool, _, cx| {
+                                                    cx.stop_propagation();
+                                                    if !is_disabled || !*next_checked {
                                                         this.set_probe_signal_selected(
                                                             &check_path,
                                                             *next_checked,
                                                             cx,
                                                         );
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .flex_shrink_0()
-                                                .font_family(theme.mono_font_family.clone())
-                                                .text_xs()
-                                                .child(
-                                                    div()
-                                                        .whitespace_nowrap()
-                                                        .text_color(if checked {
-                                                            theme.primary
-                                                        } else {
-                                                            theme.foreground
-                                                        })
-                                                        .child(local_name),
-                                                )
-                                                .children(width_hint.map(|w| {
-                                                    div()
-                                                        .whitespace_nowrap()
-                                                        .text_color(theme.muted_foreground)
-                                                        .child(w)
-                                                })),
-                                        )
-                                        .when(is_clock, |el| {
-                                            let badge_color = if clock_timing_unknown {
-                                                theme.warning
-                                            } else {
-                                                theme.primary
-                                            };
-                                            el.child(
+                                                    }
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_shrink_0()
+                                            .font_family(theme.mono_font_family.clone())
+                                            .text_xs()
+                                            .child(
                                                 div()
-                                                    .flex_shrink_0()
-                                                    .px_1()
-                                                    .rounded_sm()
-                                                    .bg(badge_color.alpha(0.14))
-                                                    .text_xs()
                                                     .whitespace_nowrap()
-                                                    .text_color(badge_color)
-                                                    .child("clock"),
+                                                    .text_color(if unsupported_reason.is_some() {
+                                                        theme.muted_foreground
+                                                    } else if checked {
+                                                        theme.primary
+                                                    } else {
+                                                        theme.foreground
+                                                    })
+                                                    .child(local_name),
                                             )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .px_1()
-                                        .rounded_sm()
-                                        .bg(theme.muted.alpha(0.55))
-                                        .text_xs()
-                                        .whitespace_nowrap()
-                                        .text_color(theme.muted_foreground)
-                                        .flex_shrink_0()
-                                        .child(kind_label),
-                                ),
-                        );
+                                            .children(width_hint.map(|w| {
+                                                div()
+                                                    .whitespace_nowrap()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child(w)
+                                            })),
+                                    )
+                                    .when(is_clock, |el| {
+                                        let badge_color = if clock_timing_unknown {
+                                            theme.warning
+                                        } else {
+                                            theme.primary
+                                        };
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(badge_color.alpha(0.14))
+                                                .text_xs()
+                                                .whitespace_nowrap()
+                                                .text_color(badge_color)
+                                                .child("clock"),
+                                        )
+                                    })
+                                    .when(is_reset, |el| {
+                                        el.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .px_1()
+                                                .rounded_sm()
+                                                .bg(theme.info.alpha(0.14))
+                                                .text_xs()
+                                                .whitespace_nowrap()
+                                                .text_color(theme.info)
+                                                .child("reset"),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .bg(theme.muted.alpha(0.55))
+                                    .text_xs()
+                                    .whitespace_nowrap()
+                                    .text_color(theme.muted_foreground)
+                                    .flex_shrink_0()
+                                    .child(kind_label),
+                            );
+                        if let Some(reason) = unsupported_reason {
+                            signal_row = signal_row.tooltip(move |window, cx| {
+                                labs_tooltip(reason.to_owned(), window, cx)
+                            });
+                        }
+                        tree_rows = tree_rows.child(signal_row);
                     }
                 }
             }
@@ -2449,7 +2657,7 @@ impl HardwareDebuggerPanel {
                     .p_4()
                     .text_xs()
                     .text_color(theme.muted_foreground)
-                    .child("Check signals in Project Signals to add probes."),
+                    .child("Check signals in Project Signals or enter a probe expression above (e.g. mem[0], pkt.hdr, bus[7:0], bus[0 +: 4])."),
             );
         } else {
             for (idx, sig) in selected_signals.iter().enumerate() {
@@ -2546,6 +2754,8 @@ impl HardwareDebuggerPanel {
             None
         };
 
+        let manual_add_disabled =
+            project_info.is_none() || self.manual_probe_expr.trim().is_empty();
         let right_pane = div()
             .id("dbg-setup-selected-pane")
             .test_support()
@@ -2609,6 +2819,34 @@ impl HardwareDebuggerPanel {
                                     }),
                                 ))
                             }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2p5()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .bg(theme.background)
+                    .child(reset_picker)
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(text_input(&self.manual_probe_input)),
+                    )
+                    .child(
+                        secondary_button("dbg-add-manual-probe", "Add", cx)
+                            .small()
+                            .disabled_flat(manual_add_disabled)
+                            .tooltip("Add a hierarchical signal or SV slice/member expression (e.g. mem[0], pkt.hdr, bus[7:0], bus[0 +: 4])")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_manual_probe_expr(window, cx);
+                            })),
                     ),
             )
             .child(
@@ -4484,13 +4722,41 @@ pub(crate) fn default_clock_signal_for_project(
 fn collect_clock_candidates(node: &SignalTreeNode) -> Vec<ClockCandidate> {
     fn walk(node: &SignalTreeNode, out: &mut Vec<ClockCandidate>) {
         for sig in &node.signals {
-            if sig.width_bits == Some(1) {
-                let lower = sig.local_name.to_ascii_lowercase();
-                let likely_clock = lower.contains("clk") || lower.contains("clock");
+            if sig.unsupported_reason.is_some() {
+                continue;
+            }
+            let lower = sig.local_name.to_ascii_lowercase();
+            let likely_clock = lower.contains("clk") || lower.contains("clock");
+            if sig.width_bits == Some(1) || (sig.width_bits.is_none() && likely_clock) {
                 out.push(ClockCandidate {
                     full_path: sig.full_path.clone(),
                     kind_label: sig.kind_label,
                     likely_clock,
+                });
+            }
+        }
+        for child in &node.children {
+            walk(child, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(node, &mut out);
+    out
+}
+
+fn collect_reset_candidates(node: &SignalTreeNode) -> Vec<ResetCandidate> {
+    fn walk(node: &SignalTreeNode, out: &mut Vec<ResetCandidate>) {
+        for sig in &node.signals {
+            if sig.unsupported_reason.is_some() {
+                continue;
+            }
+            let lower = sig.local_name.to_ascii_lowercase();
+            let likely_reset = lower.contains("rst") || lower.contains("reset");
+            if sig.width_bits == Some(1) || (sig.width_bits.is_none() && likely_reset) {
+                out.push(ResetCandidate {
+                    full_path: sig.full_path.clone(),
+                    kind_label: sig.kind_label,
+                    likely_reset,
                 });
             }
         }
@@ -4513,6 +4779,7 @@ enum VisibleSignalTreeRow {
         signal_count: usize,
         child_count: usize,
         probed_count: usize,
+        unsupported_reason: Option<&'static str>,
     },
     Signal {
         local_name: String,
@@ -4521,6 +4788,7 @@ enum VisibleSignalTreeRow {
         width_hint: Option<String>,
         depth: usize,
         checked: bool,
+        unsupported_reason: Option<&'static str>,
     },
 }
 
@@ -4531,9 +4799,30 @@ fn build_signal_tree(
     documents: &crate::services::document::DocumentStore,
     hierarchy: &DesignHierarchy,
 ) -> Option<SignalTreeNode> {
+    build_signal_tree_inner(node, prefix, depth, None, documents, hierarchy)
+}
+
+fn build_signal_tree_inner(
+    node: &HierarchyNode,
+    prefix: &str,
+    depth: usize,
+    inherited_unsupported: Option<&'static str>,
+    documents: &crate::services::document::DocumentStore,
+    hierarchy: &DesignHierarchy,
+) -> Option<SignalTreeNode> {
     if node.is_cycle || depth > MAX_HIERARCHY_DEPTH {
         return None;
     }
+
+    let unsupported_reason = inherited_unsupported.or_else(|| {
+        if node.is_generate_block && node.instance_name.contains('[') {
+            Some("Tapping signals inside `generate for` loop instances is not yet supported.")
+        } else if !node.is_generate_block && !node.array_dims.is_empty() {
+            Some("Tapping signals inside arrayed instances is not yet supported.")
+        } else {
+            None
+        }
+    });
 
     let mut signals = Vec::new();
     let mut seen_local = HashSet::new();
@@ -4563,6 +4852,11 @@ fn build_signal_tree(
             collect_sv_fallback_signal_leaves(&sv_sigs, prefix, &mut seen_local, &mut signals);
         }
     }
+    if let Some(reason) = unsupported_reason {
+        for sig in &mut signals {
+            sig.unsupported_reason = Some(reason);
+        }
+    }
 
     let mut children = Vec::new();
     for child in &node.children {
@@ -4576,9 +4870,14 @@ fn build_signal_tree(
         } else {
             format!("{prefix}.{seg}")
         };
-        if let Some(child_node) =
-            build_signal_tree(child, &next_prefix, depth + 1, documents, hierarchy)
-        {
+        if let Some(child_node) = build_signal_tree_inner(
+            child,
+            &next_prefix,
+            depth + 1,
+            unsupported_reason,
+            documents,
+            hierarchy,
+        ) {
             children.push(child_node);
         }
     }
@@ -4604,6 +4903,7 @@ fn build_signal_tree(
         node_id: prefix.to_owned(),
         instance_label,
         module_name,
+        unsupported_reason,
         signals,
         children,
     })
@@ -4766,6 +5066,7 @@ fn collect_module_signal_leaves(
                 kind_label: item.kind_label,
                 width_hint,
                 width_bits,
+                unsupported_reason: None,
             });
         }
     }
@@ -4790,6 +5091,7 @@ fn collect_hierarchy_signal_leaves(
                 kind_label: item.kind_label,
                 width_hint: item.width_label.clone(),
                 width_bits: item.width_bits,
+                unsupported_reason: None,
             });
         }
     }
@@ -4814,6 +5116,7 @@ fn collect_sv_fallback_signal_leaves(
                 kind_label: item.kind.label(),
                 width_hint: item.width_label.clone(),
                 width_bits: item.width_bits,
+                unsupported_reason: None,
             });
         }
     }
@@ -4872,6 +5175,7 @@ fn flatten_visible_signal_tree(
         signal_count: node.signals.len(),
         child_count: node.children.len(),
         probed_count: count_tree_probed(node, selected_paths),
+        unsupported_reason: node.unsupported_reason,
     });
 
     if !expanded {
@@ -4892,6 +5196,7 @@ fn flatten_visible_signal_tree(
             width_hint: sig.width_hint.clone(),
             depth,
             checked: selected_paths.contains(&sig.full_path),
+            unsupported_reason: sig.unsupported_reason,
         });
     }
 
@@ -5271,6 +5576,8 @@ endmodule
         assert_eq!(widths.get("led"), Some(&8));
         assert_eq!(widths.get("u_sub.y"), Some(&6));
         assert_eq!(widths.get("u_sub.cur_pkt"), Some(&12));
+        assert_eq!(widths.get("u_sub.cur_pkt.hdr"), Some(&4));
+        assert_eq!(widths.get("u_sub.cur_pkt.data"), Some(&8));
         assert_eq!(widths.get("u_sub.div_clk"), Some(&1));
         assert_eq!(widths.get("u_sub.u_leaf.acc.q"), Some(&6));
         // Unpacked array must not appear in the probeable signal tree
@@ -5282,5 +5589,168 @@ endmodule
         assert!(clock_paths.contains(&"u_sub.div_clk"), "{clock_paths:?}");
         assert!(!clock_paths.contains(&"led"), "{clock_paths:?}");
         assert!(!clock_paths.contains(&"u_sub.cur_pkt"), "{clock_paths:?}");
+    }
+
+    #[test]
+    fn annotates_unsupported_arrayed_and_generate_for_nodes_supports_deep_hierarchy_and_typedef_clocks()
+     {
+        use std::path::PathBuf;
+
+        use alchitry_project::Language;
+
+        use super::{
+            SignalTreeLeaf, SignalTreeNode, build_signal_tree, collect_clock_candidates,
+            collect_reset_candidates,
+        };
+        use crate::services::document::DocumentStore;
+
+        // 1. Deep 8-level hierarchy (exceeds previous limit of 6) + arrayed & generate-for children.
+        let mut sources: Vec<(String, String)> = Vec::new();
+        sources.push((
+            "source/lvl8.sv".to_owned(),
+            "module lvl8(input logic clk, input logic rst_n, output logic y); assign y = clk ^ rst_n; endmodule\n".to_owned(),
+        ));
+        for level in (1..=7).rev() {
+            let next = level + 1;
+            sources.push((
+                format!("source/lvl{level}.sv"),
+                format!(
+                    "module lvl{level}(input logic clk, input logic rst_n, output logic y);\n\
+                     lvl{next} u_l{next} (.clk(clk), .rst_n(rst_n), .y(y));\n\
+                     endmodule\n"
+                ),
+            ));
+        }
+        sources.push((
+            "source/top_deep.sv".to_owned(),
+            r#"module top_deep (
+    input  logic clk,
+    input  logic rst_n,
+    output logic y
+);
+    logic y_deep;
+    logic y_arr [0:1];
+    logic y_loop [0:1];
+
+    lvl1 u_l1 (.clk(clk), .rst_n(rst_n), .y(y_deep));
+    lvl8 u_arr [0:1] (.clk(clk), .rst_n(rst_n), .y(y_arr));
+    for (genvar i = 0; i < 2; i = i + 1) begin : g_loop
+        lvl8 u_loop (.clk(clk), .rst_n(rst_n), .y(y_loop[i]));
+    end
+    assign y = y_deep ^ y_arr[0] ^ y_loop[0];
+endmodule
+"#
+            .to_owned(),
+        ));
+
+        let mut ws = Workspace::new_empty();
+        let mut docs = DocumentStore::default();
+        for (path, text) in &sources {
+            let id = ws.upsert_file(path, text, FileRole::Source).unwrap();
+            docs.insert_for_test(
+                id,
+                PathBuf::from(path),
+                text.clone(),
+                Language::SystemVerilog,
+                FileRole::Source,
+                false,
+            );
+        }
+        ws.set_top(Some("top_deep".to_owned()));
+
+        let hierarchy = ws.design_hierarchy_with_resolved_widths();
+        let root = hierarchy.root.as_ref().expect("root");
+        let tree = build_signal_tree(root, "", 0, &docs, &hierarchy).expect("signal tree");
+
+        // Depth 8 leaf is present in the signal tree!
+        let mut widths = std::collections::HashMap::new();
+        super::collect_signal_widths(&tree, &mut widths);
+        assert_eq!(
+            widths.get("u_l1.u_l2.u_l3.u_l4.u_l5.u_l6.u_l7.u_l8.y"),
+            Some(&1),
+            "expected 8-deep hierarchy signal to be indexed"
+        );
+
+        // Arrayed and generate-for subtrees are annotated as unsupported and excluded from
+        // clock/reset candidate pickers.
+        let arr_node = tree
+            .children
+            .iter()
+            .find(|c| c.instance_label == "u_arr[0]")
+            .expect("arrayed node present for inspection");
+        assert!(arr_node.unsupported_reason.is_some());
+        assert!(
+            arr_node
+                .signals
+                .iter()
+                .all(|s| s.unsupported_reason.is_some())
+        );
+
+        let loop_node = tree
+            .children
+            .iter()
+            .find(|c| c.instance_label.starts_with("g_loop["))
+            .expect("generate-for node present for inspection");
+        assert!(loop_node.unsupported_reason.is_some());
+        assert!(
+            loop_node
+                .children
+                .iter()
+                .all(|c| c.unsupported_reason.is_some())
+        );
+
+        let clocks = collect_clock_candidates(&tree);
+        assert!(clocks.iter().any(|c| c.full_path == "clk"));
+        assert!(!clocks.iter().any(|c| c.full_path.starts_with("u_arr[0]")));
+        assert!(!clocks.iter().any(|c| c.full_path.starts_with("g_loop[")));
+
+        let resets = collect_reset_candidates(&tree);
+        assert!(
+            resets
+                .iter()
+                .any(|c| c.full_path == "rst_n" && c.likely_reset)
+        );
+        assert!(!resets.iter().any(|c| c.full_path.starts_with("u_arr[0]")));
+
+        // 2. Typedef'd unknown-width clock/reset candidates are still offered in CST fallback.
+        let synthetic_tree = SignalTreeNode {
+            node_id: String::new(),
+            instance_label: "top".to_owned(),
+            module_name: "top".to_owned(),
+            unsupported_reason: None,
+            signals: vec![
+                SignalTreeLeaf {
+                    local_name: "sys_clk".to_owned(),
+                    full_path: "sys_clk".to_owned(),
+                    kind_label: "in",
+                    width_hint: Some("clk_t".to_owned()),
+                    width_bits: None,
+                    unsupported_reason: None,
+                },
+                SignalTreeLeaf {
+                    local_name: "sys_rst".to_owned(),
+                    full_path: "sys_rst".to_owned(),
+                    kind_label: "in",
+                    width_hint: Some("rst_t".to_owned()),
+                    width_bits: None,
+                    unsupported_reason: None,
+                },
+                SignalTreeLeaf {
+                    local_name: "data_bus".to_owned(),
+                    full_path: "data_bus".to_owned(),
+                    kind_label: "in",
+                    width_hint: Some("bus_t".to_owned()),
+                    width_bits: None,
+                    unsupported_reason: None,
+                },
+            ],
+            children: Vec::new(),
+        };
+        let fallback_clocks = collect_clock_candidates(&synthetic_tree);
+        assert_eq!(fallback_clocks.len(), 1);
+        assert_eq!(fallback_clocks[0].full_path, "sys_clk");
+        let fallback_resets = collect_reset_candidates(&synthetic_tree);
+        assert_eq!(fallback_resets.len(), 1);
+        assert_eq!(fallback_resets[0].full_path, "sys_rst");
     }
 }

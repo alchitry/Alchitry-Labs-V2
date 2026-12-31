@@ -176,6 +176,7 @@ pub(super) fn module_signals(
                 end: declaration.end,
                 shape,
                 dims,
+                signed: declaration.signed,
             }
         })
         .collect::<Vec<_>>();

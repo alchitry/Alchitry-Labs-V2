@@ -67,6 +67,7 @@ pub struct SvTimingSignal {
     pub end: u32,
     pub dims: Vec<u32>,
     pub shape: Option<SvTimingShape>,
+    pub signed: bool,
 }
 
 /// Child instantiation recorded for a SystemVerilog module in the unified build timing map.
@@ -518,12 +519,13 @@ pub fn extract_sv_timing_info(
             {
                 if let Some(shapes) = session
                     .as_ref()
-                    .map(|s| s.signal_shapes_for_module(&info.name))
+                    .map(|s| s.signal_shapes_and_signed_for_module(&info.name))
                 {
                     for sig in &mut info.signals {
-                        if let Some((dims, shape)) = shapes.get(&sig.name) {
+                        if let Some((dims, shape, signed)) = shapes.get(&sig.name) {
                             sig.dims = dims.clone();
                             sig.shape = Some(shape.clone());
+                            sig.signed = *signed;
                         }
                     }
                 }
@@ -609,6 +611,10 @@ fn extract_module_timing_info(module: &ast::ModuleDecl, file: &Path) -> Option<S
                 continue;
             }
             let range = convert_range(name_tok.text_range());
+            let signed = port
+                .data_type()
+                .map(|d| d.syntax().text().to_string())
+                .is_some_and(|ty| crate::signals::is_syntactically_signed_type(&ty));
             ports.insert(name.clone());
             push_or_update_signal(
                 &mut signals,
@@ -620,6 +626,7 @@ fn extract_module_timing_info(module: &ast::ModuleDecl, file: &Path) -> Option<S
                     end: u32::from(range.end()),
                     dims: Vec::new(),
                     shape: None,
+                    signed,
                 },
             );
             collect_node_cdc_attrs(
@@ -695,6 +702,9 @@ fn push_or_update_signal(
         if signals[existing].kind == "Port" && sig.kind != "Port" {
             signals[existing].kind = sig.kind;
         }
+        if sig.signed {
+            signals[existing].signed = true;
+        }
     } else {
         let idx = signals.len();
         indices.insert(sig.name.clone(), idx);
@@ -716,6 +726,10 @@ fn collect_timing_item(
 ) {
     match item {
         ast::Item::PortDecl(port_decl) => {
+            let signed = port_decl
+                .data_type()
+                .map(|d| d.syntax().text().to_string())
+                .is_some_and(|ty| crate::signals::is_syntactically_signed_type(&ty));
             let mut names = Vec::new();
             for decl in port_decl.declarators() {
                 if let Some(tok) = decl.name() {
@@ -735,6 +749,7 @@ fn collect_timing_item(
                             end: u32::from(range.end()),
                             dims: Vec::new(),
                             shape: None,
+                            signed,
                         },
                     );
                     names.push(name);
@@ -759,6 +774,10 @@ fn collect_timing_item(
                 return;
             }
             let kind = var_decl_signal_kind(var_decl.syntax());
+            let signed = var_decl
+                .data_type()
+                .map(|d| d.syntax().text().to_string())
+                .is_some_and(|ty| crate::signals::is_syntactically_signed_type(&ty));
             let mut names = Vec::new();
             for decl in var_decl.declarators() {
                 if let Some(tok) = decl.name() {
@@ -783,6 +802,7 @@ fn collect_timing_item(
                             end: u32::from(range.end()),
                             dims: Vec::new(),
                             shape: None,
+                            signed,
                         },
                     );
                     names.push(full_name);

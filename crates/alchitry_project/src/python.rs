@@ -125,11 +125,23 @@ pub(crate) fn python_completions(
     workspace.refresh_sv_analysis();
     let externals = workspace.sync_external_modules();
     workspace.sync_lucid_project_inputs(externals);
-    let modules = python_module_info(workspace);
     let project_top = workspace.top().map(str::to_owned);
     let tokens = tokenize(&file.text);
     let imports = find_imports(&tokens);
     let cursor = (u32::from(offset) as usize).min(file.text.len());
+    let dut_target_at_cursor = test_function_at_cursor(
+        &tokens,
+        &imports,
+        &file.text,
+        cursor,
+        project_top.as_deref(),
+    );
+    let sv_targets = dut_target_at_cursor
+        .as_ref()
+        .and_then(|(_, target)| target.clone())
+        .into_iter()
+        .collect::<HashSet<String>>();
+    let modules = python_module_info(workspace, Some(&sv_targets));
     let mut completions = Vec::new();
 
     if let Some((segments, current_segment)) = target_call_at_cursor(&tokens, &imports, cursor) {
@@ -199,8 +211,7 @@ pub(crate) fn python_completions(
         }
     }
 
-    if let Some((function, target_name)) =
-        test_function_at_cursor(&tokens, &imports, &file.text, cursor, workspace.top())
+    if let Some((function, target_name)) = dut_target_at_cursor
         && let Some(dut) = function.first_parameter.as_deref()
         && has_receiver_dot_before_cursor(&file.text, cursor, dut)
         && let Some(target) = target_name.and_then(|name| modules.get(&name))
@@ -234,14 +245,39 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
     }
     let externals = workspace.sync_external_modules();
     workspace.sync_lucid_project_inputs(externals);
-    let modules = python_module_info(workspace);
     let project_top = workspace.top().map(str::to_owned);
-    let mut diagnostics = Vec::new();
-
+    let mut parsed_files = Vec::with_capacity(files.len());
+    let mut referenced_targets = HashSet::new();
     for file in files {
         let tokens = tokenize(&file.text);
         let imports = find_imports(&tokens);
         let functions = find_functions(&tokens);
+        for function in &functions {
+            let mut explicit_target = false;
+            for decorator in &function.decorators {
+                if is_target_decorator(&decorator.path, &imports)
+                    && let Some((module_name, _)) = decorator_module_arg(decorator)
+                {
+                    referenced_targets.insert(module_name);
+                    explicit_target = true;
+                }
+            }
+            if !explicit_target
+                && function
+                    .decorators
+                    .iter()
+                    .any(|decorator| is_test_decorator(&decorator.path, &imports))
+                && let Some(top) = &project_top
+            {
+                referenced_targets.insert(top.clone());
+            }
+        }
+        parsed_files.push((file, tokens, imports, functions));
+    }
+    let modules = python_module_info(workspace, Some(&referenced_targets));
+    let mut diagnostics = Vec::new();
+
+    for (file, tokens, imports, functions) in parsed_files {
         let has_test = functions.iter().any(|function| {
             function
                 .decorators
@@ -420,8 +456,28 @@ pub(crate) fn check_static(workspace: &mut Workspace, files: &[PythonSource]) ->
     diagnostics
 }
 
-fn python_module_info(workspace: &Workspace) -> HashMap<String, TargetInfo> {
+fn python_module_info(
+    workspace: &Workspace,
+    elaborate_sv_targets: Option<&HashSet<String>>,
+) -> HashMap<String, TargetInfo> {
     let index = project_index(&workspace.db, workspace.project);
+    let needs_sv_session = index.modules.iter().any(|(name, module)| match module {
+        ModuleRef::External(external) => {
+            let targeted = elaborate_sv_targets.is_none_or(|targets| targets.contains(name));
+            targeted
+                && !external
+                    .location(&workspace.db)
+                    .and_then(|(file_id, _)| workspace.file(file_id))
+                    .is_some_and(|file| file.role == FileRole::Primitive)
+        }
+        ModuleRef::Lucid(_) => false,
+    });
+    let sv_session = if needs_sv_session {
+        workspace.sv_elaboration_session()
+    } else {
+        None
+    };
+
     let mut modules = HashMap::new();
     for (name, module) in &index.modules {
         let mut info = TargetInfo::default();
@@ -476,10 +532,10 @@ fn python_module_info(workspace: &Workspace) -> HashMap<String, TargetInfo> {
                 }
             }
             ModuleRef::External(external) => {
-                info.is_primitive = external
+                let file_entry = external
                     .location(&workspace.db)
-                    .and_then(|(file_id, _)| workspace.file(file_id))
-                    .is_some_and(|file| file.role == FileRole::Primitive);
+                    .and_then(|(file_id, _)| workspace.file(file_id));
+                info.is_primitive = file_entry.is_some_and(|file| file.role == FileRole::Primitive);
                 let interface = external.interface(&workspace.db);
                 info.parameters.extend(
                     interface
@@ -491,11 +547,73 @@ fn python_module_info(workspace: &Workspace) -> HashMap<String, TargetInfo> {
                     info.ports.insert(port.name.clone());
                     info.ports.insert(lucid_sv::sv_signal_name(&port.name));
                 }
+
+                let should_inspect = !info.is_primitive
+                    && elaborate_sv_targets.is_none_or(|targets| targets.contains(name));
+                if should_inspect {
+                    if let Some(elab) = sv_session
+                        .as_ref()
+                        .and_then(|session| session.elaborate_module(name, &[]))
+                    {
+                        for sig in &elab.signals {
+                            let root_name = sig.name.split('.').next().unwrap_or(&sig.name);
+                            if !info.ports.contains(root_name) {
+                                info.internal_signals.insert(root_name.to_owned());
+                            }
+                        }
+                        collect_sv_elaborated_instance_names(&elab.children, &mut info.instances);
+                    }
+                    // Also merge CST signals & instances so signals in modules with required
+                    // parameters or syntactic edge cases (e.g. unpacked arrays) are still known.
+                    if let Some(file) = file_entry
+                        && file.language == Language::SystemVerilog
+                    {
+                        for sig in
+                            sv_adapter::extract_sv_module_signals(&file.path, &file.text, name)
+                        {
+                            if !info.ports.contains(&sig.name) {
+                                info.internal_signals.insert(sig.name);
+                            }
+                        }
+                        for summary in sv_adapter::extract_module_summaries(&file.path, &file.text)
+                        {
+                            if summary.name == *name {
+                                for inst in summary.instances {
+                                    info.instances.insert(inst.instance_name);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         modules.insert(name.clone(), info);
     }
     modules
+}
+
+fn collect_sv_elaborated_instance_names(
+    children: &[sv_adapter::SvElaboratedChild],
+    out: &mut HashSet<String>,
+) {
+    for child in children {
+        match child {
+            sv_adapter::SvElaboratedChild::Instance { instance_name, .. } => {
+                if !instance_name.is_empty() {
+                    out.insert(instance_name.clone());
+                }
+            }
+            sv_adapter::SvElaboratedChild::GenerateBlock { label, children } => {
+                if !label.is_empty() {
+                    let base = label.split('[').next().unwrap_or(label);
+                    if !base.is_empty() {
+                        out.insert(base.to_owned());
+                    }
+                }
+                collect_sv_elaborated_instance_names(children, out);
+            }
+        }
+    }
 }
 
 fn target_call_at_cursor(
@@ -1585,5 +1703,82 @@ DOC = \"\"\"\n@alchitry.target('missing')\ndut.bogus = 1\n\"\"\"\n\
             "import alchitry\nimport cocotb\n@cocotb.test()\n@alchitry.target('top')\nasync def test_it(my_dut):\n    my_dut.|\n",
         );
         assert!(custom_dut.iter().any(|c| c.label == "internal"));
+    }
+
+    #[test]
+    fn validates_and_completes_sv_dut_internal_signals_and_submodules() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "source/child.sv",
+                "module child (input logic clk, output logic q); assign q = clk; endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "source/sv_dut.sv",
+                r#"
+module sv_dut (
+    input  logic clk,
+    output logic out_q
+);
+    logic [7:0] acc_q;
+    child u_child (.clk(clk), .q(out_q));
+    generate
+        if (1) begin : gen_lane
+            child u_gen (.clk(clk), .q());
+        end
+    endgenerate
+    always_ff @(posedge clk) acc_q <= acc_q + 1'b1;
+endmodule
+"#,
+                FileRole::Source,
+            )
+            .unwrap();
+        let py_src = "\
+import alchitry
+import cocotb
+
+@cocotb.test()
+@alchitry.target('sv_dut')
+async def test_internals(dut):
+    _ = dut.acc_q.value
+    _ = dut.u_child.q.value
+    _ = dut.gen_lane.u_gen.q.value
+    _ = dut.u_gen.q.value
+    _ = dut.does_not_exist.value
+";
+        let test_file = workspace
+            .upsert_file("tests/test_sv_dut.py", py_src, FileRole::Test)
+            .unwrap();
+
+        let py_diags: Vec<_> = workspace
+            .diagnostics()
+            .into_iter()
+            .filter(|d| d.code == "PY0007")
+            .collect();
+        assert_eq!(py_diags.len(), 1, "unexpected PY0007 diags: {py_diags:#?}");
+        assert!(py_diags[0].message.contains("does_not_exist"));
+
+        // Completions after `dut.` include internal signals and submodule instances of the SV DUT.
+        let cursor_src = "\
+import alchitry
+import cocotb
+
+@cocotb.test()
+@alchitry.target('sv_dut')
+async def test_complete(dut):
+    dut.
+";
+        workspace
+            .upsert_file("tests/test_sv_dut.py", cursor_src, FileRole::Test)
+            .unwrap();
+        let offset = TextSize::from(cursor_src.find("dut.").unwrap() as u32 + 4);
+        let items = workspace.completions(test_file, offset);
+        let labels: Vec<&str> = items.iter().map(|c| c.label.as_str()).collect();
+        assert!(labels.contains(&"acc_q"), "labels: {labels:?}");
+        assert!(labels.contains(&"u_child"), "labels: {labels:?}");
+        assert!(labels.contains(&"clk"), "labels: {labels:?}");
     }
 }

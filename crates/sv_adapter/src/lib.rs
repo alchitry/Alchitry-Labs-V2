@@ -7,6 +7,7 @@ mod instrument;
 mod probe;
 mod signals;
 mod structure;
+mod waveform;
 
 pub use code_actions::{
     SvCaseEditInfo, SvCodeActionFacts, SvDeclRemovalInfo, SvDeclRemovalKind, SvInstanceEditInfo,
@@ -40,6 +41,10 @@ pub use structure::{
     SvModuleTimingInfo, SvTimingInstance, SvTimingShape, SvTimingSignal, SvTimingStructField,
     extract_module_summaries, extract_sv_timing_info, order_sv_source_paths, order_sv_sources,
     verilog_file_uses_sv_constructs,
+};
+pub use waveform::{
+    SvWaveformDecl, SvWaveformEnum, SvWaveformInstance, SvWaveformModuleInfo,
+    extract_dumpfile_path, extract_sv_waveform_index, has_dump_calls,
 };
 
 /// Returns all module names declared in `text` via `astli` syntax parsing.

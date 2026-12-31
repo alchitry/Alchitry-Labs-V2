@@ -787,6 +787,7 @@ impl Workspace {
                         end: sig.end,
                         shape: sig.shape.map(convert_sv_timing_shape),
                         dims: sig.dims,
+                        signed: sig.signed,
                     })
                     .collect();
                 let instances = info
@@ -824,6 +825,44 @@ impl Workspace {
                 }
             })
             .collect()
+    }
+
+    pub(crate) fn sv_elaboration_session(&self) -> Option<SvElaborationSession> {
+        let (sv_sources, sv_headers) = self.sv_context_sources_and_headers();
+        if sv_sources.is_empty() {
+            return None;
+        }
+        let lucid_stubs = self.lucid_stub_specs();
+        let extra_globals = self.synthetic_lucid_globals_source();
+        let project_root = self
+            .project_info
+            .as_ref()
+            .and_then(|info| info.path.parent());
+        let mut include_dirs = Vec::new();
+        let source_root = project_root
+            .map(|root| root.join(crate::SOURCE_DIR))
+            .unwrap_or_else(|| PathBuf::from(crate::SOURCE_DIR));
+        include_dirs.push(source_root);
+        for dir in &self.sv_include_dirs {
+            let resolved = if dir.is_relative() {
+                project_root
+                    .map(|root| root.join(dir))
+                    .unwrap_or_else(|| dir.clone())
+            } else {
+                dir.clone()
+            };
+            if !include_dirs.contains(&resolved) {
+                include_dirs.push(resolved);
+            }
+        }
+        SvElaborationSession::new_with_config(
+            &sv_sources,
+            &sv_headers,
+            &lucid_stubs,
+            &self.sv_defines,
+            &include_dirs,
+            extra_globals.as_slice(),
+        )
     }
 
     pub fn translate_with(&self, options: &lucid_sv::TranslateOptions) -> lucid_sv::Translation {

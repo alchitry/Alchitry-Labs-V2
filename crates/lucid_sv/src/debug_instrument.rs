@@ -1116,6 +1116,7 @@ mod tests {
                             end: 0,
                             shape: None,
                             dims: vec![8],
+                            signed: false,
                         }],
                         instances: vec![crate::InstanceName {
                             lucid_name: "sub".into(),
@@ -1141,6 +1142,7 @@ mod tests {
                             end: 0,
                             shape: None,
                             dims: vec![4],
+                            signed: false,
                         }],
                         instances: Vec::new(),
                         timing_constraints: Vec::new(),

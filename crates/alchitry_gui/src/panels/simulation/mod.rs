@@ -1958,6 +1958,7 @@ impl SimulationPanel {
                     has_children,
                     expanded,
                     radix,
+                    signed,
                     pinned_index,
                     is_pinned,
                     is_bit_slice,
@@ -2010,14 +2011,12 @@ impl SimulationPanel {
                         });
                         let formatted = active_val
                             .as_ref()
-                            .map(|val| {
-                                val.format_with_enum(*radix, signal.signed, enum_table.as_deref())
-                            })
+                            .map(|val| val.format_with_enum(*radix, *signed, enum_table.as_deref()))
                             .unwrap_or_else(|| "—".to_owned());
                         let tooltip = active_val.as_ref().and_then(|val| {
                             let state_name = decoded_enum?;
-                            let raw_hex = val.format(ValueRadix::Hex, signal.signed);
-                            let raw_dec = val.format(ValueRadix::UnsignedDec, signal.signed);
+                            let raw_hex = val.format(ValueRadix::Hex, *signed);
+                            let raw_dec = val.format(ValueRadix::UnsignedDec, *signed);
                             Some(format!("{state_name} ({raw_hex} · {raw_dec})"))
                         });
                         let value_has_x = active_val.is_some_and(|val| val.has_x());

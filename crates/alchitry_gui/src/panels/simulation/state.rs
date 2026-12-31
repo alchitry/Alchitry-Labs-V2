@@ -653,6 +653,13 @@ impl WaveformViewport {
         }
     }
 
+    pub(crate) fn is_signal_signed(&self, signal: &WaveSignal) -> bool {
+        signal.signed
+            || self
+                .waveform_index
+                .is_signal_signed(signal, self.target_module.as_deref())
+    }
+
     pub(crate) fn enum_table_for(&self, signal: &WaveSignal) -> Option<Arc<EnumStateTable>> {
         self.waveform_index
             .resolve_fsm_table(signal, self.target_module.as_deref())
@@ -668,6 +675,9 @@ impl WaveformViewport {
         if self.enum_table_for(signal).is_some() {
             return ValueRadix::Enum;
         }
+        if signal.bits > 1 && self.is_signal_signed(signal) {
+            return ValueRadix::SignedDec;
+        }
         signal.default_radix
     }
 
@@ -679,7 +689,8 @@ impl WaveformViewport {
         radix: ValueRadix,
     ) -> String {
         let table = self.enum_table_for(signal);
-        value.format_with_enum(radix, signal.signed, table.as_deref())
+        let signed = self.is_signal_signed(signal);
+        value.format_with_enum(radix, signed, table.as_deref())
     }
 
     pub(crate) fn inspect_time_ps(&self) -> u64 {
@@ -778,6 +789,7 @@ pub(crate) enum VisibleRow {
         has_children: bool,
         expanded: bool,
         radix: ValueRadix,
+        signed: bool,
         pinned_index: Option<usize>,
         is_pinned: bool,
         is_bit_slice: bool,
@@ -1195,6 +1207,7 @@ fn collect_bit_child_rows(
             has_children: false,
             expanded: false,
             radix: ValueRadix::Binary,
+            signed: false,
             pinned_index: None,
             is_pinned: viewport.is_pinned(&bit_sig.id),
             is_bit_slice: true,
@@ -1235,13 +1248,14 @@ fn collect_pinned_signal_rows(
     } else {
         viewport.enum_table_for(signal)
     };
+    let signed = !is_bit_slice && viewport.is_signal_signed(signal);
     let radix = if is_bit_slice {
         ValueRadix::Binary
     } else {
         viewport.effective_radix(signal)
     };
     let numeric_range = (radix == ValueRadix::Analog)
-        .then(|| signal.numeric_range_if_loaded().flatten())
+        .then(|| signal.numeric_range_signed_if_loaded(signed).flatten())
         .flatten();
     out.push(VisibleRow::Signal {
         signal: Arc::clone(signal),
@@ -1249,6 +1263,7 @@ fn collect_pinned_signal_rows(
         has_children,
         expanded,
         radix,
+        signed,
         pinned_index: Some(pin_idx),
         is_pinned: true,
         is_bit_slice,
@@ -1371,6 +1386,7 @@ fn collect_signal_rows(
         && ((filtering && (structural_child_matches || bit_filter_matches))
             || viewport.expanded_signals.contains(&signal.id));
     let enum_table = viewport.enum_table_for(signal);
+    let signed = viewport.is_signal_signed(signal);
     let radix = viewport.effective_radix(signal);
     let signal_arc = if let Some((wave_arc, cache)) = bit_cache.as_deref_mut() {
         cache.arc_for(wave_arc, signal)
@@ -1378,7 +1394,7 @@ fn collect_signal_rows(
         Arc::new(signal.clone())
     };
     let numeric_range = (radix == ValueRadix::Analog)
-        .then(|| signal_arc.numeric_range_if_loaded().flatten())
+        .then(|| signal_arc.numeric_range_signed_if_loaded(signed).flatten())
         .flatten();
     out.push(VisibleRow::Signal {
         signal: signal_arc,
@@ -1386,6 +1402,7 @@ fn collect_signal_rows(
         has_children,
         expanded,
         radix,
+        signed,
         pinned_index: None,
         is_pinned: viewport.is_pinned(&signal.id),
         is_bit_slice: false,

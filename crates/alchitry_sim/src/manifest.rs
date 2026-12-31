@@ -229,6 +229,55 @@ impl ManifestBuilder {
     }
 }
 
+/// Resolves `PortShape` descriptors for a module instantiated inside an SV testbench,
+/// enabling `Ports` vs. `Internal` grouping and port-direction icons on SV bench waveforms.
+pub(crate) fn port_shapes_for_module(
+    workspace: &mut alchitry_project::Workspace,
+    staged: &StagedDesign,
+    module: &str,
+) -> Vec<PortShape> {
+    let Ok(sim_interface) = workspace.sim_target(module, &[]) else {
+        return Vec::new();
+    };
+    let port_sv_names: BTreeMap<String, String> = staged
+        .translation
+        .name_map
+        .all_modules()
+        .find(|m| m.lucid_module == module || m.sv_module == module)
+        .map(|m| {
+            m.signals
+                .iter()
+                .map(|s| (s.lucid_name.clone(), s.sv_name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut ports = Vec::with_capacity(sim_interface.interface.ports.len());
+    for port in &sim_interface.interface.ports {
+        let Ok((layout, bits)) = layout_for_width(&port.width, &sim_interface.structs) else {
+            continue;
+        };
+        let sv_name = port_sv_names
+            .get(&port.name)
+            .cloned()
+            .unwrap_or_else(|| port.name.clone());
+        ports.push(PortShape {
+            lucid_name: port.name.clone(),
+            sv_name,
+            direction: match port.direction {
+                lucid_analysis::Direction::Input => "input",
+                lucid_analysis::Direction::Output => "output",
+                lucid_analysis::Direction::InOut => "inout",
+            }
+            .to_owned(),
+            signed: port.signed,
+            bits,
+            layout,
+        });
+    }
+    ports
+}
+
 pub(crate) fn parse_target_param_overrides(
     params: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Vec<(String, Value)>, SimError> {

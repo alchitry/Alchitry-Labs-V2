@@ -11,7 +11,8 @@ use astli::{
     preproc::{Build, Session},
     sema::{
         BodyId, ChildEntry, Design, Elaboration, EntryKind, Hierarchy, Member, Packed,
-        ParameterValue, ScopeKind, Shape, SymbolKind, TopSetting, Ty, Type, TypeKind,
+        ParameterValue, ScopeKind, Shape, SymbolKind, SymbolRef, TopSetting, Ty, Type, TypeKind,
+        Value,
     },
     syntax::{
         SyntaxKind, SyntaxToken,
@@ -498,16 +499,27 @@ impl SvElaborationSession {
         &self,
         module_name: &str,
     ) -> HashMap<String, (Vec<u32>, crate::SvTimingShape)> {
+        self.signal_shapes_and_signed_for_module(module_name)
+            .into_iter()
+            .map(|(name, (dims, shape, _signed))| (name, (dims, shape)))
+            .collect()
+    }
+
+    /// Returns elaborated `(dims, shape, signed)` for signals declared in `module_name`.
+    pub fn signal_shapes_and_signed_for_module(
+        &self,
+        module_name: &str,
+    ) -> HashMap<String, (Vec<u32>, crate::SvTimingShape, bool)> {
         catch_unwind(AssertUnwindSafe(|| {
-            self.signal_shapes_for_module_inner(module_name)
+            self.signal_shapes_and_signed_for_module_inner(module_name)
         }))
         .unwrap_or_default()
     }
 
-    fn signal_shapes_for_module_inner(
+    fn signal_shapes_and_signed_for_module_inner(
         &self,
         module_name: &str,
-    ) -> HashMap<String, (Vec<u32>, crate::SvTimingShape)> {
+    ) -> HashMap<String, (Vec<u32>, crate::SvTimingShape, bool)> {
         let mut out = HashMap::new();
         if self.stub_by_sv.contains_key(module_name) {
             return out;
@@ -545,12 +557,174 @@ impl SvElaborationSession {
                 continue;
             }
             let ty = self.elaboration.type_of(body, symbol_id);
+            let signed = matches!(&ty, Ty::Packed(packed) if packed.signed);
             if let Some(shape) = ty_to_timing_shape(&ty) {
                 let dims = shape_dims(&shape);
-                out.insert(name, (dims, shape));
+                out.insert(name, (dims, shape, signed));
             }
         }
         out
+    }
+
+    /// Extracts CTFE-elaborated enum tables, signed signals, and scalar `parameter`/`localparam`
+    /// values for `module_name` (including package-qualified enums and package constants).
+    pub(crate) fn waveform_module_metadata(
+        &self,
+        module_name: &str,
+    ) -> Option<SvElaboratedWaveformMeta> {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.waveform_module_metadata_inner(module_name)
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn waveform_module_metadata_inner(
+        &self,
+        module_name: &str,
+    ) -> Option<SvElaboratedWaveformMeta> {
+        if self.stub_by_sv.contains_key(module_name) {
+            return None;
+        }
+        let def_ref = self.design.definition(module_name)?;
+        if Some(def_ref.file.index()) == self.stub_file_index {
+            return None;
+        }
+        let body = self.elaboration.body(def_ref)?;
+        let (file, scope) = self.elaboration.scope(body);
+        if Some(file.index()) == self.stub_file_index {
+            return None;
+        }
+        let hir = &self.design[file];
+        if hir[scope].kind != ScopeKind::Definition {
+            return None;
+        }
+
+        let mut meta = SvElaboratedWaveformMeta::default();
+
+        // 1. Collect module-level signals, enum types, signedness, and scalar params/localparams.
+        for member in &hir[scope].members {
+            let &Member::Declare(symbol_id) = member else {
+                continue;
+            };
+            let sym = &hir[symbol_id];
+            let name = sym.name.text.to_string();
+            if name.is_empty() {
+                continue;
+            }
+            match sym.kind {
+                SymbolKind::Port(_) | SymbolKind::Net(_) | SymbolKind::Variable(_) => {
+                    let ty = self.elaboration.type_of(body, symbol_id);
+                    if let Ty::Packed(packed) = &ty {
+                        if packed.signed {
+                            meta.signed_signals.insert(name.clone());
+                        }
+                        if let Shape::Enum(enum_ty) = &packed.shape
+                            && let Some(table) = self.extract_enum_table(enum_ty)
+                        {
+                            meta.enum_signals.insert(name, table);
+                        }
+                    }
+                }
+                SymbolKind::Parameter(_) => {
+                    let val = self.elaboration.value(body, symbol_id);
+                    if let Some(v) = value_to_u64(&val) {
+                        meta.param_values.insert(name, v);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Collect package-level scalar parameters/localparams for `pkg::CONST` and imports.
+        for (pkg_file, pkg_hir) in self.design.files() {
+            if Some(pkg_file.index()) == self.stub_file_index {
+                continue;
+            }
+            for member in &pkg_hir[pkg_hir.root()].members {
+                let &Member::Declare(sym_id) = member else {
+                    continue;
+                };
+                let sym = &pkg_hir[sym_id];
+                let SymbolKind::Definition {
+                    keyword: SyntaxKind::PACKAGE_KW,
+                    scope: pkg_scope,
+                    ..
+                } = sym.kind
+                else {
+                    continue;
+                };
+                let pkg_name = sym.name.text.to_string();
+                let pkg_ref = SymbolRef {
+                    file: pkg_file,
+                    symbol: sym_id,
+                };
+                let Some(pkg_body) = self.elaboration.body(pkg_ref) else {
+                    continue;
+                };
+                for pkg_member in &pkg_hir[pkg_scope].members {
+                    let &Member::Declare(param_id) = pkg_member else {
+                        continue;
+                    };
+                    if matches!(pkg_hir[param_id].kind, SymbolKind::Parameter(_)) {
+                        let pname = pkg_hir[param_id].name.text.to_string();
+                        let val = self.elaboration.value(pkg_body, param_id);
+                        if let Some(v) = value_to_u64(&val) {
+                            meta.package_param_values
+                                .insert((pkg_name.clone(), pname), v);
+                        }
+                    }
+                }
+            }
+        }
+
+        Some(meta)
+    }
+
+    fn extract_enum_table(&self, enum_ty: &astli::sema::EnumTy) -> Option<crate::SvWaveformEnum> {
+        let mut states = Vec::new();
+        for &member_ref in &enum_ty.members {
+            let member_hir = &self.design[member_ref.file];
+            let member_sym = &member_hir[member_ref.symbol];
+            let member_name = member_sym.name.text.to_string();
+            let owner_scope = member_hir.enclosing(member_sym.scope, ScopeKind::Definition)?;
+            let owner_sym = member_hir[owner_scope].owner?;
+            let owner_ref = SymbolRef {
+                file: member_ref.file,
+                symbol: owner_sym,
+            };
+            let owner_body = self.elaboration.body(owner_ref)?;
+            let val = self.elaboration.value(owner_body, member_ref.symbol);
+            let num = value_to_u64(&val)?;
+            states.push((num, member_name));
+        }
+        if states.is_empty() {
+            return None;
+        }
+        let mut table_name = enum_ty.name.as_deref().unwrap_or("enum").to_owned();
+        if let Some(td_ref) = enum_ty.typedef {
+            let td_hir = &self.design[td_ref.file];
+            if let Some(scope) =
+                td_hir.enclosing(td_hir[td_ref.symbol].scope, ScopeKind::Definition)
+                && let Some(owner_sym) = td_hir[scope].owner
+                && matches!(
+                    td_hir[owner_sym].kind,
+                    SymbolKind::Definition {
+                        keyword: SyntaxKind::PACKAGE_KW,
+                        ..
+                    }
+                )
+            {
+                let pkg = td_hir[owner_sym].name.text.as_ref();
+                if !pkg.is_empty() && !table_name.contains("::") {
+                    table_name = format!("{pkg}::{table_name}");
+                }
+            }
+        }
+        Some(crate::SvWaveformEnum {
+            name: table_name,
+            states,
+        })
     }
 
     fn collect_children(
@@ -748,12 +922,27 @@ impl SvElaborationSession {
                         format_packed_width_label(packed)
                     };
                     signals.push(SvSignalInfo {
-                        name,
+                        name: name.clone(),
                         kind,
                         width_bits,
                         width_label,
                         signed: packed.signed,
                     });
+                    if let Shape::Struct(st) = &packed.shape
+                        && !st.union
+                        && width_bits.is_some()
+                    {
+                        let mut emitted = 0usize;
+                        expand_packed_struct_fields(
+                            &name,
+                            st,
+                            kind,
+                            &mut signals,
+                            &mut seen,
+                            0,
+                            &mut emitted,
+                        );
+                    }
                 }
                 Ty::Unknown if is_syntactically_packed_integral(decl_ty) => {
                     signals.push(SvSignalInfo {
@@ -788,6 +977,84 @@ impl SvElaborationSession {
         }
         let fallback = self.adapter_file_ids.get(ast_file_index).copied();
         (fallback, TextRange::empty(TextSize::from(0)))
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SvElaboratedWaveformMeta {
+    pub(crate) signed_signals: HashSet<String>,
+    pub(crate) enum_signals: HashMap<String, crate::SvWaveformEnum>,
+    pub(crate) param_values: HashMap<String, u64>,
+    pub(crate) package_param_values: HashMap<(String, String), u64>,
+}
+
+fn value_to_u64(value: &Value) -> Option<u64> {
+    let bits = sv_bits(value)?;
+    if bits.bits.is_empty() || bits.bits.len() > 64 {
+        return None;
+    }
+    let mut out = 0u64;
+    for (idx, &bit) in bits.bits.iter().enumerate() {
+        if bit {
+            out |= 1u64 << idx;
+        }
+    }
+    Some(out)
+}
+
+const MAX_STRUCT_FIELD_EXPAND_DEPTH: usize = 4;
+const MAX_STRUCT_FIELDS_PER_SIGNAL: usize = 64;
+
+fn expand_packed_struct_fields(
+    prefix: &str,
+    st: &astli::sema::StructTy,
+    kind: SvSignalKind,
+    signals: &mut Vec<SvSignalInfo>,
+    seen: &mut HashSet<String>,
+    depth: usize,
+    emitted: &mut usize,
+) {
+    if depth >= MAX_STRUCT_FIELD_EXPAND_DEPTH || *emitted >= MAX_STRUCT_FIELDS_PER_SIGNAL {
+        return;
+    }
+    for member in &st.members {
+        if *emitted >= MAX_STRUCT_FIELDS_PER_SIGNAL {
+            break;
+        }
+        let member_name = member.name.as_ref();
+        if member_name.is_empty() {
+            continue;
+        }
+        let Ty::Packed(packed) = &member.ty else {
+            continue;
+        };
+        if packed.width == 0 {
+            continue;
+        }
+        let full_name = format!("{prefix}.{member_name}");
+        if seen.insert(full_name.clone()) {
+            *emitted += 1;
+            signals.push(SvSignalInfo {
+                name: full_name.clone(),
+                kind,
+                width_bits: Some(packed.width),
+                width_label: format_packed_width_label(packed),
+                signed: packed.signed,
+            });
+        }
+        if let Shape::Struct(nested) = &packed.shape
+            && !nested.union
+        {
+            expand_packed_struct_fields(
+                &full_name,
+                nested,
+                kind,
+                signals,
+                seen,
+                depth + 1,
+                emitted,
+            );
+        }
     }
 }
 
@@ -980,19 +1247,37 @@ pub fn extract_sv_module_signals(path: &Path, text: &str, module_name: &str) -> 
     let Some(file) = ast::SourceFile::cast(tree.root().clone()) else {
         return Vec::new();
     };
+    let mut typedefs: HashMap<String, (Option<u32>, Option<String>, bool)> = HashMap::new();
     let mut target: Option<ast::ModuleDecl> = None;
     for item in file.items() {
-        if let ast::Item::ModuleDecl(module) = item
-            && let Some(name_tok) = module.name()
-            && clean_ident(&name_tok) == module_name
-        {
-            target = Some(module);
-            break;
+        match item {
+            ast::Item::Typedef(td) => collect_typedef_width(&td, &mut typedefs),
+            ast::Item::PackageDecl(pkg) => {
+                for pkg_item in pkg.items() {
+                    if let ast::Item::Typedef(td) = pkg_item {
+                        collect_typedef_width(&td, &mut typedefs);
+                    }
+                }
+            }
+            ast::Item::ModuleDecl(module)
+                if target.is_none()
+                    && module
+                        .name()
+                        .is_some_and(|name_tok| clean_ident(&name_tok) == module_name) =>
+            {
+                target = Some(module);
+            }
+            _ => {}
         }
     }
     let Some(module) = target else {
         return Vec::new();
     };
+    for item in module.items() {
+        if let ast::Item::Typedef(td) = item {
+            collect_typedef_width(&td, &mut typedefs);
+        }
+    }
 
     let mut signals = Vec::new();
     let mut by_name: HashMap<String, usize> = HashMap::new();
@@ -1019,8 +1304,8 @@ pub fn extract_sv_module_signals(path: &Path, text: &str, module_name: &str) -> 
             if raw_ty.as_deref().is_some_and(is_non_packed_type_text) {
                 continue;
             }
-            let (width_bits, width_label) = parse_syntactic_packed_dims(raw_ty.as_deref());
-            let signed = raw_ty.as_deref().is_some_and(|s| has_keyword(s, "signed"));
+            let (width_bits, width_label, signed) =
+                resolve_syntactic_type(raw_ty.as_deref(), &typedefs);
             if !by_name.contains_key(&name) {
                 by_name.insert(name.clone(), signals.len());
                 signals.push(SvSignalInfo {
@@ -1048,8 +1333,8 @@ pub fn extract_sv_module_signals(path: &Path, text: &str, module_name: &str) -> 
                 if raw_ty.as_deref().is_some_and(is_non_packed_type_text) {
                     continue;
                 }
-                let (width_bits, width_label) = parse_syntactic_packed_dims(raw_ty.as_deref());
-                let signed = raw_ty.as_deref().is_some_and(|s| has_keyword(s, "signed"));
+                let (width_bits, width_label, signed) =
+                    resolve_syntactic_type(raw_ty.as_deref(), &typedefs);
                 for decl in port_decl.declarators() {
                     if decl.dimensions().next().is_some() {
                         continue;
@@ -1086,8 +1371,8 @@ pub fn extract_sv_module_signals(path: &Path, text: &str, module_name: &str) -> 
                     continue;
                 }
                 let kind = var_decl_kind(var_decl.syntax());
-                let (width_bits, width_label) = parse_syntactic_packed_dims(Some(ty_text));
-                let signed = has_keyword(ty_text, "signed");
+                let (width_bits, width_label, signed) =
+                    resolve_syntactic_type(Some(ty_text), &typedefs);
                 for decl in var_decl.declarators() {
                     // Skip unpacked arrays (`logic [7:0] mem [0:255]`)
                     if decl.dimensions().next().is_some() {
@@ -1115,6 +1400,78 @@ pub fn extract_sv_module_signals(path: &Path, text: &str, module_name: &str) -> 
     }
 
     signals
+}
+
+fn collect_typedef_width(
+    td: &ast::Typedef,
+    typedefs: &mut HashMap<String, (Option<u32>, Option<String>, bool)>,
+) {
+    let Some(name_tok) = td.declarator().and_then(|d| d.name()) else {
+        return;
+    };
+    let name = clean_ident(&name_tok);
+    if name.is_empty() {
+        return;
+    }
+    let Some(data_ty) = td.data_type() else {
+        return;
+    };
+    let raw_ty = data_ty.syntax().text().to_string();
+    if is_non_packed_type_text(&raw_ty) {
+        return;
+    }
+    let (width_bits, width_label, signed) = resolve_syntactic_type(Some(&raw_ty), typedefs);
+    if width_bits.is_some() {
+        typedefs.insert(name, (width_bits, width_label, signed));
+    }
+}
+
+pub(crate) fn type_header_prefix(ty: &str) -> &str {
+    let end = ty.find(['{', '[', '(']).unwrap_or(ty.len());
+    &ty[..end]
+}
+
+pub(crate) fn is_syntactically_signed_type(ty: &str) -> bool {
+    let header = type_header_prefix(ty);
+    if has_keyword(header, "unsigned") {
+        return false;
+    }
+    has_keyword(header, "signed")
+        || has_keyword(header, "byte")
+        || has_keyword(header, "shortint")
+        || has_keyword(header, "int")
+        || has_keyword(header, "integer")
+        || has_keyword(header, "longint")
+}
+
+fn resolve_syntactic_type(
+    raw_ty: Option<&str>,
+    typedefs: &HashMap<String, (Option<u32>, Option<String>, bool)>,
+) -> (Option<u32>, Option<String>, bool) {
+    let Some(ty) = raw_ty else {
+        return (Some(1), None, false);
+    };
+    let (width_bits, width_label) = parse_syntactic_packed_dims(Some(ty));
+    let mut signed = is_syntactically_signed_type(ty);
+    if width_bits.is_some() {
+        return (width_bits, width_label, signed);
+    }
+    // Check if the base type references a known same-file typedef (`clk_t` or `pkg::clk_t`).
+    let header = type_header_prefix(ty).trim();
+    let base_ident = header
+        .rsplit("::")
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .last()
+        .unwrap_or("");
+    if let Some(&(td_bits, ref td_label, td_signed)) = typedefs.get(base_ident) {
+        if !has_keyword(header, "unsigned") && !has_keyword(header, "signed") {
+            signed = td_signed;
+        }
+        return (td_bits, td_label.clone(), signed);
+    }
+    (width_bits, width_label, signed)
 }
 
 fn clean_ident(token: &SyntaxToken) -> String {
@@ -1443,5 +1800,86 @@ endmodule
                 ],
             }
         );
+    }
+
+    #[test]
+    fn expands_nested_packed_struct_fields_and_resolves_typedef_1bit_clock_in_cst_fallback() {
+        let src = r#"
+typedef logic clk_t;
+typedef logic signed [15:0] sample_t;
+
+module dsp (
+    input  clk_t    sys_clk,
+    input  sample_t din,
+    output logic [7:0] dout
+);
+    typedef struct packed {
+        logic [2:0] tag;
+        logic       valid;
+    } meta_t;
+    typedef struct packed {
+        meta_t      meta;
+        logic [3:0] data;
+    } frame_t;
+
+    frame_t cur_frame;
+    int     acc;
+
+    assign dout = {cur_frame.meta.tag, cur_frame.meta.valid, cur_frame.data};
+endmodule
+"#;
+        // 1. Elaborated signals expand nested packed struct fields with exact widths.
+        let session = SvElaborationSession::new(
+            &[SvSource {
+                file: FileId(1),
+                path: PathBuf::from("dsp.sv"),
+                text: src.to_owned(),
+            }],
+            &[],
+            &[],
+        )
+        .expect("session");
+        let root = session.elaborate_module("dsp", &[]).expect("elaborate dsp");
+        let names_and_widths: Vec<(&str, Option<u32>, bool)> = root
+            .signals
+            .iter()
+            .map(|s| (s.name.as_str(), s.width_bits, s.signed))
+            .collect();
+        assert!(
+            names_and_widths.contains(&("cur_frame", Some(8), false)),
+            "{names_and_widths:?}"
+        );
+        assert!(
+            names_and_widths.contains(&("cur_frame.meta", Some(4), false)),
+            "{names_and_widths:?}"
+        );
+        assert!(
+            names_and_widths.contains(&("cur_frame.meta.tag", Some(3), false)),
+            "{names_and_widths:?}"
+        );
+        assert!(
+            names_and_widths.contains(&("cur_frame.meta.valid", Some(1), false)),
+            "{names_and_widths:?}"
+        );
+        assert!(
+            names_and_widths.contains(&("cur_frame.data", Some(4), false)),
+            "{names_and_widths:?}"
+        );
+        assert!(
+            names_and_widths.contains(&("din", Some(16), true)),
+            "{names_and_widths:?}"
+        );
+
+        // 2. Single-file CST fallback resolves file-local `typedef logic clk_t` and signed `sample_t`/`int`.
+        let fallback = extract_sv_module_signals(Path::new("dsp.sv"), src, "dsp");
+        let sys_clk = fallback.iter().find(|s| s.name == "sys_clk").unwrap();
+        assert_eq!(sys_clk.width_bits, Some(1));
+        assert!(!sys_clk.signed);
+        let din = fallback.iter().find(|s| s.name == "din").unwrap();
+        assert_eq!(din.width_bits, Some(16));
+        assert!(din.signed);
+        let acc = fallback.iter().find(|s| s.name == "acc").unwrap();
+        assert_eq!(acc.width_bits, Some(32));
+        assert!(acc.signed);
     }
 }

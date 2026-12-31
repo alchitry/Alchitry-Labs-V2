@@ -2567,6 +2567,7 @@ lut_1       SB_LUT4  I0  In    1.460   5.000   r   -
                             end: 143,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         lucid_sv::SignalName {
                             lucid_name: "prod".to_owned(),
@@ -2576,6 +2577,7 @@ lut_1       SB_LUT4  I0  In    1.460   5.000   r   -
                             end: 179,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: Vec::new(),
@@ -2594,6 +2596,7 @@ lut_1       SB_LUT4  I0  In    1.460   5.000   r   -
                         end: 89,
                         shape: None,
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: Vec::new(),
                     timing_constraints: Vec::new(),

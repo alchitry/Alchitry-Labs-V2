@@ -541,6 +541,7 @@ fn translate_with_plan(
                                             end: decl.map_or(0, |d| d.end),
                                             shape: None,
                                             dims: Vec::new(),
+                                            signed: decl.is_some_and(|d| d.signed),
                                         }
                                     })
                                     .collect()

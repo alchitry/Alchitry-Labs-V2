@@ -123,6 +123,12 @@ pub struct SignalName {
     /// `arr[4][8]` -> `[4, 8]`, scalar -> `[1]`), derived directly from `lucid_analysis::Width`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dims: Vec<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub signed: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

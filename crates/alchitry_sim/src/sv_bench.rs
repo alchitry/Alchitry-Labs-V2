@@ -1,4 +1,5 @@
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::atomic::AtomicBool,
@@ -10,10 +11,10 @@ use sha2::{Digest, Sha256};
 use sv_adapter::{SvOptions, SvSource, analyze};
 
 use crate::{
-    SimOptions, Simulator, StagedDesign, TestKind, TestReport, TestStatus, Trace,
+    PortShape, SimOptions, Simulator, StagedDesign, TestKind, TestReport, TestStatus, Trace,
     sim_runner::{
-        SimBackend, SimCompileConfig, SimCompileError, compile_and_run_sim, posix_path,
-        sanitize_slug,
+        SimBackend, SimCompileConfig, SimCompileError, cached_compiled_sim, compile_sim,
+        posix_path, run_compiled_sim, sanitize_slug,
     },
     simulator::{require, resolve_simulator},
 };
@@ -72,6 +73,39 @@ pub fn detect_sv_bench_top_with_headers(
         "no module definition found in SystemVerilog testbench {}",
         bench.display()
     ))
+}
+
+/// Infers the primary project DUT module instantiated inside an SV testbench's top module.
+pub fn infer_sv_bench_dut(
+    bench: &Path,
+    text: &str,
+    top: &str,
+    known_modules: &HashSet<String>,
+) -> Option<String> {
+    if known_modules.is_empty() {
+        return None;
+    }
+    let summaries = sv_adapter::extract_module_summaries(bench, text);
+    let summary = summaries
+        .iter()
+        .find(|m| m.name == top)
+        .or_else(|| summaries.first())?;
+    let matching: Vec<&sv_adapter::SvInstanceSummary> = summary
+        .instances
+        .iter()
+        .filter(|inst| known_modules.contains(&inst.module_name))
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    // Prefer conventionally named DUT instances (`dut`, `uut`, `u_dut`, `u_uut`).
+    if let Some(preferred) = matching.iter().find(|inst| {
+        let lower = inst.instance_name.to_ascii_lowercase();
+        matches!(lower.as_str(), "dut" | "uut" | "u_dut" | "u_uut")
+    }) {
+        return Some(preferred.module_name.clone());
+    }
+    Some(matching[0].module_name.clone())
 }
 
 fn scan_portless_module_name(text: &str) -> Option<String> {
@@ -160,7 +194,7 @@ pub fn run_sv_bench(
     options: &SimOptions,
 ) -> TestReport {
     let cancelled = AtomicBool::new(false);
-    run_sv_bench_with_cancel(staged, bench, toolchain, options, &cancelled)
+    run_sv_bench_with_ports_and_cancel(staged, bench, toolchain, options, Vec::new(), &cancelled)
 }
 
 pub fn run_sv_bench_with_cancel(
@@ -168,6 +202,17 @@ pub fn run_sv_bench_with_cancel(
     bench: &Path,
     toolchain: &Toolchain,
     options: &SimOptions,
+    cancelled: &AtomicBool,
+) -> TestReport {
+    run_sv_bench_with_ports_and_cancel(staged, bench, toolchain, options, Vec::new(), cancelled)
+}
+
+pub fn run_sv_bench_with_ports_and_cancel(
+    staged: &StagedDesign,
+    bench: &Path,
+    toolchain: &Toolchain,
+    options: &SimOptions,
+    dut_ports: Vec<PortShape>,
     cancelled: &AtomicBool,
 ) -> TestReport {
     let bench_name = bench
@@ -211,33 +256,41 @@ pub fn run_sv_bench_with_cancel(
         );
     }
 
+    let bench_has_dump = sv_adapter::has_dump_calls(&text);
     let hash = bench_hash(
         &staged.sources,
         &staged.includes,
+        &staged.extra_toplevels,
         bench,
         &text,
         simulator,
         options.trace,
+        bench_has_dump,
+        &options.out_dir,
     );
     let slug = sanitize_slug(&format!("{top}_{}", &hash[..12]));
-    let wave_path = match options.trace {
-        Trace::Fst => Some(
-            options
-                .out_dir
-                .join("waves")
-                .join(sanitize_slug(&bench_name))
-                .join(format!("{slug}.fst")),
-        ),
-        Trace::Vcd => Some(
-            options
-                .out_dir
-                .join("waves")
-                .join(sanitize_slug(&bench_name))
-                .join(format!("{slug}.vcd")),
-        ),
-        Trace::None => None,
+    let injected_wave_path = if bench_has_dump {
+        None
+    } else {
+        match options.trace {
+            Trace::Fst => Some(
+                options
+                    .out_dir
+                    .join("waves")
+                    .join(sanitize_slug(&bench_name))
+                    .join(format!("{slug}.fst")),
+            ),
+            Trace::Vcd => Some(
+                options
+                    .out_dir
+                    .join("waves")
+                    .join(sanitize_slug(&bench_name))
+                    .join(format!("{slug}.vcd")),
+            ),
+            Trace::None => None,
+        }
     };
-    if let Some(wave) = &wave_path
+    if let Some(wave) = &injected_wave_path
         && let Some(parent) = wave.parent()
         && let Err(error) = fs::create_dir_all(parent)
     {
@@ -252,7 +305,14 @@ pub fn run_sv_bench_with_cancel(
         );
     }
 
-    let (run_top, all_sources, backend) = match simulator {
+    let custom_dump_raw = bench_has_dump
+        .then(|| sv_adapter::extract_dumpfile_path(&text))
+        .flatten();
+    let custom_dump_is_vcd = custom_dump_raw
+        .as_deref()
+        .is_some_and(|raw| raw.to_ascii_lowercase().ends_with(".vcd"));
+
+    let (build_dir, run_top, all_sources, backend) = match simulator {
         Simulator::Icarus => {
             let build_dir = options.out_dir.join("sv_bench").join("icarus").join(&slug);
             if let Err(error) = fs::create_dir_all(&build_dir) {
@@ -267,7 +327,7 @@ pub fn run_sv_bench_with_cancel(
             let mut all_sources = staged.sources.clone();
             all_sources.push(bench.to_path_buf());
             let mut extra_toplevels = Vec::new();
-            if let Some(wave) = &wave_path {
+            if let Some(wave) = &injected_wave_path {
                 let dump_sv = build_dir.join("alchitry_sv_dump.sv");
                 let content = format!(
                     "module alchitry_sv_dump;\n    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, {top});\n    end\nendmodule\n",
@@ -289,10 +349,10 @@ pub fn run_sv_bench_with_cancel(
             let backend = SimBackend::Icarus {
                 extra_toplevels,
                 vvp_output: build_dir.join(format!("{top}.vvp")),
-                vvp_fst: options.trace == Trace::Fst,
+                vvp_fst: options.trace == Trace::Fst && !custom_dump_is_vcd,
                 filter_harmless: true,
             };
-            (top.clone(), all_sources, backend)
+            (build_dir, top.clone(), all_sources, backend)
         }
         Simulator::Verilator => {
             let preferred_dir = options
@@ -312,11 +372,14 @@ pub fn run_sv_bench_with_cancel(
 
             let mut all_sources = staged.sources.clone();
             all_sources.push(bench.to_path_buf());
-            let needs_wrapper = wave_path.is_some() || !staged.extra_toplevels.is_empty();
+            let needs_wrapper = injected_wave_path.is_some() || !staged.extra_toplevels.is_empty();
             let run_top = if needs_wrapper {
                 let dump_sv = build_dir.join("alchitry_sv_dump.sv");
-                let content =
-                    verilator_wrapper_source(&top, &staged.extra_toplevels, wave_path.as_deref());
+                let content = verilator_wrapper_source(
+                    &top,
+                    &staged.extra_toplevels,
+                    injected_wave_path.as_deref(),
+                );
                 if let Err(error) = fs::write(&dump_sv, content) {
                     return errored(
                         bench,
@@ -331,37 +394,80 @@ pub fn run_sv_bench_with_cancel(
                 top.clone()
             };
 
+            let verilator_trace = if options.trace == Trace::Fst && custom_dump_is_vcd {
+                Trace::Vcd
+            } else {
+                options.trace
+            };
             let backend = SimBackend::Verilator {
-                build_dir,
-                trace: options.trace,
+                build_dir: build_dir.clone(),
+                trace: verilator_trace,
                 jobs: options.jobs,
                 assert: true,
                 optimize: false,
             };
-            (run_top, all_sources, backend)
+            (build_dir, run_top, all_sources, backend)
         }
     };
 
-    let config = SimCompileConfig {
-        toolchain,
-        top_module: &run_top,
-        sources: &all_sources,
-        includes: &staged.includes,
-        backend,
+    // Map space-free Verilator `_src/NNN_clean` copies back to original source paths so
+    // parsed failure locations point directly at the user's source/testbench file.
+    let source_path_map = build_source_path_map(&all_sources, bench);
+
+    // Reuse cached compiled artifact when the SHA-256 build stamp matches.
+    let stamp_path = build_dir.join(".built");
+    let cached = cached_compiled_sim(&run_top, &backend);
+    let cache_hit = is_build_cache_hit(&stamp_path, &cached.artifact, &hash);
+
+    let compiled = if cache_hit {
+        cached
+    } else {
+        let config = SimCompileConfig {
+            toolchain,
+            top_module: &run_top,
+            sources: &all_sources,
+            includes: &staged.includes,
+            backend,
+        };
+        match compile_sim(&config, cancelled) {
+            Ok(compiled) => {
+                if compiled.artifact.is_file() {
+                    let _ = fs::write(&stamp_path, &hash);
+                }
+                compiled
+            }
+            Err(error) => {
+                return compile_error_report(bench, &top, error, dut_ports, &source_path_map);
+            }
+        }
     };
-    let run_output = match compile_and_run_sim(&config, cancelled) {
-        Ok(output) => output,
-        Err(error) => return compile_error_report(bench, &top, error),
-    };
+
+    // Remove any stale waveform (injected or user `$dumpfile`) from a prior cached run before executing.
+    let custom_dump_path = custom_dump_raw
+        .as_deref()
+        .map(|raw| resolve_custom_dump_target(raw, &build_dir));
+    if let Some(wave) = &injected_wave_path
+        && wave.is_file()
+    {
+        let _ = fs::remove_file(wave);
+    }
+    if let Some(wave) = &custom_dump_path
+        && wave.is_file()
+    {
+        let _ = fs::remove_file(wave);
+    }
+
+    let run_output = run_compiled_sim(&compiled, toolchain, cancelled);
 
     let output = match run_output.simulator {
         Simulator::Icarus => combine_output(&run_output.compile_lines, &run_output.run_lines),
         Simulator::Verilator => combine_output(&[], &run_output.run_lines),
     };
-    let waveform = wave_path
+    let waveform = injected_wave_path
         .as_deref()
         .filter(|path| path.is_file())
-        .map(Path::to_path_buf);
+        .map(Path::to_path_buf)
+        .or_else(|| custom_dump_path.filter(|path| path.is_file()));
 
     let name_map = staged.source_directory.join("name_map.json");
     let name_map = name_map.is_file().then_some(name_map);
@@ -376,12 +482,59 @@ pub fn run_sv_bench_with_cancel(
         output,
         waveform,
         name_map,
+        dut_ports,
         allows_silent_finish,
+        &source_path_map,
     )
 }
 
-fn compile_error_report(bench: &Path, top: &str, error: SimCompileError) -> TestReport {
-    match error {
+fn is_build_cache_hit(stamp_path: &Path, artifact: &Path, expected_hash: &str) -> bool {
+    artifact.is_file()
+        && stamp_path.is_file()
+        && fs::read_to_string(stamp_path).ok().as_deref() == Some(expected_hash)
+}
+
+fn resolve_custom_dump_target(raw: &str, build_dir: &Path) -> PathBuf {
+    let direct = PathBuf::from(raw);
+    if direct.is_absolute() {
+        direct
+    } else {
+        build_dir.join(direct)
+    }
+}
+
+fn build_source_path_map(all_sources: &[PathBuf], bench: &Path) -> HashMap<String, PathBuf> {
+    let mut map = HashMap::new();
+    if let Some(name) = bench.file_name().and_then(|n| n.to_str()) {
+        map.insert(name.to_owned(), bench.to_path_buf());
+    }
+    for (index, src) in all_sources.iter().enumerate() {
+        if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
+            let clean: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            map.insert(format!("{index:03}_{clean}"), src.clone());
+            map.entry(name.to_owned()).or_insert_with(|| src.clone());
+        }
+    }
+    map
+}
+
+fn compile_error_report(
+    bench: &Path,
+    top: &str,
+    error: SimCompileError,
+    dut_ports: Vec<PortShape>,
+    source_path_map: &HashMap<String, PathBuf>,
+) -> TestReport {
+    let mut report = match error {
         SimCompileError::StageCreateDir { error } => errored(
             bench,
             top,
@@ -425,14 +578,19 @@ fn compile_error_report(bench: &Path, top: &str, error: SimCompileError) -> Test
                 Simulator::Icarus => "Icarus",
                 Simulator::Verilator => "Verilator",
             };
-            errored(
-                bench,
-                top,
-                format!("{label} compilation failed with status {status}"),
-                output_lines.join("\n"),
-            )
+            let output = output_lines.join("\n");
+            let message = find_failure_line(&output)
+                .unwrap_or_else(|| format!("{label} compilation failed with status {status}"));
+            let (location, traceback) =
+                parse_failure_location_and_traceback(&output, bench, source_path_map);
+            let mut r = errored(bench, top, message, output);
+            r.location = location;
+            r.traceback = traceback;
+            r
         }
-    }
+    };
+    report.ports = dut_ports;
+    report
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -445,22 +603,24 @@ fn classify_run(
     output: String,
     waveform: Option<PathBuf>,
     name_map: Option<PathBuf>,
+    dut_ports: Vec<PortShape>,
     allows_silent_finish: bool,
+    source_path_map: &HashMap<String, PathBuf>,
 ) -> TestReport {
-    let make_report = |status, message, sim_time_ps| TestReport {
+    let make_report = |status, message, sim_time_ps, location, traceback| TestReport {
         file: bench.to_path_buf(),
         name: top.to_owned(),
         kind: TestKind::SystemVerilog,
         status,
         message,
-        traceback: None,
-        location: None,
+        traceback,
+        location,
         sim_time_ps,
         wall_ms,
         waveform: waveform.clone(),
         output: output.clone(),
         target_module: Some(top.to_owned()),
-        ports: Vec::new(),
+        ports: dut_ports.clone(),
         name_map: name_map.clone(),
     };
 
@@ -471,6 +631,8 @@ fn classify_run(
                 TestStatus::Errored,
                 Some("simulation cancelled".to_owned()),
                 0,
+                None,
+                None,
             );
         }
         Err(error) => {
@@ -478,6 +640,8 @@ fn classify_run(
                 TestStatus::Errored,
                 Some(format!("failed to run testbench executable: {error}")),
                 0,
+                None,
+                None,
             );
         }
     };
@@ -492,14 +656,26 @@ fn classify_run(
     };
 
     if let Some(error_line) = first_error {
-        return make_report(TestStatus::Failed, Some(error_line), sim_time_ps);
+        let (location, traceback) =
+            parse_failure_location_and_traceback(&output, bench, source_path_map);
+        return make_report(
+            TestStatus::Failed,
+            Some(error_line),
+            sim_time_ps,
+            location,
+            traceback,
+        );
     }
 
     if !status.success() {
+        let (location, traceback) =
+            parse_failure_location_and_traceback(&output, bench, source_path_map);
         return make_report(
             TestStatus::Failed,
             Some(format!("testbench exited with status {status}")),
             sim_time_ps,
+            location,
+            traceback,
         );
     }
 
@@ -508,25 +684,202 @@ fn classify_run(
             TestStatus::Failed,
             Some("testbench exited without calling $finish".to_owned()),
             sim_time_ps,
+            None,
+            None,
         );
     }
 
-    make_report(TestStatus::Passed, None, sim_time_ps)
+    make_report(TestStatus::Passed, None, sim_time_ps, None, None)
 }
 
 fn find_failure_line(output: &str) -> Option<String> {
     for line in output.lines() {
         let trimmed = line.trim();
-        if trimmed.starts_with("ERROR:")
-            || trimmed.starts_with("FATAL:")
-            || trimmed.contains("%Error")
-            || trimmed.contains("%Fatal")
-            || trimmed.contains("Assertion failed")
-        {
+        if is_failure_diagnostic_line(trimmed) {
             return Some(trimmed.to_owned());
         }
     }
     None
+}
+
+fn is_failure_diagnostic_line(trimmed: &str) -> bool {
+    trimmed.starts_with("ERROR:")
+        || trimmed.starts_with("FATAL:")
+        || trimmed.contains("%Error")
+        || trimmed.contains("%Fatal")
+        || trimmed.contains("Assertion failed")
+        || trimmed.contains(": error:")
+        || trimmed.contains(": syntax error")
+}
+
+/// Parses Icarus and Verilator error / assertion output into `(location, traceback)` so the
+/// GUI failure banner can jump straight to the failing line in the source or testbench file.
+pub(crate) fn parse_failure_location_and_traceback(
+    output: &str,
+    bench: &Path,
+    source_path_map: &HashMap<String, PathBuf>,
+) -> (Option<(PathBuf, u32)>, Option<String>) {
+    let lines: Vec<&str> = output.lines().collect();
+    if lines.is_empty() {
+        return (None, None);
+    }
+
+    let mut first_failure_idx = None;
+    let mut location = None;
+
+    for (idx, &line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if is_failure_diagnostic_line(trimmed) {
+            if first_failure_idx.is_none() {
+                first_failure_idx = Some(idx);
+            }
+            if location.is_none() {
+                location = extract_sv_line_location(trimmed, bench, source_path_map);
+            }
+        }
+    }
+    if location.is_none() {
+        for &line in &lines {
+            if let Some(loc) = extract_sv_line_location(line.trim(), bench, source_path_map) {
+                location = Some(loc);
+                break;
+            }
+        }
+    }
+
+    let traceback = if let Some(start) = first_failure_idx {
+        let end = (start + 8).min(lines.len());
+        let excerpt: Vec<&str> = lines[start..end]
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .collect();
+        (!excerpt.is_empty()).then(|| excerpt.join("\n"))
+    } else {
+        let non_empty: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| !l.trim().is_empty())
+            .take(8)
+            .collect();
+        (!non_empty.is_empty()).then(|| non_empty.join("\n"))
+    };
+
+    (location, traceback)
+}
+
+fn extract_sv_line_location(
+    line: &str,
+    bench: &Path,
+    source_path_map: &HashMap<String, PathBuf>,
+) -> Option<(PathBuf, u32)> {
+    // Strip optional Verilator `[timestamp]` prefix and `%Error[-CODE]:` / `%Fatal:` / `ERROR:` / `FATAL:` labels.
+    let mut rest = line.trim();
+    if rest.starts_with('[')
+        && let Some((_, after)) = rest.split_once(']')
+    {
+        rest = after.trim_start();
+    }
+    for prefix in ["%Error", "%Fatal", "ERROR:", "FATAL:"] {
+        if let Some(after) = rest.strip_prefix(prefix) {
+            if let Some((_, tail)) = after.split_once(':')
+                && (prefix == "%Error" || prefix == "%Fatal")
+            {
+                rest = tail.trim_start();
+            } else {
+                rest = after.trim_start();
+            }
+            break;
+        }
+    }
+
+    // Look for `<path>:<line>:` (preserving Windows drive prefixes like `C:\...` or `C:/...`).
+    let bytes = rest.as_bytes();
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b':' {
+            // Skip Windows drive letter colon (`C:\` or `C:/`).
+            if idx == 1
+                && bytes[0].is_ascii_alphabetic()
+                && bytes.get(2).is_some_and(|&b| b == b'\\' || b == b'/')
+            {
+                idx += 1;
+                continue;
+            }
+            let path_part = rest[..idx].trim().trim_matches('"');
+            let after_colon = &rest[idx + 1..];
+            let digits: String = after_colon
+                .chars()
+                .take_while(|ch| ch.is_ascii_digit())
+                .collect();
+            let after_digits = &after_colon[digits.len()..];
+            if !path_part.is_empty()
+                && !digits.is_empty()
+                && (after_digits.is_empty()
+                    || after_digits.starts_with(':')
+                    || after_digits.starts_with(' '))
+                && looks_like_hdl_path(path_part)
+                && let Ok(line_num) = digits.parse::<u32>()
+                && line_num > 0
+            {
+                let resolved = resolve_reported_path(path_part, bench, source_path_map);
+                return Some((resolved, line_num));
+            }
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn looks_like_hdl_path(path_str: &str) -> bool {
+    let lower = path_str.to_ascii_lowercase();
+    lower.ends_with(".sv")
+        || lower.ends_with(".v")
+        || lower.ends_with(".svh")
+        || lower.ends_with(".vh")
+        || lower.ends_with(".luc")
+}
+
+fn resolve_reported_path(
+    raw: &str,
+    bench: &Path,
+    source_path_map: &HashMap<String, PathBuf>,
+) -> PathBuf {
+    let try_resolve = |candidate: &str| -> Option<PathBuf> {
+        let normalized = candidate.replace('\\', "/");
+        // Always remap Verilator's staged space-free `_src/NNN_clean` copies back to user sources.
+        if (normalized.contains("/_src/") || normalized.starts_with("_src/"))
+            && let Some(file_name) = normalized.rsplit('/').next()
+            && let Some(mapped) = source_path_map.get(file_name)
+        {
+            return Some(mapped.clone());
+        }
+        let path = PathBuf::from(candidate);
+        if path.is_file() {
+            return Some(path);
+        }
+        if let Some(file_name) = normalized.rsplit('/').next()
+            && let Some(mapped) = source_path_map.get(file_name)
+        {
+            return Some(mapped.clone());
+        }
+        if bench.file_name().and_then(|n| n.to_str()) == normalized.rsplit('/').next() {
+            return Some(bench.to_path_buf());
+        }
+        None
+    };
+
+    if let Some(found) = try_resolve(raw) {
+        return found;
+    }
+    if let Some(last_token) = raw.split_whitespace().last()
+        && last_token != raw
+        && looks_like_hdl_path(last_token)
+        && let Some(found) = try_resolve(last_token)
+    {
+        return found;
+    }
+    PathBuf::from(raw)
 }
 
 fn escape_sv_string(value: &str) -> String {
@@ -641,24 +994,41 @@ fn verilator_safe_dir(preferred: &Path, hash: &str) -> PathBuf {
     preferred.to_path_buf()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn bench_hash(
     sources: &[PathBuf],
     includes: &[PathBuf],
+    extra_toplevels: &[String],
     bench: &Path,
     bench_text: &str,
     simulator: Simulator,
     trace: Trace,
+    bench_has_dump: bool,
+    out_dir: &Path,
 ) -> String {
     let mut hash = Sha256::new();
+    hash.update(b"sv_bench_v2\0");
     for source in sources {
+        hash.update(source.to_string_lossy().as_bytes());
+        hash.update([0]);
         if let Ok(bytes) = fs::read(source) {
             hash.update(bytes);
         }
+        hash.update([0]);
     }
     crate::hash_include_headers(&mut hash, includes);
+    for extra in extra_toplevels {
+        hash.update(extra.as_bytes());
+        hash.update([0]);
+    }
     hash.update(bench.to_string_lossy().as_bytes());
+    hash.update([0]);
     hash.update(bench_text.as_bytes());
-    hash.update([simulator as u8, trace as u8]);
+    hash.update([simulator as u8, trace as u8, u8::from(bench_has_dump)]);
+    if !bench_has_dump && trace != Trace::None {
+        // Injected `alchitry_sv_dump.sv` embeds `out_dir` in `$dumpfile(...)`.
+        hash.update(posix_path(out_dir).as_bytes());
+    }
     let digest = hash.finalize();
     crate::digest_hex(&digest[..])
 }
@@ -842,8 +1212,10 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::collections::HashMap;
             use std::os::unix::process::ExitStatusExt as _;
             let ok_status = std::process::ExitStatus::from_raw(0);
+            let empty_map = HashMap::new();
             let passed = super::classify_run(
                 Simulator::Icarus,
                 Path::new("tb.sv"),
@@ -853,7 +1225,9 @@ mod tests {
                 String::new(),
                 None,
                 None,
+                Vec::new(),
                 true,
+                &empty_map,
             );
             assert_eq!(passed.status, crate::TestStatus::Passed);
 
@@ -866,7 +1240,9 @@ mod tests {
                 String::new(),
                 None,
                 None,
+                Vec::new(),
                 false,
+                &empty_map,
             );
             assert_eq!(failed.status, crate::TestStatus::Failed);
             assert!(failed.message.as_deref().unwrap_or("").contains("$finish"));
@@ -904,5 +1280,111 @@ mod tests {
         assert!(no_wave.contains("my_tb tb();"), "{no_wave}");
         assert!(no_wave.contains("glbl glbl();"), "{no_wave}");
         assert!(!no_wave.contains("$dumpfile"), "{no_wave}");
+    }
+
+    #[test]
+    fn parses_icarus_verilator_and_windows_failure_locations_and_remaps_staged_copies() {
+        use std::path::PathBuf;
+
+        let bench = PathBuf::from("/proj/tests/counter_tb.sv");
+        let source_map = super::build_source_path_map(
+            &[PathBuf::from("/proj/source/counter.sv"), bench.clone()],
+            &bench,
+        );
+
+        let verilator_assert = "\
+[15000] %Error: /tmp/build/_src/001_counter_tb.sv:42: Assertion failed in alchitry_sv_dump.tb: expected 5
+%Error: /tmp/build/_src/001_counter_tb.sv:42: Verilog $stop
+";
+        let (loc, tb) =
+            super::parse_failure_location_and_traceback(verilator_assert, &bench, &source_map);
+        assert_eq!(loc, Some((bench.clone(), 42)));
+        assert!(tb.as_deref().unwrap_or("").contains("Assertion failed"));
+
+        let icarus_err = "/proj/tests/counter_tb.sv:19: error: Unable to bind wire `missing`\n";
+        let (loc, tb) =
+            super::parse_failure_location_and_traceback(icarus_err, &bench, &source_map);
+        assert_eq!(loc, Some((bench.clone(), 19)));
+        assert!(tb.as_deref().unwrap_or("").contains("Unable to bind"));
+
+        let win_err = "%Error-SYNTAX: C:\\Users\\dev\\tests\\my_tb.sv:14:5: syntax error\n";
+        let win_bench = PathBuf::from("C:\\Users\\dev\\tests\\my_tb.sv");
+        let win_map = std::collections::HashMap::new();
+        let (loc, _) = super::parse_failure_location_and_traceback(win_err, &win_bench, &win_map);
+        assert_eq!(loc, Some((win_bench, 14)));
+    }
+
+    #[test]
+    fn infers_primary_dut_module_preferring_standard_dut_instance_names() {
+        use std::collections::HashSet;
+
+        let tb_src = r#"
+module my_tb;
+    helper_mod u_help();
+    counter dut (.clk(clk));
+endmodule
+"#;
+        let known: HashSet<String> = ["helper_mod".to_owned(), "counter".to_owned()].into();
+        assert_eq!(
+            super::infer_sv_bench_dut(Path::new("my_tb.sv"), tb_src, "my_tb", &known).as_deref(),
+            Some("counter")
+        );
+
+        let fallback_tb = "module my_tb; unknown_stub u0(); counter u_cnt(); endmodule\n";
+        assert_eq!(
+            super::infer_sv_bench_dut(Path::new("my_tb.sv"), fallback_tb, "my_tb", &known)
+                .as_deref(),
+            Some("counter")
+        );
+    }
+
+    #[test]
+    fn bench_hash_and_stamp_cache_invalidate_on_source_or_dump_change() {
+        let dir = std::env::temp_dir().join(format!(
+            "alchitry-sv-bench-cache-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("dut.sv");
+        let bench = dir.join("dut_tb.sv");
+        std::fs::write(&src, "module dut; endmodule\n").unwrap();
+        let bench_text = "module dut_tb; dut u0(); initial $finish; endmodule\n";
+        std::fs::write(&bench, bench_text).unwrap();
+
+        let h1 = super::bench_hash(
+            std::slice::from_ref(&src),
+            &[],
+            &[],
+            &bench,
+            bench_text,
+            Simulator::Icarus,
+            crate::Trace::Fst,
+            false,
+            &dir,
+        );
+        let h2 = super::bench_hash(
+            std::slice::from_ref(&src),
+            &[],
+            &[],
+            &bench,
+            bench_text,
+            Simulator::Icarus,
+            crate::Trace::Fst,
+            true,
+            &dir,
+        );
+        assert_ne!(h1, h2, "dump-call flag must affect build cache hash");
+
+        let stamp = dir.join(".built");
+        let artifact = dir.join("dut_tb.vvp");
+        assert!(!super::is_build_cache_hit(&stamp, &artifact, &h1));
+        std::fs::write(&stamp, &h1).unwrap();
+        assert!(!super::is_build_cache_hit(&stamp, &artifact, &h1));
+        std::fs::write(&artifact, "compiled").unwrap();
+        assert!(super::is_build_cache_hit(&stamp, &artifact, &h1));
+        assert!(!super::is_build_cache_hit(&stamp, &artifact, &h2));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

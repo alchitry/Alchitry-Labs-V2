@@ -48,8 +48,9 @@ pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use sv_adapter::{
     SvBracketKind, SvBracketToken, SvDiagnosticFix, SvFormatOptions, SvHighlightToken, SvLocalKind,
     SvLocalProbeKind, SvProbeHit, SvProbeSite, SvSignalInfo, SvSignalKind, SvSource, SvTextEdit,
-    extract_sv_module_signals, resolve_sv_probe_at_offset, sv_bracket_tokens, sv_fold_ranges,
-    sv_highlight_tokens,
+    SvWaveformDecl, SvWaveformEnum, SvWaveformInstance, SvWaveformModuleInfo,
+    extract_sv_module_signals, extract_sv_waveform_index, resolve_sv_probe_at_offset,
+    sv_bracket_tokens, sv_fold_ranges, sv_highlight_tokens,
 };
 pub use symbols::{SymbolKey, SymbolOccurrence};
 pub use testbench::{
