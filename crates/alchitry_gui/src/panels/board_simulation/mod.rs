@@ -1326,8 +1326,6 @@ impl BoardSimulationPanel {
 
     fn render_controller_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let (board, io_version, has_io) = self.current_board_and_io();
-        let spec = BoardVisualSpec::for_board(board, io_version);
         let is_compiling = matches!(self.phase, BoardSimPhase::Compiling { .. });
         let is_running = matches!(
             &self.phase,
@@ -1338,18 +1336,16 @@ impl BoardSimulationPanel {
             BoardSimPhase::Running { snapshot, .. } if snapshot.crashed.is_some()
         );
         let is_error = matches!(self.phase, BoardSimPhase::Error { .. });
-        let is_paused = !is_running && !is_compiling && !is_error && !is_crashed;
         let is_live_phase = matches!(self.phase, BoardSimPhase::Running { .. });
-        let (rate_hz, total_cycles, unread_uart) = match &self.phase {
+        let (rate_hz, unread_uart) = match &self.phase {
             BoardSimPhase::Running { snapshot, .. } => (
                 snapshot.rate_hz,
-                snapshot.total_cycles,
                 snapshot
                     .uart_rx_bytes
                     .len()
                     .saturating_sub(self.uart_seen_bytes),
             ),
-            _ => (0.0, 0, 0),
+            _ => (0.0, 0),
         };
         let target_rate = self.target_rate_hz;
         let ungoverned = self.ungoverned;
@@ -1367,17 +1363,6 @@ impl BoardSimulationPanel {
         let sim_label = match simulator {
             Simulator::Icarus => "Sim: Icarus",
             Simulator::Verilator => "Sim: Verilator",
-        };
-
-        let board_badge = {
-            let mut label = board
-                .map(|b| b.name().to_owned())
-                .unwrap_or_else(|| "Generic Board".to_owned());
-            if has_io {
-                label.push_str(" · ");
-                label.push_str(spec.io_spec.label);
-            }
-            label
         };
 
         let btn = |id: &'static str, label: String| secondary_button(id, label, cx).flex_shrink_0();
@@ -1417,28 +1402,6 @@ impl BoardSimulationPanel {
                     this.notify_tab_group(cx);
                     cx.notify();
                 }
-            }));
-
-        let step_1_btn = btn("board-sim-step-1", "+1".to_owned())
-            .tooltip("Step 1 cycle (.)")
-            .disabled_flat(!is_paused)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.send_sim_command(SimCommand::Step(1));
-                cx.notify();
-            }));
-        let step_10_btn = btn("board-sim-step-10", "+10".to_owned())
-            .tooltip("Step 10 cycles")
-            .disabled_flat(!is_paused)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.send_sim_command(SimCommand::Step(10));
-                cx.notify();
-            }));
-        let step_100_btn = btn("board-sim-step-100", "+100".to_owned())
-            .tooltip("Step 100 cycles")
-            .disabled_flat(!is_paused)
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.send_sim_command(SimCommand::Step(100));
-                cx.notify();
             }));
 
         let capture_btn = if capturing_wave {
@@ -1547,21 +1510,6 @@ impl BoardSimulationPanel {
             None
         };
 
-        let cycle_readout = is_live_phase.then(|| {
-            div()
-                .id("board-sim-cycle-readout")
-                .test_support()
-                .flex_none()
-                .whitespace_nowrap()
-                .px_1p5()
-                .py_0p5()
-                .rounded_sm()
-                .bg(theme.muted.alpha(0.35))
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!("Cycle {total_cycles}"))
-        });
-
         let divider = || {
             div()
                 .w(px(1.))
@@ -1594,16 +1542,6 @@ impl BoardSimulationPanel {
                     .gap_1p5()
                     .child(play_pause_btn)
                     .child(restart_btn)
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(step_1_btn)
-                            .child(step_10_btn)
-                            .child(step_100_btn),
-                    )
                     .child(divider())
                     .child(
                         div()
@@ -1748,31 +1686,7 @@ impl BoardSimulationPanel {
                     .child(divider())
                     .child(uart_btn),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_row()
-                    .flex_nowrap()
-                    .items_center()
-                    .gap_2()
-                    .children(rate_readout)
-                    .children(cycle_readout)
-                    .child(
-                        div()
-                            .id("board-sim-board-badge")
-                            .test_support()
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_sm()
-                            .bg(theme.muted.alpha(0.5))
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(board_badge),
-                    ),
-            );
+            .when_some(rate_readout, |bar, readout| bar.child(readout));
 
         div()
             .id("board-sim-controller-bar")

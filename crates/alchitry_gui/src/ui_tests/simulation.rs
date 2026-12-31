@@ -696,7 +696,9 @@ fn interactive_simulator_mounts_board_and_rasterizes_main_and_io_svgs(cx: &mut T
         assert!(window.try_find("board-sim-controller-bar").is_some());
         assert!(window.try_find("board-sim-stage").is_some());
         assert!(window.try_find("board-sim-rate-readout").is_some());
-        assert!(window.try_find("board-sim-board-badge").is_some());
+        assert!(window.try_find("board-sim-board-badge").is_none());
+        assert!(window.try_find("board-sim-cycle-readout").is_none());
+        assert!(window.try_find("board-sim-step-1").is_none());
         assert_eq!(
             panel.read(cx).visual_spec().asset_path,
             "alchitry/boards/au_v2.svg"
@@ -1065,44 +1067,6 @@ fn testbench_and_simulation_toolbars_share_padding_and_height(cx: &mut TestAppCo
         assert!(
             (tb_pad_left - sim_pad_left).abs() <= gpui_kit::px(1.0),
             "expected matching left padding: testbench={tb_pad_left:?}, simulation={sim_pad_left:?}"
-        );
-    })
-    .unwrap();
-}
-
-#[gpui_kit::test]
-fn interactive_simulator_stepping_buttons_enable_when_paused_and_dispatch_step(
-    cx: &mut TestAppContext,
-) {
-    let (_directory, window_handle, _shell, panel) =
-        mount_board_sim_panel(cx, au_v2_io_binding(), running_io_snapshot());
-
-    cx.update_window(window_handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.try_find("board-sim-cycle-readout").is_some());
-        assert_eq!(window.find("board-sim-step-1").disabled(), Some(true));
-        assert_eq!(window.find("board-sim-step-10").disabled(), Some(true));
-        assert_eq!(window.find("board-sim-step-100").disabled(), Some(true));
-
-        // Pause -> stepping buttons become enabled and advance cycle count.
-        fast_click(window, "board-sim-pause", cx);
-        assert_ne!(window.find("board-sim-step-1").disabled(), Some(true));
-        assert_ne!(window.find("board-sim-step-10").disabled(), Some(true));
-        assert_ne!(window.find("board-sim-step-100").disabled(), Some(true));
-
-        fast_click(window, "board-sim-step-1", cx);
-        fast_click(window, "board-sim-step-10", cx);
-        fast_click(window, "board-sim-step-100", cx);
-
-        assert_eq!(panel.read(cx).total_cycles(), 611);
-        assert_eq!(
-            *panel.read(cx).sent_commands.borrow(),
-            vec![
-                SimCommand::Pause,
-                SimCommand::Step(1),
-                SimCommand::Step(10),
-                SimCommand::Step(100),
-            ]
         );
     })
     .unwrap();

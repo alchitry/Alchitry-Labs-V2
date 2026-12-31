@@ -89,7 +89,6 @@ pub(crate) enum PathOp {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IoVisualSpec {
     pub asset_path: &'static str,
-    pub label: &'static str,
     pub leds: [[SvgRect; 8]; 3],
     pub dips: [[SvgRect; 8]; 3],
     pub buttons: [ButtonSpec; 5],
@@ -258,7 +257,6 @@ pub(crate) static CU_V1_SPEC: BoardVisualSpec = BoardVisualSpec {
 
 pub(crate) static IO_V1_SPEC: IoVisualSpec = IoVisualSpec {
     asset_path: "alchitry/boards/io.svg",
-    label: "Io V1",
     leds: [
         make_row_8(54.366, -2.0, 24.841, 1.268, 1.820),
         make_row_8(36.371, -2.0, 24.841, 1.268, 1.820),
@@ -500,7 +498,6 @@ pub(crate) static PT_V2_SPEC: BoardVisualSpec = BoardVisualSpec {
 
 pub(crate) static IO_V2_SPEC: IoVisualSpec = IoVisualSpec {
     asset_path: "alchitry/boards/io_v2.svg",
-    label: "Io V2",
     leds: [
         make_row_8(411.43, -17.0, 219.46, 10.78, 15.47),
         make_row_8(266.84, -17.0, 219.46, 10.78, 15.47),
