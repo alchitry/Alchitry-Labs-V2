@@ -176,20 +176,46 @@ impl Workspace {
             };
             let (kind, detail) = match &occurrence.key {
                 SymbolKey::Module(_) => (CompletionKind::Module, "Module"),
+                SymbolKey::Package(_) => (CompletionKind::Global, "Package"),
+                SymbolKey::Interface(_) => (CompletionKind::Module, "Interface"),
+                SymbolKey::Class(_, _) => (CompletionKind::Struct, "Class"),
                 SymbolKey::Port(_, _) => (CompletionKind::Port, "Port"),
                 SymbolKey::Param(_, _) => (CompletionKind::Param, "Parameter"),
                 SymbolKey::Global(namespace, _) => (CompletionKind::Global, namespace.as_str()),
                 SymbolKey::GlobalEnumVariant(namespace, _, _) => {
                     (CompletionKind::EnumMember, namespace.as_str())
                 }
-                SymbolKey::LocalStructMember(_, _) => {
+                SymbolKey::LocalStructMember(_, _) | SymbolKey::SvField(_, _) => {
                     (CompletionKind::StructMember, "Struct member")
                 }
                 SymbolKey::GlobalStructMember(namespace, _, _) => {
                     (CompletionKind::StructMember, namespace.as_str())
                 }
-                SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => {
-                    (CompletionKind::Signal, "Local symbol")
+                SymbolKey::SvMacro(_, _) => (CompletionKind::Constant, "Macro"),
+                SymbolKey::Include(_) => continue,
+                SymbolKey::LucidLocal(_, _) => (CompletionKind::Signal, "Local symbol"),
+                SymbolKey::SvLocal(_, _, local_kind) => {
+                    let (completion_kind, detail) = match local_kind {
+                        sv_adapter::SvLocalKind::Net => (CompletionKind::Signal, "Net"),
+                        sv_adapter::SvLocalKind::Variable => (CompletionKind::Signal, "Variable"),
+                        sv_adapter::SvLocalKind::Parameter => {
+                            (CompletionKind::Constant, "Parameter")
+                        }
+                        sv_adapter::SvLocalKind::Typedef => (CompletionKind::Signal, "Typedef"),
+                        sv_adapter::SvLocalKind::Struct => (CompletionKind::Struct, "Struct"),
+                        sv_adapter::SvLocalKind::Enum => (CompletionKind::Enum, "Enum"),
+                        sv_adapter::SvLocalKind::EnumVariant => {
+                            (CompletionKind::EnumMember, "Enum variant")
+                        }
+                        sv_adapter::SvLocalKind::Instance => (CompletionKind::Instance, "Instance"),
+                        sv_adapter::SvLocalKind::Function => (CompletionKind::Signal, "Function"),
+                        sv_adapter::SvLocalKind::Task => (CompletionKind::Signal, "Task"),
+                        sv_adapter::SvLocalKind::Genvar => (CompletionKind::Signal, "Genvar"),
+                        sv_adapter::SvLocalKind::Modport => (CompletionKind::Signal, "Modport"),
+                        sv_adapter::SvLocalKind::Block => (CompletionKind::Signal, "Block"),
+                        sv_adapter::SvLocalKind::Other => (CompletionKind::Signal, "Signal"),
+                    };
+                    (completion_kind, detail)
                 }
             };
             candidates
@@ -266,13 +292,19 @@ fn python_completion_tier(label: &str, prefix: &str) -> u8 {
 pub(crate) fn symbol_key_name(key: &SymbolKey) -> Option<String> {
     match key {
         SymbolKey::Module(name)
+        | SymbolKey::Package(name)
+        | SymbolKey::Interface(name)
         | SymbolKey::Port(_, name)
         | SymbolKey::Param(_, name)
         | SymbolKey::Global(_, name)
         | SymbolKey::GlobalEnumVariant(_, _, name)
         | SymbolKey::GlobalStructMember(_, _, name) => Some(name.clone()),
-        SymbolKey::LucidLocal(_, _)
-        | SymbolKey::SvLocal(_, _)
+        SymbolKey::Class(_, _)
+        | SymbolKey::LucidLocal(_, _)
+        | SymbolKey::SvLocal(_, _, _)
+        | SymbolKey::SvField(_, _)
+        | SymbolKey::SvMacro(_, _)
+        | SymbolKey::Include(_)
         | SymbolKey::LocalStructMember(_, _) => None,
     }
 }

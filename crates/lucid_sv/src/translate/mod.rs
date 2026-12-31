@@ -41,6 +41,112 @@ pub fn translate_with(db: &dyn Db, project: Project, options: &TranslateOptions)
     translate_with_plan(db, project, options, &plan)
 }
 
+/// Synthetic SystemVerilog declarations generated from Lucid globals and modules
+/// so `astli` can statically type-check SystemVerilog code that imports
+/// `lucid_globals` or instantiates Lucid modules.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SynthesizedSvStubs {
+    /// Synthetic `lucid_globals.sv` package, if the project declares any Lucid `global` blocks.
+    pub globals_sv: Option<String>,
+    /// Synthetic SV module headers for Lucid modules not listed in `exclude_modules`.
+    pub modules_sv: Option<String>,
+    /// Lucid module names (SV-mangled) whose headers had syntax errors and could not be stubbed.
+    pub fallback_known_modules: Vec<String>,
+}
+
+/// Generates synthetic SystemVerilog stubs for Lucid `global` blocks and Lucid modules
+/// (skipping any module name in `exclude_modules`, e.g. modules already declared in SV).
+pub fn synthesize_sv_stubs(
+    db: &dyn Db,
+    project: Project,
+    exclude_modules: &HashSet<String>,
+) -> SynthesizedSvStubs {
+    let index = project_index(db, project);
+    if index.globals.is_empty()
+        && !index
+            .modules
+            .iter()
+            .any(|(_, module)| matches!(module, ModuleRef::Lucid(_)))
+    {
+        return SynthesizedSvStubs::default();
+    }
+
+    let global_names: HashSet<String> =
+        index.globals.iter().map(|(name, _)| name.clone()).collect();
+    let mut struct_layouts = HashMap::new();
+    for (_, global) in &index.globals {
+        for structure in &global_scope(db, project, *global).structs {
+            struct_layouts.insert(structure.id, structure.clone());
+        }
+    }
+    let options = TranslateOptions::default();
+    let globals = globals::translate_globals(db, project, &index.globals, &global_names, &options);
+    let globals_sv = globals.file.map(|file| file.text);
+
+    let module_names: HashMap<String, String> = index
+        .modules
+        .iter()
+        .filter_map(|(name, module)| match module {
+            ModuleRef::Lucid(_) => Some((name.clone(), module_name(name))),
+            ModuleRef::External(_) => None,
+        })
+        .collect();
+    let module_kinds = HashMap::new();
+    let ctx = ProjectContext {
+        db,
+        project,
+        modules: &index.modules,
+        module_names,
+        module_kinds: &module_kinds,
+        global_names,
+        struct_layouts,
+        global_struct_types: globals.struct_types,
+        global_enum_widths: globals.enum_widths,
+        global_const_radices: globals.const_radices,
+        options,
+    };
+
+    let mut lucid_modules: Vec<(&String, lucid_analysis::ModuleId<'_>)> = index
+        .modules
+        .iter()
+        .filter_map(|(name, module)| match *module {
+            ModuleRef::Lucid(id) => Some((name, id)),
+            ModuleRef::External(_) => None,
+        })
+        .collect();
+    lucid_modules.sort_by_key(|(left, _)| *left);
+
+    let mut modules_text = String::new();
+    let mut fallback_known_modules = Vec::new();
+    let mut emitted_sv_names = HashSet::new();
+    for (lucid_name, module_id) in lucid_modules {
+        let sv_name = module_name(lucid_name);
+        if exclude_modules.contains(lucid_name)
+            || exclude_modules.contains(&sv_name)
+            || !emitted_sv_names.insert(sv_name.clone())
+        {
+            continue;
+        }
+        match wrapper::emit_sv_stub(&ctx, module_id, lucid_name) {
+            Some(stub) => {
+                if !modules_text.is_empty() {
+                    modules_text.push('\n');
+                }
+                modules_text.push_str(&stub);
+            }
+            None => {
+                fallback_known_modules.push(sv_name);
+            }
+        }
+    }
+
+    SynthesizedSvStubs {
+        globals_sv,
+        modules_sv: (!modules_text.is_empty()).then_some(modules_text),
+        fallback_known_modules,
+    }
+}
+
 /// Translates the Lucid modules declared in `file` as a detached standalone
 /// unit independent of `project.top` and errors in unrelated project files.
 pub fn translate_file_detached(

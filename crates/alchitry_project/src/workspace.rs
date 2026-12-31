@@ -19,8 +19,9 @@ use lucid_analysis::{
 use lucid_syntax::format::format as format_lucid;
 use salsa::Setter as _;
 use sv_adapter::{
-    LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvAnalysis, SvBits, SvDirection, SvModule, SvOptions,
-    SvRootOverride, SvSource, SvSymbolKey, SvType, analyze, discover_lucid_instantiations,
+    LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvAnalysis, SvBits, SvDiagnosticFix, SvDirection,
+    SvLintCache, SvModule, SvOptions, SvRootOverride, SvSource, SvSymbolKey, SvType, analyze,
+    analyze_with_cache, discover_lucid_instantiations, extract_module_names,
 };
 use text_size::{TextRange, TextSize};
 
@@ -111,11 +112,14 @@ pub struct Workspace {
     file_paths_by_id: HashMap<FileId, PathBuf>,
     external_modules: HashMap<String, ExternalModule>,
     next_file_id: u32,
-    sv_input_revision: u64,
+    pub(crate) sv_input_revision: u64,
     cached_sv_input_revision: Option<u64>,
     lucid_input_revision: u64,
     cached_lucid_primitives_revision: Option<u64>,
     cached_loaded_primitives: HashSet<String>,
+    cached_lucid_sv_stubs: lucid_sv::SynthesizedSvStubs,
+    cached_sv_top_modules: Vec<String>,
+    sv_lint_cache: SvLintCache,
     sv_analysis_revision: u64,
     synced_externals_revision: Option<u64>,
     cached_externals: Vec<ExternalModule>,
@@ -123,6 +127,8 @@ pub struct Workspace {
     pub(crate) cached_symbols: Option<Vec<SymbolOccurrence>>,
     cached_acf_parses: HashMap<FileId, acf_syntax::Parse>,
     lint: bool,
+    pub(crate) sv_defines: Vec<(String, String)>,
+    pub(crate) sv_include_dirs: Vec<PathBuf>,
     pub(crate) board: Option<Board>,
     pub(crate) bitstream_xdc: Option<String>,
     pub(crate) project_default_top: Option<String>,
@@ -169,6 +175,9 @@ impl Workspace {
             lucid_input_revision: 0,
             cached_lucid_primitives_revision: None,
             cached_loaded_primitives: HashSet::new(),
+            cached_lucid_sv_stubs: lucid_sv::SynthesizedSvStubs::default(),
+            cached_sv_top_modules: Vec::new(),
+            sv_lint_cache: SvLintCache::default(),
             sv_analysis_revision: 0,
             synced_externals_revision: None,
             cached_externals: Vec::new(),
@@ -176,6 +185,8 @@ impl Workspace {
             cached_symbols: None,
             cached_acf_parses: HashMap::new(),
             lint: true,
+            sv_defines: Vec::new(),
+            sv_include_dirs: Vec::new(),
             board: None,
             bitstream_xdc: None,
             project_default_top: None,
@@ -342,6 +353,41 @@ impl Workspace {
                 .clone()
                 .unwrap_or_else(|| default_board_bitstream_xdc(board)),
         )
+    }
+
+    pub fn sv_defines(&self) -> &[(String, String)] {
+        &self.sv_defines
+    }
+
+    pub fn set_sv_defines(&mut self, defines: Vec<(String, String)>) {
+        if self.sv_defines != defines {
+            self.sv_defines = defines.clone();
+            if let Some(info) = self.project_info.as_mut() {
+                info.sv_defines = defines;
+            }
+            self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+            self.cached_symbols = None;
+        }
+    }
+
+    pub fn sv_include_dirs(&self) -> &[PathBuf] {
+        &self.sv_include_dirs
+    }
+
+    pub fn set_sv_include_dirs(&mut self, dirs: Vec<PathBuf>) {
+        if self.sv_include_dirs != dirs {
+            self.sv_include_dirs = dirs.clone();
+            if let Some(info) = self.project_info.as_mut() {
+                info.sv_include_dirs = dirs;
+            }
+            self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+            self.cached_symbols = None;
+        }
+    }
+
+    pub fn sv_diagnostic_fixes(&mut self) -> Vec<SvDiagnosticFix> {
+        self.refresh_sv_analysis();
+        self.cached_sv_analysis.diagnostic_fixes.clone()
     }
 
     pub fn sv_module_names(&mut self, file: FileId) -> Vec<String> {
@@ -1000,17 +1046,51 @@ impl Workspace {
     }
 
     pub(crate) fn refresh_sv_analysis(&mut self) {
+        const SYNTHETIC_LUCID_GLOBALS_FILE_ID: FileId = FileId(u32::MAX - 10);
+        const SYNTHETIC_LUCID_STUBS_FILE_ID: FileId = FileId(u32::MAX - 11);
+
+        let desired_top_modules: Vec<String> = self
+            .effective_top()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
         let sv_up_to_date = self.cached_sv_input_revision == Some(self.sv_input_revision);
         let lucid_up_to_date =
             self.cached_lucid_primitives_revision == Some(self.lucid_input_revision);
-        if sv_up_to_date && lucid_up_to_date {
+        let tops_up_to_date = self.cached_sv_top_modules == desired_top_modules;
+        if sv_up_to_date && lucid_up_to_date && tops_up_to_date {
             return;
         }
 
+        let headers = self.sv_sources(Language::SystemVerilogHeader);
+        let mut user_sources: Vec<SvSource> = Vec::new();
+        for file in self.files.values().filter(|file| {
+            file.language == Language::SystemVerilog && file.role != FileRole::Primitive
+        }) {
+            user_sources.push(SvSource {
+                file: file.id,
+                path: file.path.clone(),
+                text: file.text.clone(),
+            });
+        }
+        let has_user_sv = !user_sources.is_empty() || !headers.is_empty();
+
+        let desired_lucid_stubs = if has_user_sv {
+            self.sync_lucid_file_lists();
+            let sv_defined_modules: HashSet<String> = user_sources
+                .iter()
+                .flat_map(|source| extract_module_names(&source.path, &source.text))
+                .collect();
+            lucid_sv::synthesize_sv_stubs(&self.db, self.project, &sv_defined_modules)
+        } else {
+            lucid_sv::SynthesizedSvStubs::default()
+        };
+
         let primitive_files = self.collect_primitive_files();
         let lucid_refs = self.referenced_lucid_primitives(&primitive_files);
+        let stubs_up_to_date = self.cached_lucid_sv_stubs == desired_lucid_stubs;
 
-        if sv_up_to_date {
+        if sv_up_to_date && stubs_up_to_date && (!has_user_sv || tops_up_to_date) {
             let mut missing: Vec<String> = lucid_refs
                 .iter()
                 .filter(|name| !self.cached_loaded_primitives.contains(name.as_str()))
@@ -1033,35 +1113,78 @@ impl Workspace {
             .filter(|file| file.role == FileRole::Test)
             .map(|file| file.id)
             .collect();
-        let headers = self.sv_sources(Language::SystemVerilogHeader);
-        let mut user_sources: Vec<SvSource> = Vec::new();
-        for file in self.files.values().filter(|file| {
-            file.language == Language::SystemVerilog && file.role != FileRole::Primitive
-        }) {
-            user_sources.push(SvSource {
-                file: file.id,
-                path: file.path.clone(),
-                text: file.text.clone(),
-            });
-        }
         let primitive_ids: HashSet<FileId> = primitive_files.iter().map(|(id, _)| *id).collect();
         let mut loaded_primitives = HashSet::new();
 
+        let mut synthetic_sources = Vec::new();
+        let mut synthetic_ids = HashSet::new();
+        if let Some(globals_sv) = desired_lucid_stubs.globals_sv.as_ref() {
+            synthetic_ids.insert(SYNTHETIC_LUCID_GLOBALS_FILE_ID);
+            synthetic_sources.push(SvSource {
+                file: SYNTHETIC_LUCID_GLOBALS_FILE_ID,
+                path: PathBuf::from("__alchitry_lucid_globals.sv"),
+                text: globals_sv.clone(),
+            });
+        }
+        if let Some(modules_sv) = desired_lucid_stubs.modules_sv.as_ref() {
+            synthetic_ids.insert(SYNTHETIC_LUCID_STUBS_FILE_ID);
+            synthetic_sources.push(SvSource {
+                file: SYNTHETIC_LUCID_STUBS_FILE_ID,
+                path: PathBuf::from("__alchitry_lucid_stubs.sv"),
+                text: modules_sv.clone(),
+            });
+        }
+        let strip_non_user = |analysis: &mut SvAnalysis, excluded: &HashSet<FileId>| {
+            if excluded.is_empty() {
+                return;
+            }
+            analysis
+                .modules
+                .retain(|module| !excluded.contains(&module.file));
+            analysis
+                .occurrences
+                .retain(|occurrence| !excluded.contains(&occurrence.file));
+            analysis
+                .probe_sites
+                .retain(|site| !excluded.contains(&site.file));
+            analysis
+                .diagnostics
+                .retain(|diag| !excluded.contains(&diag.file));
+            analysis
+                .diagnostic_fixes
+                .retain(|fix| !excluded.contains(&fix.file));
+        };
+
+        let defines = self.sv_defines.clone();
+        let include_dirs = self.sv_include_dirs.clone();
+        let fallback_known_modules = desired_lucid_stubs.fallback_known_modules.clone();
+
         self.cached_sv_analysis = if primitive_files.is_empty() {
-            if user_sources.is_empty() && headers.is_empty() {
+            if !has_user_sv {
+                self.sv_lint_cache.clear();
                 SvAnalysis::default()
             } else {
-                analyze(
-                    &user_sources,
+                let mut combined_sources = synthetic_sources;
+                combined_sources.extend(user_sources);
+                let mut analysis = analyze_with_cache(
+                    &combined_sources,
                     &headers,
                     &SvOptions {
                         lint: self.lint,
+                        known_modules: fallback_known_modules,
+                        skip_diagnostics_files: synthetic_ids.clone(),
                         testbench_files: testbench_ids,
-                        ..SvOptions::default()
+                        top_modules: desired_top_modules.clone(),
+                        defines,
+                        include_dirs,
                     },
-                )
+                    Some(&mut self.sv_lint_cache),
+                );
+                strip_non_user(&mut analysis, &synthetic_ids);
+                analysis
             }
-        } else if user_sources.is_empty() && headers.is_empty() {
+        } else if !has_user_sv {
+            self.sv_lint_cache.clear();
             let mut analysis = SvAnalysis::default();
             let mut names: Vec<String> = lucid_refs.into_iter().collect();
             names.sort();
@@ -1070,15 +1193,24 @@ impl Workspace {
             loaded_primitives.extend(names);
             analysis
         } else {
-            let user_analysis = analyze(
-                &user_sources,
+            let mut base_sources = synthetic_sources;
+            base_sources.extend(user_sources);
+            let mut user_analysis = analyze_with_cache(
+                &base_sources,
                 &headers,
                 &SvOptions {
                     lint: self.lint,
+                    known_modules: fallback_known_modules.clone(),
+                    skip_diagnostics_files: synthetic_ids.clone(),
                     testbench_files: testbench_ids.clone(),
-                    ..SvOptions::default()
+                    top_modules: desired_top_modules.clone(),
+                    defines: defines.clone(),
+                    include_dirs: include_dirs.clone(),
                 },
+                Some(&mut self.sv_lint_cache),
             );
+            strip_non_user(&mut user_analysis, &synthetic_ids);
+
             let sv_referenced: HashSet<String> = user_analysis
                 .occurrences
                 .iter()
@@ -1106,53 +1238,54 @@ impl Workspace {
                 .iter()
                 .any(|(_, stub)| stub.index.modules.is_empty() && !stub.text.trim().is_empty());
 
+            let mut skip_all = primitive_ids.clone();
+            skip_all.extend(&synthetic_ids);
+
             let mut result = if sv_referenced.is_empty() && !has_unindexed {
                 user_analysis
             } else if !has_unindexed {
                 let sv_ref_strs: HashSet<&str> = sv_referenced.iter().map(String::as_str).collect();
                 let sliced = slice_primitive_files(&primitive_files, &sv_ref_strs);
-                let mut combined_sources = user_sources;
+                let mut combined_sources = base_sources;
                 combined_sources.extend(sliced);
-                let mut combined = analyze(
+                let mut combined = analyze_with_cache(
                     &combined_sources,
                     &headers,
                     &SvOptions {
                         lint: self.lint,
-                        known_modules: Vec::new(),
-                        skip_diagnostics_files: primitive_ids.clone(),
+                        known_modules: fallback_known_modules,
+                        skip_diagnostics_files: skip_all.clone(),
                         testbench_files: testbench_ids,
+                        top_modules: desired_top_modules.clone(),
+                        defines,
+                        include_dirs,
                     },
+                    Some(&mut self.sv_lint_cache),
                 );
-                combined
-                    .modules
-                    .retain(|module| !primitive_ids.contains(&module.file));
-                combined
-                    .occurrences
-                    .retain(|occurrence| !primitive_ids.contains(&occurrence.file));
+                strip_non_user(&mut combined, &skip_all);
                 combined
             } else {
-                let mut all_sources = user_sources;
+                let mut all_sources = base_sources;
                 all_sources.extend(primitive_files.iter().map(|(file, stub)| SvSource {
                     file: *file,
                     path: stub.path.clone(),
                     text: stub.text.clone(),
                 }));
-                let mut combined = analyze(
+                let mut combined = analyze_with_cache(
                     &all_sources,
                     &headers,
                     &SvOptions {
                         lint: self.lint,
-                        known_modules: Vec::new(),
-                        skip_diagnostics_files: primitive_ids.clone(),
+                        known_modules: fallback_known_modules,
+                        skip_diagnostics_files: skip_all.clone(),
                         testbench_files: testbench_ids,
+                        top_modules: desired_top_modules.clone(),
+                        defines,
+                        include_dirs,
                     },
+                    Some(&mut self.sv_lint_cache),
                 );
-                combined
-                    .modules
-                    .retain(|module| !primitive_ids.contains(&module.file));
-                combined
-                    .occurrences
-                    .retain(|occurrence| !primitive_ids.contains(&occurrence.file));
+                strip_non_user(&mut combined, &skip_all);
                 append_unindexed_primitives(&mut combined, &primitive_files);
                 combined
             };
@@ -1161,6 +1294,8 @@ impl Workspace {
             result
         };
         self.cached_loaded_primitives = loaded_primitives;
+        self.cached_lucid_sv_stubs = desired_lucid_stubs;
+        self.cached_sv_top_modules = desired_top_modules;
         self.cached_sv_input_revision = Some(self.sv_input_revision);
         self.cached_lucid_primitives_revision = Some(self.lucid_input_revision);
         self.sv_analysis_revision = self.sv_analysis_revision.wrapping_add(1);
@@ -1250,13 +1385,21 @@ impl Workspace {
     }
 
     pub fn definition(&mut self, file: FileId, offset: TextSize) -> Option<SymbolOccurrence> {
-        let occurrences = self.ensure_symbols();
-        let key = occurrences
-            .iter()
-            .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))?
-            .key
-            .clone();
-        occurrences
+        let key = {
+            let occurrences = self.ensure_symbols();
+            find_occurrence_at(occurrences, file, offset)?.key.clone()
+        };
+        if let crate::SymbolKey::Include(target_file) = key {
+            let target = self.file(target_file)?;
+            return Some(SymbolOccurrence {
+                file: target_file,
+                range: TextRange::empty(TextSize::from(0)),
+                key,
+                decl: true,
+                language: target.language,
+            });
+        }
+        self.ensure_symbols()
             .iter()
             .find(|occurrence| occurrence.key == key && occurrence.decl)
             .cloned()
@@ -1273,6 +1416,12 @@ impl Workspace {
                 return Err("no renameable symbol at this position".to_owned());
             };
             let key = target.key.clone();
+            if matches!(key, crate::SymbolKey::Include(_)) {
+                return Err("include directives cannot be renamed".to_owned());
+            }
+            if matches!(key, crate::SymbolKey::SvMacro(_, _)) {
+                return Err("preprocessor macros cannot be renamed".to_owned());
+            }
             let target_range = target.range;
             let matching: Vec<SymbolOccurrence> = occurrences
                 .iter()
@@ -1323,13 +1472,19 @@ impl Workspace {
     fn rename_kind_label(&self, key: &crate::SymbolKey) -> &'static str {
         match key {
             crate::SymbolKey::Module(_) => "module",
+            crate::SymbolKey::Package(_) => "package",
+            crate::SymbolKey::Interface(_) => "interface",
+            crate::SymbolKey::Class(_, _) => "class",
             crate::SymbolKey::Port(_, _) => "port",
             crate::SymbolKey::Param(_, _) => "parameter",
             crate::SymbolKey::Global(_, _) => "global symbol",
             crate::SymbolKey::GlobalEnumVariant(_, _, _) => "enum variant",
             crate::SymbolKey::LocalStructMember(_, _)
-            | crate::SymbolKey::GlobalStructMember(_, _, _) => "struct member",
-            crate::SymbolKey::SvLocal(_, _) => "signal",
+            | crate::SymbolKey::GlobalStructMember(_, _, _)
+            | crate::SymbolKey::SvField(_, _) => "struct member",
+            crate::SymbolKey::SvLocal(_, _, kind) => kind.label(),
+            crate::SymbolKey::SvMacro(_, _) => "macro",
+            crate::SymbolKey::Include(_) => "header",
             crate::SymbolKey::LucidLocal(decl_file, decl_range) => {
                 self.lucid_local_kind_label(*decl_file, *decl_range)
             }
@@ -1374,6 +1529,12 @@ impl Workspace {
             return Err("no renameable symbol at this position".to_owned());
         };
         let key = target.key.clone();
+        if matches!(key, crate::SymbolKey::Include(_)) {
+            return Err("include directives cannot be renamed".to_owned());
+        }
+        if matches!(key, crate::SymbolKey::SvMacro(_, _)) {
+            return Err("preprocessor macros cannot be renamed".to_owned());
+        }
         let occurrences: Vec<_> = occurrences
             .iter()
             .filter(|occurrence| occurrence.key == key)
@@ -1736,9 +1897,8 @@ impl CachedPrimitiveStubFile {
             &[],
             &SvOptions {
                 lint: false,
-                known_modules: Vec::new(),
                 skip_diagnostics_files: HashSet::from([FileId(0)]),
-                testbench_files: HashSet::new(),
+                ..SvOptions::default()
             },
         );
         for module in &mut analysis.modules {
@@ -1748,8 +1908,15 @@ impl CachedPrimitiveStubFile {
         for occurrence in &mut analysis.occurrences {
             occurrence.range =
                 shift_text_range(occurrence.range, snippet_module_start, range.start);
-            if let SvSymbolKey::Local(_, local_range) = &mut occurrence.key {
-                *local_range = shift_text_range(*local_range, snippet_module_start, range.start);
+            match &mut occurrence.key {
+                SvSymbolKey::Local(_, local_range, _)
+                | SvSymbolKey::Class(_, local_range)
+                | SvSymbolKey::Field(_, local_range)
+                | SvSymbolKey::Macro(_, local_range) => {
+                    *local_range =
+                        shift_text_range(*local_range, snippet_module_start, range.start);
+                }
+                _ => {}
             }
         }
         let arc = Arc::new(analysis);
@@ -1776,9 +1943,8 @@ impl CachedPrimitiveStubFile {
                 &[],
                 &SvOptions {
                     lint: false,
-                    known_modules: Vec::new(),
                     skip_diagnostics_files: HashSet::from([FileId(0)]),
-                    testbench_files: HashSet::new(),
+                    ..SvOptions::default()
                 },
             ))
         }))
@@ -1936,8 +2102,15 @@ fn append_remapped_single_file(target: &mut SvAnalysis, analysis: &SvAnalysis, f
     for occurrence in &analysis.occurrences {
         let mut remapped = occurrence.clone();
         remapped.file = file_id;
-        if let SvSymbolKey::Local(file, _) = &mut remapped.key {
-            *file = file_id;
+        match &mut remapped.key {
+            SvSymbolKey::Local(file, _, _)
+            | SvSymbolKey::Class(file, _)
+            | SvSymbolKey::Field(file, _)
+            | SvSymbolKey::Macro(file, _)
+            | SvSymbolKey::Include(file) => {
+                *file = file_id;
+            }
+            _ => {}
         }
         target.occurrences.push(remapped);
     }
@@ -2209,9 +2382,8 @@ mod tests {
             &[],
             &SvOptions {
                 lint: true,
-                known_modules: Vec::new(),
                 skip_diagnostics_files: primitive_ids,
-                testbench_files: HashSet::new(),
+                ..SvOptions::default()
             },
         );
 

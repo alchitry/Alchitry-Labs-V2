@@ -10,10 +10,7 @@ use alchitry_constraints::{
 };
 use alchitry_diagnostics::{Diagnostic, FileId, sort_and_dedup};
 use lucid_analysis::value::{StructType, Width};
-use lucid_analysis::{
-    Direction, ModuleRef, ProjectIndex, TopInterface, project_diagnostics, project_index,
-    top_interface,
-};
+use lucid_analysis::{Direction, TopInterface, project_diagnostics, project_index, top_interface};
 use text_size::{TextRange, TextSize};
 
 use crate::{FileRole, Language, Workspace};
@@ -41,7 +38,6 @@ impl Workspace {
         let externals = self.sync_external_modules();
         self.sync_lucid_project_inputs(externals);
         let lucid_diagnostics = project_diagnostics(&self.db, self.project);
-        let known_modules = lucid_module_names(project_index(&self.db, self.project));
         let mut diagnostics = lucid_diagnostics;
         diagnostics.extend(
             self.cached_sv_analysis
@@ -51,7 +47,6 @@ impl Workspace {
                     !self
                         .file(diagnostic.file)
                         .is_some_and(|file| file.role == FileRole::Primitive)
-                        && !is_known_lucid_module_diagnostic(diagnostic, &known_modules)
                 })
                 .cloned(),
         );
@@ -254,24 +249,4 @@ fn constraint_port_type(
         }
         Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => PortType::Unknown,
     }
-}
-
-fn lucid_module_names(index: &ProjectIndex<'_>) -> HashSet<String> {
-    index
-        .modules
-        .iter()
-        .filter(|&(_, module)| matches!(module, ModuleRef::Lucid(_)))
-        .map(|(name, _)| name.clone())
-        .collect()
-}
-
-fn is_known_lucid_module_diagnostic(diagnostic: &Diagnostic, names: &HashSet<String>) -> bool {
-    if diagnostic.code != "unknown-definition" {
-        return false;
-    }
-    let Some((_, name)) = diagnostic.message.split_once("called `") else {
-        return false;
-    };
-    let name = name.split('`').next().unwrap_or_default();
-    names.contains(name)
 }

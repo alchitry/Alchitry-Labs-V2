@@ -324,6 +324,8 @@ mod tests {
             ip_cores,
             candidates: Vec::new(),
             bitstream_xdc: None,
+            sv_defines: Vec::new(),
+            sv_include_dirs: Vec::new(),
         };
         ProjectSession {
             analysis: AnalysisController::new(Workspace::new(), [], Vec::new(), None),

@@ -430,3 +430,300 @@ fn rename_rejects_non_symbol_ip_core_and_invalid_acf_identifiers() {
             .contains("not a valid identifier")
     );
 }
+
+#[test]
+fn sv_instantiating_lucid_module_checks_ports_params_widths_and_refreshes_on_edit() {
+    let mut workspace = Workspace::new();
+    let lucid = r#"
+module lucid_counter #(WIDTH = 8, REQUIRED) (
+    input clk,
+    input data[WIDTH],
+    output out[4]
+) {
+    always {
+        out = data[3:0]
+    }
+}
+"#;
+    let sv = r#"
+module sv_top (
+    input logic        clk,
+    input logic [15:0] wide_data,
+    output logic [3:0] result
+);
+    lucid_counter #(.WIDTH(8), .NO_SUCH_PARAM(1)) u_bad (
+        .clk(clk),
+        .data(wide_data),
+        .bogus_port(clk),
+        .out(result)
+    );
+    lucid_counter #(.WIDTH(8), .REQUIRED(1)) u_missing_input (
+        .data(wide_data[7:0]),
+        .out()
+    );
+endmodule
+"#;
+    workspace
+        .upsert_file("src/lucid_counter.luc", lucid, FileRole::Source)
+        .unwrap();
+    let sv_file = workspace
+        .upsert_file("rtl/sv_top.sv", sv, FileRole::Source)
+        .unwrap();
+    workspace.set_top(Some("sv_top".to_owned()));
+
+    let diagnostics = workspace.diagnostics();
+    let sv_codes: Vec<&str> = diagnostics
+        .iter()
+        .filter(|d| d.file == sv_file)
+        .map(|d| d.code)
+        .collect();
+    for expected in [
+        "unknown-port",
+        "unknown-parameter",
+        "unset-parameter",
+        "unconnected-input",
+        "width-trunc",
+    ] {
+        assert!(
+            sv_codes.contains(&expected),
+            "expected `{expected}` on sv_top.sv, got: {diagnostics:#?}"
+        );
+    }
+    assert!(
+        !sv_codes.contains(&"unknown-definition"),
+        "lucid_counter should be resolved via synthetic stub: {diagnostics:#?}"
+    );
+
+    // Fix SV call site and verify editing Lucid module ports invalidates stubs and updates diagnostics.
+    workspace
+        .upsert_file(
+            "rtl/sv_top.sv",
+            "module sv_top(input logic clk, input logic [7:0] d, output logic [3:0] out);\n\
+             lucid_counter #(.WIDTH(8), .REQUIRED(1)) u_ok(.clk(clk), .data(d), .out(out));\n\
+             endmodule\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let clean = workspace.diagnostics();
+    assert!(
+        clean
+            .iter()
+            .filter(|d| d.file == sv_file && d.severity == alchitry_diagnostics::Severity::Error)
+            .count()
+            == 0,
+        "expected zero SV errors after fixing instantiation: {clean:#?}"
+    );
+
+    // Rename `data` port in Lucid -> SV instantiation must immediately report `unknown-port`.
+    workspace
+        .upsert_file(
+            "src/lucid_counter.luc",
+            "module lucid_counter #(WIDTH = 8, REQUIRED) (input clk, input payload[WIDTH], output out[4]) {\n\
+             always { out = payload[3:0] }\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let after_lucid_edit = workspace.diagnostics();
+    assert!(
+        after_lucid_edit
+            .iter()
+            .any(|d| d.file == sv_file && d.code == "unknown-port"),
+        "editing Lucid ports should refresh SV diagnostics: {after_lucid_edit:#?}"
+    );
+}
+
+#[test]
+fn sv_can_import_lucid_globals_package_and_validate_members() {
+    let mut workspace = Workspace::new();
+    workspace
+        .upsert_file(
+            "src/defs.luc",
+            "global Defs {\n\
+                 const MASK = 8hAA\n\
+                 enum Mode { IDLE, ACTIVE }\n\
+                 struct packet { addr[8], valid }\n\
+             }\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let sv_file = workspace
+        .upsert_file(
+            "rtl/use_globals.sv",
+            "module use_globals import lucid_globals::*; (\n\
+                 output logic [7:0] mask_out,\n\
+                 output logic       mode_out,\n\
+                 output T_Defs_packet pkt_out\n\
+             );\n\
+                 assign mask_out = G_Defs_MASK;\n\
+                 assign mode_out = G_Defs_Mode_ACTIVE;\n\
+                 assign pkt_out = '{addr: G_Defs_MASK, valid: 1'b1};\n\
+             endmodule\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    workspace.set_top(Some("use_globals".to_owned()));
+
+    let diags = workspace.diagnostics();
+    let sv_errors: Vec<_> = diags
+        .iter()
+        .filter(|d| d.file == sv_file && d.severity == alchitry_diagnostics::Severity::Error)
+        .collect();
+    assert!(sv_errors.is_empty(), "{sv_errors:#?}");
+
+    // Referencing a nonexistent item in lucid_globals reports `not-in-package`.
+    workspace
+        .upsert_file(
+            "rtl/use_globals.sv",
+            "module use_globals (output logic [7:0] out);\n\
+                 assign out = lucid_globals::NO_SUCH_GLOBAL;\n\
+             endmodule\n",
+            FileRole::Source,
+        )
+        .unwrap();
+    let bad = workspace.diagnostics();
+    assert!(
+        bad.iter()
+            .any(|d| d.file == sv_file && d.code == "not-in-package"),
+        "expected not-in-package for missing lucid_globals member: {bad:#?}"
+    );
+}
+
+#[test]
+fn sv_definition_supports_end_of_token_includes_macros_and_accurate_rename_labels() {
+    use text_size::TextSize;
+
+    let mut workspace = Workspace::new();
+    let header_text = "`define MY_WIDTH 8\n";
+    let pkg_text = "`include \"defs.svh\"\n\
+                    package my_pkg;\n\
+                    typedef struct packed { logic [`MY_WIDTH-1:0] data; } item_t;\n\
+                    endpackage\n";
+    let top_text = "`include \"defs.svh\"\n\
+                    module top(output logic [`MY_WIDTH-1:0] out);\n\
+                        import my_pkg::item_t;\n\
+                        item_t cur;\n\
+                        assign cur.data = '0;\n\
+                        assign out = cur.data;\n\
+                    endmodule\n";
+    let header = workspace
+        .upsert_file("rtl/defs.svh", header_text, FileRole::Source)
+        .unwrap();
+    let pkg = workspace
+        .upsert_file("rtl/my_pkg.sv", pkg_text, FileRole::Source)
+        .unwrap();
+    let top = workspace
+        .upsert_file("rtl/top.sv", top_text, FileRole::Source)
+        .unwrap();
+
+    // Go-to-definition on `` `include "defs.svh" `` opens the header at offset 0.
+    let inc_pos = TextSize::from((top_text.find("\"defs.svh\"").unwrap() + 2) as u32);
+    let inc_def = workspace
+        .definition(top, inc_pos)
+        .expect("include goto-definition");
+    assert_eq!(inc_def.file, header);
+    assert_eq!(inc_def.range.start(), TextSize::from(0));
+    assert!(workspace.prepare_rename(top, inc_pos).is_err());
+    assert!(workspace.rename(top, inc_pos, "other.svh").is_err());
+
+    // Go-to-definition at the END boundary of `MY_WIDTH` jumps to `` `define MY_WIDTH ``.
+    // Preprocessor macros reject rename (because `` `ifdef ``/inactive branches are not indexed)
+    // while still reporting accurate hover metadata.
+    let macro_end = TextSize::from((top_text.find("MY_WIDTH").unwrap() + "MY_WIDTH".len()) as u32);
+    let macro_def = workspace
+        .definition(top, macro_end)
+        .expect("macro goto-definition at end boundary");
+    assert_eq!(macro_def.file, header);
+    assert!(workspace.prepare_rename(top, macro_end).is_err());
+    assert!(workspace.rename(top, macro_end, "NEW_WIDTH").is_err());
+    let macro_hover = workspace
+        .hover(
+            top,
+            TextSize::from(top_text.find("MY_WIDTH").unwrap() as u32),
+        )
+        .expect("macro hover");
+    assert_eq!(macro_hover.text, "macro MY_WIDTH");
+
+    // Go-to-definition on `cur.data` jumps to struct field in `my_pkg.sv`, and rename reports "struct member".
+    let field_pos = TextSize::from((top_text.find("cur.data").unwrap() + "cur.".len()) as u32);
+    let field_def = workspace
+        .definition(top, field_pos)
+        .expect("struct field goto-definition");
+    assert_eq!(field_def.file, pkg);
+    assert_eq!(
+        workspace.prepare_rename(top, field_pos).unwrap().kind_label,
+        "struct member"
+    );
+
+    // Package and struct rename labels reflect their actual SV kinds instead of "signal".
+    let pkg_pos = TextSize::from(top_text.find("my_pkg").unwrap() as u32);
+    assert_eq!(
+        workspace.prepare_rename(top, pkg_pos).unwrap().kind_label,
+        "package"
+    );
+    let struct_pos = TextSize::from(top_text.find("item_t cur").unwrap() as u32);
+    assert_eq!(
+        workspace
+            .prepare_rename(top, struct_pos)
+            .unwrap()
+            .kind_label,
+        "struct"
+    );
+}
+
+#[test]
+fn alp_loads_optional_sv_defines_and_include_dirs() {
+    use alchitry_library::ComponentLibrary;
+
+    let temp = std::env::temp_dir().join(format!("alchitry_alp_preproc_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&temp);
+    std::fs::create_dir_all(temp.join("source")).unwrap();
+    std::fs::create_dir_all(temp.join("custom_inc")).unwrap();
+    std::fs::write(
+        temp.join("custom_inc/params.svh"),
+        "`ifdef WIDE_BUS\n`define BUS_BITS 16\n`else\n`define BUS_BITS 4\n`endif\n",
+    )
+    .unwrap();
+    std::fs::write(
+        temp.join("source/top.sv"),
+        "`include \"params.svh\"\nmodule top(output logic [`BUS_BITS-1:0] y); assign y = '0; endmodule\n",
+    )
+    .unwrap();
+
+    let alp_json = r#"{
+        "template": { "name": "Base", "description": "", "boards": ["Alchitry Au"] },
+        "project": {
+            "type": "V1.4",
+            "projectName": "PreprocTest",
+            "board": "Alchitry Au",
+            "defines": { "WIDE_BUS": "1" },
+            "includeDirs": ["custom_inc"],
+            "sourceFiles": [
+                { "file": { "type": "DiskFile", "path": "source/top.sv" }, "top": true }
+            ]
+        }
+    }"#;
+    let alp_path = temp.join("preproc.alp");
+    std::fs::write(&alp_path, alp_json).unwrap();
+
+    let mut workspace = Workspace::new_empty();
+    let info = workspace.load_project(&alp_path, alp_json, &ComponentLibrary::default());
+    assert_eq!(
+        info.sv_defines,
+        vec![("WIDE_BUS".to_owned(), "1".to_owned())]
+    );
+    assert_eq!(info.sv_include_dirs, vec![temp.join("custom_inc")]);
+
+    let diags = workspace.diagnostics();
+    let errors: Vec<_> = diags
+        .iter()
+        .filter(|d| d.severity == alchitry_diagnostics::Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+    let top_ports = workspace.top_ports().expect("top ports");
+    assert_eq!(
+        top_ports.ports[0].width,
+        alchitry_constraints::PortType::Bits(16)
+    );
+
+    let _ = std::fs::remove_dir_all(&temp);
+}

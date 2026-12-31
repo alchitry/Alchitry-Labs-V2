@@ -64,6 +64,8 @@ pub struct ProjectInfo {
     pub ip_cores: Vec<IpCoreInfo>,
     pub candidates: Vec<PathBuf>,
     pub bitstream_xdc: Option<String>,
+    pub sv_defines: Vec<(String, String)>,
+    pub sv_include_dirs: Vec<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -88,6 +90,9 @@ impl Workspace {
         self.top_override = None;
         self.board = None;
         self.bitstream_xdc = None;
+        self.sv_defines.clear();
+        self.sv_include_dirs.clear();
+        self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
         self.project_info = None;
         if self.project.top(&self.db).is_some() {
             self.project.set_top(&mut self.db).to(None);
@@ -402,6 +407,12 @@ impl Workspace {
             }
         }
 
+        let sv_defines = parse_alp_defines(project.get("defines"));
+        let sv_include_dirs = parse_alp_include_dirs(project.get("includeDirs"), base);
+        self.sv_defines = sv_defines.clone();
+        self.sv_include_dirs = sv_include_dirs.clone();
+        self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+
         let keep = files
             .iter()
             .map(|file| file.path.clone())
@@ -502,6 +513,8 @@ impl Workspace {
             ip_cores,
             candidates: project_candidates(&path),
             bitstream_xdc,
+            sv_defines,
+            sv_include_dirs,
         };
         self.project_info = Some(info.clone());
         self.constraint_cache = None;
@@ -530,6 +543,8 @@ impl Workspace {
             ip_cores: Vec::new(),
             candidates: project_candidates(&path),
             bitstream_xdc: None,
+            sv_defines: Vec::new(),
+            sv_include_dirs: Vec::new(),
         };
         self.project_info = Some(info.clone());
         info
@@ -923,4 +938,78 @@ fn project_diagnostic(
         notes: Vec::new(),
         origin: Origin::Project,
     }
+}
+
+fn is_valid_sv_define_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$')
+}
+
+fn push_alp_define(defines: &mut Vec<(String, String)>, name: &str, value: String) {
+    let name = name.trim();
+    if is_valid_sv_define_name(name) && !value.contains(['\n', '\r']) {
+        defines.push((name.to_owned(), value));
+    }
+}
+
+fn parse_alp_defines(value: Option<&Value>) -> Vec<(String, String)> {
+    let mut defines = Vec::new();
+    match value {
+        Some(Value::Object(map)) => {
+            for (name, val) in map {
+                match val {
+                    Value::String(text) => push_alp_define(&mut defines, name, text.clone()),
+                    Value::Number(num) => push_alp_define(&mut defines, name, num.to_string()),
+                    Value::Bool(true) => push_alp_define(&mut defines, name, "1".to_owned()),
+                    Value::Bool(false) => {}
+                    Value::Null => push_alp_define(&mut defines, name, String::new()),
+                    _ => {}
+                }
+            }
+            defines.sort_by(|left, right| left.0.cmp(&right.0));
+        }
+        Some(Value::Array(items)) => {
+            for item in items {
+                let Some(raw) = item.as_str() else {
+                    continue;
+                };
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some((name, val)) = trimmed.split_once('=') {
+                    push_alp_define(&mut defines, name, val.trim().to_owned());
+                } else {
+                    push_alp_define(&mut defines, trimmed, String::new());
+                }
+            }
+        }
+        _ => {}
+    }
+    defines
+}
+
+fn parse_alp_include_dirs(value: Option<&Value>, base: &Path) -> Vec<PathBuf> {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for item in items {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resolved = resolve_path(base, trimmed);
+        if !dirs.contains(&resolved) {
+            dirs.push(resolved);
+        }
+    }
+    dirs
 }

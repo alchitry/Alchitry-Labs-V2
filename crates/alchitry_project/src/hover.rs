@@ -92,6 +92,17 @@ impl Workspace {
         if occurrence.decl {
             return None;
         }
+        if let SymbolKey::Include(target_file) = occurrence.key {
+            let label = self
+                .file(target_file)
+                .map(|file| file.path.display().to_string())
+                .unwrap_or_else(|| "header".to_owned());
+            return Some(WorkspaceHover {
+                range: occurrence.range,
+                text: format!("header {label}"),
+                declaration: None,
+            });
+        }
         let name = symbol_key_name(&occurrence.key).or_else(|| {
             self.file(occurrence.file).and_then(|file| {
                 file.text
@@ -104,9 +115,16 @@ impl Workspace {
         })?;
         let kind = match occurrence.key {
             SymbolKey::Module(_) => "module",
+            SymbolKey::Package(_) => "package",
+            SymbolKey::Interface(_) => "interface",
+            SymbolKey::Class(_, _) => "class",
             SymbolKey::Port(_, _) => "port",
             SymbolKey::Param(_, _) => "parameter",
-            SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => "local symbol",
+            SymbolKey::LucidLocal(_, _) => "local symbol",
+            SymbolKey::SvLocal(_, _, local_kind) => local_kind.label(),
+            SymbolKey::SvField(_, _) => "struct member",
+            SymbolKey::SvMacro(_, _) => "macro",
+            SymbolKey::Include(_) => "header",
             SymbolKey::Global(_, _) => "global symbol",
             SymbolKey::GlobalEnumVariant(_, _, _) => "enum variant",
             SymbolKey::LocalStructMember(_, _) | SymbolKey::GlobalStructMember(_, _, _) => {

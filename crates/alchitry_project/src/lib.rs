@@ -45,8 +45,8 @@ pub use project_ops::{
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use sv_adapter::{
-    SvLocalProbeKind, SvProbeHit, SvProbeSite, SvSignalInfo, SvSignalKind, SvSource,
-    extract_sv_module_signals, resolve_sv_probe_at_offset,
+    SvDiagnosticFix, SvLocalKind, SvLocalProbeKind, SvProbeHit, SvProbeSite, SvSignalInfo,
+    SvSignalKind, SvSource, SvTextEdit, extract_sv_module_signals, resolve_sv_probe_at_offset,
 };
 pub use symbols::{SymbolKey, SymbolOccurrence};
 pub use testbench::{

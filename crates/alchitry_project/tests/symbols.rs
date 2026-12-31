@@ -292,7 +292,7 @@ fn systemverilog_local_signal_supports_rename() {
             .len(),
         3
     );
-    assert!(matches!(declaration.key, SymbolKey::SvLocal(_, _)));
+    assert!(matches!(declaration.key, SymbolKey::SvLocal(_, _, _)));
 }
 
 #[test]
