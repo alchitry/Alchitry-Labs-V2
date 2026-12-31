@@ -20,8 +20,9 @@ use lucid_syntax::format::format as format_lucid;
 use salsa::Setter as _;
 use sv_adapter::{
     LucidStubParam, LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvAnalysis, SvBits, SvDiagnosticFix,
-    SvDirection, SvElaborationSession, SvLintCache, SvModule, SvOptions, SvRootOverride, SvSource,
-    SvSymbolKey, SvType, analyze, analyze_with_cache, extract_module_names,
+    SvDirection, SvElaborationSession, SvFormatOptions, SvLintCache, SvModule, SvOptions,
+    SvRootOverride, SvSource, SvSymbolKey, SvType, analyze, analyze_with_cache,
+    extract_module_names,
 };
 use text_size::{TextRange, TextSize};
 
@@ -947,7 +948,7 @@ impl Workspace {
         None
     }
 
-    fn sv_context_sources_and_headers(&self) -> (Vec<SvSource>, Vec<SvSource>) {
+    pub(crate) fn sv_context_sources_and_headers(&self) -> (Vec<SvSource>, Vec<SvSource>) {
         let mut sources = Vec::new();
         let mut headers = Vec::new();
         for file in self.files.values() {
@@ -1739,13 +1740,25 @@ impl Workspace {
     }
 
     pub fn format(&self, file: FileId) -> Result<String, String> {
+        self.format_with_options(file, None)
+    }
+
+    pub fn format_with_options(
+        &self,
+        file: FileId,
+        sv_options: Option<SvFormatOptions>,
+    ) -> Result<String, String> {
         let source = self
             .file(file)
             .ok_or_else(|| "file is not in this workspace".to_owned())?;
         match source.language {
             Language::Lucid => Ok(format_lucid(&source.text)),
             Language::SystemVerilog | Language::SystemVerilogHeader => {
-                sv_adapter::format(&source.path, &source.text)
+                sv_adapter::format_with_options(
+                    &source.path,
+                    &source.text,
+                    sv_options.unwrap_or_default(),
+                )
             }
             Language::Acf => Ok(acf_syntax::format::format(&source.text)),
             Language::Python => {

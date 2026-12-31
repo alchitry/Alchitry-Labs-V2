@@ -539,8 +539,8 @@ fn hover_includes_directions_for_non_ansi_systemverilog_ports() {
         ("posedge clk", "input clk"),
         ("data[0]", "input [7:0] data"),
         ("valid <=", "output reg valid"),
-        ("first[0]", "input wire [3:0] first, second"),
-        ("second[0]", "input wire [3:0] first, second"),
+        ("first[0]", "input wire [3:0] first"),
+        ("second[0]", "input wire [3:0] second"),
     ] {
         let hover = workspace
             .hover(
@@ -1101,4 +1101,155 @@ fn prepare_rename_and_rename_work_at_usage_sites_for_signals_instances_and_ports
     assert_eq!(dout_target.file_count, 2);
     let dout_edits = workspace.rename(top_file, dout_use, "data_out").unwrap();
     assert_eq!(dout_edits.len(), 3);
+}
+
+#[test]
+fn hover_formats_sv_modules_packages_interfaces_structs_system_fns_and_attributes() {
+    let pkg = concat!(
+        "package net_pkg;\n",
+        "    typedef struct packed {\n",
+        "        logic valid;\n",
+        "        logic [7:0] data;\n",
+        "    } frame_t;\n",
+        "    localparam int HDR_BITS = 8;\n",
+        "endpackage\n",
+        "interface link_if;\n",
+        "    logic ready;\n",
+        "    modport src (input ready);\n",
+        "endinterface\n",
+        "module sv_alu #(\n",
+        "    parameter int WIDTH = 8\n",
+        ") (\n",
+        "    input logic [WIDTH-1:0] a,\n",
+        "    output logic [WIDTH-1:0] y\n",
+        ");\n",
+        "    localparam int HALF = WIDTH / 2;\n",
+        "    logic [HALF-1:0] lo, hi;\n",
+        "    assign lo = a[HALF-1:0];\n",
+        "    assign hi = a[WIDTH-1:HALF];\n",
+        "    assign y = {hi, lo};\n",
+        "endmodule\n",
+    );
+    let top = concat!(
+        "module top (input logic [7:0] din, output logic [7:0] dout);\n",
+        "    import net_pkg::*;\n",
+        "    (* ASYNC_REG = \"TRUE\" *)\n",
+        "    (* astli_allow = \"unused-signal\" *)\n",
+        "    logic sync_ff;\n",
+        "    frame_t pkt;\n",
+        "    link_if link ();\n",
+        "    sv_alu #(.WIDTH(8)) u_alu (.a(din), .y(dout));\n",
+        "    always @(*) begin\n",
+        "        pkt.valid = link.ready;\n",
+        "        pkt.data = din;\n",
+        "    end\n",
+        "    initial begin\n",
+        "        int val;\n",
+        "        string s;\n",
+        "        s = $sformatf(\"%0d\", $urandom_range(10, 0));\n",
+        "        void'($value$plusargs(\"SEED=%d\", val));\n",
+        "    end\n",
+        "endmodule\n",
+    );
+    let mut ws = Workspace::new();
+    let pkg_file = ws.upsert_file("net_pkg.sv", pkg, FileRole::Source).unwrap();
+    let top_file = ws.upsert_file("top.sv", top, FileRole::Source).unwrap();
+
+    // Multi-line SV module header without body leak.
+    let mod_hover = ws
+        .hover(top_file, at(top, "sv_alu #(") + TextSize::from(2))
+        .expect("SV module hover");
+    let mod_decl = mod_hover.declaration.expect("SV module decl");
+    assert!(
+        mod_decl.line.starts_with("module sv_alu #("),
+        "{}",
+        mod_decl.line
+    );
+    assert!(
+        !mod_decl.line.contains("assign lo"),
+        "body leaked: {}",
+        mod_decl.line
+    );
+
+    // Interface and package hover with summary detail.
+    let iface_hover = ws
+        .hover(top_file, at(top, "link_if link") + TextSize::from(2))
+        .expect("SV interface hover");
+    let iface_decl = iface_hover.declaration.expect("SV interface decl");
+    assert_eq!(iface_decl.line, "interface link_if");
+    assert!(
+        iface_decl
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("src"),
+        "{:?}",
+        iface_decl.detail
+    );
+
+    let pkg_hover = ws
+        .hover(top_file, at(top, "net_pkg::*") + TextSize::from(2))
+        .expect("SV package hover");
+    let pkg_decl = pkg_hover.declaration.expect("SV package decl");
+    assert_eq!(pkg_decl.line, "package net_pkg");
+
+    // Multi-declarator signal isolation + evaluated bit width on `hi`.
+    let hi_hover = ws
+        .hover(pkg_file, at(pkg, "assign hi =") + TextSize::from(7))
+        .expect("SV multi-declarator hover");
+    let hi_decl = hi_hover.declaration.expect("hi decl");
+    assert_eq!(hi_decl.line, "logic [HALF-1:0] hi");
+    assert!(
+        hi_decl
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("4-bit"),
+        "{:?}",
+        hi_decl.detail
+    );
+
+    // Struct field hover (`pkt.data`).
+    let field_hover = ws
+        .hover(top_file, at(top, "pkt.data") + TextSize::from(5))
+        .expect("SV struct field hover");
+    let field_decl = field_hover.declaration.expect("field decl");
+    assert_eq!(field_decl.line, "logic [7:0] data");
+    assert!(
+        field_decl
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("frame_t"),
+        "{:?}",
+        field_decl.detail
+    );
+
+    // Newly added SV system functions.
+    for needle in ["$sformatf", "$urandom_range", "$value$plusargs"] {
+        let hover = ws
+            .hover(top_file, at(top, needle) + TextSize::from(2))
+            .unwrap_or_else(|| panic!("expected hover for {needle}"));
+        assert_eq!(hover.text, format!("function {needle}"));
+    }
+
+    // SV synthesis & lint attribute hover + non-attribute `always @(*)`.
+    let async_hover = ws
+        .hover(top_file, at(top, "ASYNC_REG") + TextSize::from(2))
+        .expect("ASYNC_REG attribute hover");
+    assert_eq!(async_hover.text, "attribute (* ASYNC_REG *)");
+    assert!(async_hover.declaration.unwrap().line.contains("ASYNC_REG"));
+
+    let allow_hover = ws
+        .hover(top_file, at(top, "astli_allow") + TextSize::from(2))
+        .expect("astli_allow attribute hover");
+    assert_eq!(allow_hover.text, "attribute (* astli_allow *)");
+
+    let star_hover = ws.hover(top_file, at(top, "@(*)") + TextSize::from(2));
+    assert!(
+        star_hover
+            .as_ref()
+            .is_none_or(|h| !h.text.starts_with("attribute ")),
+        "always @(*) must not trigger SV attribute hover: {star_hover:?}"
+    );
 }

@@ -524,3 +524,275 @@ fn lucid_body_completes_unreferenced_fpga_primitives_without_polluting_expressio
         "primitive modules must not pollute always-block expression completions: {expr_completions:?}"
     );
 }
+
+#[test]
+fn sv_completion_scopes_locals_triggers_empty_prefix_and_filters_primitives() {
+    let mut workspace = Workspace::new();
+    workspace.set_board(Some(alchitry_boards::Board::Au));
+    workspace.set_sv_defines(vec![("BOARD_MHZ".to_owned(), "100".to_owned())]);
+
+    let lucid_global = "global Shared {\n    const WIDTH = 8\n}\nmodule lucid_sub #(DIV = 4) (input clk, input din[8], output dout[8]) {\n    sig secret_lucid_local[8]\n    always {\n        secret_lucid_local = din\n        dout = secret_lucid_local\n    }\n}\n";
+    workspace
+        .upsert_file("lucid_sub.luc", lucid_global, FileRole::Source)
+        .unwrap();
+
+    let header = "`define HDR_MAGIC 8'hA5\n";
+    workspace
+        .upsert_file("defs.svh", header, FileRole::Source)
+        .unwrap();
+
+    let sv_pkg = concat!(
+        "package my_pkg;\n",
+        "    typedef struct packed {\n",
+        "        logic valid;\n",
+        "        logic [7:0] payload;\n",
+        "    } pkt_t;\n",
+        "    localparam int PKG_DEPTH = 16;\n",
+        "endpackage\n",
+        "interface bus_if;\n",
+        "    logic req;\n",
+        "    logic ack;\n",
+        "    modport master (output req, input ack);\n",
+        "endinterface\n",
+        "module sv_other (\n",
+        "    input logic clk,\n",
+        "    input logic [7:0] a,\n",
+        "    output logic [7:0] b\n",
+        ");\n",
+        "    logic secret_sv_local;\n",
+        "    assign secret_sv_local = ^a;\n",
+        "    assign b = {8{secret_sv_local}};\n",
+        "endmodule\n",
+    );
+    workspace
+        .upsert_file("pkg.sv", sv_pkg, FileRole::Source)
+        .unwrap();
+
+    let top = concat!(
+        "`include \"defs.svh\"\n",
+        "module top (\n",
+        "    input logic clk,\n",
+        "    bus_if.master bus,\n",
+        "    output logic [7:0] out_bus\n",
+        ");\n",
+        "    import my_pkg::*;\n",
+        "    (*  *)\n",
+        "    logic [7:0] local_data;\n",
+        "    pkt_t pkt;\n",
+        "    bus_if u_if ();\n",
+        "    sv_other u_sv (.clk(clk), .);\n",
+        "    lucid_sub #() u_luc (.clk(clk), );\n",
+        "    always_comb begin\n",
+        "        // secret_\n",
+        "        local_data = my_pkg::;\n",
+        "        local_data = lucid_globals::;\n",
+        "        local_data = pkt.;\n",
+        "        bus.req = bus.;\n",
+        "        local_data = u_sv.;\n",
+        "        local_data = u_luc.;\n",
+        "        local_data = u_if.;\n",
+        "        local_data = `;\n",
+        "        local_data = $;\n",
+        "        local_data = secret_;\n",
+        "        out_bus = OBUF;\n",
+        "    end\n",
+        "    OBUF\n",
+        "endmodule\n",
+    );
+    let top_file = workspace
+        .upsert_file("top.sv", top, FileRole::Source)
+        .unwrap();
+
+    // 1. Local scoping: unrelated SV & Lucid module locals must NEVER leak.
+    let scoped = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "local_data = secret_", "local_data = secret_".len()),
+    );
+    assert!(
+        !has(&scoped, "secret_sv_local"),
+        "unrelated SV local leaked: {scoped:?}"
+    );
+    assert!(
+        !has(&scoped, "secret_lucid_local"),
+        "unrelated Lucid local leaked: {scoped:?}"
+    );
+
+    // 2. Comment suppression: no completions inside line comment.
+    let in_comment = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "// secret_", "// secret_".len()),
+    );
+    assert!(
+        in_comment.is_empty(),
+        "expected no completions in comment, got {in_comment:?}"
+    );
+
+    // 3. Attribute completion inside `(* `.
+    let attrs = completions_at(&mut workspace, top_file, cursor(top, "(* ", "(* ".len()));
+    assert!(
+        has(&attrs, "ASYNC_REG"),
+        "expected ASYNC_REG in attribute completion: {attrs:?}"
+    );
+    assert!(
+        has(&attrs, "astli_allow"),
+        "expected astli_allow in attribute completion: {attrs:?}"
+    );
+
+    // 4. Empty-prefix `.` inside SV port connection list filters already-connected `clk`.
+    let sv_ports = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, ".clk(clk), .)", ".clk(clk), .".len()),
+    );
+    assert!(
+        has(&sv_ports, "a") && has(&sv_ports, "b"),
+        "expected remaining SV ports: {sv_ports:?}"
+    );
+    assert!(
+        !has(&sv_ports, "clk"),
+        "already-connected port must be filtered: {sv_ports:?}"
+    );
+
+    // 5. Empty-prefix `#(` and port list on Lucid module instantiated from SV.
+    let lucid_params = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "lucid_sub #(", "lucid_sub #(".len()),
+    );
+    assert!(
+        has(&lucid_params, ".DIV"),
+        "expected Lucid param .DIV in #(: {lucid_params:?}"
+    );
+    let lucid_ports = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "u_luc (.clk(clk), )", "u_luc (.clk(clk), ".len()),
+    );
+    assert!(
+        has(&lucid_ports, ".din") && has(&lucid_ports, ".dout"),
+        "expected Lucid ports: {lucid_ports:?}"
+    );
+    assert!(
+        !has(&lucid_ports, ".clk"),
+        "already-connected Lucid port must be filtered: {lucid_ports:?}"
+    );
+
+    // 6. `<pkg>::` and `lucid_globals::` empty-prefix completion.
+    let pkg_items = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "my_pkg::", "my_pkg::".len()),
+    );
+    assert!(
+        has(&pkg_items, "pkt_t") && has(&pkg_items, "PKG_DEPTH"),
+        "expected package items: {pkg_items:?}"
+    );
+    let lg_items = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "lucid_globals::", "lucid_globals::".len()),
+    );
+    assert!(
+        has(&lg_items, "G_Shared_WIDTH"),
+        "expected synthetic lucid_globals constant: {lg_items:?}"
+    );
+
+    // 7. `<expr>.` for packed struct fields, interface ports, and module/interface instances.
+    let struct_fields =
+        completions_at(&mut workspace, top_file, cursor(top, "pkt.;", "pkt.".len()));
+    assert!(
+        has(&struct_fields, "valid") && has(&struct_fields, "payload"),
+        "expected struct fields: {struct_fields:?}"
+    );
+    let iface_members = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "bus.req = bus.;", "bus.req = bus.".len()),
+    );
+    assert!(
+        has(&iface_members, "req") && has(&iface_members, "ack"),
+        "expected interface members: {iface_members:?}"
+    );
+    let sv_inst_members = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "local_data = u_sv.;", "local_data = u_sv.".len()),
+    );
+    assert!(
+        has(&sv_inst_members, "clk") && has(&sv_inst_members, "a") && has(&sv_inst_members, "b"),
+        "expected sv_other ports on u_sv.: {sv_inst_members:?}"
+    );
+    let luc_inst_members = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "local_data = u_luc.;", "local_data = u_luc.".len()),
+    );
+    assert!(
+        has(&luc_inst_members, "clk")
+            && has(&luc_inst_members, "din")
+            && has(&luc_inst_members, "dout"),
+        "expected lucid_sub ports on u_luc.: {luc_inst_members:?}"
+    );
+    let if_inst_members = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "local_data = u_if.;", "local_data = u_if.".len()),
+    );
+    assert!(
+        has(&if_inst_members, "req")
+            && has(&if_inst_members, "ack")
+            && has(&if_inst_members, "master"),
+        "expected bus_if members & modport on u_if.: {if_inst_members:?}"
+    );
+
+    // 8. `` ` `` (directives + header macros + project defines) and `$` (system tasks/functions).
+    let macros = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "local_data = `;", "local_data = `".len()),
+    );
+    assert!(
+        has(&macros, "`define"),
+        "expected directive `define: {macros:?}"
+    );
+    assert!(
+        has(&macros, "`HDR_MAGIC"),
+        "expected header macro `HDR_MAGIC: {macros:?}"
+    );
+    assert!(
+        has(&macros, "`BOARD_MHZ"),
+        "expected project define `BOARD_MHZ: {macros:?}"
+    );
+
+    let sysfns = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "local_data = $;", "local_data = $".len()),
+    );
+    assert!(
+        has(&sysfns, "$clog2") && has(&sysfns, "$sformatf"),
+        "expected SV system functions: {sysfns:?}"
+    );
+
+    // 9. FPGA primitives only suggested at module-body instantiation statement start, not in expressions.
+    let prim_inst = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "    OBUF\n", "    OBUF".len()),
+    );
+    assert!(
+        contains_kind(&prim_inst, "OBUFDS", CompletionKind::Module),
+        "expected OBUFDS at module stmt start: {prim_inst:?}"
+    );
+    let prim_expr = completions_at(
+        &mut workspace,
+        top_file,
+        cursor(top, "out_bus = OBUF;", "out_bus = OBUF".len()),
+    );
+    assert!(
+        !has(&prim_expr, "OBUFDS"),
+        "FPGA primitives must not pollute SV expressions: {prim_expr:?}"
+    );
+}

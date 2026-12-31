@@ -1223,7 +1223,13 @@ impl EditorTabPanel {
             let Some(session) = session_ref.as_ref() else {
                 return;
             };
-            session.analysis.format(self.file, document.revision)
+            let sv_options = Some(alchitry_project::SvFormatOptions {
+                indent: self.shared.sv_indent_spaces.get().clamp(1, 8),
+                ..Default::default()
+            });
+            session
+                .analysis
+                .format_with_options(self.file, document.revision, sv_options)
         };
         let expected_revision = document.revision;
         let expected_generation = self.shared.generation.get();

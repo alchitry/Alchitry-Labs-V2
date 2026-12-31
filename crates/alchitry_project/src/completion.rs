@@ -98,6 +98,12 @@ impl Workspace {
             completions.truncate(MAX_PYTHON_COMPLETIONS);
             return completions;
         }
+        if matches!(
+            source.language,
+            Language::SystemVerilog | Language::SystemVerilogHeader
+        ) {
+            return self.sv_completions(file, &source.text, offset);
+        }
         let cursor = (u32::from(offset) as usize).min(source.text.len());
         let Some(before_cursor) = source.text.get(..cursor) else {
             return Vec::new();
@@ -119,32 +125,7 @@ impl Workspace {
                 "always", "case", "default", "else", "enum", "for", "global", "if", "in", "module",
                 "repeat", "sig", "struct", "switch", "when",
             ],
-            Language::SystemVerilog | Language::SystemVerilogHeader => &[
-                "always_comb",
-                "always_ff",
-                "always_latch",
-                "assign",
-                "begin",
-                "case",
-                "default",
-                "else",
-                "end",
-                "endcase",
-                "endmodule",
-                "function",
-                "if",
-                "input",
-                "integer",
-                "localparam",
-                "logic",
-                "module",
-                "output",
-                "parameter",
-                "reg",
-                "struct",
-                "typedef",
-                "wire",
-            ],
+            Language::SystemVerilog | Language::SystemVerilogHeader => &[],
             Language::Acf => &[],
             Language::Python | Language::NativeConstraint(_) | Language::Alp | Language::Xci => &[],
         };
@@ -222,16 +203,6 @@ impl Workspace {
                 .entry(name)
                 .or_insert_with(|| (kind, detail.to_owned()));
         }
-        if matches!(
-            source.language,
-            Language::SystemVerilog | Language::SystemVerilogHeader
-        ) {
-            for name in self.primitive_module_names() {
-                candidates
-                    .entry(name)
-                    .or_insert_with(|| (CompletionKind::Module, "Module".to_owned()));
-            }
-        }
         let mut completions = candidates
             .into_iter()
             .filter_map(|(label, (kind, detail))| {
@@ -258,6 +229,116 @@ impl Workspace {
             .into_iter()
             .map(|(_, completion)| completion)
             .collect()
+    }
+
+    fn sv_completions(
+        &mut self,
+        file: FileId,
+        text: &str,
+        offset: TextSize,
+    ) -> Vec<WorkspaceCompletion> {
+        self.refresh_sv_analysis();
+        let (sources, headers) = self.sv_context_sources_and_headers();
+        let extra_sources = self.synthetic_lucid_globals_source();
+        let primitive_modules = self.primitive_module_names();
+        let external_modules = self.lucid_modules_for_sv_completion();
+
+        let ctx = sv_adapter::SvCompletionContext {
+            file,
+            text,
+            offset: u32::from(offset) as usize,
+            sources: &sources,
+            headers: &headers,
+            extra_sources: &extra_sources,
+            defines: &self.sv_defines,
+            modules: &self.cached_sv_analysis.modules,
+            external_modules: &external_modules,
+            primitive_modules: &primitive_modules,
+        };
+        sv_adapter::sv_completions(&ctx)
+            .into_iter()
+            .map(|item| WorkspaceCompletion {
+                label: item.label,
+                kind: map_sv_completion_kind(item.kind),
+                detail: item.detail,
+                insert_text: item.insert_text,
+            })
+            .collect()
+    }
+
+    fn lucid_modules_for_sv_completion(&self) -> Vec<sv_adapter::SvExternalModuleCompletion> {
+        let index = lucid_analysis::project_index(&self.db, self.project);
+        let mut out = Vec::new();
+        for (lucid_name, module_ref) in &index.modules {
+            let lucid_analysis::ModuleRef::Lucid(module_id) = *module_ref else {
+                continue;
+            };
+            let env = *lucid_analysis::default_env(&self.db, self.project, module_id);
+            let iface = lucid_analysis::module_interface(&self.db, self.project, *module_ref, env);
+            let params = iface
+                .params
+                .iter()
+                .map(|p| {
+                    let name = lucid_sv::sv_signal_name(&p.name);
+                    let default = p
+                        .default
+                        .as_ref()
+                        .and_then(|v| v.integer())
+                        .map(|n| n.to_string());
+                    (name, default)
+                })
+                .collect();
+            let ports = iface
+                .ports
+                .iter()
+                .map(|p| {
+                    let name = lucid_sv::sv_signal_name(&p.name);
+                    let dir = match p.direction {
+                        lucid_analysis::Direction::Input => "input".to_owned(),
+                        lucid_analysis::Direction::Output => "output".to_owned(),
+                        lucid_analysis::Direction::InOut => "inout".to_owned(),
+                    };
+                    let width = p
+                        .width
+                        .bit_count()
+                        .filter(|&bits| bits > 1)
+                        .map(|bits| format!("[{}:0]", bits - 1));
+                    (name, dir, width)
+                })
+                .collect();
+            out.push(sv_adapter::SvExternalModuleCompletion {
+                name: lucid_sv::sv_signal_name(lucid_name),
+                params,
+                ports,
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
+    }
+}
+
+fn map_sv_completion_kind(kind: sv_adapter::SvCompletionKind) -> CompletionKind {
+    match kind {
+        sv_adapter::SvCompletionKind::Keyword
+        | sv_adapter::SvCompletionKind::Directive
+        | sv_adapter::SvCompletionKind::Attribute => CompletionKind::Keyword,
+        sv_adapter::SvCompletionKind::Module | sv_adapter::SvCompletionKind::Interface => {
+            CompletionKind::Module
+        }
+        sv_adapter::SvCompletionKind::Package => CompletionKind::Global,
+        sv_adapter::SvCompletionKind::Port => CompletionKind::Port,
+        sv_adapter::SvCompletionKind::Param => CompletionKind::Param,
+        sv_adapter::SvCompletionKind::Signal
+        | sv_adapter::SvCompletionKind::Typedef
+        | sv_adapter::SvCompletionKind::Function => CompletionKind::Signal,
+        sv_adapter::SvCompletionKind::Constant | sv_adapter::SvCompletionKind::Macro => {
+            CompletionKind::Constant
+        }
+        sv_adapter::SvCompletionKind::Struct => CompletionKind::Struct,
+        sv_adapter::SvCompletionKind::Enum => CompletionKind::Enum,
+        sv_adapter::SvCompletionKind::EnumMember => CompletionKind::EnumMember,
+        sv_adapter::SvCompletionKind::Field => CompletionKind::StructMember,
+        sv_adapter::SvCompletionKind::Instance => CompletionKind::Instance,
     }
 }
 

@@ -12,7 +12,7 @@ use std::{
 
 use alchitry_diagnostics::{Diagnostic, FileId, LineIndex, Origin, Severity};
 use alchitry_project::{
-    DesignHierarchy, FileRole, Language, PythonChecker, RenameTarget, Workspace,
+    DesignHierarchy, FileRole, Language, PythonChecker, RenameTarget, SvFormatOptions, Workspace,
     WorkspaceCodeAction, WorkspaceCompletion, WorkspaceHover, WorkspaceInlayHint,
     constraints::TopPorts,
 };
@@ -162,6 +162,7 @@ enum AnalysisRequest {
     Format {
         file: FileId,
         revision: u64,
+        sv_options: Option<SvFormatOptions>,
         reply: async_channel::Sender<Result<String, String>>,
     },
     CodeActions {
@@ -464,15 +465,26 @@ impl AnalysisController {
         receiver
     }
 
+    #[allow(dead_code)]
     pub fn format(
         &self,
         file: FileId,
         revision: u64,
     ) -> async_channel::Receiver<Result<String, String>> {
+        self.format_with_options(file, revision, None)
+    }
+
+    pub fn format_with_options(
+        &self,
+        file: FileId,
+        revision: u64,
+        sv_options: Option<SvFormatOptions>,
+    ) -> async_channel::Receiver<Result<String, String>> {
         let (reply, receiver) = async_channel::bounded(1);
         let _ = self.sender.send_blocking(AnalysisRequest::Format {
             file,
             revision,
+            sv_options,
             reply,
         });
         receiver
@@ -805,12 +817,13 @@ impl WorkerState {
             AnalysisRequest::Format {
                 file,
                 revision,
+                sv_options,
                 reply,
             } => {
                 if self.revisions.get(&file).copied().unwrap_or_default() != revision {
                     return;
                 }
-                let result = self.workspace.format(file);
+                let result = self.workspace.format_with_options(file, sv_options);
                 let _ = reply.try_send(result);
             }
             AnalysisRequest::CodeActions {

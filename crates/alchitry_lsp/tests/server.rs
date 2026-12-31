@@ -1099,3 +1099,105 @@ fn hls_inlay_hints_and_hover_report_ii_latency_and_bottlenecks() {
 
     server.shutdown();
 }
+
+#[test]
+fn sv_lsp_formatting_respects_tab_size_and_exposes_triggers_and_code_actions() {
+    let dir = TempDir::new("sv_lsp_parity");
+    let sv_uri = path_uri(&dir.path().join("top.sv"));
+    let (mut server, init_resp) = TestServer::start(dir.path(), json!({ "lint": true }));
+
+    // 1. Capabilities include SV trigger characters (`#`, `` ` ``, `$`).
+    let triggers = init_resp["capabilities"]["completionProvider"]["triggerCharacters"]
+        .as_array()
+        .expect("triggerCharacters array");
+    for ch in [".", ":", "[", "(", "#", "`", "$"] {
+        assert!(
+            triggers.iter().any(|v| v.as_str() == Some(ch)),
+            "missing trigger character `{ch}` in {triggers:?}"
+        );
+    }
+
+    // 2. Formatting respects `options.tabSize` (2 vs 4 spaces) for SystemVerilog.
+    let unformatted = "module top(input logic clk, output logic q);\nalways_ff @(posedge clk) begin\nq = 1'b1;\nend\nendmodule\n";
+    server.open_doc(&sv_uri, "systemverilog", 1, unformatted);
+
+    let fmt2 = server
+        .request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": sv_uri },
+                "options": { "tabSize": 2, "insertSpaces": true }
+            }),
+        )
+        .response_result
+        .expect("2-space SV formatting");
+    let text2 = fmt2[0]["newText"].as_str().expect("formatted text (2)");
+    assert!(
+        text2.contains("\n  always_ff") && text2.contains("\n    q = 1'b1;"),
+        "expected 2-space indent, got:\n{text2}"
+    );
+
+    let fmt4 = server
+        .request(
+            "textDocument/formatting",
+            json!({
+                "textDocument": { "uri": sv_uri },
+                "options": { "tabSize": 4, "insertSpaces": true }
+            }),
+        )
+        .response_result
+        .expect("4-space SV formatting");
+    let text4 = fmt4[0]["newText"].as_str().expect("formatted text (4)");
+    assert!(
+        text4.contains("\n    always_ff") && text4.contains("\n        q = 1'b1;"),
+        "expected 4-space indent, got:\n{text4}"
+    );
+
+    // 3. SV codeAction returns `always-ff-non-blocking` quick fix on `q = 1'b1;`.
+    let actions = server
+        .request(
+            "textDocument/codeAction",
+            json!({
+                "textDocument": { "uri": sv_uri },
+                "range": {
+                    "start": { "line": 2, "character": 0 },
+                    "end": { "line": 2, "character": 9 }
+                },
+                "context": { "diagnostics": [] }
+            }),
+        )
+        .response_result
+        .expect("SV code actions")
+        .as_array()
+        .cloned()
+        .expect("code action array");
+    assert!(
+        !actions.is_empty(),
+        "expected SV quick fixes over LSP, got empty list"
+    );
+
+    // 4. Completion after `$cl` sets an explicit textEdit replacing from `$` (char 8..11).
+    let comp_uri = path_uri(&dir.path().join("comp.sv"));
+    let comp_src = "module c;\n    int x = $cl;\nendmodule\n";
+    server.open_doc(&comp_uri, "systemverilog", 1, comp_src);
+    let comp_resp = server
+        .request(
+            "textDocument/completion",
+            json!({
+                "textDocument": { "uri": comp_uri },
+                "position": { "line": 1, "character": 15 }
+            }),
+        )
+        .response_result
+        .expect("SV completion");
+    let items = comp_resp.as_array().expect("completion array");
+    let clog2 = items
+        .iter()
+        .find(|item| item["label"] == "$clog2")
+        .unwrap_or_else(|| panic!("expected $clog2 completion, got: {items:?}"));
+    assert_eq!(clog2["textEdit"]["range"]["start"]["character"], 12);
+    assert_eq!(clog2["textEdit"]["range"]["end"]["character"], 15);
+    assert_eq!(clog2["textEdit"]["newText"], "$clog2");
+
+    server.shutdown();
+}

@@ -81,6 +81,26 @@ impl Workspace {
                 }),
             });
         }
+        if matches!(
+            file_data.language,
+            Language::SystemVerilog | Language::SystemVerilogHeader
+        ) && let Some((name, range)) =
+            sv_adapter::sv_attribute_at_offset(&file_data.text, usize::from(offset))
+            && let Some(info) = sv_attribute_info(&name)
+        {
+            return Some(WorkspaceHover {
+                range,
+                text: format!("attribute (* {name} *)"),
+                declaration: Some(HoverDeclaration {
+                    line: info.signature.to_owned(),
+                    language: file_data.language,
+                    detail: Some(format!(
+                        "{}\n\nValues: {}\n\nApplies to: {}",
+                        info.description, info.values, info.applies_to
+                    )),
+                }),
+            });
+        }
         if let Some(hls_hover) = self.hls_schedule_hover(file, offset) {
             return Some(hls_hover);
         }
@@ -142,37 +162,62 @@ impl Workspace {
             ) {
                 return self.struct_member_hover(&decl);
             }
-            let decl_file = self.file(decl.file)?;
-            let mut line = match decl_file.language {
-                Language::Lucid => clean_lucid_declaration(&decl_file.text, decl.range)
-                    .or_else(|| line_containing_offset(&decl_file.text, decl.range.start())),
-                Language::SystemVerilog | Language::SystemVerilogHeader => {
-                    clean_sv_declaration(&decl_file.text, decl.range)
-                        .or_else(|| line_containing_offset(&decl_file.text, decl.range.start()))
-                }
-                _ => line_containing_offset(&decl_file.text, decl.range.start()),
-            }?;
-            if let SymbolKey::Port(module, port) = &occurrence.key
-                && matches!(
+            let (decl_path, decl_text, decl_language) = {
+                let decl_file = self.file(decl.file)?;
+                (
+                    decl_file.path.clone(),
+                    decl_file.text.clone(),
                     decl_file.language,
-                    Language::SystemVerilog | Language::SystemVerilogHeader
                 )
-                && !has_sv_port_direction(&line)
-                && let Some(direction) = sv_port_direction_declaration(
-                    &self.cached_sv_analysis.modules,
-                    decl.file,
-                    &decl_file.text,
-                    module,
-                    port,
-                )
-            {
-                line = direction;
+            };
+            match decl_language {
+                Language::Lucid => {
+                    let line = clean_lucid_declaration(&decl_text, decl.range)
+                        .or_else(|| line_containing_offset(&decl_text, decl.range.start()))?;
+                    Some(HoverDeclaration {
+                        line,
+                        language: decl_language,
+                        detail: None,
+                    })
+                }
+                Language::SystemVerilog | Language::SystemVerilogHeader => {
+                    if let Some(sv_key) = symbol_key_to_sv(&occurrence.key) {
+                        let (mut sources, headers) = self.sv_context_sources_and_headers();
+                        sources.extend(self.synthetic_lucid_globals_source());
+                        if let Some(sv_decl) = sv_adapter::format_sv_declaration_hover(
+                            &decl_path,
+                            &decl_text,
+                            decl.range,
+                            &sv_key,
+                            &self.cached_sv_analysis.modules,
+                            &sources,
+                            &headers,
+                            &self.sv_defines,
+                            &self.sv_include_dirs,
+                        ) {
+                            return Some(HoverDeclaration {
+                                line: sv_decl.line,
+                                language: decl_language,
+                                detail: sv_decl.detail,
+                            });
+                        }
+                    }
+                    let line = line_containing_offset(&decl_text, decl.range.start())?;
+                    Some(HoverDeclaration {
+                        line,
+                        language: decl_language,
+                        detail: None,
+                    })
+                }
+                _ => {
+                    let line = line_containing_offset(&decl_text, decl.range.start())?;
+                    Some(HoverDeclaration {
+                        line,
+                        language: decl_language,
+                        detail: None,
+                    })
+                }
             }
-            Some(HoverDeclaration {
-                line,
-                language: decl_file.language,
-                detail: None,
-            })
         });
         if let SymbolKey::Module(module_name) = &occurrence.key
             && let Some(decl) = declaration.as_mut()
@@ -559,6 +604,156 @@ const SYSTEMVERILOG_FUNCTIONS: &[FunctionInfo] = &[
         description: "Returns the current simulation time as a real value.",
         arguments: "none.",
     },
+    FunctionInfo {
+        name: "$cast",
+        signature: "$cast(dest_var, source_exp)",
+        description: "Performs a dynamic type cast from source_exp to dest_var; returns 1 on success when called as a function.",
+        arguments: "dest_var — target variable; source_exp — expression to convert.",
+    },
+    FunctionInfo {
+        name: "$error",
+        signature: "$error([format, args...])",
+        description: "Reports a run-time error severity message during simulation.",
+        arguments: "format — optional format string; args — optional values to format.",
+    },
+    FunctionInfo {
+        name: "$warning",
+        signature: "$warning([format, args...])",
+        description: "Reports a run-time warning severity message during simulation.",
+        arguments: "format — optional format string; args — optional values to format.",
+    },
+    FunctionInfo {
+        name: "$fatal",
+        signature: "$fatal([finish_number [, format, args...]])",
+        description: "Reports a fatal error and terminates simulation.",
+        arguments: "finish_number — optional exit verbosity (0, 1, or 2); format/args — optional message.",
+    },
+    FunctionInfo {
+        name: "$info",
+        signature: "$info([format, args...])",
+        description: "Reports an informational severity message during simulation.",
+        arguments: "format — optional format string; args — optional values to format.",
+    },
+    FunctionInfo {
+        name: "$readmemh",
+        signature: "$readmemh(filename, memory [, start_addr [, finish_addr]])",
+        description: "Initializes a memory array from a hexadecimal text file.",
+        arguments: "filename — path to hex data file; memory — unpacked array; start_addr/finish_addr — optional address bounds.",
+    },
+    FunctionInfo {
+        name: "$readmemb",
+        signature: "$readmemb(filename, memory [, start_addr [, finish_addr]])",
+        description: "Initializes a memory array from a binary text file.",
+        arguments: "filename — path to binary data file; memory — unpacked array; start_addr/finish_addr — optional address bounds.",
+    },
+    FunctionInfo {
+        name: "$fopen",
+        signature: "$fopen(filename [, mode])",
+        description: "Opens a file for simulation I/O and returns a file descriptor.",
+        arguments: "filename — path to open; mode — optional access mode string (e.g. \"r\", \"w\", \"a\").",
+    },
+    FunctionInfo {
+        name: "$fclose",
+        signature: "$fclose(fd)",
+        description: "Closes a file previously opened with $fopen.",
+        arguments: "fd — file descriptor returned by $fopen.",
+    },
+    FunctionInfo {
+        name: "$dumpfile",
+        signature: "$dumpfile(filename)",
+        description: "Specifies the VCD waveform output file name for simulation value dumps.",
+        arguments: "filename — output VCD file path.",
+    },
+    FunctionInfo {
+        name: "$dumpvars",
+        signature: "$dumpvars([levels [, list_of_modules_or_variables]])",
+        description: "Selects the hierarchy depth and signals recorded to the VCD dump file.",
+        arguments: "levels — hierarchy depth (0 dumps all levels); list_of_modules_or_variables — optional scopes/signals.",
+    },
+    FunctionInfo {
+        name: "$random",
+        signature: "$random([seed])",
+        description: "Returns a 32-bit signed pseudo-random integer.",
+        arguments: "seed — optional integer variable updated on each call.",
+    },
+    FunctionInfo {
+        name: "$urandom",
+        signature: "$urandom([seed])",
+        description: "Returns a 32-bit unsigned pseudo-random integer using the thread RNG.",
+        arguments: "seed — optional integer seed.",
+    },
+    FunctionInfo {
+        name: "$urandom_range",
+        signature: "$urandom_range(maxval [, minval])",
+        description: "Returns an unsigned pseudo-random integer uniformly distributed between minval and maxval inclusive.",
+        arguments: "maxval — upper bound; minval — optional lower bound (defaults to 0).",
+    },
+    FunctionInfo {
+        name: "$past",
+        signature: "$past(expr [, ticks [, expr2 [, clocking_event]]])",
+        description: "Returns the sampled value of expr from a previous clock cycle in assertions.",
+        arguments: "expr — sampled expression; ticks — number of cycles back (default 1); expr2 — optional enable; clocking_event — optional clock.",
+    },
+    FunctionInfo {
+        name: "$rose",
+        signature: "$rose(expr [, clocking_event])",
+        description: "Returns true when the LSB of expr transitions to 1 between the previous and current sample.",
+        arguments: "expr — expression to monitor; clocking_event — optional clocking event.",
+    },
+    FunctionInfo {
+        name: "$fell",
+        signature: "$fell(expr [, clocking_event])",
+        description: "Returns true when the LSB of expr transitions to 0 between the previous and current sample.",
+        arguments: "expr — expression to monitor; clocking_event — optional clocking event.",
+    },
+    FunctionInfo {
+        name: "$stable",
+        signature: "$stable(expr [, clocking_event])",
+        description: "Returns true when the sampled value of expr did not change since the previous clock cycle.",
+        arguments: "expr — expression to monitor; clocking_event — optional clocking event.",
+    },
+    FunctionInfo {
+        name: "$ceil",
+        signature: "$ceil(x)",
+        description: "Returns the smallest integer value (as a real) greater than or equal to x.",
+        arguments: "x — real expression.",
+    },
+    FunctionInfo {
+        name: "$floor",
+        signature: "$floor(x)",
+        description: "Returns the largest integer value (as a real) less than or equal to x.",
+        arguments: "x — real expression.",
+    },
+    FunctionInfo {
+        name: "$itor",
+        signature: "$itor(int_val)",
+        description: "Converts an integer value to a real value.",
+        arguments: "int_val — integer expression.",
+    },
+    FunctionInfo {
+        name: "$rtoi",
+        signature: "$rtoi(real_val)",
+        description: "Converts a real value to an integer by truncating toward zero.",
+        arguments: "real_val — real expression.",
+    },
+    FunctionInfo {
+        name: "$sformatf",
+        signature: "$sformatf(format, args...)",
+        description: "Formats arguments according to a format string and returns the resulting string.",
+        arguments: "format — format specification string; args — values substituted into the format.",
+    },
+    FunctionInfo {
+        name: "$value$plusargs",
+        signature: "$value$plusargs(user_string, variable)",
+        description: "Searches simulator command-line plusargs matching user_string and assigns the parsed value to variable.",
+        arguments: "user_string — plusarg prefix with format specifier (e.g. \"SEED=%d\"); variable — destination variable.",
+    },
+    FunctionInfo {
+        name: "$test$plusargs",
+        signature: "$test$plusargs(string)",
+        description: "Returns non-zero if a simulator command-line plusarg starting with string was supplied.",
+        arguments: "string — plusarg prefix to test.",
+    },
 ];
 
 fn function_info(language: Language, name: &str) -> Option<FunctionInfo> {
@@ -653,6 +848,106 @@ fn attribute_info(name: &str) -> Option<AttributeInfo> {
     LUCID_ATTRIBUTES
         .iter()
         .find(|attr| attr.name == name)
+        .copied()
+}
+
+const SYSTEMVERILOG_ATTRIBUTES: &[AttributeInfo] = &[
+    AttributeInfo {
+        name: "ASYNC_REG",
+        signature: "(* ASYNC_REG = \"TRUE\" *)",
+        description: "Marks synchronizer flip-flops that receive asynchronous data so place-and-route keeps stages tightly packed and prevents shift-register inference.",
+        values: "\"TRUE\" or \"FALSE\" (or 1 / 0).",
+        applies_to: "register (`logic` / `reg`) declarations.",
+    },
+    AttributeInfo {
+        name: "keep",
+        signature: "(* keep = \"true\" *)",
+        description: "Prevents synthesis from optimizing away or merging the annotated net or signal.",
+        values: "\"true\" or \"false\".",
+        applies_to: "wire, logic, or reg signal declarations.",
+    },
+    AttributeInfo {
+        name: "mark_debug",
+        signature: "(* mark_debug = \"true\" *)",
+        description: "Preserves a net for Vivado ILA hardware debugging and exposes it for debug core insertion.",
+        values: "\"true\" or \"false\".",
+        applies_to: "wire, logic, or reg signal declarations.",
+    },
+    AttributeInfo {
+        name: "ram_style",
+        signature: "(* ram_style = \"block\" *)",
+        description: "Guides synthesis on which FPGA memory primitive to infer for an array.",
+        values: "\"block\", \"distributed\", \"registers\", \"ultra\", or \"auto\".",
+        applies_to: "memory array declarations.",
+    },
+    AttributeInfo {
+        name: "rom_style",
+        signature: "(* rom_style = \"block\" *)",
+        description: "Guides synthesis on how to implement a read-only lookup table or ROM.",
+        values: "\"block\", \"distributed\", or \"auto\".",
+        applies_to: "ROM array declarations or lookup modules.",
+    },
+    AttributeInfo {
+        name: "fsm_encoding",
+        signature: "(* fsm_encoding = \"one_hot\" *)",
+        description: "Controls the state encoding strategy used by synthesis for a finite state machine.",
+        values: "\"one_hot\", \"sequential\", \"johnson\", \"gray\", \"auto\", or \"none\".",
+        applies_to: "FSM state register declarations.",
+    },
+    AttributeInfo {
+        name: "full_case",
+        signature: "(* full_case *)",
+        description: "Indicates to legacy synthesis tools that all reachable case branches are covered (prefer `unique case` or an explicit `default` branch in SystemVerilog).",
+        values: "none (flag attribute).",
+        applies_to: "`case`, `casez`, and `casex` statements.",
+    },
+    AttributeInfo {
+        name: "parallel_case",
+        signature: "(* parallel_case *)",
+        description: "Indicates to legacy synthesis tools that case items are mutually exclusive (prefer `unique case` in SystemVerilog).",
+        values: "none (flag attribute).",
+        applies_to: "`case`, `casez`, and `casex` statements.",
+    },
+    AttributeInfo {
+        name: "DONT_TOUCH",
+        signature: "(* DONT_TOUCH = \"TRUE\" *)",
+        description: "Prevents synthesis and implementation from optimizing, replicating, or removing a signal, instance, or module.",
+        values: "\"TRUE\" or \"FALSE\".",
+        applies_to: "signals, module instances, or module declarations.",
+    },
+    AttributeInfo {
+        name: "SHREG_EXTRACT",
+        signature: "(* SHREG_EXTRACT = \"NO\" *)",
+        description: "Controls whether synthesis packs register chains into SRL shift-register primitives.",
+        values: "\"YES\" or \"NO\".",
+        applies_to: "register declarations or modules.",
+    },
+    AttributeInfo {
+        name: "astli_allow",
+        signature: "(* astli_allow = \"<rule>\" *)",
+        description: "Suppresses the named `astli` SystemVerilog lint rule on the annotated declaration, statement, or module.",
+        values: "a lint rule code string (e.g. `\"unused-signal\"`, `\"inferred-latch\"`, `\"width-trunc\"`).",
+        applies_to: "SystemVerilog modules, declarations, and statements.",
+    },
+    AttributeInfo {
+        name: "astli_fmt_skip",
+        signature: "(* astli_fmt_skip *)",
+        description: "Instructs the `astli` SystemVerilog formatter to preserve the existing formatting of the annotated construct.",
+        values: "none (flag attribute).",
+        applies_to: "SystemVerilog modules, declarations, and statements.",
+    },
+];
+
+fn sv_attribute_info(name: &str) -> Option<AttributeInfo> {
+    SYSTEMVERILOG_ATTRIBUTES
+        .iter()
+        .find(|attr| {
+            if attr.name.starts_with("astli_") {
+                attr.name == name
+            } else {
+                attr.name.eq_ignore_ascii_case(name)
+            }
+        })
         .copied()
 }
 
@@ -757,43 +1052,6 @@ fn sv_function_token(text: &str, offset: TextSize) -> Option<(String, TextRange)
         index += 1;
     }
     None
-}
-
-fn has_sv_port_direction(declaration: &str) -> bool {
-    matches!(
-        declaration.split_whitespace().next(),
-        Some("input" | "output" | "inout" | "ref")
-    )
-}
-
-fn sv_port_direction_declaration(
-    modules: &[sv_adapter::SvModule],
-    file: FileId,
-    text: &str,
-    module_name: &str,
-    port_name: &str,
-) -> Option<String> {
-    let module = modules
-        .iter()
-        .find(|module| module.file == file && module.name == module_name)?;
-    let start = usize::from(module.name_range.end());
-    let remainder = strip_c_comments(text.get(start..)?);
-    let header_end = remainder.find(';')?;
-    let body = &remainder[header_end + 1..];
-    let end = body.find("endmodule")?;
-
-    body[..end]
-        .split(';')
-        .map(str::trim)
-        .find(|statement| {
-            has_sv_port_direction(statement)
-                && statement
-                    .split(|character: char| {
-                        !character.is_ascii_alphanumeric() && !matches!(character, '_' | '$')
-                    })
-                    .any(|identifier| identifier == port_name)
-        })
-        .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> {
@@ -1160,104 +1418,31 @@ fn clean_lucid_node(node: &SyntaxNode) -> String {
     out
 }
 
-fn clean_sv_declaration(text: &str, decl_range: TextRange) -> Option<String> {
-    let offset = (u32::from(decl_range.start()) as usize).min(text.len());
-    let mut start = offset;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let bytes = text.as_bytes();
-
-    while start > 0 {
-        let prev = bytes[start - 1];
-        match prev {
-            b')' => paren_depth += 1,
-            b'(' => {
-                if paren_depth == 0 {
-                    break;
-                }
-                paren_depth -= 1;
-            }
-            b']' => bracket_depth += 1,
-            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'}' => brace_depth += 1,
-            b'{' => {
-                if brace_depth == 0 {
-                    break;
-                }
-                brace_depth -= 1;
-            }
-            b';' | b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => break,
-            _ => {}
+fn symbol_key_to_sv(key: &SymbolKey) -> Option<sv_adapter::SvSymbolKey> {
+    match key {
+        SymbolKey::Module(name) => Some(sv_adapter::SvSymbolKey::Module(name.clone())),
+        SymbolKey::Package(name) => Some(sv_adapter::SvSymbolKey::Package(name.clone())),
+        SymbolKey::Interface(name) => Some(sv_adapter::SvSymbolKey::Interface(name.clone())),
+        SymbolKey::Class(file, range) => Some(sv_adapter::SvSymbolKey::Class(*file, *range)),
+        SymbolKey::Port(module, port) => {
+            Some(sv_adapter::SvSymbolKey::Port(module.clone(), port.clone()))
         }
-        start -= 1;
+        SymbolKey::Param(module, param) => Some(sv_adapter::SvSymbolKey::Param(
+            module.clone(),
+            param.clone(),
+        )),
+        SymbolKey::SvLocal(file, range, kind) => {
+            Some(sv_adapter::SvSymbolKey::Local(*file, *range, *kind))
+        }
+        SymbolKey::SvField(file, range) => Some(sv_adapter::SvSymbolKey::Field(*file, *range)),
+        SymbolKey::SvMacro(file, range) => Some(sv_adapter::SvSymbolKey::Macro(*file, *range)),
+        SymbolKey::Include(file) => Some(sv_adapter::SvSymbolKey::Include(*file)),
+        SymbolKey::LucidLocal(_, _)
+        | SymbolKey::Global(_, _)
+        | SymbolKey::GlobalEnumVariant(_, _, _)
+        | SymbolKey::LocalStructMember(_, _)
+        | SymbolKey::GlobalStructMember(_, _, _) => None,
     }
-
-    let mut end = (u32::from(decl_range.end()) as usize).min(text.len());
-    paren_depth = 0;
-    bracket_depth = 0;
-    brace_depth = 0;
-    while end < bytes.len() {
-        let ch = bytes[end];
-        match ch {
-            b'(' => paren_depth += 1,
-            b')' => {
-                if paren_depth == 0 {
-                    break;
-                }
-                paren_depth -= 1;
-            }
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'{' => brace_depth += 1,
-            b'}' => {
-                if brace_depth == 0 {
-                    break;
-                }
-                brace_depth -= 1;
-            }
-            b';' | b',' | b'\n' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
-                break;
-            }
-            _ => {}
-        }
-        end += 1;
-    }
-
-    let slice = text.get(start..end)?;
-    let stripped = strip_c_comments(slice);
-    let cleaned = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-fn strip_c_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    let bytes = text.as_bytes();
-    while index < bytes.len() {
-        if bytes[index..].starts_with(b"//") {
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if bytes[index..].starts_with(b"/*") {
-            index += 2;
-            while index < bytes.len() && !bytes[index..].starts_with(b"*/") {
-                index += 1;
-            }
-            index = (index + 2).min(bytes.len());
-            out.push(' ');
-            continue;
-        }
-        let ch = text[index..]
-            .chars()
-            .next()
-            .expect("index is on a UTF-8 boundary");
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
 }
 
 fn line_containing_offset(text: &str, offset: TextSize) -> Option<String> {

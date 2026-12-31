@@ -22,6 +22,10 @@ fn default_editor_font_size() -> f32 {
     DEFAULT_EDITOR_FONT_SIZE
 }
 
+fn default_sv_indent_spaces() -> usize {
+    2
+}
+
 pub(crate) const MAX_RECENT_PROJECTS: usize = 10;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +69,8 @@ pub(crate) struct ToolSettings {
     pub build_log_line_wrap: bool,
     pub editor_scrollbar: ScrollbarStyle,
     pub build_log_scrollbar: ScrollbarStyle,
+    #[serde(default = "default_sv_indent_spaces")]
+    pub sv_indent_spaces: usize,
     #[serde(default)]
     pub keymap: KeymapPreset,
     #[serde(default)]
@@ -108,6 +114,7 @@ impl Default for ToolSettings {
             build_log_line_wrap: true,
             editor_scrollbar: ScrollbarStyle::Minimap,
             build_log_scrollbar: ScrollbarStyle::Minimap,
+            sv_indent_spaces: default_sv_indent_spaces(),
             keymap: KeymapPreset::default(),
             shortcuts: BTreeMap::new(),
             show_fps: false,

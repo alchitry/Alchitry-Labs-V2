@@ -494,6 +494,46 @@ impl SettingsWindow {
                             })),
                     );
             }
+            SettingsSection::Formatting => {
+                let settings_for_indent = cx.weak_entity();
+                let sv_indent_slider = multi_slider(
+                    "settings-sv-indent-slider",
+                    vec![
+                        MultiSliderOption::new(2_usize, "2 Spaces", "settings-sv-indent-2"),
+                        MultiSliderOption::new(4_usize, "4 Spaces", "settings-sv-indent-4"),
+                    ],
+                    if self.sv_indent_spaces == 4 { 4 } else { 2 },
+                    window,
+                    cx,
+                    move |spaces, _window, cx| {
+                        let _ = settings_for_indent.update(cx, |this, cx| {
+                            if this.sv_indent_spaces != spaces {
+                                this.sv_indent_spaces = spaces;
+                                cx.notify();
+                            }
+                        });
+                    },
+                );
+                form = form
+                    .child(section_description(
+                        "Configure code formatting options for HDL editors.",
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .child("SystemVerilog indentation"),
+                            )
+                            .child(sv_indent_slider),
+                    );
+            }
             SettingsSection::Scrollbars => {
                 let settings_for_editor = cx.weak_entity();
                 let editor_scrollbar_slider = multi_slider(

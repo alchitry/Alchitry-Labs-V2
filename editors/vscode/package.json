@@ -208,7 +208,7 @@
         "alchitry.top": {
           "type": "string",
           "default": "",
-          "description": "Optional top-level Lucid module for elaborated diagnostics."
+          "description": "Optional top-level Lucid or SystemVerilog module for elaborated diagnostics."
         },
         "alchitry.lint": {
           "type": "boolean",
@@ -221,7 +221,7 @@
             "type": "string"
           },
           "default": [],
-          "description": "Additional Lucid header stubs or source files to treat as external interfaces. Paths are relative to the first workspace folder unless absolute."
+          "description": "Additional Lucid or SystemVerilog header stubs or source files to treat as external interfaces. Paths are relative to the first workspace folder unless absolute."
         },
         "alchitry.project": {
           "type": "string",

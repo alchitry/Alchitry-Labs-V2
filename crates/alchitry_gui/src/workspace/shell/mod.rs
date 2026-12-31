@@ -240,6 +240,7 @@ impl WorkspaceShell {
             build_log_scrollbar: Rc::new(Cell::new(
                 settings_store.scrollbar_style(LineWrapTarget::BuildLog),
             )),
+            sv_indent_spaces: Rc::new(Cell::new(settings_store.settings().sv_indent_spaces)),
             hardware_debugger_enabled: Rc::new(Cell::new(false)),
             debugger_probe_paths: Rc::new(RefCell::new(std::collections::HashSet::new())),
         };

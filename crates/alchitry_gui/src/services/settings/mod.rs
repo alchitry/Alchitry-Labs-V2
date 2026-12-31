@@ -94,6 +94,7 @@ mod tests {
             build_log_line_wrap: false,
             editor_scrollbar: ScrollbarStyle::Minimal,
             build_log_scrollbar: ScrollbarStyle::Minimap,
+            sv_indent_spaces: 4,
             keymap: KeymapPreset::VsCode,
             shortcuts: BTreeMap::from([
                 ("build.build_project".to_owned(), Some("f7".to_owned())),

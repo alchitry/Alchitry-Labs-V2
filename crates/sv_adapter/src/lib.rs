@@ -1,13 +1,31 @@
+mod code_actions;
+mod completion;
 mod discover;
+mod editor;
+mod hover;
 mod instrument;
 mod probe;
 mod signals;
 mod structure;
 
+pub use code_actions::{
+    SvCaseEditInfo, SvCodeActionFacts, SvDeclRemovalInfo, SvDeclRemovalKind, SvInstanceEditInfo,
+    SvModuleScopeInfo, extract_sv_code_action_facts, sv_always_comb_replacement_range,
+    sv_attribute_anchor_offset,
+};
+pub use completion::{
+    SvCompletionContext, SvCompletionItem, SvCompletionKind, SvExternalModuleCompletion,
+    sv_completions,
+};
 pub use discover::{
     LucidStubParam, LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvLucidInstantiation, SvRootOverride,
     discover_lucid_instantiations, discover_lucid_instantiations_with_config,
 };
+pub use editor::{
+    SvBracketKind, SvBracketToken, SvHighlightToken, sv_bracket_tokens, sv_fold_ranges,
+    sv_highlight_tokens,
+};
+pub use hover::{SvHoverDeclaration, format_sv_declaration_hover, sv_attribute_at_offset};
 pub use instrument::{
     StagedSvFile, SvInstrumentPlanSpec, SvInstrumentationPlan, SvResolvedSignal, SvTapRequest,
     SvTopGlueContext, apply_sv_instrumentation, plan_sv_instrumentation,
@@ -985,9 +1003,44 @@ fn emit_cached_tree_lint(
     }
 }
 
+/// Layout options for SystemVerilog formatting via `astli-fmt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvFormatOptions {
+    /// Spaces per indentation level (default: 2).
+    pub indent: usize,
+    /// Maximum line width in columns (default: 100).
+    pub width: usize,
+    /// Maximum alignment padding in columns (default: 12).
+    pub max_pad: usize,
+}
+
+impl Default for SvFormatOptions {
+    fn default() -> Self {
+        let defaults = astli::fmt::Options::default();
+        Self {
+            indent: defaults.indent,
+            width: defaults.width,
+            max_pad: defaults.max_pad,
+        }
+    }
+}
+
 pub fn format(path: &Path, text: &str) -> Result<String, String> {
+    format_with_options(path, text, SvFormatOptions::default())
+}
+
+pub fn format_with_options(
+    path: &Path,
+    text: &str,
+    options: SvFormatOptions,
+) -> Result<String, String> {
     let tree = SyntaxTree::parse(path.to_owned(), text.to_owned());
-    format_result(astli::fmt::format(&tree, &Default::default()))
+    let fmt_options = astli::fmt::Options {
+        width: options.width,
+        indent: options.indent,
+        max_pad: options.max_pad,
+    };
+    format_result(astli::fmt::format(&tree, &fmt_options))
 }
 
 fn format_result(result: Result<String, astli::fmt::Refusal>) -> Result<String, String> {

@@ -61,7 +61,7 @@
     ]
   ],
   "indentationRules": {
-    "increaseIndentPattern": "^(?:(?!//).)*(?:\\bbegin\\b(?:\\s*:\\s*[A-Za-z_][A-Za-z0-9_$]*)?|[{(])\\s*(?://.*)?$|^\\s*(?:unique\\s+|priority\\s+)?(?:case|casex|casez|fork|generate|covergroup|clocking|property|sequence)\\b(?!.*\\bend\\w*\\b)",
+    "increaseIndentPattern": "^(?:(?!//).)*(?:\\bbegin\\b(?:\\s*:\\s*[A-Za-z_][A-Za-z0-9_$]*)?|[{(])\\s*(?://.*)?$|^\\s*(?:unique\\s+|priority\\s+)?(?:case|casex|casez|randcase|fork|generate|covergroup|clocking|property|sequence)\\b(?!.*\\bend\\w*\\b)|^\\s*(?!(?:extern|pure|import|export|typedef)\\b|virtual\\s+interface\\b)(?:(?:automatic|static|local|protected|virtual)\\s+)*(?:module|macromodule|interface|package|function|task|class|program)\\b(?!.*\\bend(?:module|interface|package|function|task|class|program)\\b)",
     "decreaseIndentPattern": "^\\s*(?:end\\w*\\b|join(?:_any|_none)?\\b|[})])"
   }
 }

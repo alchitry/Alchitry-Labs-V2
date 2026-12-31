@@ -3,7 +3,7 @@ use super::{
     folding::{lucid_fold_ranges, python_fold_ranges, sv_fold_ranges, tcl_fold_ranges},
     highlight::{
         AlchitryHighlighter, acf_tokens, generic_tokens, highlight_code_block, highlighter_factory,
-        lucid_tokens, pcf_tokens, sdc_tokens, xdc_tokens,
+        lucid_tokens, pcf_tokens, sdc_tokens, sv_tokens, xdc_tokens,
     },
     lsp::{
         completion_item_with_edit, format_hover, fuzzy_completion_highlights, is_completion_trigger,
@@ -68,6 +68,37 @@ fn completion_edits_replace_only_the_identifier_after_a_dot() {
 }
 
 #[test]
+fn completion_edits_replace_sv_backtick_and_dollar_prefixes() {
+    let macro_comp = alchitry_project::WorkspaceCompletion {
+        label: "`define".to_owned(),
+        kind: alchitry_project::CompletionKind::Keyword,
+        detail: None,
+        insert_text: None,
+    };
+    let macro_item = completion_item_with_edit(&macro_comp, "`de", "`de".len()).unwrap();
+    let Some(lsp_types::CompletionTextEdit::Edit(macro_edit)) = macro_item.text_edit else {
+        panic!("expected macro edit");
+    };
+    assert_eq!(macro_edit.range.start.character, 0);
+    assert_eq!(macro_edit.range.end.character, 3);
+    assert_eq!(macro_edit.new_text, "`define");
+
+    let sys_comp = alchitry_project::WorkspaceCompletion {
+        label: "$clog2".to_owned(),
+        kind: alchitry_project::CompletionKind::Signal,
+        detail: None,
+        insert_text: None,
+    };
+    let sys_item = completion_item_with_edit(&sys_comp, "x = $cl", "x = $cl".len()).unwrap();
+    let Some(lsp_types::CompletionTextEdit::Edit(sys_edit)) = sys_item.text_edit else {
+        panic!("expected system fn edit");
+    };
+    assert_eq!(sys_edit.range.start.character, 4);
+    assert_eq!(sys_edit.range.end.character, 7);
+    assert_eq!(sys_edit.new_text, "$clog2");
+}
+
+#[test]
 fn completion_highlights_fuzzy_characters_and_member_suffixes() {
     let item = lsp_types::CompletionItem {
         label: "counter".to_owned(),
@@ -87,7 +118,7 @@ fn completion_highlights_fuzzy_characters_and_member_suffixes() {
 
 #[test]
 fn completion_triggers_follow_identifier_characters_and_member_delimiters() {
-    for character in ["a", "_", ".", ":", "#"] {
+    for character in ["a", "_", ".", ":", "#", "`", "$"] {
         assert!(is_completion_trigger(character));
     }
     for character in [" ", "=", "+"] {
@@ -113,8 +144,8 @@ fn lucid_and_acf_token_ranges_cover_unicode_text_without_byte_drift() {
 
 #[test]
 fn systemverilog_lexer_classifies_tokens() {
-    let sv_text = "`timescale 1ns/1ps\nmodule Top; logic ready; initial begin assert (value == 4'd15) else $error(\"bad\"); $finish; end endmodule";
-    let system_verilog = generic_tokens(sv_text, false);
+    let sv_text = "`timescale 1ns/1ps\n(* ASYNC_REG = \"TRUE\" *)\nmodule Top; localparam int ALL_CAPS = 4'd15; logic ready; always @(*) begin assert (ready == 1'b1) else $error(\"bad\"); $finish; end endmodule";
+    let system_verilog = sv_tokens(sv_text);
     assert_ranges_cover_text(sv_text, system_verilog.clone());
     let sv_kind = |needle: &str| {
         let start = sv_text.find(needle).unwrap();
@@ -124,15 +155,122 @@ fn systemverilog_lexer_classifies_tokens() {
             .map(|(_, kind)| *kind)
     };
     assert_eq!(sv_kind("`timescale"), Some("namespace"));
-    assert_eq!(sv_kind("module"), Some("keyword"));
-    assert_eq!(sv_kind("Top"), Some("type"));
-    assert_eq!(sv_kind("initial"), Some("keyword"));
+    assert_eq!(sv_kind("ASYNC_REG"), Some("annotation"));
+    assert_eq!(sv_kind("module"), Some("module"));
+    assert_eq!(sv_kind("ALL_CAPS"), None);
+    assert_eq!(sv_kind("logic"), Some("declaration"));
+    assert_eq!(sv_kind("always"), Some("keyword"));
+    assert_ne!(sv_kind("(*)"), Some("annotation"));
     assert_eq!(sv_kind("assert"), Some("keyword"));
     assert_eq!(sv_kind("4'd15"), Some("number"));
     assert_eq!(sv_kind("$error"), Some("function"));
     assert_eq!(sv_kind("\"bad\""), Some("string"));
     assert_eq!(sv_kind("$finish"), Some("function"));
     assert_eq!(sv_kind("ready"), None);
+}
+
+#[test]
+fn systemverilog_folding_and_block_bracket_matching_handle_sv_constructs() {
+    let sv = concat!(
+        "`ifdef USE_A\n",                                // 0
+        "package demo_pkg;\n",                           // 1
+        "    import \"DPI-C\" function int helper();\n", // 2 (prototype: must not open a fold)
+        "    extern function void proto();\n",           // 3 (prototype: must not open a fold)
+        "    localparam int N = 4;\n",                   // 4
+        "endpackage\n",                                  // 5
+        "`endif\n",                                      // 6
+        "module top #(\n",                               // 7
+        "    parameter int W = 8\n",                     // 8
+        ") (\n",                                         // 9
+        "    input logic clk\n",                         // 10
+        ");\n",                                          // 11
+        "    sub #(\n",                                  // 12
+        "        .W(W)\n",                               // 13
+        "    ) u_sub (\n",                               // 14
+        "        .clk(clk)\n",                           // 15
+        "    );\n",                                      // 16
+        "    always_comb begin\n",                       // 17
+        "        // begin ignored in comment\n",         // 18
+        "        casez (clk)\n",                         // 19
+        "            default: ;\n",                      // 20
+        "        endcase\n",                             // 21
+        "    end\n",                                     // 22
+        "    initial fork\n",                            // 23
+        "        #1;\n",                                 // 24
+        "    join_none\n",                               // 25
+        "endmodule\n",                                   // 26
+    );
+
+    let folds = sv_fold_ranges(sv);
+    assert!(
+        folds.contains(&FoldRange::new(0, 6)),
+        "expected `ifdef fold: {folds:?}"
+    );
+    assert!(
+        folds.contains(&FoldRange::new(1, 5)),
+        "expected package fold: {folds:?}"
+    );
+    assert!(
+        folds.contains(&FoldRange::new(7, 26)),
+        "expected module fold: {folds:?}"
+    );
+    assert!(
+        folds.contains(&FoldRange::new(9, 11)),
+        "expected port-list (...) fold: {folds:?}"
+    );
+    assert!(
+        folds.contains(&FoldRange::new(12, 14)),
+        "expected #(...) fold: {folds:?}"
+    );
+    assert!(
+        folds.contains(&FoldRange::new(14, 16)),
+        "expected instantiation (...) fold: {folds:?}"
+    );
+    assert!(
+        folds.contains(&FoldRange::new(17, 22)),
+        "expected begin..end fold: {folds:?}"
+    );
+    assert!(
+        folds.contains(&FoldRange::new(19, 21)),
+        "expected casez..endcase fold: {folds:?}"
+    );
+    assert!(
+        folds.contains(&FoldRange::new(23, 25)),
+        "expected fork..join_none fold: {folds:?}"
+    );
+    assert!(
+        !folds.iter().any(|f| f.start_line == 2 || f.start_line == 3),
+        "DPI/extern prototypes must not open folds: {folds:?}"
+    );
+
+    // Keyword block bracket matching: begin/end, casez/endcase, fork/join_none.
+    let begin_pos = sv.find("always_comb begin").unwrap() + "always_comb ".len();
+    let end_pos = sv.find("    end\n").unwrap() + 4;
+    assert_eq!(
+        matching_bracket_pair("systemverilog", sv, begin_pos + 2),
+        Some((begin_pos..begin_pos + 5, end_pos..end_pos + 3))
+    );
+
+    let casez_pos = sv.find("casez").unwrap();
+    let endcase_pos = sv.find("endcase").unwrap();
+    assert_eq!(
+        matching_bracket_pair("systemverilog", sv, endcase_pos + 3),
+        Some((casez_pos..casez_pos + 5, endcase_pos..endcase_pos + 7))
+    );
+
+    let fork_pos = sv.find("fork").unwrap();
+    let join_pos = sv.find("join_none").unwrap();
+    assert_eq!(
+        matching_bracket_pair("systemverilog", sv, fork_pos),
+        Some((fork_pos..fork_pos + 4, join_pos..join_pos + 9))
+    );
+
+    // Commented `begin` must NOT match.
+    let comment_begin = sv.find("// begin").unwrap() + 3;
+    assert_eq!(
+        matching_bracket_pair("systemverilog", sv, comment_begin + 1),
+        None
+    );
 }
 
 #[test]
@@ -727,4 +865,67 @@ fn native_constraint_bracket_matching_and_tcl_folding_handle_comments_and_blocks
 
     let folds = tcl_fold_ranges(xdc);
     assert_eq!(folds, vec![FoldRange::new(1, 3)]);
+}
+
+#[test]
+fn completion_item_with_edit_replaces_dollar_and_backtick_prefixes() {
+    use alchitry_project::{CompletionKind, WorkspaceCompletion};
+    use lsp_types::CompletionTextEdit;
+
+    let sv_dollar = "assign w = $cl;";
+    let item = completion_item_with_edit(
+        &WorkspaceCompletion {
+            label: "$clog2".to_owned(),
+            kind: CompletionKind::Signal,
+            detail: None,
+            insert_text: None,
+        },
+        sv_dollar,
+        sv_dollar.find(';').unwrap(),
+    )
+    .expect("completion item");
+    let Some(CompletionTextEdit::Edit(edit)) = item.text_edit else {
+        panic!("expected TextEdit");
+    };
+    assert_eq!(edit.range.start.character, 11);
+    assert_eq!(edit.range.end.character, 14);
+    assert_eq!(edit.new_text, "$clog2");
+
+    let sv_multi_dollar = "if ($value$p)";
+    let item = completion_item_with_edit(
+        &WorkspaceCompletion {
+            label: "$value$plusargs".to_owned(),
+            kind: CompletionKind::Signal,
+            detail: None,
+            insert_text: None,
+        },
+        sv_multi_dollar,
+        sv_multi_dollar.find(')').unwrap(),
+    )
+    .expect("completion item");
+    let Some(CompletionTextEdit::Edit(edit)) = item.text_edit else {
+        panic!("expected TextEdit");
+    };
+    assert_eq!(edit.range.start.character, 4);
+    assert_eq!(edit.range.end.character, 12);
+    assert_eq!(edit.new_text, "$value$plusargs");
+
+    let sv_macro = "localparam X = `MY;";
+    let item = completion_item_with_edit(
+        &WorkspaceCompletion {
+            label: "`MY_CONST".to_owned(),
+            kind: CompletionKind::Constant,
+            detail: None,
+            insert_text: None,
+        },
+        sv_macro,
+        sv_macro.find(';').unwrap(),
+    )
+    .expect("completion item");
+    let Some(CompletionTextEdit::Edit(edit)) = item.text_edit else {
+        panic!("expected TextEdit");
+    };
+    assert_eq!(edit.range.start.character, 15);
+    assert_eq!(edit.range.end.character, 18);
+    assert_eq!(edit.new_text, "`MY_CONST");
 }

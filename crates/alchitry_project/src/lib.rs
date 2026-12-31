@@ -3,6 +3,7 @@ mod alp;
 mod code_actions;
 mod code_actions_acf;
 mod code_actions_lucid;
+mod code_actions_sv;
 mod completion;
 mod debug_config;
 mod diagnostics;
@@ -45,8 +46,10 @@ pub use project_ops::{
 };
 pub use python::{PythonChecker, PythonCompletion, PythonSource};
 pub use sv_adapter::{
-    SvDiagnosticFix, SvLocalKind, SvLocalProbeKind, SvProbeHit, SvProbeSite, SvSignalInfo,
-    SvSignalKind, SvSource, SvTextEdit, extract_sv_module_signals, resolve_sv_probe_at_offset,
+    SvBracketKind, SvBracketToken, SvDiagnosticFix, SvFormatOptions, SvHighlightToken, SvLocalKind,
+    SvLocalProbeKind, SvProbeHit, SvProbeSite, SvSignalInfo, SvSignalKind, SvSource, SvTextEdit,
+    extract_sv_module_signals, resolve_sv_probe_at_offset, sv_bracket_tokens, sv_fold_ranges,
+    sv_highlight_tokens,
 };
 pub use symbols::{SymbolKey, SymbolOccurrence};
 pub use testbench::{

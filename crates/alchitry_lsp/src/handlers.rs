@@ -10,13 +10,13 @@ use std::{
 
 use alchitry_boards::Board;
 use alchitry_build::{prepare as prepare_build, run_prepared};
-use alchitry_project::CodeActionKind;
+use alchitry_project::{CodeActionKind, SvFormatOptions};
 use lsp_server::{Connection, Message, Notification, Request};
 use lsp_types::{
     CodeAction, CodeActionKind as LspCodeActionKind, CodeActionOrCommand, CodeActionParams,
-    CompletionParams, CompletionResponse, DocumentFormattingParams, DocumentHighlight,
-    DocumentHighlightKind, GotoDefinitionResponse, InlayHintParams, Location, Range,
-    ReferenceParams, RenameParams, TextDocumentPositionParams, TextEdit, WorkspaceEdit,
+    CompletionParams, CompletionResponse, CompletionTextEdit, DocumentFormattingParams,
+    DocumentHighlight, DocumentHighlightKind, GotoDefinitionResponse, InlayHintParams, Location,
+    Range, ReferenceParams, RenameParams, TextDocumentPositionParams, TextEdit, WorkspaceEdit,
 };
 use serde_json::{Value, json};
 use text_size::{TextRange, TextSize};
@@ -40,9 +40,13 @@ pub(crate) fn formatting(state: &mut ServerState, params: &Value) -> Result<Valu
         .file(file_id)
         .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
     let current_text = file.text.clone();
+    let sv_options = Some(SvFormatOptions {
+        indent: (params.options.tab_size as usize).clamp(1, 8),
+        ..SvFormatOptions::default()
+    });
     let formatted = state
         .workspace
-        .format(file_id)
+        .format_with_options(file_id, sv_options)
         .map_err(ServerError::invalid_params)?;
     if formatted == current_text {
         return Ok(json!([]));
@@ -148,26 +152,58 @@ pub(crate) fn completion(state: &mut ServerState, params: &Value) -> Result<Valu
     let (_, file_id) = state
         .ensure_uri(&position.text_document.uri)
         .map_err(ServerError::invalid_params)?;
-    let file = state
+    let current_text = state
         .workspace
         .file(file_id)
-        .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?;
-    let index = LineIndex::new(&file.text);
+        .ok_or_else(|| ServerError::invalid_params("document is unavailable"))?
+        .text
+        .clone();
+    let index = LineIndex::new(&current_text);
     let Some(offset) = from_lsp_position(&index, position.position) else {
         return Ok(json!([]));
     };
+    let prefix_start = lsp_completion_prefix_start(&current_text, u32::from(offset) as usize);
+    let prefix_range = TextRange::new(TextSize::from(prefix_start as u32), offset);
     let items = state
         .workspace
         .completions(file_id, offset)
         .into_iter()
         .enumerate()
-        .map(|(index, completion)| {
+        .map(|(idx, completion)| {
             let mut item = to_lsp_completion(&completion);
-            item.sort_text = Some(format!("{index:08}"));
+            if completion.label.starts_with('`') || completion.label.starts_with('$') {
+                item.text_edit = Some(CompletionTextEdit::Edit(TextEdit::new(
+                    to_lsp_range(&index, prefix_range),
+                    completion
+                        .insert_text
+                        .clone()
+                        .unwrap_or_else(|| completion.label.clone()),
+                )));
+                item.filter_text = Some(completion.label.clone());
+            }
+            item.sort_text = Some(format!("{idx:08}"));
             item
         })
         .collect();
     serde_json::to_value(CompletionResponse::Array(items)).map_err(ServerError::internal)
+}
+
+fn lsp_completion_prefix_start(text: &str, offset: usize) -> usize {
+    let cursor = offset.min(text.len());
+    let Some(before_cursor) = text.get(..cursor) else {
+        return cursor;
+    };
+    let mut start = before_cursor
+        .char_indices()
+        .rev()
+        .take_while(|(_, ch)| ch.is_alphanumeric() || matches!(ch, '_' | '$'))
+        .last()
+        .map(|(idx, _)| idx)
+        .unwrap_or(before_cursor.len());
+    if start > 0 && before_cursor.as_bytes().get(start - 1) == Some(&b'`') {
+        start -= 1;
+    }
+    start
 }
 
 pub(crate) fn hover(state: &mut ServerState, params: &Value) -> Result<Value, ServerError> {
