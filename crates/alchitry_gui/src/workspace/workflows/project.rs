@@ -638,18 +638,30 @@ impl WorkspaceShell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        self.create_named_project_file_with_contents(kind, file_name, None, window, cx)
+        self.create_named_project_file_with_options(
+            kind,
+            file_name,
+            None,
+            matches!(kind, NewFileKind::Lucid | NewFileKind::SystemVerilog),
+            window,
+            cx,
+        )
     }
 
-    pub(crate) fn create_named_project_file_with_contents(
+    pub(crate) fn create_named_project_file_with_options(
         &mut self,
         kind: NewFileKind,
         file_name: &str,
         contents_override: Option<&str>,
+        check_duplicate_module: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<(), String> {
-        let name = self.validate_new_file_name(kind, file_name)?;
+        let name = self.validate_new_file_name_with_duplicate_check(
+            kind,
+            file_name,
+            check_duplicate_module,
+        )?;
         let Some((project_path, board)) = self
             .shared
             .session
@@ -667,7 +679,12 @@ impl WorkspaceShell {
             .unwrap_or("new_module");
         let contents = contents_override.map(str::to_owned).unwrap_or_else(|| match kind {
             NewFileKind::Lucid => format!("module {module_name} () {{\n}}\n"),
-            NewFileKind::SystemVerilog => format!("module {module_name};\nendmodule\n"),
+            NewFileKind::SystemVerilog => format!(
+                "module {module_name} (\n    input  logic clk,\n    input  logic rst\n);\n\nendmodule\n"
+            ),
+            NewFileKind::SystemVerilogHeader => {
+                crate::windows::new_file::render_sv_header_template(&name)
+            }
             NewFileKind::Acf => "// Pin and clock constraints\n".to_owned(),
             NewFileKind::Xdc => "# Xilinx Design Constraints\n".to_owned(),
             NewFileKind::Pcf => "# Physical Constraints File\n".to_owned(),
@@ -996,10 +1013,11 @@ impl WorkspaceShell {
         cx.notify();
     }
 
-    pub(crate) fn validate_new_file_name(
+    pub(crate) fn validate_new_file_name_with_duplicate_check(
         &self,
         kind: NewFileKind,
         file_name: &str,
+        check_duplicate_module: bool,
     ) -> Result<String, String> {
         let name = normalize_new_file_name(file_name, kind)?;
         let Some(project_path) = self
@@ -1022,13 +1040,24 @@ impl WorkspaceShell {
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("new_module");
-        if matches!(kind, NewFileKind::Lucid)
-            && self.shared.documents.borrow().iter().any(|document| {
-                matches!(document.language, Language::Lucid | Language::SystemVerilog)
-                    && declared_module_names(&document.text)
+        if check_duplicate_module
+            && matches!(kind, NewFileKind::Lucid | NewFileKind::SystemVerilog)
+            && self
+                .shared
+                .documents
+                .borrow()
+                .iter()
+                .any(|document| match document.language {
+                    Language::Lucid => declared_module_names(&document.text)
                         .iter()
-                        .any(|name| name == module_name)
-            })
+                        .any(|name| name == module_name),
+                    Language::SystemVerilog => {
+                        alchitry_project::extract_module_names(&document.path, &document.text)
+                            .iter()
+                            .any(|name| name == module_name)
+                    }
+                    _ => false,
+                })
         {
             return Err(format!(
                 "A module named '{module_name}' already exists in the project."
@@ -1560,6 +1589,7 @@ fn normalize_new_file_name(value: &str, kind: NewFileKind) -> Result<String, Str
         kind,
         NewFileKind::SystemVerilog | NewFileKind::SystemVerilogTest
     );
+    let allows_verilog_header = kind == NewFileKind::SystemVerilogHeader;
     let (stem, extension) = match value.rsplit_once('.') {
         Some((stem, supplied_extension))
             if supplied_extension.eq_ignore_ascii_case(default_extension) =>
@@ -1571,9 +1601,17 @@ fn normalize_new_file_name(value: &str, kind: NewFileKind) -> Result<String, Str
         {
             (stem, "v")
         }
+        Some((stem, supplied_extension))
+            if allows_verilog_header && supplied_extension.eq_ignore_ascii_case("vh") =>
+        {
+            (stem, "vh")
+        }
         Some((_, supplied_extension)) if !supplied_extension.is_empty() => {
             if allows_verilog {
                 return Err("This file type requires the .sv or .v extension.".to_owned());
+            }
+            if allows_verilog_header {
+                return Err("This file type requires the .svh or .vh extension.".to_owned());
             }
             return Err(format!(
                 "This file type requires the .{default_extension} extension."

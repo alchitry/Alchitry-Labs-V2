@@ -26,13 +26,13 @@ pub fn list_resources() -> Vec<ResourceDefinition> {
         ResourceDefinition {
             uri: "alchitry://components".to_owned(),
             name: "Component Library".to_owned(),
-            description: "Catalog of built-in and configured user Lucid/constraint components, categories, supported boards, and transitive dependencies.".to_owned(),
+            description: "Catalog of built-in and configured user Lucid, SystemVerilog/Verilog, and constraint components, categories, supported boards, and transitive dependencies.".to_owned(),
             mime_type: "application/json".to_owned(),
         },
         ResourceDefinition {
             uri: "alchitry://templates".to_owned(),
             name: "Project Templates".to_owned(),
-            description: "Starter project templates available for creating new Alchitry Labs projects.".to_owned(),
+            description: "Starter Lucid and SystemVerilog project templates available for creating new Alchitry Labs projects.".to_owned(),
             mime_type: "application/json".to_owned(),
         },
         ResourceDefinition {
@@ -45,6 +45,18 @@ pub fn list_resources() -> Vec<ResourceDefinition> {
             uri: "alchitry://docs/lucid-hls".to_owned(),
             name: "Lucid HLS Reference".to_owned(),
             description: "Reference for Lucid High-Level Synthesis (`hls module`, `hls pipeline`, `pipeline for`, `mem`, fixed-point & floating-point types, scheduling/timing attributes, synthesized ports, and cocotb testing).".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+        },
+        ResourceDefinition {
+            uri: "alchitry://docs/systemverilog".to_owned(),
+            name: "SystemVerilog on Alchitry Reference".to_owned(),
+            description: "Reference for authoring synthesizable SystemVerilog (.sv/.svh) on Alchitry boards: ANSI modules, Io V2 2D packed ports, ACF/XDC/SDC constraints, CDC attributes, linting, register_interface_sv, and SV/cocotb testbenches.".to_owned(),
+            mime_type: "text/markdown".to_owned(),
+        },
+        ResourceDefinition {
+            uri: "alchitry://docs/mixed-hdl".to_owned(),
+            name: "Mixed Lucid & SystemVerilog Interop Reference".to_owned(),
+            description: "Reference for combining Lucid V2/HLS and SystemVerilog in the same Alchitry project: cross-language instantiation, auto-generated Lucid wrappers, lucid_globals.sv packed structs, package ordering, and unified timing/waveforms.".to_owned(),
             mime_type: "text/markdown".to_owned(),
         },
         ResourceDefinition {
@@ -67,7 +79,7 @@ pub fn list_resource_templates() -> Vec<ResourceTemplateDefinition> {
         ResourceTemplateDefinition {
             uri_template: "alchitry://components/{path}".to_owned(),
             name: "Library Component Source".to_owned(),
-            description: "Metadata, dependencies, and full source text of a built-in or user component (e.g., alchitry://components/Pulses/edge_detector.luc).".to_owned(),
+            description: "Metadata, dependencies, and full source text of a built-in or user component (e.g., alchitry://components/Pulses/edge_detector.luc or alchitry://components/Interfaces/register_interface_sv.sv).".to_owned(),
             mime_type: "application/json".to_owned(),
         },
     ]
@@ -76,14 +88,14 @@ pub fn list_resource_templates() -> Vec<ResourceTemplateDefinition> {
 pub fn get_docs_tool_definition() -> ToolDefinition {
     ToolDefinition {
         name: "get_docs",
-        description: "Read Alchitry documentation and reference catalogs: Lucid V2 syntax/ACF/cocotb ('lucid-v2'), Lucid HLS ('lucid-hls': hls module, hls pipeline, pipeline for, mem, fixed-point, float32/float16/bfloat16, scheduling/timing attributes), Alchitry FPGA board pinouts ('boards'), built-in component library ('components'), and project templates ('templates').",
+        description: "Read Alchitry documentation and reference catalogs: Lucid V2 syntax/ACF/cocotb ('lucid-v2'), Lucid HLS ('lucid-hls'), SystemVerilog on Alchitry ('systemverilog'), mixed Lucid/SystemVerilog interop ('mixed-hdl'), Alchitry FPGA board pinouts ('boards'), built-in component library ('components'), and project templates ('templates').",
         input_schema: json!({
             "type": "object",
             "properties": {
                 "topic": {
                     "type": "string",
-                    "enum": ["lucid-v2", "lucid-hls", "boards", "components", "templates"],
-                    "description": "Documentation topic to retrieve: 'lucid-hls' for Lucid HLS (hls module, hls pipeline, pipeline for, fixed/float types, attributes), 'lucid-v2' for Lucid V2/ACF/cocotb, 'boards' for board pinouts, 'components' for built-in library components, or 'templates' for starter templates. Omit to list all available topics."
+                    "enum": ["lucid-v2", "lucid-hls", "systemverilog", "mixed-hdl", "boards", "components", "templates"],
+                    "description": "Documentation topic to retrieve: 'lucid-v2' for Lucid V2/ACF/cocotb, 'lucid-hls' for Lucid HLS, 'systemverilog' for SystemVerilog modules/constraints/CDC/testbenches, 'mixed-hdl' for mixing Lucid and SystemVerilog, 'boards' for board pinouts, 'components' for built-in library components, or 'templates' for starter templates. Omit to list all available topics."
                 },
                 "board": {
                     "type": "string",
@@ -91,7 +103,7 @@ pub fn get_docs_tool_definition() -> ToolDefinition {
                 },
                 "component": {
                     "type": "string",
-                    "description": "Optional component path or name (e.g., 'Pulses/edge_detector.luc') to retrieve metadata, dependencies, and full source text."
+                    "description": "Optional component path or name (e.g., 'Pulses/edge_detector.luc' or 'Interfaces/register_interface_sv.sv') to retrieve metadata, dependencies, and full source text."
                 }
             }
         }),
@@ -171,6 +183,16 @@ fn call_get_docs_with_library(
                     "description": "Lucid High-Level Synthesis (`hls module`, `hls pipeline`, `pipeline for`, `mem`, `fixed<I, F>`, `float32`/`float16`/`bfloat16`, scheduling/timing attributes, synthesized ports, and cocotb testing)."
                 },
                 {
+                    "topic": "systemverilog",
+                    "uri": "alchitry://docs/systemverilog",
+                    "description": "Synthesizable SystemVerilog (.sv/.svh) on Alchitry boards: ANSI ports, Io V2 2D packed arrays, ACF/XDC/SDC constraints, CDC attributes, linting, register_interface_sv, and SV/cocotb testbenches."
+                },
+                {
+                    "topic": "mixed-hdl",
+                    "uri": "alchitry://docs/mixed-hdl",
+                    "description": "Mixing Lucid V2/HLS and SystemVerilog in one project: cross-language instantiation, auto-generated wrappers, lucid_globals.sv packed structs, package ordering, and unified timing/waveforms."
+                },
+                {
                     "topic": "boards",
                     "uri": "alchitry://boards",
                     "description": "Catalog of all supported Alchitry FPGA boards; pass `board` for full pinout and IO standards."
@@ -178,12 +200,12 @@ fn call_get_docs_with_library(
                 {
                     "topic": "components",
                     "uri": "alchitry://components",
-                    "description": "Catalog of built-in Lucid and constraint components; pass `component` for full source and dependencies."
+                    "description": "Catalog of built-in Lucid, SystemVerilog/Verilog, and constraint components; pass `component` for full source and dependencies."
                 },
                 {
                     "topic": "templates",
                     "uri": "alchitry://templates",
-                    "description": "Starter project templates available for creating new Alchitry Labs projects."
+                    "description": "Starter Lucid and SystemVerilog project templates available for creating new Alchitry Labs projects."
                 }
             ]
         })),
@@ -198,6 +220,18 @@ fn call_get_docs_with_library(
             "uri": "alchitry://docs/lucid-hls",
             "mimeType": "text/markdown",
             "content": LUCID_HLS_REFERENCE,
+        })),
+        Some("systemverilog") => ToolOutcome::ok(json!({
+            "topic": "systemverilog",
+            "uri": "alchitry://docs/systemverilog",
+            "mimeType": "text/markdown",
+            "content": SYSTEMVERILOG_REFERENCE,
+        })),
+        Some("mixed-hdl") => ToolOutcome::ok(json!({
+            "topic": "mixed-hdl",
+            "uri": "alchitry://docs/mixed-hdl",
+            "mimeType": "text/markdown",
+            "content": MIXED_HDL_REFERENCE,
         })),
         Some("boards") => {
             if let Some(board_name) = board {
@@ -225,7 +259,7 @@ fn call_get_docs_with_library(
             Err(error) => ToolOutcome::error(error),
         },
         Some(other) => ToolOutcome::error(format!(
-            "unknown docs topic '{other}'; expected one of: lucid-v2, lucid-hls, boards, components, templates"
+            "unknown docs topic '{other}'; expected one of: lucid-v2, lucid-hls, systemverilog, mixed-hdl, boards, components, templates"
         )),
     }
 }
@@ -268,6 +302,20 @@ pub fn read_resource(state: &mut ServerState, uri: &str) -> Result<ResourceConte
             uri: uri.to_owned(),
             mime_type: "text/markdown".to_owned(),
             text: LUCID_HLS_REFERENCE.to_owned(),
+        });
+    }
+    if uri == "alchitry://docs/systemverilog" {
+        return Ok(ResourceContent {
+            uri: uri.to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            text: SYSTEMVERILOG_REFERENCE.to_owned(),
+        });
+    }
+    if uri == "alchitry://docs/mixed-hdl" {
+        return Ok(ResourceContent {
+            uri: uri.to_owned(),
+            mime_type: "text/markdown".to_owned(),
+            text: MIXED_HDL_REFERENCE.to_owned(),
         });
     }
     if uri == "alchitry://project/summary" {
@@ -339,6 +387,7 @@ fn templates_catalog_json() -> Result<Value, String> {
             json!({
                 "id": template.id,
                 "name": template.name,
+                "language": template.language.as_str(),
                 "description": template.description,
                 "compatibleBoards": template
                     .compatible_boards
@@ -1038,4 +1087,113 @@ Stack attributes (`#[...]`) immediately above `hls module`, `hls pipeline`, or `
       raise AssertionError("timed out waiting for done")
   ```
 - **Testing `hls pipeline` in cocotb:** Drive `io.in_valid.value = 1` with input operands (honoring `io.in_ready` and driving `io.out_ready` when `#[backpressure]` is set) and sample outputs on cycles where `io.out_valid.value == 1`.
+"#;
+
+const SYSTEMVERILOG_REFERENCE: &str = r#"# SystemVerilog on Alchitry Reference
+
+Alchitry Labs V2 provides first-class IEEE 1800-2017 SystemVerilog (`.sv`, `.v`) and header (`.svh`, `.vh`) support across editing, formatting, `astli` semantic analysis & linting, ACF/XDC/SDC constraints, Vivado/IceCube2/OSS builds, hardware debugging, and simulation.
+
+## Synthesizable Module Conventions
+- Prefer ANSI-style parameter and port lists with `logic`, `always_ff`, and `always_comb`:
+  ```systemverilog
+  module counter #(
+      parameter int WIDTH = 8
+  ) (
+      input  logic             clk,
+      input  logic             rst,
+      output logic [WIDTH-1:0] count
+  );
+      always_ff @(posedge clk) begin
+          if (rst) begin
+              count <= '0;
+          end else begin
+              count <= count + 1'b1;
+          end
+      end
+  endmodule
+  ```
+- **Packages & headers:** Register `.sv` packages and `.svh`/`.vh` header files in `sourceFiles` (or create headers with `manage_project` using `kind: "sv_header"`). Alchitry Labs automatically orders packages before consumers across synthesis and simulation and passes include search paths (`-I` / `-include_path`) for `` `include `` directives.
+- **Built-in SV components:** Use `Interfaces/register_interface_sv.sv` for flat-port UART register access (`reg_new_cmd`, `reg_write`, `reg_address[31:0]`, `reg_data[31:0]`, `reg_read_data[31:0]`, `reg_drdy`) compatible with Alchitry's Register Interface panel and `register_read`/`register_write` MCP tools without hand-packing Lucid structs.
+
+## Board Ports, Io V2 2D Arrays & Constraints
+- **ACF works directly on SystemVerilog tops:** Pin declarations in `.acf` bind directly to top-level SV ports, including multi-dimensional packed and unpacked ports.
+- **Alchitry Io V2 2D packed ports:** Standard `Constraints/io_v2.acf` binds `io_led[bank][bit]` and `io_dip[bank][bit]` cleanly to 2D packed SV ports:
+  ```systemverilog
+  module alchitry_top (
+      input  logic            clk,
+      input  logic            rst_n,
+      output logic [7:0]      led,
+      input  logic            usb_rx,
+      output logic            usb_tx,
+      output logic [2:0][7:0] io_led,
+      output logic [7:0]      io_segment,
+      output logic [3:0]      io_select,
+      input  logic [4:0]      io_button,
+      input  logic [2:0][7:0] io_dip
+  );
+  ```
+- **Native `.xdc` / `.sdc` / `.pcf` constraints:** Also supported directly; `create_clock -period <ns>` in native XDC/SDC files automatically feeds clock frequency metadata when no `.acf` clock is present.
+
+## Clock-Domain Crossing (CDC) & Lint Attributes
+- Place standard SV attributes immediately above modules, ports, or register declarations:
+  - `(* ASYNC_REG = "TRUE" *)` — marks synchronizer flip-flops for Vivado placement and emits scoped XDC properties.
+  - `(* alchitry_cdc_max_delay = "src_reg -> sync_ff, 5ns" *)` — emits scoped `set_max_delay -datapath_only` (Vivado `-ref` XDC / Synplify SDC). Supports multiple semicolon-separated rules (`from=..., to=...`).
+  - `(* alchitry_false_path = "rst_n -> sync_ff" *)` or bare `(* alchitry_false_path *)` on a signal/port — emits scoped `set_false_path`.
+  - `(* astli_allow = "<lint-code>" *)` — suppresses a targeted `astli` lint warning on the annotated item.
+
+## Simulation & Testbenches
+- **SystemVerilog testbenches (`tests/*_tb.sv`):** Run natively under Icarus Verilog or Verilator with SHA-256 build caching, parallel execution, automatic waveform capture, enum/FSM decoding, signed signal defaults, and source-mapped assertion failure locations. Call `$finish(0)` on pass and `$fatal(1, "...")` on failure.
+- **Python cocotb testbenches (`tests/test_*.py`):** Target SV modules directly with `@alchitry.target("<sv_module>", PARAM=val)` and access DUT ports via `dut.<port>` (or `alchitry.clock` / `alchitry.reset`).
+- **Interactive Board Sim:** Works directly on SystemVerilog top modules (plain, parameterized, packed 2D, and unpacked ports).
+"#;
+
+const MIXED_HDL_REFERENCE: &str = r#"# Mixed Lucid & SystemVerilog Interop Reference
+
+Alchitry Labs V2 lets Lucid V2, Lucid HLS (`hls module` / `hls pipeline`), and SystemVerilog (`.sv` / `.v`) modules freely instantiate each other in the same `.alp` project—regardless of whether the top module is Lucid or SystemVerilog.
+
+## 1. SystemVerilog Instantiating Lucid Modules & Components
+- SystemVerilog modules can directly instantiate any Lucid V2 module, Lucid HLS module, or built-in `.luc` component (such as `reset_conditioner`, `edge_detector`, `uart_rx`, `uart_tx`, `bin_to_dec`, or `multi_seven_seg`) using its normal module name, parameters, and port names:
+  ```systemverilog
+  reset_conditioner #(.STAGES(4)) u_rst (
+      .clk(clk),
+      .in (~rst_n),
+      .out(rst)
+  );
+
+  uart_tx #(.CLK_FREQ(100_000_000), .BAUD(1_000_000)) u_tx (
+      .clk     (clk),
+      .rst     (rst),
+      .tx      (usb_tx),
+      .busy    (tx_busy),
+      .data    (tx_data),
+      .new_data(new_tx_data)
+  );
+  ```
+- **Auto-generated dispatch wrappers:** Because Lucid monomorphizes parameterized modules (e.g., `uart_tx_1`), Alchitry Labs automatically synthesizes a parameterized SystemVerilog wrapper module (`uart_tx`) whenever a SystemVerilog file instantiates a Lucid module—requiring zero manual suffixing or wrapper code.
+- **Flat-port convenience:** For Lucid components whose ports use Lucid global structs (such as `register_interface`), prefer the flat-port SV component `Interfaces/register_interface_sv.sv`, or import `lucid_globals` as shown below.
+
+## 2. Sharing Lucid Globals & Structs (`lucid_globals.sv`)
+- Lucid `global` blocks containing constants, enums, and structs are automatically translated into a SystemVerilog package `lucid_globals` (`lucid_globals.sv`), which is always ordered first during compilation, simulation, and synthesis.
+- Packed Lucid structs are emitted in `lucid_globals` as `typedef struct packed { ... } T_<GlobalName>_<struct_name>;` (e.g., `lucid_globals::T_Register_request` and `lucid_globals::T_Register_response`).
+
+## 3. Lucid Instantiating SystemVerilog Modules
+- Lucid modules can directly instantiate `.sv` / `.v` modules declared in project `sourceFiles`, user/library components, or IP core stubs (`*_stub.v` / `*_stub.sv`):
+  ```lucid
+  sv_alu u_alu (#WIDTH(16))
+  always {
+      u_alu.a = op_a
+      u_alu.b = op_b
+      result = u_alu.sum
+  }
+  ```
+- Alchitry's SV adapter elaborates parameterized SV port widths (including `typedef`, `pkg::type`, packed structs, signedness, and unpacked/packed dimensions) via `astli` so Lucid type/width checking, autocompletion, and hover see accurate resolved widths.
+- **Bit ordering note:** Standard `[N-1:0]` SV vectors map 1:1 to Lucid `[N]`; multi-dimensional packed arrays `[M-1:0][N-1:0]` map to Lucid `[M][N]`.
+
+## 4. Top Module, Compilation Order, Timing & Waveforms
+- **Switching top module:** Use `manage_project` with `action: "set_top"` (accepting a project-relative path or declared Lucid/SV module name).
+- **Package ordering:** User SV packages, `lucid_globals.sv`, and dependent modules are topologically sorted automatically for Vivado, IceCube2/Synplify, Yosys/nextpnr, Icarus Verilog, and Verilator.
+- **Unified hierarchy, timing & waveforms:**
+  - `get_hierarchy` elaborates both Lucid and SystemVerilog instances together and reports resolved parameter-context signal widths across arbitrary `Lucid <-> SV` nesting.
+  - `get_timing_report` maps failing paths back to both Lucid `dff`/declarations (via `name_map.json`) and native `.sv` files, providing language-appropriate diagnoses.
+  - Waveforms and the Hardware Debugger support mixed hierarchies seamlessly across `Lucid <-> SV` boundaries.
 "#;

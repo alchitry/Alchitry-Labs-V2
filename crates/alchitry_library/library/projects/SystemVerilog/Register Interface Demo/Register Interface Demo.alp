@@ -1,0 +1,55 @@
+{
+    "template": {
+        "name": "Register Interface Demo",
+        "description": "Exposes addressable LED and scratch registers over USB serial using register_interface_sv",
+        "boards": ["All"],
+        "priority": 4
+    },
+    "project": {
+        "type": "V1.4",
+        "projectName": "Register Interface Demo",
+        "board": "Alchitry Au V2",
+        "sourceFiles": [
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "source/alchitry_top.sv"
+                },
+                "top": true
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Conditioning/reset_conditioner.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Interfaces/uart_rx.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Interfaces/uart_tx.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Interfaces/register_interface_sv.sv"
+                }
+            }
+        ],
+        "constraintFiles": [
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Constraints/alchitry.acf"
+                }
+            }
+        ],
+        "ipCores": []
+    }
+}

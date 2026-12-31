@@ -71,11 +71,41 @@ struct Metadata {
     supported_boards: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, Deserialize)]
+pub enum TemplateLanguage {
+    #[default]
+    Lucid,
+    SystemVerilog,
+}
+
+impl TemplateLanguage {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lucid => "lucid",
+            Self::SystemVerilog => "systemverilog",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lucid => "Lucid",
+            Self::SystemVerilog => "SystemVerilog",
+        }
+    }
+}
+
+impl std::fmt::Display for TemplateLanguage {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.label())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Template {
     pub id: String,
     pub name: String,
     pub description: String,
+    pub language: TemplateLanguage,
     pub compatible_boards: Vec<Board>,
     pub priority: i64,
     pub requires_mig: bool,
@@ -492,10 +522,31 @@ fn parse_template(id: &str, bytes: &[u8]) -> Result<Template, TemplateError> {
     if compatible_boards.is_empty() {
         return Err(invalid("template has no compatible boards".to_owned()));
     }
+    let language = match metadata.get("language").and_then(serde_json::Value::as_str) {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "lucid" => TemplateLanguage::Lucid,
+            "systemverilog" | "sv" | "verilog" => TemplateLanguage::SystemVerilog,
+            other => {
+                return Err(invalid(format!("unknown template language {other:?}")));
+            }
+        },
+        None => {
+            if id
+                .split('/')
+                .next()
+                .is_some_and(|dir| dir.eq_ignore_ascii_case("SystemVerilog"))
+            {
+                TemplateLanguage::SystemVerilog
+            } else {
+                TemplateLanguage::Lucid
+            }
+        }
+    };
     Ok(Template {
         id: id.to_owned(),
         name,
         description,
+        language,
         compatible_boards,
         priority: metadata
             .get("priority")
@@ -802,7 +853,7 @@ fn collect_directory(root: &Path, directory: &Path, output: &mut Vec<(String, Pa
 fn is_component_file(path: &Path) -> bool {
     matches!(
         path.extension().and_then(|extension| extension.to_str()),
-        Some("luc" | "v" | "sv" | "acf" | "xdc" | "pcf" | "sdc")
+        Some("luc" | "v" | "sv" | "svh" | "vh" | "acf" | "xdc" | "pcf" | "sdc")
     )
 }
 

@@ -34,8 +34,8 @@ use crate::{
         actions::{
             CreateModuleTestbench, CreateSystemVerilogTestbench, ImportConstraintFiles,
             ImportFiles, ImportSourceFiles, NewAcfFile, NewLucidFile, NewPcfFile,
-            NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogTestbench,
-            NewXdcFile, OpenPinPlanner,
+            NewPythonTestbench, NewSdcFile, NewSystemVerilogFile, NewSystemVerilogHeaderFile,
+            NewSystemVerilogTestbench, NewXdcFile, OpenPinPlanner,
         },
         workflows::project::module_names_in_document,
     },
@@ -239,6 +239,10 @@ fn build_new_file_menu(
         Some(CategoryKind::Sources) => menu
             .menu("New Lucid File…", Box::new(NewLucidFile))
             .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
+            .menu(
+                "New SystemVerilog Header…",
+                Box::new(NewSystemVerilogHeaderFile),
+            )
             .separator()
             .menu("Import Source Files…", Box::new(ImportSourceFiles)),
         Some(CategoryKind::Constraints) => add_native_constraint_menu_items(
@@ -261,6 +265,10 @@ fn build_new_file_menu(
             let menu = menu
                 .menu("New Lucid File…", Box::new(NewLucidFile))
                 .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
+                .menu(
+                    "New SystemVerilog Header…",
+                    Box::new(NewSystemVerilogHeaderFile),
+                )
                 .menu("New ACF File…", Box::new(NewAcfFile));
             add_native_constraint_menu_items(menu, board_family)
                 .menu("New Python Testbench…", Box::new(NewPythonTestbench))
@@ -510,6 +518,10 @@ impl ProjectPanel {
                         .separator()
                         .menu("New Lucid File…", Box::new(NewLucidFile))
                         .menu("New SystemVerilog File…", Box::new(NewSystemVerilogFile))
+                        .menu(
+                            "New SystemVerilog Header…",
+                            Box::new(NewSystemVerilogHeaderFile),
+                        )
                         .menu("New ACF File…", Box::new(NewAcfFile));
                     add_native_constraint_menu_items(menu, board_family)
                         .menu("New Python Testbench…", Box::new(NewPythonTestbench))

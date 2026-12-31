@@ -366,6 +366,7 @@ dependencies = [
  "lucid_syntax",
  "serde",
  "serde_json",
+ "sv_adapter",
 ]
 
 [[package]]

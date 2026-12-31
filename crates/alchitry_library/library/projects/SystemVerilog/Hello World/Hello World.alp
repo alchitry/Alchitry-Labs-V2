@@ -1,0 +1,61 @@
+{
+    "template": {
+        "name": "Hello World",
+        "description": "Prints \"Hello World\" when 'h' is received over the UART port in SystemVerilog",
+        "boards": ["All"],
+        "priority": 3
+    },
+    "project": {
+        "type": "V1.4",
+        "projectName": "Hello World",
+        "board": "Alchitry Cu V2",
+        "sourceFiles": [
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "source/alchitry_top.sv"
+                },
+                "top": true
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Conditioning/reset_conditioner.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Interfaces/uart_rx.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Interfaces/uart_tx.luc"
+                }
+            },
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "source/greeter.sv"
+                }
+            },
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "source/hello_world_rom.sv"
+                }
+            }
+        ],
+        "constraintFiles": [
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Constraints/alchitry.acf"
+                }
+            }
+        ],
+        "ipCores": []
+    }
+}

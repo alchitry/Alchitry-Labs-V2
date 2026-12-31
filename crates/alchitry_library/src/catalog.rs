@@ -31,25 +31,74 @@ impl ComponentLibrary {
             }
         }
         let mut declarations = HashMap::new();
+        let mut header_paths: HashMap<String, usize> = HashMap::new();
+        let mut header_basenames: HashMap<String, Option<usize>> = HashMap::new();
         let mut uses = Vec::with_capacity(components.len());
+        let mut includes = Vec::with_capacity(components.len());
 
         for (index, component) in components.iter().enumerate() {
-            let (names, component_uses) = component_names_and_uses(component);
+            let file = &files[index];
+            if std::path::Path::new(file)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| {
+                    ext.eq_ignore_ascii_case("svh") || ext.eq_ignore_ascii_case("vh")
+                })
+            {
+                header_paths.entry(file.clone()).or_insert(index);
+                if let Some(base) = std::path::Path::new(file)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                {
+                    header_basenames
+                        .entry(base.to_owned())
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(index));
+                }
+            }
+            let (names, component_uses, component_includes) = component_names_and_uses(component);
             for name in names {
                 declarations.entry(name).or_insert(index);
             }
             uses.push(component_uses);
+            includes.push(component_includes);
         }
 
         let direct_dependencies = uses
             .into_iter()
+            .zip(includes)
             .enumerate()
-            .map(|(index, component_uses)| {
-                component_uses
+            .map(|(index, (component_uses, component_includes))| {
+                let mut deps = component_uses
                     .into_iter()
                     .filter_map(|name| declarations.get(&name).copied())
                     .filter(|dependency| *dependency != index)
-                    .collect::<BTreeSet<_>>()
+                    .collect::<BTreeSet<_>>();
+                let parent_dir = files[index].rsplit_once('/').map(|(parent, _)| parent);
+                for include_path in component_includes {
+                    let normalized = include_path.replace('\\', "/");
+                    let resolved = parent_dir
+                        .and_then(|parent| {
+                            normalize_relative_catalog_path(&format!("{parent}/{normalized}"))
+                        })
+                        .and_then(|relative| header_paths.get(&relative).copied())
+                        .or_else(|| {
+                            normalize_relative_catalog_path(&normalized)
+                                .and_then(|root_rel| header_paths.get(&root_rel).copied())
+                        })
+                        .or_else(|| {
+                            let base = std::path::Path::new(&normalized)
+                                .file_name()
+                                .and_then(|n| n.to_str())?;
+                            header_basenames.get(base).copied().flatten()
+                        });
+                    if let Some(dep) = resolved
+                        && dep != index
+                    {
+                        deps.insert(dep);
+                    }
+                }
+                deps
             })
             .collect::<Vec<_>>();
 
@@ -102,14 +151,19 @@ fn component_relative_path(component: &Component) -> String {
     path.replace('\\', "/")
 }
 
-fn component_names_and_uses(component: &Component) -> (Vec<String>, HashSet<String>) {
+fn component_names_and_uses(
+    component: &Component,
+) -> (Vec<String>, HashSet<String>, HashSet<String>) {
     let extension = std::path::Path::new(&component.path)
         .extension()
         .and_then(|extension| extension.to_str());
     match extension {
-        Some("luc") => lucid_names_and_uses(&component.text),
-        Some("v" | "sv") => verilog_names_and_uses(&component.text),
-        _ => (Vec::new(), HashSet::new()),
+        Some("luc") => {
+            let (decls, uses) = lucid_names_and_uses(&component.text);
+            (decls, uses, HashSet::new())
+        }
+        Some("v" | "sv" | "svh" | "vh") => verilog_names_and_uses(&component.text),
+        _ => (Vec::new(), HashSet::new(), HashSet::new()),
     }
 }
 
@@ -172,83 +226,32 @@ fn lucid_names_and_uses(text: &str) -> (Vec<String>, HashSet<String>) {
     (declarations, uses)
 }
 
-fn verilog_names_and_uses(text: &str) -> (Vec<String>, HashSet<String>) {
-    let tokens = verilog_tokens(text);
-    let declarations = tokens
-        .windows(2)
-        .filter(|tokens| tokens[0] == "module" && is_identifier(&tokens[1]))
-        .map(|tokens| tokens[1].clone())
-        .collect::<Vec<_>>();
-    let uses = tokens
-        .windows(2)
-        .filter(|tokens| {
-            is_identifier(&tokens[0]) && (is_identifier(&tokens[1]) || tokens[1] == "#")
-        })
-        .map(|tokens| tokens[0].clone())
-        .collect();
-    (declarations, uses)
+fn verilog_names_and_uses(text: &str) -> (Vec<String>, HashSet<String>, HashSet<String>) {
+    let deps = sv_adapter::extract_sv_component_deps(text);
+    (deps.declarations, deps.uses, deps.includes)
 }
 
-fn verilog_tokens(text: &str) -> Vec<String> {
-    let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index].is_ascii_whitespace() {
-            index += 1;
-        } else if bytes[index..].starts_with(b"//") {
-            index += 2;
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
+fn normalize_relative_catalog_path(raw: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
             }
-        } else if bytes[index..].starts_with(b"/*") {
-            index += 2;
-            while index + 1 < bytes.len() && !bytes[index..].starts_with(b"*/") {
-                index += 1;
-            }
-            index = (index + 2).min(bytes.len());
-        } else if bytes[index] == b'"' {
-            index += 1;
-            while index < bytes.len() {
-                if bytes[index] == b'\\' {
-                    index = (index + 2).min(bytes.len());
-                } else if bytes[index] == b'"' {
-                    index += 1;
-                    break;
-                } else {
-                    index += 1;
-                }
-            }
-        } else if is_identifier_start(bytes[index]) {
-            let start = index;
-            index += 1;
-            while index < bytes.len() && is_identifier_continue(bytes[index]) {
-                index += 1;
-            }
-            tokens.push(text[start..index].to_owned());
-        } else {
-            tokens.push((bytes[index] as char).to_string());
-            index += 1;
+            other => parts.push(other),
         }
     }
-    tokens
-}
-
-fn is_identifier(token: &str) -> bool {
-    let mut bytes = token.bytes();
-    bytes.next().is_some_and(is_identifier_start) && bytes.all(is_identifier_continue)
-}
-
-fn is_identifier_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || matches!(byte, b'_' | b'$')
-}
-
-fn is_identifier_continue(byte: u8) -> bool {
-    is_identifier_start(byte) || byte.is_ascii_digit()
+    (!parts.is_empty()).then(|| parts.join("/"))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use crate::{ComponentLibrary, ComponentSource};
+
     use super::verilog_names_and_uses;
 
     #[test]
@@ -262,7 +265,7 @@ mod tests {
                 initial $display("string_fake string_instance");
             endmodule
         "#;
-        let (declarations, uses) = verilog_names_and_uses(text);
+        let (declarations, uses, includes) = verilog_names_and_uses(text);
 
         assert_eq!(declarations, ["wrapper"]);
         assert!(uses.contains("child_instance"));
@@ -270,20 +273,139 @@ mod tests {
         assert!(!uses.contains("comment_fake"));
         assert!(!uses.contains("block_fake"));
         assert!(!uses.contains("string_fake"));
+        assert!(includes.is_empty());
     }
 
     #[test]
-    fn verilog_use_scan_handles_escaped_quotes_and_dollar_identifiers() {
+    fn verilog_use_scan_tracks_packages_interfaces_imports_includes_and_escaped_strings() {
         let text = r#"
-            module $top_mod;
+            `include "defs.svh"
+            package my_pkg;
+                import base_pkg::*;
+                typedef logic [7:0] byte_t;
+            endpackage
+
+            interface my_if;
+                logic valid;
+            endinterface
+
+            module top_mod (
+                input logic clk,
+                my_if bus
+            );
+                logic [7:0] local_var;
                 initial $display("escaped \" quote fake_mod fake_inst()");
-                $helper_mod helper_inst();
+                helper_mod helper_inst(.clk(clk));
             endmodule
         "#;
-        let (declarations, uses) = verilog_names_and_uses(text);
+        let (declarations, uses, includes) = verilog_names_and_uses(text);
 
-        assert_eq!(declarations, ["$top_mod"]);
-        assert!(uses.contains("$helper_mod"));
+        assert_eq!(declarations, ["my_pkg", "my_if", "top_mod"]);
+        assert!(uses.contains("base_pkg"));
+        assert!(uses.contains("my_if"));
+        assert!(uses.contains("helper_mod"));
+        assert!(!uses.contains("local_var"));
         assert!(!uses.contains("fake_mod"));
+        assert!(includes.contains("defs.svh"));
+    }
+
+    #[test]
+    fn catalog_resolves_transitive_sv_package_interface_and_header_dependencies() {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-sv-catalog-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Bus")).unwrap();
+
+        fs::write(root.join("Bus/bus_defs.svh"), "`define BUS_WIDTH 8\n").unwrap();
+        fs::write(
+            root.join("Bus/bus_pkg.sv"),
+            "`include \"bus_defs.svh\"\npackage bus_pkg;\n  typedef logic [`BUS_WIDTH-1:0] word_t;\nendpackage\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Bus/bus_if.sv"),
+            "interface bus_if;\n  import bus_pkg::*;\n  word_t data;\n  modport m (output data);\nendinterface\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Bus/bus_master.sv"),
+            "module bus_master (input logic clk, bus_if.m bus);\n  assign bus.data = 8'h00;\nendmodule\n",
+        )
+        .unwrap();
+
+        let library =
+            ComponentLibrary::from_sources(vec![ComponentSource::Directory(root.clone())]);
+        let catalog = library.catalog();
+        let master = catalog
+            .iter()
+            .find(|entry| entry.file == "Bus/bus_master.sv")
+            .expect("bus_master component");
+        assert!(master.dependencies.contains(&"Bus/bus_if.sv".to_owned()));
+        assert!(master.dependencies.contains(&"Bus/bus_pkg.sv".to_owned()));
+        assert!(master.dependencies.contains(&"Bus/bus_defs.svh".to_owned()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn catalog_resolves_sibling_headers_when_basenames_collide_and_handles_backslashes() {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "alchitry-sv-catalog-sibling-{}-{id}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("Alpha")).unwrap();
+        fs::create_dir_all(root.join("Beta")).unwrap();
+
+        fs::write(root.join("Alpha/defs.svh"), "`define A 1\n").unwrap();
+        fs::write(
+            root.join("Alpha/alpha_mod.sv"),
+            "`include \".\\defs.svh\"\nmodule alpha_mod(input logic clk);\nendmodule\n",
+        )
+        .unwrap();
+        fs::write(root.join("Beta/defs.svh"), "`define B 2\n").unwrap();
+        fs::write(
+            root.join("Beta/beta_mod.sv"),
+            "`include \"defs.svh\"\nmodule beta_mod(input logic clk);\nendmodule\n",
+        )
+        .unwrap();
+
+        let library =
+            ComponentLibrary::from_sources(vec![ComponentSource::Directory(root.clone())]);
+        let catalog = library.catalog();
+        let alpha = catalog
+            .iter()
+            .find(|entry| entry.file == "Alpha/alpha_mod.sv")
+            .expect("alpha_mod component");
+        let beta = catalog
+            .iter()
+            .find(|entry| entry.file == "Beta/beta_mod.sv")
+            .expect("beta_mod component");
+
+        assert_eq!(alpha.dependencies, vec!["Alpha/defs.svh"]);
+        assert_eq!(beta.dependencies, vec!["Beta/defs.svh"]);
+
+        // Verify `../Alpha/defs.svh` from Beta resolves explicitly despite colliding `defs.svh` basenames.
+        fs::write(
+            root.join("Beta/cross_mod.sv"),
+            "`include \"../Alpha/defs.svh\"\nmodule cross_mod(input logic clk);\nendmodule\n",
+        )
+        .unwrap();
+        let library2 =
+            ComponentLibrary::from_sources(vec![ComponentSource::Directory(root.clone())]);
+        let catalog2 = library2.catalog();
+        let cross = catalog2
+            .iter()
+            .find(|entry| entry.file == "Beta/cross_mod.sv")
+            .expect("cross_mod component");
+        assert_eq!(cross.dependencies, vec!["Alpha/defs.svh"]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

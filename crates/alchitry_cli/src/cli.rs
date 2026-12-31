@@ -11,7 +11,7 @@ use alchitry_library::ComponentLibrary;
 use alchitry_project::{FileRole, ProjectInfo, Workspace};
 use alchitry_python::TyChecker;
 
-pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry mcp [--project <file.alp | dir>] [--components <dir>]... [--allow-hardware] | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] | alchitry build <file.alp> [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--jobs n] [--strategy default|high-effort] [--save-dcp] [--seed n] [--fail-on-timing] | alchitry timing <file.alp> [--paths n] [--failing-only] [--json] | alchitry load <file.bit | file.bin | project.alp> [--board <board>] [--index <n>] [--ram | --flash] [--backend d2xx|libusb] | alchitry erase [--board <board>] [--index <n>] [--backend d2xx|libusb] | alchitry boards [--backend d2xx|libusb] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove|ty|git";
+pub(crate) const MAIN_USAGE: &str = "usage: alchitry lsp | alchitry mcp [--project <file.alp | dir>] [--components <dir>]... [--allow-hardware] | alchitry parse <file> [--tokens] | alchitry check <paths...> [--top <module>] [--board <board>] [--components <dir>]... [--extern <stub>]... [--format short|rich] [--no-lint] | alchitry project <file.alp> [--components <dir>]... | alchitry translate <file.alp> [--out dir] [--components <dir>]... | alchitry build <file.alp> [--components <dir>]... [--vivado dir] [--icecube dir] [--icecube-license file] [--oss] [--jobs n] [--strategy default|high-effort] [--save-dcp] [--seed n] [--fail-on-timing] | alchitry timing <file.alp> [--paths n] [--failing-only] [--json] | alchitry load <file.bit | file.bin | project.alp> [--board <board>] [--index <n>] [--ram | --flash] [--backend d2xx|libusb] | alchitry erase [--board <board>] [--index <n>] [--backend d2xx|libusb] | alchitry boards [--backend d2xx|libusb] | alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>] | alchitry toolchain status|install|update|use|remove|ty|git";
 
 pub(crate) const SIM_USAGE: &str = "usage: alchitry sim <project.alp | paths...> [TESTS...] [-k <pattern>] [--simulator icarus|verilator] [--trace fst|vcd|none] [--out <dir>] [--jobs N] [--report <file.json>]";
 
@@ -394,9 +394,23 @@ mod tests {
 
     #[test]
     fn translate_command_flags() {
-        let translate = parse_translate_args(&os_args(&["proj.alp", "--out", "out_dir"])).unwrap();
+        let translate = parse_translate_args(&os_args(&[
+            "proj.alp",
+            "--out",
+            "out_dir",
+            "--components",
+            "comp_a",
+            "--components",
+            "comp_b",
+        ]))
+        .unwrap();
         assert_eq!(translate.path, PathBuf::from("proj.alp"));
         assert_eq!(translate.output_directory, Some(PathBuf::from("out_dir")));
+        assert_eq!(
+            translate.component_paths,
+            vec![PathBuf::from("comp_a"), PathBuf::from("comp_b")]
+        );
+        assert!(parse_translate_args(&os_args(&["proj.alp", "--components"])).is_err());
         assert!(parse_translate_args(&os_args(&["proj.alp", "--bogus"])).is_err());
         assert!(parse_translate_args(&os_args(&["proj.luc"])).is_err());
     }
@@ -405,6 +419,10 @@ mod tests {
     fn build_command_flags() {
         let build = parse_build_args(&os_args(&[
             "proj.alp",
+            "--components",
+            "comp_a",
+            "--components",
+            "comp_b",
             "--vivado",
             "/opt/vivado",
             "--icecube",
@@ -417,6 +435,10 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(build.path, PathBuf::from("proj.alp"));
+        assert_eq!(
+            build.component_paths,
+            vec![PathBuf::from("comp_a"), PathBuf::from("comp_b")]
+        );
         assert_eq!(build.config.vivado_path, Some(PathBuf::from("/opt/vivado")));
         assert_eq!(
             build.config.icecube_path,
@@ -430,6 +452,7 @@ mod tests {
         assert_eq!(build.config.ice40_backend, Ice40Backend::OpenSource);
         assert_eq!(build.config.artix7_backend, Artix7Backend::OpenSource);
 
+        assert!(parse_build_args(&os_args(&["proj.alp", "--components"])).is_err());
         assert!(parse_build_args(&os_args(&["proj.alp", "--jobs", "0"])).is_err());
         assert!(parse_build_args(&os_args(&["proj.luc"])).is_err());
         assert!(parse_build_args(&os_args(&["proj.alp", "--tclsh", "/usr/bin/tclsh"])).is_err());

@@ -4,6 +4,7 @@ mod discover;
 mod editor;
 mod hover;
 mod instrument;
+mod library;
 mod probe;
 mod signals;
 mod structure;
@@ -30,6 +31,10 @@ pub use hover::{SvHoverDeclaration, format_sv_declaration_hover, sv_attribute_at
 pub use instrument::{
     StagedSvFile, SvInstrumentPlanSpec, SvInstrumentationPlan, SvResolvedSignal, SvTapRequest,
     SvTopGlueContext, apply_sv_instrumentation, plan_sv_instrumentation,
+};
+pub use library::{
+    SvComponentDeps, SvComponentParam, SvComponentPort, SvComponentPortDirection,
+    SvComponentSignature, extract_sv_component_deps, extract_sv_component_signature,
 };
 pub use probe::{SvLocalProbeKind, SvProbeHit, SvProbeSite, resolve_sv_probe_at_offset};
 pub use signals::{

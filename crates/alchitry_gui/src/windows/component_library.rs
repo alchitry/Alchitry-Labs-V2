@@ -648,6 +648,15 @@ impl ComponentLibraryWindow {
             }
 
             if !signature.ports.is_empty() {
+                let dir_col_width = mono_column_width(
+                    74.0,
+                    signature
+                        .ports
+                        .iter()
+                        .map(|port| port.direction.label().chars().count() + 1)
+                        .max()
+                        .unwrap_or(0),
+                );
                 let port_col_width = mono_column_width(
                     150.0,
                     signature
@@ -672,7 +681,7 @@ impl ComponentLibraryWindow {
                         .text_color(theme.muted_foreground)
                         .child(
                             div()
-                                .w(px(74.))
+                                .w(px(dir_col_width))
                                 .flex_shrink_0()
                                 .whitespace_nowrap()
                                 .child("Direction"),
@@ -710,9 +719,19 @@ impl ComponentLibraryWindow {
                             theme.warning.alpha(0.5),
                             theme.foreground,
                         ),
+                        PortDirection::Ref => (
+                            theme.accent.alpha(0.18),
+                            theme.accent.alpha(0.5),
+                            theme.foreground,
+                        ),
+                        PortDirection::Interface => (
+                            theme.success.alpha(0.16),
+                            theme.success.alpha(0.45),
+                            theme.foreground,
+                        ),
                     };
                     let dir_badge = div()
-                        .w(px(74.))
+                        .w(px(dir_col_width))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -725,6 +744,7 @@ impl ComponentLibraryWindow {
                                 .border_color(badge_border)
                                 .bg(badge_bg)
                                 .text_xs()
+                                .whitespace_nowrap()
                                 .font_family(mono_font_family.clone())
                                 .text_color(badge_fg)
                                 .child(port.direction.label()),
@@ -975,7 +995,7 @@ fn language_id_for_file(file: &str) -> &'static str {
         .map(|ext| ext.to_ascii_lowercase());
     match extension.as_deref() {
         Some("luc") => "lucid",
-        Some("sv") => "systemverilog",
+        Some("sv" | "svh" | "vh") => "systemverilog",
         Some("v") => "verilog",
         Some("acf") => "acf",
         Some("xdc") => "xdc",
@@ -1588,6 +1608,8 @@ mod tests {
         assert_eq!(language_id_for_file("Interfaces/uart_tx.luc"), "lucid");
         assert_eq!(language_id_for_file("Memory/simple_ram.v"), "verilog");
         assert_eq!(language_id_for_file("Custom/alu.sv"), "systemverilog");
+        assert_eq!(language_id_for_file("Custom/defs.svh"), "systemverilog");
+        assert_eq!(language_id_for_file("Custom/defs.vh"), "systemverilog");
         assert_eq!(language_id_for_file("Constraints/alchitry.acf"), "acf");
         assert_eq!(language_id_for_file("README.md"), "text");
     }
