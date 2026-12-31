@@ -479,10 +479,28 @@ pub(crate) fn show_document_handler(
     })
 }
 
-fn uri_for_path(path: &Path) -> Option<Uri> {
+pub(super) fn uri_for_path(path: &Path) -> Option<Uri> {
     let path_text = path.to_string_lossy();
-    if path_text.starts_with("alchitry-component:") || path_text.contains("://") {
+    if let Some(rest) = path_text.strip_prefix("alchitry-component:") {
+        let encoded = format!("alchitry-component:{}", percent_encode_uri_path(rest));
+        return encoded.parse().ok();
+    }
+    if path_text.contains("://") {
         return path_text.parse().ok();
     }
     Url::from_file_path(path).ok()?.as_str().parse().ok()
+}
+
+fn percent_encode_uri_path(path: &str) -> String {
+    let mut encoded = String::with_capacity(path.len());
+    for byte in path.bytes() {
+        let unreserved =
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/');
+        if unreserved {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }

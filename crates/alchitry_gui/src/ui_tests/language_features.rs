@@ -910,3 +910,57 @@ fn caret_on_signal_or_module_subtly_highlights_all_same_file_uses(cx: &mut TestA
         );
     });
 }
+
+#[gpui_kit::test]
+fn go_to_definition_opens_component_with_spaces_in_path(cx: &mut TestAppContext) {
+    use gpui_kit::base::input::GoToDefinition;
+
+    let (directory, project_path) = project();
+    let top_path = directory.0.join("project/source/alchitry_top.luc");
+    let top_text = "module alchitry_top (input clk, input rst_n, output led[8]) {\n    wave my_wave(.clk(clk), .rst(~rst_n))\n    always {\n        led = my_wave.out\n    }\n}\n";
+    fs::write(&top_path, top_text).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            shell
+                .add_library_components(&["LED Effects/wave.luc".to_owned()], window, cx)
+                .unwrap();
+        });
+        window.render_frame(cx);
+        let editor = shell.read(cx).editor_panels[0]
+            .panel
+            .read(cx)
+            .editor
+            .clone();
+        let wave_offset = top_text.find("wave my_wave").unwrap() + 1;
+        editor.update(cx, |state, cx| {
+            state.focus(window, cx);
+            state.set_selected_range(wave_offset..wave_offset, cx);
+        });
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(GoToDefinition), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update(|cx| {
+        let shared = shell.read(cx).shared.clone();
+        let active_id = (*shared.active_file.borrow()).expect("active file after GoToDefinition");
+        let active_path = shared
+            .documents
+            .borrow()
+            .get(active_id)
+            .expect("active document")
+            .path
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(active_path, "alchitry-component:/LED Effects/wave.luc");
+    });
+}
