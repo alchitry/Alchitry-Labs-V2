@@ -82,7 +82,7 @@ pub(crate) fn install_python(
         let archive = fetch_artifact(wheel, &cache, progress, cancel)?;
         unpack_wheel(&archive, &site_packages)?;
     }
-    fs::remove_dir_all(cache)?;
+    crate::store_util::remove_dir_all_with_retry(&cache)?;
     Ok(())
 }
 
@@ -142,7 +142,7 @@ pub(crate) fn fetch_artifact(
             actual,
         });
     }
-    fs::rename(partial, &path)?;
+    crate::store_util::rename_with_retry(&partial, &path)?;
     Ok(path)
 }
 

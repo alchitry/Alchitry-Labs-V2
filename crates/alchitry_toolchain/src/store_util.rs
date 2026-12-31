@@ -2,13 +2,108 @@
 
 use std::{
     fs::{self, File, OpenOptions},
+    io,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 use fs4::{FileExt, TryLockError};
 use serde::{Deserialize, Serialize};
 
 use crate::{InstallLock, ToolchainError};
+
+const WINDOWS_RETRY_TIMEOUT: Duration = Duration::from_secs(15);
+const WINDOWS_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const WINDOWS_MAX_BACKOFF: Duration = Duration::from_millis(500);
+
+fn is_transient_windows_fs_error(error: &io::Error) -> bool {
+    // 5 = ERROR_ACCESS_DENIED (returned by MoveFileExW on directory renames when
+    // any descendant handle is still open, e.g. Windows Defender or exiting child),
+    // 32 = ERROR_SHARING_VIOLATION, 33 = ERROR_LOCK_VIOLATION.
+    error.kind() == io::ErrorKind::PermissionDenied
+        || matches!(error.raw_os_error(), Some(5 | 32 | 33))
+}
+
+fn is_transient_windows_remove_error(error: &io::Error) -> bool {
+    // 145 = ERROR_DIR_NOT_EMPTY (transient when a deleted child is still delete-pending).
+    is_transient_windows_fs_error(error) || error.raw_os_error() == Some(145)
+}
+
+fn retry_windows_fs_op<F>(
+    retry_enabled: bool,
+    timeout: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    is_transient: impl Fn(&io::Error) -> bool,
+    mut op: F,
+) -> io::Result<()>
+where
+    F: FnMut() -> io::Result<()>,
+{
+    let deadline = Instant::now() + timeout;
+    let mut backoff = initial_backoff;
+    loop {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(error) if retry_enabled && is_transient(&error) && Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(max_backoff);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Renames `from` to `to`, retrying transient Windows handle/antivirus lock
+/// errors (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION`, `ERROR_LOCK_VIOLATION`).
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    retry_windows_fs_op(
+        cfg!(windows),
+        WINDOWS_RETRY_TIMEOUT,
+        WINDOWS_INITIAL_BACKOFF,
+        WINDOWS_MAX_BACKOFF,
+        is_transient_windows_fs_error,
+        || fs::rename(from, to),
+    )
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "failed to rename {} to {}: {error}",
+                from.display(),
+                to.display()
+            ),
+        )
+    })
+}
+
+/// Removes directory tree `path`, retrying transient Windows lock and
+/// delete-pending errors. Missing directories succeed idempotently.
+pub(crate) fn remove_dir_all_with_retry(path: &Path) -> io::Result<()> {
+    retry_windows_fs_op(
+        cfg!(windows),
+        WINDOWS_RETRY_TIMEOUT,
+        WINDOWS_INITIAL_BACKOFF,
+        WINDOWS_MAX_BACKOFF,
+        is_transient_windows_remove_error,
+        || match fs::remove_dir_all(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        },
+    )
+    .map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("failed to remove directory {}: {error}", path.display()),
+        )
+    })
+}
 
 #[derive(Serialize, Deserialize)]
 struct ActiveState {
@@ -73,7 +168,7 @@ pub(crate) fn write_active_id(root: &Path, active: String) -> Result<(), Toolcha
         .map_err(|error| ToolchainError::InvalidConfig(error.to_string()))?;
     fs::write(&temp_path, data)?;
     // `rename` replaces the destination atomically on every platform, Windows included.
-    fs::rename(temp_path, state_path)?;
+    rename_with_retry(&temp_path, &state_path)?;
     Ok(())
 }
 
@@ -102,22 +197,27 @@ pub(crate) fn remove_dir_via_staging(
     staging_doomed: &Path,
 ) -> std::io::Result<()> {
     if staging_doomed.exists() {
-        fs::remove_dir_all(staging_doomed)?;
+        remove_dir_all_with_retry(staging_doomed)?;
     }
     fs::create_dir_all(staging_doomed.parent().unwrap_or(root))?;
-    fs::rename(install_root, staging_doomed)?;
-    fs::remove_dir_all(staging_doomed)
+    rename_with_retry(install_root, staging_doomed)?;
+    remove_dir_all_with_retry(staging_doomed)
 }
 
 #[cfg(test)]
 mod tests {
     use std::{
-        fs,
+        fs, io,
         path::{Path, PathBuf},
         sync::atomic::{AtomicU64, Ordering},
+        time::Duration,
     };
 
-    use super::{clear_active_id, read_active_id, remove_dir_via_staging, write_active_id};
+    use super::{
+        clear_active_id, is_transient_windows_fs_error, is_transient_windows_remove_error,
+        read_active_id, remove_dir_all_with_retry, remove_dir_via_staging, rename_with_retry,
+        retry_windows_fs_op, write_active_id,
+    };
 
     struct TempDir(PathBuf);
 
@@ -174,5 +274,104 @@ mod tests {
         clear_active_id(root).unwrap();
         assert_eq!(read_active_id(root), None);
         clear_active_id(root).unwrap();
+    }
+
+    #[test]
+    fn retry_windows_fs_op_retries_transient_errors_and_stops_on_non_transient_or_disabled() {
+        let mut attempts = 0usize;
+        retry_windows_fs_op(
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            is_transient_windows_fs_error,
+            || {
+                attempts += 1;
+                match attempts {
+                    1 => Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked")),
+                    2 => Err(io::Error::from_raw_os_error(32)),
+                    3 => Err(io::Error::from_raw_os_error(33)),
+                    _ => Ok(()),
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(attempts, 4);
+
+        // Remove helper also retries ERROR_DIR_NOT_EMPTY (145).
+        let mut remove_attempts = 0usize;
+        retry_windows_fs_op(
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            is_transient_windows_remove_error,
+            || {
+                remove_attempts += 1;
+                if remove_attempts == 1 {
+                    Err(io::Error::from_raw_os_error(145))
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(remove_attempts, 2);
+
+        // Non-transient errors fail immediately without retrying.
+        let mut non_transient_attempts = 0usize;
+        let err = retry_windows_fs_op(
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            is_transient_windows_fs_error,
+            || {
+                non_transient_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::NotFound, "missing"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(non_transient_attempts, 1);
+
+        // Disabled retry fails immediately even on PermissionDenied.
+        let mut disabled_attempts = 0usize;
+        let err = retry_windows_fs_op(
+            false,
+            Duration::from_millis(200),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            is_transient_windows_fs_error,
+            || {
+                disabled_attempts += 1;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(disabled_attempts, 1);
+    }
+
+    #[test]
+    fn rename_and_remove_with_retry_handle_success_missing_and_error_context() {
+        let temp = TempDir::new("retry-ops");
+        let src = temp.path().join("src_dir");
+        let dst = temp.path().join("dst_dir");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("bin.exe"), b"data").unwrap();
+
+        rename_with_retry(&src, &dst).unwrap();
+        assert!(!src.exists());
+        assert!(dst.join("bin.exe").is_file());
+
+        let err = rename_with_retry(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert!(err.to_string().contains("failed to rename"), "{err}");
+
+        remove_dir_all_with_retry(&dst).unwrap();
+        assert!(!dst.exists());
+        // Missing directory removal is idempotent.
+        remove_dir_all_with_retry(&dst).unwrap();
     }
 }

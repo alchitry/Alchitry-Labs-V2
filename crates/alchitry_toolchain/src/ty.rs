@@ -139,7 +139,7 @@ impl TyStore {
             .active()
             .is_some_and(|active| active.version == version);
         let target = self.root.join(version);
-        fs::remove_dir_all(&target)?;
+        store_util::remove_dir_all_with_retry(&target)?;
         if was_active {
             if let Some(next) = self.list().into_iter().next() {
                 self.set_active(&next.version)?;
@@ -267,10 +267,10 @@ pub fn install_ty_to(
         if destination.exists() {
             fs::remove_file(&destination)?;
         }
-        fs::rename(&staged_binary, &destination)?;
+        store_util::rename_with_retry(&staged_binary, &destination)?;
         Ok(destination)
     })();
-    let _ = fs::remove_dir_all(&staging);
+    let _ = store_util::remove_dir_all_with_retry(&staging);
     let destination = install_result?;
     progress.stage(InstallStage::Activate);
     store.set_active(&version)?;

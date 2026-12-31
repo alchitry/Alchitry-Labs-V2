@@ -336,18 +336,18 @@ pub fn install_git_to(
         let had_previous = version_root.exists();
         if had_previous {
             if backup.exists() {
-                fs::remove_dir_all(&backup)?;
+                store_util::remove_dir_all_with_retry(&backup)?;
             }
-            fs::rename(&version_root, &backup)?;
+            store_util::rename_with_retry(&version_root, &backup)?;
         }
-        if let Err(error) = fs::rename(&staging, &version_root) {
+        if let Err(error) = store_util::rename_with_retry(&staging, &version_root) {
             if had_previous {
-                let _ = fs::rename(&backup, &version_root);
+                let _ = store_util::rename_with_retry(&backup, &version_root);
             }
             return Err(error.into());
         }
         if had_previous {
-            let _ = fs::remove_dir_all(&backup);
+            let _ = store_util::remove_dir_all_with_retry(&backup);
         }
         Ok(managed_git_binary(&version_root, Some(platform)))
     })();

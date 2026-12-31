@@ -238,7 +238,7 @@ pub(crate) fn install_openxc7_artifact(
 
     let staging = store.staging_dir(version);
     if staging.exists() {
-        fs::remove_dir_all(&staging)?;
+        store_util::remove_dir_all_with_retry(&staging)?;
     }
     fs::create_dir_all(&staging)?;
     let result = (|| -> Result<u64, ToolchainError> {
@@ -253,7 +253,7 @@ pub(crate) fn install_openxc7_artifact(
     let size_bytes = match result {
         Ok(size) => size,
         Err(error) => {
-            let _ = fs::remove_dir_all(&staging);
+            let _ = store_util::remove_dir_all_with_retry(&staging);
             return Err(error);
         }
     };
@@ -276,18 +276,19 @@ pub(crate) fn install_openxc7_artifact(
     let had_previous = final_root.exists();
     if had_previous {
         if backup.exists() {
-            fs::remove_dir_all(&backup)?;
+            store_util::remove_dir_all_with_retry(&backup)?;
         }
-        fs::rename(&final_root, &backup)?;
+        store_util::rename_with_retry(&final_root, &backup)?;
     }
-    if let Err(error) = fs::rename(&staging, &final_root) {
+    if let Err(error) = store_util::rename_with_retry(&staging, &final_root) {
         if had_previous {
-            let _ = fs::rename(&backup, &final_root);
+            let _ = store_util::rename_with_retry(&backup, &final_root);
         }
+        let _ = fs::remove_dir_all(&staging);
         return Err(error.into());
     }
     if had_previous {
-        let _ = fs::remove_dir_all(backup);
+        let _ = store_util::remove_dir_all_with_retry(&backup);
     }
     progress.stage(InstallStage::Activate);
     store.set_active(version)?;

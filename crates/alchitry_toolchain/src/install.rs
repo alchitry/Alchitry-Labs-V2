@@ -142,7 +142,7 @@ impl Installer<'_> {
 
         let staging = self.store.staging_dir(&id);
         if staging.exists() {
-            fs::remove_dir_all(&staging)?;
+            crate::store_util::remove_dir_all_with_retry(&staging)?;
         }
         fs::create_dir_all(&staging)?;
         let result =
@@ -150,7 +150,7 @@ impl Installer<'_> {
         let (size_bytes, smoke_report) = match result {
             Ok(result) => result,
             Err(error) => {
-                let _ = fs::remove_dir_all(&staging);
+                let _ = crate::store_util::remove_dir_all_with_retry(&staging);
                 return Err(error);
             }
         };
@@ -177,18 +177,19 @@ impl Installer<'_> {
         let had_previous = final_root.exists();
         if had_previous {
             if backup.exists() {
-                fs::remove_dir_all(&backup)?;
+                crate::store_util::remove_dir_all_with_retry(&backup)?;
             }
-            fs::rename(&final_root, &backup)?;
+            crate::store_util::rename_with_retry(&final_root, &backup)?;
         }
-        if let Err(error) = fs::rename(&staging, &final_root) {
+        if let Err(error) = crate::store_util::rename_with_retry(&staging, &final_root) {
             if had_previous {
-                let _ = fs::rename(&backup, &final_root);
+                let _ = crate::store_util::rename_with_retry(&backup, &final_root);
             }
+            let _ = fs::remove_dir_all(&staging);
             return Err(error.into());
         }
         if had_previous {
-            let _ = fs::remove_dir_all(backup);
+            let _ = crate::store_util::remove_dir_all_with_retry(&backup);
         }
         if self.activate {
             progress.stage(InstallStage::Activate);
@@ -270,7 +271,7 @@ pub(crate) fn download(
                 && actual.eq_ignore_ascii_case(&release.sha256)
             {
                 progress.bytes(offset, Some(release.size));
-                fs::rename(&partial, destination)?;
+                crate::store_util::rename_with_retry(&partial, destination)?;
                 return Ok(());
             }
             offset = 0;
@@ -356,7 +357,7 @@ pub(crate) fn download(
             actual,
         });
     }
-    fs::rename(partial, destination)?;
+    crate::store_util::rename_with_retry(&partial, destination)?;
     Ok(())
 }
 
