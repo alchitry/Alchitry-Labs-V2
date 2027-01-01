@@ -1957,7 +1957,7 @@ fn waveform_value_search_jumps_cursor_for_hex_bin_dec_and_fsm_state_names(cx: &m
         let panel = shell.read(cx).simulation_panels[0].clone();
         let search_input = panel.read(cx).value_search_input.clone();
 
-        // Select FSM state signal and search by state name "TX_BYTE" -> 20 ns.
+        // Select collapsed lazy FSM state signal and search by state name "TX_BYTE" -> 20 ns.
         shell
             .read(cx)
             .shared
@@ -1970,6 +1970,15 @@ fn waveform_value_search_jumps_cursor_for_hex_bin_dec_and_fsm_state_names(cx: &m
         });
         window.render_frame(cx);
         fast_click(window, "sim-value-search-next", cx);
+    })
+    .unwrap();
+    // Wait for background wellen decode to complete the queued jump without blocking the UI thread.
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = shell.read(cx).simulation_panels[0].clone();
+        let search_input = panel.read(cx).value_search_input.clone();
         assert_eq!(
             shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
             Some(20_000)
@@ -2401,6 +2410,231 @@ fn waveform_value_search_isolates_sibling_struct_slices_and_async_lazy_loads(
         assert_eq!(
             hidden.value_at_if_loaded(10_000),
             Some(Some(alchitry_waveform::SignalValueKind::from_u64(0x55, 8)))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn waveform_lazy_value_search_and_edge_jumps_are_non_blocking_and_respect_cancellation(
+    cx: &mut TestAppContext,
+) {
+    use alchitry_waveform::{Layout, PortShape};
+
+    let (_directory, project_path) = project();
+    let wave_dir = TestDirectory::new();
+    let vcd = wave_dir.0.join("lazy_jumps.vcd");
+    std::fs::write(
+        &vcd,
+        concat!(
+            "$timescale 1ns $end\n",
+            "$scope module TOP $end\n",
+            "$scope module dut $end\n",
+            "$var wire 1 ! clk $end\n",
+            "$var wire 8 \" lazy_val $end\n",
+            "$var wire 8 # lazy_edge $end\n",
+            "$var wire 8 $ lazy_cancel $end\n",
+            "$upscope $end\n",
+            "$upscope $end\n",
+            "$enddefinitions $end\n",
+            "#0\n",
+            "0!\n",
+            "b00000001 \"\n",
+            "b00010000 #\n",
+            "b00000000 $\n",
+            "#10\n",
+            "1!\n",
+            "b00100000 #\n",
+            "#20\n",
+            "0!\n",
+            "b01010101 \"\n",
+            "#30\n",
+            "1!\n",
+            "b10101010 $\n",
+        ),
+    )
+    .unwrap();
+
+    let ports = vec![PortShape {
+        lucid_name: "clk".to_owned(),
+        sv_name: "clk".to_owned(),
+        direction: "input".to_owned(),
+        signed: false,
+        bits: 1,
+        layout: Layout::Bits,
+    }];
+
+    let (window_handle, shell) = workspace(cx);
+    let (sender, job) = JobHandle::for_test();
+    let py_file = project_path
+        .parent()
+        .unwrap()
+        .join("tests/test_lazy_jumps.py");
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            shell
+                .shared
+                .simulation
+                .borrow_mut()
+                .begin_run(SimulationJobConfig::all());
+            shell.open_simulation_panel(window, cx);
+            shell.active_job_is_simulation = true;
+            shell.launch_job(job, "Running simulations", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    sender
+        .send_blocking(JobEvent::TestReport(TestReport {
+            file: py_file,
+            name: "lazy_jumps".to_owned(),
+            kind: TestKind::Python,
+            status: TestStatus::Passed,
+            message: None,
+            traceback: None,
+            location: None,
+            sim_time_ps: 30_000,
+            wall_ms: 5,
+            waveform: Some(vcd),
+            output: "passed\n".to_owned(),
+            target_module: Some("dut".to_owned()),
+            ports,
+            name_map: None,
+        }))
+        .unwrap();
+    sender
+        .send_blocking(JobEvent::Finished {
+            message: "1 passed".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // 1. Unclaimed lazy signal: jump_value_match returns false without synchronous decode,
+    //    schedules background preload, and lands on 0x55 @ 20_000 ps once background work finishes.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = shell.read(cx).simulation_panels[0].clone();
+        let search_input = panel.read(cx).value_search_input.clone();
+
+        {
+            let mut sim = shell.read(cx).shared.simulation.borrow_mut();
+            let wave = sim.selected_waveform().unwrap();
+            let sig =
+                crate::panels::simulation::find_signal_by_id(wave, "internal/lazy_val").unwrap();
+            assert!(!sig.is_loaded());
+            sim.viewport.selected_signal_id = Some("internal/lazy_val".to_owned());
+        }
+        search_input.update(cx, |input, cx| {
+            input.set_value("0x55", window, cx);
+        });
+        // Call jump_value_match directly (no render_frame in between) to exercise unclaimed claim path.
+        let jumped_sync = panel.update(cx, |panel, cx| panel.jump_value_match(true, cx));
+        assert!(
+            !jumped_sync,
+            "lazy value search jump must not synchronously block on unloaded signal"
+        );
+        {
+            let sim = shell.read(cx).shared.simulation.borrow();
+            let wave = sim.selected_waveform().unwrap();
+            let sig =
+                crate::panels::simulation::find_signal_by_id(wave, "internal/lazy_val").unwrap();
+            assert!(!sig.is_loaded());
+            assert!(sig.transitions.is_loading());
+            assert_eq!(sim.viewport.cursor_ps, Some(0));
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Verify background preload completed and automatically applied the queued value-search jump.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        {
+            let sim = shell.read(cx).shared.simulation.borrow();
+            let wave = sim.selected_waveform().unwrap();
+            let sig =
+                crate::panels::simulation::find_signal_by_id(wave, "internal/lazy_val").unwrap();
+            assert!(sig.is_loaded());
+            assert_eq!(sim.viewport.cursor_ps, Some(20_000));
+        }
+
+        // 2. Already-in-flight lazy signal: selecting `internal/lazy_edge` + rendering claims
+        //    background preload in flight; clicking Next Edge queues a pending jump without
+        //    blocking and completes once the in-flight preload finishes.
+        {
+            let mut sim = shell.read(cx).shared.simulation.borrow_mut();
+            let wave = sim.selected_waveform().unwrap();
+            let sig =
+                crate::panels::simulation::find_signal_by_id(wave, "internal/lazy_edge").unwrap();
+            assert!(!sig.is_loaded());
+            sim.viewport.selected_signal_id = Some("internal/lazy_edge".to_owned());
+            sim.viewport.cursor_ps = Some(0);
+        }
+        window.render_frame(cx);
+        fast_click(window, "sim-next-edge", cx);
+        {
+            let sim = shell.read(cx).shared.simulation.borrow();
+            let wave = sim.selected_waveform().unwrap();
+            let sig =
+                crate::panels::simulation::find_signal_by_id(wave, "internal/lazy_edge").unwrap();
+            assert!(!sig.is_loaded());
+            assert!(sig.transitions.is_loading());
+            assert_eq!(sim.viewport.cursor_ps, Some(0));
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    // Verify the in-flight preload finished and executed the queued edge jump (0 -> 10_000 ps).
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        {
+            let sim = shell.read(cx).shared.simulation.borrow();
+            let wave = sim.selected_waveform().unwrap();
+            let sig =
+                crate::panels::simulation::find_signal_by_id(wave, "internal/lazy_edge").unwrap();
+            assert!(sig.is_loaded());
+            assert_eq!(sim.viewport.cursor_ps, Some(10_000));
+        }
+
+        // 3. Stale pending jump cancellation: queue a value-search jump for 0xAA on unloaded
+        //    `internal/lazy_cancel`, then edit the search input before the preload completes.
+        let panel = shell.read(cx).simulation_panels[0].clone();
+        let search_input = panel.read(cx).value_search_input.clone();
+        {
+            let mut sim = shell.read(cx).shared.simulation.borrow_mut();
+            let wave = sim.selected_waveform().unwrap();
+            let sig =
+                crate::panels::simulation::find_signal_by_id(wave, "internal/lazy_cancel").unwrap();
+            assert!(!sig.is_loaded());
+            sim.viewport.selected_signal_id = Some("internal/lazy_cancel".to_owned());
+        }
+        search_input.update(cx, |input, cx| {
+            input.set_value("0xAA", window, cx);
+        });
+        assert!(!panel.update(cx, |panel, cx| panel.jump_value_match(true, cx)));
+        search_input.update(cx, |input, cx| {
+            input.set_value("0xBB", window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let sim = shell.read(cx).shared.simulation.borrow();
+        let wave = sim.selected_waveform().unwrap();
+        let sig =
+            crate::panels::simulation::find_signal_by_id(wave, "internal/lazy_cancel").unwrap();
+        assert!(sig.is_loaded());
+        assert_eq!(
+            sim.viewport.cursor_ps,
+            Some(10_000),
+            "editing value search input must cancel the stale queued lazy jump"
         );
     })
     .unwrap();

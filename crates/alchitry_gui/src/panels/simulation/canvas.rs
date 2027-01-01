@@ -671,6 +671,9 @@ pub(crate) fn snap_to_nearest_edge(
     width_px: f32,
     threshold_px: f32,
 ) -> Option<u64> {
+    if !signal.is_loaded() {
+        return None;
+    }
     let raw_ps = viewport.x_to_time_ps(click_x, width_px);
     let candidates = match bit_index {
         Some(bit) => [

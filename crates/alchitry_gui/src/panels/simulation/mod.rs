@@ -101,6 +101,21 @@ struct ValueSearchCacheEntry {
     matches: Vec<u64>,
 }
 
+#[derive(Clone, Debug)]
+enum PendingLazyJump {
+    ValueMatch {
+        wave: std::sync::Weak<LoadedWaveform>,
+        signal_id: String,
+        query_text: String,
+        forward: bool,
+    },
+    Edge {
+        wave: std::sync::Weak<LoadedWaveform>,
+        signal_id: String,
+        forward: bool,
+    },
+}
+
 pub(crate) struct SimulationPanel {
     focus_handle: FocusHandle,
     shared: SharedWorkspace,
@@ -119,6 +134,7 @@ pub(crate) struct SimulationPanel {
     bit_children_cache: RefCell<ExpandedBitsCache>,
     visible_rows_cache: RefCell<VisibleRowsCache>,
     value_search_cache: RefCell<Option<ValueSearchCacheEntry>>,
+    pending_lazy_jump: Option<PendingLazyJump>,
     signal_scroll_y: f32,
     pub(crate) console_editor: Entity<EditorState>,
     console_smooth_scroll: SmoothEditorScroll,
@@ -288,6 +304,12 @@ impl SimulationPanel {
                         .borrow_mut()
                         .viewport
                         .value_search_query = text;
+                    if matches!(
+                        this.pending_lazy_jump,
+                        Some(PendingLazyJump::ValueMatch { .. })
+                    ) {
+                        this.pending_lazy_jump = None;
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift, .. } => {
@@ -332,6 +354,7 @@ impl SimulationPanel {
             bit_children_cache: RefCell::new(ExpandedBitsCache::default()),
             visible_rows_cache: RefCell::new(VisibleRowsCache::default()),
             value_search_cache: RefCell::new(None),
+            pending_lazy_jump: None,
             signal_scroll_y: 0.0,
             console_editor,
             console_smooth_scroll,
@@ -662,8 +685,164 @@ impl SimulationPanel {
             })
     }
 
+    fn spawn_lazy_preload_batch(
+        &self,
+        batch: Vec<alchitry_waveform::WaveTransitions>,
+        cx: &mut Context<Self>,
+    ) {
+        if batch.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { alchitry_waveform::WaveTransitions::preload_many(&batch) })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.finish_lazy_preload(loaded > 0, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn finish_lazy_preload(&mut self, any_loaded: bool, cx: &mut Context<Self>) {
+        if any_loaded {
+            self.visible_rows_cache.borrow_mut().invalidate();
+            *self.value_search_cache.borrow_mut() = None;
+        }
+
+        let mut jumped = false;
+        if let Some(pending) = self.pending_lazy_jump.clone() {
+            let live_query = self.value_search_input.read(cx).value().trim().to_owned();
+            let mut sim = self.shared.simulation.borrow_mut();
+            let Some(wave) = sim.selected_waveform().cloned() else {
+                self.pending_lazy_jump = None;
+                drop(sim);
+                if any_loaded {
+                    cx.notify();
+                }
+                return;
+            };
+            let (pending_wave, signal_id) = match &pending {
+                PendingLazyJump::ValueMatch {
+                    wave, signal_id, ..
+                }
+                | PendingLazyJump::Edge {
+                    wave, signal_id, ..
+                } => (wave, signal_id.as_str()),
+            };
+            let same_wave = pending_wave
+                .upgrade()
+                .is_some_and(|expected| Arc::ptr_eq(&expected, &wave));
+            let still_valid = same_wave
+                && match &pending {
+                    PendingLazyJump::ValueMatch {
+                        signal_id,
+                        query_text,
+                        ..
+                    } => {
+                        sim.viewport.selected_signal_id.as_deref() == Some(signal_id.as_str())
+                            && live_query == *query_text
+                    }
+                    PendingLazyJump::Edge { signal_id, .. } => {
+                        match sim.viewport.selected_signal_id.as_deref() {
+                            Some(id) => id == signal_id.as_str(),
+                            None => self
+                                .resolve_target_signal(&wave, &sim.viewport)
+                                .is_some_and(|(resolved, _)| resolved.id == *signal_id),
+                        }
+                    }
+                };
+
+            if !still_valid {
+                self.pending_lazy_jump = None;
+            } else if let Some((signal, is_bit_slice)) = find_signal_with_kind(&wave, signal_id) {
+                if signal.is_loaded() {
+                    self.pending_lazy_jump = None;
+                    jumped = match pending {
+                        PendingLazyJump::ValueMatch {
+                            query_text,
+                            forward,
+                            ..
+                        } => Self::execute_loaded_value_match_jump(
+                            &mut sim.viewport,
+                            &signal,
+                            is_bit_slice,
+                            &query_text,
+                            forward,
+                        ),
+                        PendingLazyJump::Edge { forward, .. } => {
+                            Self::execute_loaded_edge_jump(&mut sim.viewport, &signal, forward)
+                        }
+                    };
+                } else if !signal.transitions.is_loading() {
+                    self.pending_lazy_jump = None;
+                }
+            } else {
+                self.pending_lazy_jump = None;
+            }
+        }
+
+        if any_loaded || jumped {
+            cx.notify();
+        }
+    }
+
+    fn execute_loaded_value_match_jump(
+        viewport: &mut state::WaveformViewport,
+        signal: &WaveSignal,
+        is_bit_slice: bool,
+        query_text: &str,
+        forward: bool,
+    ) -> bool {
+        let enum_table = (!is_bit_slice)
+            .then(|| viewport.enum_table_for(signal))
+            .flatten();
+        let Some(query) = parse_value_query(query_text, enum_table.as_deref()) else {
+            return false;
+        };
+        let now = viewport.cursor_ps.unwrap_or(0);
+        let matches = signal.matching_transitions(&query);
+        if matches.is_empty() {
+            return false;
+        }
+        let target_ps = if forward {
+            signal
+                .next_value_match(now, &query)
+                .or_else(|| matches.first().copied())
+        } else {
+            signal
+                .prev_value_match(now, &query)
+                .or_else(|| matches.last().copied())
+        };
+        if let Some(target_ps) = target_ps {
+            viewport.jump_to_time(target_ps);
+            return true;
+        }
+        false
+    }
+
+    fn execute_loaded_edge_jump(
+        viewport: &mut state::WaveformViewport,
+        signal: &WaveSignal,
+        forward: bool,
+    ) -> bool {
+        let now = viewport.cursor_ps.unwrap_or(0);
+        let next_ps = if forward {
+            signal.next_edge(now)
+        } else {
+            signal.prev_edge(now)
+        };
+        if let Some(target_ps) = next_ps {
+            viewport.jump_to_time(target_ps);
+            return true;
+        }
+        false
+    }
+
     fn schedule_visible_lazy_loads(
         &self,
+        wave: &Arc<LoadedWaveform>,
         rows: &[VisibleRow],
         first_visible: usize,
         last_visible: usize,
@@ -681,34 +860,27 @@ impl SimulationPanel {
             }
         }
         if let Some(selected_id) = selected_signal_id {
+            let mut found_in_rows = false;
             for row in rows {
                 if let VisibleRow::Signal { signal, .. } = row
                     && signal.id == selected_id
-                    && !signal.is_loaded()
-                    && signal.transitions.try_claim_background_load()
                 {
-                    batch.push(signal.transitions.clone());
+                    found_in_rows = true;
+                    if !signal.is_loaded() && signal.transitions.try_claim_background_load() {
+                        batch.push(signal.transitions.clone());
+                    }
                     break;
                 }
             }
-        }
-        if batch.is_empty() {
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            let loaded = cx
-                .background_executor()
-                .spawn(async move { alchitry_waveform::WaveTransitions::preload_many(&batch) })
-                .await;
-            if loaded > 0 {
-                let _ = this.update(cx, |panel, cx| {
-                    panel.visible_rows_cache.borrow_mut().invalidate();
-                    *panel.value_search_cache.borrow_mut() = None;
-                    cx.notify();
-                });
+            if !found_in_rows
+                && let Some((signal, _)) = find_signal_with_kind(wave, selected_id)
+                && !signal.is_loaded()
+                && signal.transitions.try_claim_background_load()
+            {
+                batch.push(signal.transitions.clone());
             }
-        })
-        .detach();
+        }
+        self.spawn_lazy_preload_batch(batch, cx);
     }
 
     fn value_search_status(&self, cx: &App) -> Option<(usize, Option<usize>)> {
@@ -797,12 +969,15 @@ impl SimulationPanel {
         sim.viewport.value_search_query = live_input;
         let query_text = sim.viewport.value_search_query.trim().to_owned();
         if query_text.is_empty() {
+            self.pending_lazy_jump = None;
             return false;
         }
         let Some(wave) = sim.selected_waveform().cloned() else {
+            self.pending_lazy_jump = None;
             return false;
         };
         let Some((signal, is_bit_slice)) = self.resolve_target_signal(&wave, &sim.viewport) else {
+            self.pending_lazy_jump = None;
             return false;
         };
         if sim.viewport.selected_signal_id.is_none() {
@@ -811,25 +986,35 @@ impl SimulationPanel {
         let enum_table = (!is_bit_slice)
             .then(|| sim.viewport.enum_table_for(&signal))
             .flatten();
-        let Some(query) = parse_value_query(&query_text, enum_table.as_deref()) else {
-            return false;
-        };
-        let now = sim.viewport.cursor_ps.unwrap_or(0);
-        let matches = signal.matching_transitions(&query);
-        if matches.is_empty() {
+        if parse_value_query(&query_text, enum_table.as_deref()).is_none() {
+            self.pending_lazy_jump = None;
             return false;
         }
-        let target_ps = if forward {
-            signal
-                .next_value_match(now, &query)
-                .or_else(|| matches.first().copied())
-        } else {
-            signal
-                .prev_value_match(now, &query)
-                .or_else(|| matches.last().copied())
-        };
-        if let Some(target_ps) = target_ps {
-            sim.viewport.jump_to_time(target_ps);
+        if !signal.is_loaded() {
+            let claimed = signal.transitions.try_claim_background_load();
+            if claimed || !signal.is_loaded() {
+                self.pending_lazy_jump = Some(PendingLazyJump::ValueMatch {
+                    wave: Arc::downgrade(&wave),
+                    signal_id: signal.id.clone(),
+                    query_text,
+                    forward,
+                });
+                drop(sim);
+                if claimed {
+                    self.spawn_lazy_preload_batch(vec![signal.transitions.clone()], cx);
+                }
+                cx.notify();
+                return false;
+            }
+        }
+        self.pending_lazy_jump = None;
+        if Self::execute_loaded_value_match_jump(
+            &mut sim.viewport,
+            &signal,
+            is_bit_slice,
+            &query_text,
+            forward,
+        ) {
             drop(sim);
             cx.notify();
             return true;
@@ -875,19 +1060,31 @@ impl SimulationPanel {
     fn jump_edge(&mut self, forward: bool, cx: &mut Context<Self>) {
         let mut sim = self.shared.simulation.borrow_mut();
         let Some(wave) = sim.selected_waveform().cloned() else {
+            self.pending_lazy_jump = None;
             return;
         };
         let Some((signal, _)) = self.resolve_target_signal(&wave, &sim.viewport) else {
+            self.pending_lazy_jump = None;
             return;
         };
-        let now = sim.viewport.cursor_ps.unwrap_or(0);
-        let next_ps = if forward {
-            signal.next_edge(now)
-        } else {
-            signal.prev_edge(now)
-        };
-        if let Some(target_ps) = next_ps {
-            sim.viewport.jump_to_time(target_ps);
+        if !signal.is_loaded() {
+            let claimed = signal.transitions.try_claim_background_load();
+            if claimed || !signal.is_loaded() {
+                self.pending_lazy_jump = Some(PendingLazyJump::Edge {
+                    wave: Arc::downgrade(&wave),
+                    signal_id: signal.id.clone(),
+                    forward,
+                });
+                drop(sim);
+                if claimed {
+                    self.spawn_lazy_preload_batch(vec![signal.transitions.clone()], cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.pending_lazy_jump = None;
+        if Self::execute_loaded_edge_jump(&mut sim.viewport, &signal, forward) {
             drop(sim);
             cx.notify();
         }
@@ -1653,6 +1850,7 @@ impl SimulationPanel {
         let visible_count = (effective_h / ROW_HEIGHT_PX).ceil() as usize + 4;
         let last_visible = first_visible.saturating_add(visible_count).min(rows.len());
         self.schedule_visible_lazy_loads(
+            &wave,
             &rows,
             first_visible,
             last_visible,
