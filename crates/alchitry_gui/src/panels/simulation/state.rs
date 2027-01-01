@@ -2153,11 +2153,11 @@ def helper():
         led.transitions = vec![
             alchitry_waveform::Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("0101".to_owned()),
+                value: SignalValueKind::bits("0101"),
             },
             alchitry_waveform::Transition {
                 time_ps: 10_000,
-                value: SignalValueKind::Bits("1010".to_owned()),
+                value: SignalValueKind::bits("1010"),
             },
         ]
         .into();
@@ -2295,11 +2295,11 @@ def helper():
         partial_led.transitions = vec![
             alchitry_waveform::Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("0000".to_owned()),
+                value: SignalValueKind::bits("0000"),
             },
             alchitry_waveform::Transition {
                 time_ps: 10_000,
-                value: SignalValueKind::Bits("0001".to_owned()),
+                value: SignalValueKind::bits("0001"),
             },
         ]
         .into();
@@ -2347,11 +2347,11 @@ def helper():
         mode_sig.transitions = vec![
             alchitry_waveform::Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("00".to_owned()),
+                value: SignalValueKind::bits("00"),
             },
             alchitry_waveform::Transition {
                 time_ps: 10_000,
-                value: SignalValueKind::Bits("01".to_owned()),
+                value: SignalValueKind::bits("01"),
             },
         ]
         .into();

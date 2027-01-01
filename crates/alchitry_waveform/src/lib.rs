@@ -269,6 +269,7 @@ pub enum BitState {
 }
 
 impl BitState {
+    #[inline]
     pub fn from_char(ch: char) -> Self {
         match ch {
             '0' | 'l' | 'L' => Self::Zero,
@@ -278,13 +279,616 @@ impl BitState {
         }
     }
 
-    pub fn as_str(self) -> &'static str {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Zero => "0",
             Self::One => "1",
             Self::X => "X",
             Self::Z => "Z",
         }
+    }
+
+    #[inline]
+    const fn as_lower_char(self) -> char {
+        match self {
+            Self::Zero => '0',
+            Self::One => '1',
+            Self::X => 'x',
+            Self::Z => 'z',
+        }
+    }
+
+    /// Packs this logic level into a 2-bit code (`00=0, 01=1, 10=X, 11=Z`).
+    #[inline]
+    const fn code(self) -> u8 {
+        match self {
+            Self::Zero => 0,
+            Self::One => 1,
+            Self::X => 2,
+            Self::Z => 3,
+        }
+    }
+
+    /// Unpacks a 2-bit code (`00=0, 01=1, 10=X, 11=Z`) into a [`BitState`].
+    #[inline]
+    const fn from_code(code: u8) -> Self {
+        match code & 3 {
+            0 => Self::Zero,
+            1 => Self::One,
+            2 => Self::X,
+            _ => Self::Z,
+        }
+    }
+}
+
+/// Lookup table expanding a 4-bit two-state nibble (`b3 b2 b1 b0`) into a 2-bit-per-logic-bit
+/// packed byte (`0b0_b3_0_b2_0_b1_0_b0`).
+const EXPAND_NIBBLE_2BIT: [u8; 16] = [
+    0x00, 0x01, 0x04, 0x05, 0x10, 0x11, 0x14, 0x15, 0x40, 0x41, 0x44, 0x45, 0x50, 0x51, 0x54, 0x55,
+];
+
+#[inline]
+const fn packed_byte_len(width: u32) -> usize {
+    (width as usize).div_ceil(4)
+}
+
+#[inline]
+const fn packed_last_byte_mask(width: u32) -> u8 {
+    let rem = (width & 3) as u8;
+    if rem == 0 {
+        0xFF
+    } else {
+        (1u8 << (rem * 2)) - 1
+    }
+}
+
+#[inline]
+fn packed_slice_is_two_state(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| (b & 0xAA) == 0)
+}
+
+#[inline]
+fn packed_slice_has_x(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .any(|&b| ((b & 0xAA) & !((b & 0x55) << 1)) != 0)
+}
+
+#[inline]
+fn packed_slice_has_z(bytes: &[u8]) -> bool {
+    bytes.iter().any(|&b| ((b & 0xAA) & ((b & 0x55) << 1)) != 0)
+}
+
+#[inline]
+fn packed_slice_is_all_z(width: u32, bytes: &[u8]) -> bool {
+    if width == 0 {
+        return false;
+    }
+    let Some((&last, init)) = bytes.split_last() else {
+        return false;
+    };
+    init.iter().all(|&b| b == 0xFF) && last == packed_last_byte_mask(width)
+}
+
+#[inline]
+fn packed_slice_to_u64(width: u32, bytes: &[u8]) -> Option<u64> {
+    if width == 0 || !packed_slice_is_two_state(bytes) {
+        return None;
+    }
+    if bytes.len() > 16 && bytes[16..].iter().any(|&b| b != 0) {
+        return None;
+    }
+    let mut acc = 0u64;
+    for (byte_i, &b) in bytes.iter().take(16).enumerate() {
+        let nibble = u64::from((b & 1) | ((b >> 1) & 2) | ((b >> 2) & 4) | ((b >> 3) & 8));
+        acc |= nibble << (byte_i * 4);
+    }
+    Some(acc)
+}
+
+#[inline]
+fn write_u64_to_packed_slice(value: u64, width: u32, dst: &mut [u8]) {
+    let masked = if width >= 64 {
+        value
+    } else {
+        value & mask_u64_width(width as u8)
+    };
+    let active_bytes = packed_byte_len(width.min(64)).min(dst.len());
+    for (byte_i, slot) in dst[..active_bytes].iter_mut().enumerate() {
+        let nibble = ((masked >> (byte_i * 4)) & 0xF) as usize;
+        *slot = EXPAND_NIBBLE_2BIT[nibble];
+    }
+    for slot in &mut dst[active_bytes..] {
+        *slot = 0;
+    }
+    if let Some(last) = dst.last_mut() {
+        *last &= packed_last_byte_mask(width);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PackedBitsRepr {
+    /// Inline storage for `<= 64`-bit 4-state vectors (zero heap allocations).
+    /// `width` is in `0..=64`; unused high bits in `bytes` are always zeroed.
+    Inline { width: u8, bytes: [u8; 16] },
+    /// Heap storage for `> 64`-bit vectors: exact `width.div_ceil(4)` bytes (2 bits/bit).
+    /// Unused high bits in the final byte are always zeroed.
+    Heap { width: u32, bytes: Box<[u8]> },
+}
+
+/// Compact 2-bit-per-logic-bit (`00=0, 01=1, 10=X, 11=Z`, LSB-first) vector for
+/// `> 64`-bit and 4-state (`X`/`Z`) signal values.
+///
+/// Stores `<= 64`-bit 4-state values inline with zero heap allocations and packs
+/// `> 64`-bit values at 4× higher density than ASCII bit strings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedBits {
+    repr: PackedBitsRepr,
+}
+
+impl PackedBits {
+    /// Creates an empty (0-bit) packed vector.
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            repr: PackedBitsRepr::Inline {
+                width: 0,
+                bytes: [0; 16],
+            },
+        }
+    }
+
+    #[inline]
+    fn from_inline(width: u8, mut bytes: [u8; 16]) -> Self {
+        debug_assert!(width <= 64);
+        let used = packed_byte_len(u32::from(width));
+        if used > 0 {
+            bytes[used - 1] &= packed_last_byte_mask(u32::from(width));
+        }
+        for slot in &mut bytes[used..] {
+            *slot = 0;
+        }
+        Self {
+            repr: PackedBitsRepr::Inline { width, bytes },
+        }
+    }
+
+    #[inline]
+    fn from_packed_vec(width: u32, mut data: Vec<u8>) -> Self {
+        let used = packed_byte_len(width);
+        data.resize(used, 0);
+        if let Some(last) = data.last_mut() {
+            *last &= packed_last_byte_mask(width);
+        }
+        if width <= 64 {
+            let mut bytes = [0u8; 16];
+            bytes[..used].copy_from_slice(&data);
+            Self {
+                repr: PackedBitsRepr::Inline {
+                    width: width as u8,
+                    bytes,
+                },
+            }
+        } else {
+            Self {
+                repr: PackedBitsRepr::Heap {
+                    width,
+                    bytes: data.into_boxed_slice(),
+                },
+            }
+        }
+    }
+
+    #[inline]
+    fn from_packed_slice(width: u32, src: &[u8]) -> Self {
+        let used = packed_byte_len(width);
+        if width <= 64 {
+            let mut bytes = [0u8; 16];
+            let copy_len = used.min(src.len());
+            bytes[..copy_len].copy_from_slice(&src[..copy_len]);
+            Self::from_inline(width as u8, bytes)
+        } else {
+            let mut data = vec![0u8; used];
+            let copy_len = used.min(src.len());
+            data[..copy_len].copy_from_slice(&src[..copy_len]);
+            if let Some(last) = data.last_mut() {
+                *last &= packed_last_byte_mask(width);
+            }
+            Self {
+                repr: PackedBitsRepr::Heap {
+                    width,
+                    bytes: data.into_boxed_slice(),
+                },
+            }
+        }
+    }
+
+    /// Creates a [`PackedBits`] from a `u64` zero-extended to `width` bits.
+    pub fn from_u64(value: u64, width: u32) -> Self {
+        if width <= 64 {
+            let mut bytes = [0u8; 16];
+            write_u64_to_packed_slice(value, width, &mut bytes);
+            Self::from_inline(width as u8, bytes)
+        } else {
+            let mut data = vec![0u8; packed_byte_len(width)];
+            write_u64_to_packed_slice(value, width, &mut data);
+            Self::from_packed_vec(width, data)
+        }
+    }
+
+    /// Parses an MSB-first bit string (`0`, `1`, `x`, `z`) into packed 2-bit storage.
+    pub fn from_bit_str(bits: &str) -> Self {
+        Self::from_bit_str_normalized(bits, bits.len())
+    }
+
+    /// Parses an MSB-first bit string normalized (zero-padded or low-truncated) to `target_width` bits.
+    pub fn from_bit_str_normalized(raw: &str, target_width: usize) -> Self {
+        let width_u32 = u32::try_from(target_width).unwrap_or(u32::MAX);
+        let target_width = width_u32 as usize;
+        if target_width == 0 {
+            return Self::empty();
+        }
+        let slice = if raw.len() > target_width {
+            &raw.as_bytes()[raw.len() - target_width..]
+        } else {
+            raw.as_bytes()
+        };
+        if target_width <= 64 {
+            let mut bytes = [0u8; 16];
+            for (lsb_i, &ch) in slice.iter().rev().enumerate() {
+                let code = BitState::from_char(ch as char).code();
+                bytes[lsb_i >> 2] |= code << ((lsb_i & 3) * 2);
+            }
+            Self::from_inline(target_width as u8, bytes)
+        } else {
+            let mut data = vec![0u8; packed_byte_len(width_u32)];
+            for (lsb_i, &ch) in slice.iter().rev().enumerate() {
+                let code = BitState::from_char(ch as char).code();
+                data[lsb_i >> 2] |= code << ((lsb_i & 3) * 2);
+            }
+            Self::from_packed_vec(width_u32, data)
+        }
+    }
+
+    #[inline]
+    pub fn width(&self) -> u32 {
+        match &self.repr {
+            PackedBitsRepr::Inline { width, .. } => u32::from(*width),
+            PackedBitsRepr::Heap { width, .. } => *width,
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.width() == 0
+    }
+
+    #[inline]
+    fn as_packed_bytes(&self) -> &[u8] {
+        match &self.repr {
+            PackedBitsRepr::Inline { width, bytes } => &bytes[..packed_byte_len(u32::from(*width))],
+            PackedBitsRepr::Heap { bytes, .. } => bytes,
+        }
+    }
+
+    /// Returns heap bytes owned by this packed vector (`0` for `<= 64`-bit inline vectors).
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match &self.repr {
+            PackedBitsRepr::Inline { .. } => 0,
+            PackedBitsRepr::Heap { bytes, .. } => bytes.len(),
+        }
+    }
+
+    /// Extracts logic bit at `bit_pos` (`0` = LSB). Bits at or above `width` read as `0`.
+    #[inline]
+    pub fn bit_at(&self, bit_pos: usize) -> BitState {
+        if bit_pos >= self.width() as usize {
+            return BitState::Zero;
+        }
+        let bytes = self.as_packed_bytes();
+        let code = (bytes[bit_pos >> 2] >> ((bit_pos & 3) * 2)) & 3;
+        BitState::from_code(code)
+    }
+
+    #[inline]
+    pub fn is_two_state(&self) -> bool {
+        packed_slice_is_two_state(self.as_packed_bytes())
+    }
+
+    #[inline]
+    pub fn has_x(&self) -> bool {
+        packed_slice_has_x(self.as_packed_bytes())
+    }
+
+    #[inline]
+    pub fn has_z(&self) -> bool {
+        packed_slice_has_z(self.as_packed_bytes())
+    }
+
+    #[inline]
+    pub fn is_all_z(&self) -> bool {
+        packed_slice_is_all_z(self.width(), self.as_packed_bytes())
+    }
+
+    #[inline]
+    pub fn to_u64(&self) -> Option<u64> {
+        packed_slice_to_u64(self.width(), self.as_packed_bytes())
+    }
+
+    fn to_biguint(&self) -> Option<BigUint> {
+        let width = self.width();
+        if width == 0 || !self.is_two_state() {
+            return None;
+        }
+        let packed = self.as_packed_bytes();
+        let mut le_bytes = Vec::with_capacity(packed.len().div_ceil(2));
+        for pair in packed.chunks(2) {
+            let b0 = pair[0];
+            let lo = (b0 & 1) | ((b0 >> 1) & 2) | ((b0 >> 2) & 4) | ((b0 >> 3) & 8);
+            let hi = if let Some(&b1) = pair.get(1) {
+                (b1 & 1) | ((b1 >> 1) & 2) | ((b1 >> 2) & 4) | ((b1 >> 3) & 8)
+            } else {
+                0
+            };
+            le_bytes.push(lo | (hi << 4));
+        }
+        Some(BigUint::from_bytes_le(&le_bytes))
+    }
+
+    fn to_signed_bigint(&self) -> Option<BigInt> {
+        let width = self.width();
+        let unsigned = self.to_biguint()?;
+        if self.bit_at((width - 1) as usize) == BitState::One {
+            let modulus = BigInt::from(1u8) << (width as usize);
+            Some(BigInt::from_biguint(Sign::Plus, unsigned) - modulus)
+        } else {
+            Some(BigInt::from_biguint(Sign::Plus, unsigned))
+        }
+    }
+
+    #[inline]
+    pub fn to_f64(&self, signed: bool) -> Option<f64> {
+        let width = self.width();
+        if width == 0 || !self.is_two_state() {
+            return None;
+        }
+        if width <= 64 {
+            let raw = self.to_u64()?;
+            return Some(if signed {
+                sign_extend_u64(raw, width as u8) as f64
+            } else {
+                raw as f64
+            });
+        }
+        if signed {
+            self.to_signed_bigint()?.to_string().parse::<f64>().ok()
+        } else {
+            self.to_biguint()?.to_string().parse::<f64>().ok()
+        }
+    }
+
+    /// Formats this vector as an MSB-first lowercase bit string (`0`, `1`, `x`, `z`).
+    pub fn to_bit_string(&self) -> String {
+        let width = self.width() as usize;
+        let mut out = String::with_capacity(width);
+        for bit_i in (0..width).rev() {
+            out.push(self.bit_at(bit_i).as_lower_char());
+        }
+        out
+    }
+
+    /// Extracts bits `[lsb .. lsb + width)` from a vector normalized to `total_bits`.
+    fn slice(&self, total_bits: u32, lsb: u32, width: u32) -> SignalValueKind {
+        let bit_at_norm = |offset: u32| -> BitState {
+            let src = lsb.saturating_add(offset);
+            if src < total_bits {
+                self.bit_at(src as usize)
+            } else {
+                BitState::Zero
+            }
+        };
+        if width <= 1 {
+            return SignalValueKind::Bit(bit_at_norm(0));
+        }
+        if width <= 64 {
+            let mut val = 0u64;
+            let mut all_two_state = true;
+            let mut bytes = [0u8; 16];
+            for bit_i in 0..width {
+                let bit = bit_at_norm(bit_i);
+                let code = bit.code();
+                bytes[(bit_i as usize) >> 2] |= code << ((bit_i & 3) * 2);
+                match bit {
+                    BitState::Zero => {}
+                    BitState::One => val |= 1u64 << bit_i,
+                    BitState::X | BitState::Z => all_two_state = false,
+                }
+            }
+            return if all_two_state {
+                SignalValueKind::U64 {
+                    value: val,
+                    width: width as u8,
+                }
+            } else {
+                SignalValueKind::Bits(Self::from_inline(width as u8, bytes))
+            };
+        }
+        let mut data = vec![0u8; packed_byte_len(width)];
+        for bit_i in 0..width {
+            let code = bit_at_norm(bit_i).code();
+            data[(bit_i as usize) >> 2] |= code << ((bit_i & 3) * 2);
+        }
+        SignalValueKind::Bits(Self::from_packed_vec(width, data))
+    }
+
+    fn format_hex(&self) -> String {
+        let width = self.width() as usize;
+        if width == 0 {
+            return String::new();
+        }
+        let nibble_count = width.div_ceil(4);
+        let mut out = String::with_capacity(nibble_count + 2);
+        out.push_str("0x");
+        for nib in (0..nibble_count).rev() {
+            let low = nib * 4;
+            let high = (low + 4).min(width);
+            let mut has_x = false;
+            let mut has_z = false;
+            let mut all_z = true;
+            let mut val = 0u8;
+            for bit_i in (low..high).rev() {
+                match self.bit_at(bit_i) {
+                    BitState::Zero => {
+                        all_z = false;
+                        val <<= 1;
+                    }
+                    BitState::One => {
+                        all_z = false;
+                        val = (val << 1) | 1;
+                    }
+                    BitState::X => {
+                        all_z = false;
+                        has_x = true;
+                    }
+                    BitState::Z => {
+                        has_z = true;
+                    }
+                }
+            }
+            if has_x {
+                out.push('X');
+            } else if all_z {
+                out.push('Z');
+            } else if has_z {
+                out.push('z');
+            } else {
+                let ch = match val {
+                    0..=9 => (b'0' + val) as char,
+                    _ => (b'A' + (val - 10)) as char,
+                };
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn format(&self, radix: ValueRadix, default_signed: bool) -> String {
+        let width = self.width();
+        if width == 0 {
+            return String::new();
+        }
+        if width <= 64
+            && let Some(val) = self.to_u64()
+        {
+            return format_u64(val, width as u8, radix, default_signed);
+        }
+        let all_zero_one = self.is_two_state();
+        match radix {
+            ValueRadix::Binary => {
+                let mut out = String::with_capacity(width as usize + 2);
+                out.push_str("0b");
+                for bit_i in (0..width as usize).rev() {
+                    out.push(self.bit_at(bit_i).as_lower_char());
+                }
+                out
+            }
+            ValueRadix::Hex => self.format_hex(),
+            ValueRadix::UnsignedDec => {
+                if all_zero_one {
+                    self.to_biguint()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| self.format_hex())
+                } else {
+                    self.format_hex()
+                }
+            }
+            ValueRadix::SignedDec => {
+                if all_zero_one {
+                    self.to_signed_bigint()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| self.format_hex())
+                } else {
+                    self.format_hex()
+                }
+            }
+            ValueRadix::Analog => {
+                if all_zero_one {
+                    if default_signed {
+                        self.to_signed_bigint()
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| self.format_hex())
+                    } else {
+                        self.to_biguint()
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| self.format_hex())
+                    }
+                } else {
+                    self.format_hex()
+                }
+            }
+            ValueRadix::Ascii => {
+                if !all_zero_one || width < 8 {
+                    return self.format_hex();
+                }
+                let byte_count = (width as usize).div_ceil(8);
+                let mut out = String::with_capacity(byte_count + 2);
+                out.push('"');
+                for byte_i in (0..byte_count).rev() {
+                    let mut byte = 0u8;
+                    for bit_off in (0..8).rev() {
+                        let bit = self.bit_at(byte_i * 8 + bit_off);
+                        byte = (byte << 1) | u8::from(bit == BitState::One);
+                    }
+                    if byte.is_ascii_graphic() || byte == b' ' {
+                        out.push(byte as char);
+                    } else {
+                        out.push('.');
+                    }
+                }
+                out.push('"');
+                out
+            }
+            ValueRadix::Enum => {
+                if all_zero_one && width <= 4 {
+                    self.to_u64()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| self.format_hex())
+                } else {
+                    self.format_hex()
+                }
+            }
+        }
+    }
+
+    fn matches_bit_pattern(&self, pattern: &str) -> bool {
+        let width = (self.width() as usize).max(pattern.len());
+        let pat_bytes = pattern.as_bytes();
+        let pat_len = pat_bytes.len();
+        for lsb_i in 0..width {
+            let pat_bit = if lsb_i < pat_len {
+                BitState::from_char(pat_bytes[pat_len - 1 - lsb_i] as char)
+            } else {
+                BitState::Zero
+            };
+            if self.bit_at(lsb_i) != pat_bit {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+impl From<&str> for PackedBits {
+    fn from(bits: &str) -> Self {
+        Self::from_bit_str(bits)
+    }
+}
+
+impl From<String> for PackedBits {
+    fn from(bits: String) -> Self {
+        Self::from_bit_str(&bits)
     }
 }
 
@@ -293,16 +897,20 @@ impl BitState {
 pub enum SignalValueKind {
     Bit(BitState),
     /// Compact inline two-state bit-vector (`width` in `1..=64`, upper bits zeroed).
-    /// Eliminates per-transition heap `String` allocations for `<= 64`-bit 2-state buses.
+    /// Eliminates per-transition heap allocations for `<= 64`-bit 2-state buses.
     U64 {
         value: u64,
         width: u8,
     },
-    /// MSB-first lowercase bit string (`0`, `1`, `x`, `z`).
-    Bits(String),
+    /// Compact 2-bit-per-bit (`00=0, 01=1, 10=X, 11=Z`) bit-vector for `> 64`-bit or
+    /// 4-state (`X`/`Z`) buses. Stored inline with zero heap allocation for `<= 64` bits.
+    Bits(PackedBits),
     Real(f64),
-    Text(String),
+    Text(Box<str>),
 }
+
+// Guard the compact enum layout (down from 32 B to 24 B via PackedBitsRepr niche + Box<str>).
+const _: () = assert!(std::mem::size_of::<SignalValueKind>() <= 24);
 
 #[inline]
 fn mask_u64_width(width: u8) -> u64 {
@@ -358,7 +966,7 @@ impl PartialEq for SignalValueKind {
             (Self::Bits(a), Self::Bits(b)) => a == b,
             (Self::U64 { value, width }, Self::Bits(bits))
             | (Self::Bits(bits), Self::U64 { value, width }) => {
-                bits.len() == usize::from(*width) && parse_u64_two_state(bits) == Some(*value)
+                bits.width() == u32::from(*width) && bits.to_u64() == Some(*value)
             }
             (Self::Real(a), Self::Real(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
@@ -368,6 +976,11 @@ impl PartialEq for SignalValueKind {
 }
 
 impl SignalValueKind {
+    /// Creates a [`SignalValueKind::Bits`] packed from an MSB-first bit string (`0`, `1`, `x`, `z`).
+    pub fn bits(raw: &str) -> Self {
+        Self::Bits(PackedBits::from_bit_str(raw))
+    }
+
     /// Creates the most compact representation for a two-state value of `width` bits.
     #[inline]
     pub fn from_u64(value: u64, width: u32) -> Self {
@@ -384,20 +997,11 @@ impl SignalValueKind {
                 width: w,
             }
         } else {
-            let mut s = String::with_capacity(width as usize);
-            for bit_i in (0..width as usize).rev() {
-                let ch = if bit_i < 64 && ((value >> bit_i) & 1) != 0 {
-                    '1'
-                } else {
-                    '0'
-                };
-                s.push(ch);
-            }
-            Self::Bits(s)
+            Self::Bits(PackedBits::from_u64(value, width))
         }
     }
 
-    /// Creates the most compact representation from a lowercase bit string normalized to `target_width`.
+    /// Creates the most compact representation from a bit string normalized to `target_width`.
     pub fn from_bit_str(raw: &str, target_width: u32) -> Self {
         let width = target_width.max(1) as usize;
         if width == 1 {
@@ -417,7 +1021,7 @@ impl SignalValueKind {
                 };
             }
         }
-        Self::Bits(normalize_bit_width(raw, width))
+        Self::Bits(PackedBits::from_bit_str_normalized(raw, width))
     }
 
     /// Extracts a single bit at `bit_pos` (`0` = LSB) without heap allocations.
@@ -436,16 +1040,7 @@ impl SignalValueKind {
                     Some(BitState::Zero)
                 }
             }
-            Self::Bits(bits) => {
-                let bytes = bits.as_bytes();
-                if bit_pos < bytes.len() {
-                    Some(BitState::from_char(
-                        bytes[bytes.len() - 1 - bit_pos] as char,
-                    ))
-                } else {
-                    Some(BitState::Zero)
-                }
-            }
+            Self::Bits(bits) => Some(bits.bit_at(bit_pos)),
             Self::Real(_) | Self::Text(_) => None,
         }
     }
@@ -455,7 +1050,7 @@ impl SignalValueKind {
         match self {
             Self::Bit(BitState::X) => true,
             Self::U64 { .. } => false,
-            Self::Bits(bits) => bits.bytes().any(|b| !matches!(b, b'0' | b'1' | b'z')),
+            Self::Bits(bits) => bits.has_x(),
             _ => false,
         }
     }
@@ -465,7 +1060,7 @@ impl SignalValueKind {
         match self {
             Self::Bit(BitState::Z) => true,
             Self::U64 { .. } => false,
-            Self::Bits(bits) => !bits.is_empty() && bits.bytes().all(|b| b == b'z'),
+            Self::Bits(bits) => bits.is_all_z(),
             _ => false,
         }
     }
@@ -475,7 +1070,7 @@ impl SignalValueKind {
         match self {
             Self::Bit(BitState::Z) => true,
             Self::U64 { .. } => false,
-            Self::Bits(bits) => bits.bytes().any(|b| b == b'z'),
+            Self::Bits(bits) => bits.has_z(),
             _ => false,
         }
     }
@@ -484,7 +1079,7 @@ impl SignalValueKind {
     pub fn is_two_state(&self) -> bool {
         match self {
             Self::Bit(BitState::Zero | BitState::One) | Self::U64 { .. } | Self::Real(_) => true,
-            Self::Bits(bits) => bits.bytes().all(|b| matches!(b, b'0' | b'1')),
+            Self::Bits(bits) => bits.is_two_state(),
             _ => false,
         }
     }
@@ -495,25 +1090,7 @@ impl SignalValueKind {
             Self::Bit(BitState::Zero) => Some(0),
             Self::Bit(BitState::One) => Some(1),
             Self::U64 { value, .. } => Some(*value),
-            Self::Bits(bits) => {
-                if bits.is_empty() {
-                    return None;
-                }
-                if bits.len() <= 64 {
-                    return parse_u64_two_state(bits);
-                }
-                if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
-                    return None;
-                }
-                let trimmed = bits.trim_start_matches('0');
-                if trimmed.is_empty() {
-                    Some(0)
-                } else if trimmed.len() <= 64 {
-                    parse_u64_two_state(trimmed)
-                } else {
-                    None
-                }
-            }
+            Self::Bits(bits) => bits.to_u64(),
             _ => None,
         }
     }
@@ -531,29 +1108,7 @@ impl SignalValueKind {
                 }
             }
             Self::Real(v) => Some(*v),
-            Self::Bits(bits) => {
-                if bits.is_empty() {
-                    return None;
-                }
-                if bits.len() <= 64 {
-                    let raw = parse_u64_two_state(bits)?;
-                    return if signed {
-                        Some(sign_extend_u64(raw, bits.len() as u8) as f64)
-                    } else {
-                        Some(raw as f64)
-                    };
-                }
-                if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
-                    return None;
-                }
-                if signed {
-                    let val = parse_signed_bigint(bits)?;
-                    val.to_string().parse::<f64>().ok()
-                } else {
-                    let val = BigUint::parse_bytes(bits.as_bytes(), 2)?;
-                    val.to_string().parse::<f64>().ok()
-                }
-            }
+            Self::Bits(bits) => bits.to_f64(signed),
             _ => None,
         }
     }
@@ -564,8 +1119,8 @@ impl SignalValueKind {
             Self::Bit(bit) => bit.as_str().to_owned(),
             Self::U64 { value, width } => format_u64(*value, *width, radix, signed),
             Self::Real(value) => format!("{value:.4}"),
-            Self::Text(text) => text.clone(),
-            Self::Bits(bits) => format_bits(bits, radix, signed),
+            Self::Text(text) => text.to_string(),
+            Self::Bits(bits) => bits.format(radix, signed),
         }
     }
 
@@ -594,14 +1149,15 @@ impl SignalValueKind {
                 Self::Bit(BitState::One) => *target == BigUint::from(1u8),
                 Self::U64 { value, .. } => u64::try_from(target).is_ok_and(|t| t == *value),
                 Self::Bits(bits) => {
-                    if bits.is_empty() || !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+                    if bits.is_empty() || !bits.is_two_state() {
                         return false;
                     }
-                    if bits.len() <= 64 {
-                        return parse_u64_two_state(bits)
+                    if bits.width() <= 64 {
+                        return bits
+                            .to_u64()
                             .is_some_and(|v| u64::try_from(target).is_ok_and(|t| t == v));
                     }
-                    BigUint::parse_bytes(bits.as_bytes(), 2).as_ref() == Some(target)
+                    bits.to_biguint().as_ref() == Some(target)
                 }
                 Self::Real(v) => target.to_string().parse::<f64>().ok() == Some(*v),
                 Self::Bit(_) | Self::Text(_) => false,
@@ -619,13 +1175,13 @@ impl SignalValueKind {
                     i64::try_from(target).is_ok_and(|t| t == sign_extend_u64(*value, *width))
                 }
                 Self::Bits(bits) => {
-                    if bits.len() <= 64 {
-                        return parse_u64_two_state(bits).is_some_and(|v| {
+                    if bits.width() <= 64 {
+                        return bits.to_u64().is_some_and(|v| {
                             i64::try_from(target)
-                                .is_ok_and(|t| t == sign_extend_u64(v, bits.len() as u8))
+                                .is_ok_and(|t| t == sign_extend_u64(v, bits.width() as u8))
                         });
                     }
-                    parse_signed_bigint(bits).as_ref() == Some(target)
+                    bits.to_signed_bigint().as_ref() == Some(target)
                 }
                 Self::Real(v) => target.to_string().parse::<f64>().ok() == Some(*v),
                 Self::Bit(_) | Self::Text(_) => false,
@@ -662,14 +1218,27 @@ impl SignalValueKind {
                     if w <= 64 {
                         parse_u64_two_state(pattern).is_some_and(|p| p == *value)
                     } else {
-                        let own = format_u64_bin(*value, *width);
-                        normalize_bit_width(&own, w) == normalize_bit_width(pattern, w)
+                        let pat_bytes = pattern.as_bytes();
+                        let pat_len = pat_bytes.len();
+                        for lsb_i in 0..w {
+                            let pat_bit = if lsb_i < pat_len {
+                                BitState::from_char(pat_bytes[pat_len - 1 - lsb_i] as char)
+                            } else {
+                                BitState::Zero
+                            };
+                            let own_bit = if lsb_i < 64 && ((value >> lsb_i) & 1) != 0 {
+                                BitState::One
+                            } else {
+                                BitState::Zero
+                            };
+                            if own_bit != pat_bit {
+                                return false;
+                            }
+                        }
+                        true
                     }
                 }
-                Self::Bits(bits) => {
-                    let width = bits.len().max(pattern.len());
-                    normalize_bit_width(bits, width) == normalize_bit_width(pattern, width)
-                }
+                Self::Bits(bits) => bits.matches_bit_pattern(pattern),
                 _ => false,
             },
             ValueSearchQuery::Text(needle) => match self {
@@ -1000,9 +1569,16 @@ enum BlockValues {
     U32 { width: u8, data: Vec<u32> },
     /// 33..=64-bit two-state values (8 B/transition).
     U64 { width: u8, data: Vec<u64> },
+    /// Uniform-width `> 64`-bit or 4-state (`X`/`Z`) multi-bit values packed into a single
+    /// contiguous byte buffer at exact 2 bits per logic bit (`00=0, 01=1, 10=X, 11=Z`, LSB-first).
+    Packed4State {
+        width: u32,
+        bytes_per_val: usize,
+        data: Vec<u8>,
+    },
     /// IEEE-754 real values (8 B/transition).
     Real(Vec<f64>),
-    /// Fallback for >64-bit, 4-state multi-bit, text, or mixed-variant blocks.
+    /// Fallback for text, empty, or mixed-width/mixed-variant blocks.
     Generic(Vec<SignalValueKind>),
 }
 
@@ -1038,56 +1614,96 @@ impl BlockValues {
                 if all_bit {
                     let mut data = vec![0u8; len.div_ceil(4)];
                     for (i, t) in transitions.iter().enumerate() {
-                        let code: u8 = match t.value {
-                            SignalValueKind::Bit(BitState::Zero) => 0,
-                            SignalValueKind::Bit(BitState::One) => 1,
-                            SignalValueKind::Bit(BitState::X) => 2,
-                            SignalValueKind::Bit(BitState::Z) => 3,
-                            _ => 2,
+                        let code = match t.value {
+                            SignalValueKind::Bit(b) => b.code(),
+                            _ => BitState::X.code(),
                         };
                         data[i >> 2] |= code << ((i & 3) * 2);
                     }
                     return Self::Bit4 { data, len };
                 }
             }
-            SignalValueKind::U64 { width, .. } => {
-                let w = *width;
-                let all_same_u64 = transitions
-                    .iter()
-                    .all(|t| matches!(t.value, SignalValueKind::U64 { width: tw, .. } if tw == w));
-                if all_same_u64 {
-                    if w <= 8 {
-                        let mut data = Vec::with_capacity(len);
-                        for t in &transitions {
-                            if let SignalValueKind::U64 { value, .. } = t.value {
-                                data.push(value as u8);
+            SignalValueKind::U64 { .. } | SignalValueKind::Bits(_) => {
+                let target_width = match &transitions[0].value {
+                    SignalValueKind::U64 { width, .. } => u32::from(*width),
+                    SignalValueKind::Bits(bits) => bits.width(),
+                    _ => 0,
+                };
+                if target_width >= 2 {
+                    let mut all_same_width = true;
+                    let mut all_two_state_u64 = target_width <= 64;
+                    for t in &transitions {
+                        match &t.value {
+                            SignalValueKind::U64 { width, .. }
+                                if u32::from(*width) == target_width => {}
+                            SignalValueKind::Bits(bits) if bits.width() == target_width => {
+                                if all_two_state_u64 && !bits.is_two_state() {
+                                    all_two_state_u64 = false;
+                                }
+                            }
+                            _ => {
+                                all_same_width = false;
+                                all_two_state_u64 = false;
+                                break;
                             }
                         }
-                        return Self::U8 { width: w, data };
-                    } else if w <= 16 {
-                        let mut data = Vec::with_capacity(len);
-                        for t in &transitions {
-                            if let SignalValueKind::U64 { value, .. } = t.value {
-                                data.push(value as u16);
+                    }
+                    if all_same_width && all_two_state_u64 {
+                        let w = target_width as u8;
+                        if w <= 8 {
+                            let mut data = Vec::with_capacity(len);
+                            for t in &transitions {
+                                if let Some(value) = t.value.to_u64() {
+                                    data.push(value as u8);
+                                }
+                            }
+                            return Self::U8 { width: w, data };
+                        } else if w <= 16 {
+                            let mut data = Vec::with_capacity(len);
+                            for t in &transitions {
+                                if let Some(value) = t.value.to_u64() {
+                                    data.push(value as u16);
+                                }
+                            }
+                            return Self::U16 { width: w, data };
+                        } else if w <= 32 {
+                            let mut data = Vec::with_capacity(len);
+                            for t in &transitions {
+                                if let Some(value) = t.value.to_u64() {
+                                    data.push(value as u32);
+                                }
+                            }
+                            return Self::U32 { width: w, data };
+                        } else {
+                            let mut data = Vec::with_capacity(len);
+                            for t in &transitions {
+                                if let Some(value) = t.value.to_u64() {
+                                    data.push(value);
+                                }
+                            }
+                            return Self::U64 { width: w, data };
+                        }
+                    }
+                    if all_same_width {
+                        let bytes_per_val = packed_byte_len(target_width);
+                        let mut data = vec![0u8; len.saturating_mul(bytes_per_val)];
+                        for (i, t) in transitions.iter().enumerate() {
+                            let dst = &mut data[i * bytes_per_val..(i + 1) * bytes_per_val];
+                            match &t.value {
+                                SignalValueKind::U64 { value, .. } => {
+                                    write_u64_to_packed_slice(*value, target_width, dst);
+                                }
+                                SignalValueKind::Bits(bits) => {
+                                    dst.copy_from_slice(bits.as_packed_bytes());
+                                }
+                                _ => {}
                             }
                         }
-                        return Self::U16 { width: w, data };
-                    } else if w <= 32 {
-                        let mut data = Vec::with_capacity(len);
-                        for t in &transitions {
-                            if let SignalValueKind::U64 { value, .. } = t.value {
-                                data.push(value as u32);
-                            }
-                        }
-                        return Self::U32 { width: w, data };
-                    } else {
-                        let mut data = Vec::with_capacity(len);
-                        for t in &transitions {
-                            if let SignalValueKind::U64 { value, .. } = t.value {
-                                data.push(value);
-                            }
-                        }
-                        return Self::U64 { width: w, data };
+                        return Self::Packed4State {
+                            width: target_width,
+                            bytes_per_val,
+                            data,
+                        };
                     }
                 }
             }
@@ -1122,6 +1738,11 @@ impl BlockValues {
             Self::U16 { data, .. } => data.len(),
             Self::U32 { data, .. } => data.len(),
             Self::U64 { data, .. } => data.len(),
+            Self::Packed4State {
+                bytes_per_val,
+                data,
+                ..
+            } => data.len() / (*bytes_per_val).max(1),
             Self::Real(data) => data.len(),
             Self::Generic(data) => data.len(),
         }
@@ -1143,12 +1764,7 @@ impl BlockValues {
             }
             Self::Bit4 { data, .. } => {
                 let code = (data[idx >> 2] >> ((idx & 3) * 2)) & 3;
-                SignalValueKind::Bit(match code {
-                    0 => BitState::Zero,
-                    1 => BitState::One,
-                    2 => BitState::X,
-                    _ => BitState::Z,
-                })
+                SignalValueKind::Bit(BitState::from_code(code))
             }
             Self::U8 { width, data } => SignalValueKind::U64 {
                 value: u64::from(data[idx]),
@@ -1166,6 +1782,24 @@ impl BlockValues {
                 value: data[idx],
                 width: *width,
             },
+            Self::Packed4State {
+                width,
+                bytes_per_val,
+                data,
+            } => {
+                let base = idx * bytes_per_val;
+                let slice = &data[base..base + bytes_per_val];
+                if *width <= 64
+                    && let Some(val) = packed_slice_to_u64(*width, slice)
+                {
+                    SignalValueKind::U64 {
+                        value: val,
+                        width: *width as u8,
+                    }
+                } else {
+                    SignalValueKind::Bits(PackedBits::from_packed_slice(*width, slice))
+                }
+            }
             Self::Real(data) => SignalValueKind::Real(data[idx]),
             Self::Generic(data) => data[idx].clone(),
         })
@@ -1177,6 +1811,27 @@ impl BlockValues {
             return false;
         }
         match self {
+            Self::Packed4State {
+                width,
+                bytes_per_val,
+                data,
+            } => {
+                let base = idx * bytes_per_val;
+                let slice = &data[base..base + bytes_per_val];
+                match other {
+                    SignalValueKind::U64 {
+                        value,
+                        width: other_width,
+                    } => {
+                        u32::from(*other_width) == *width
+                            && packed_slice_to_u64(*width, slice) == Some(*value)
+                    }
+                    SignalValueKind::Bits(bits) => {
+                        bits.width() == *width && bits.as_packed_bytes() == slice
+                    }
+                    _ => false,
+                }
+            }
             Self::Generic(data) => &data[idx] == other,
             _ => self.get(idx).is_some_and(|v| &v == other),
         }
@@ -1196,40 +1851,48 @@ impl BlockValues {
                 }
             }),
             Self::Bit4 { data, .. } => {
-                (bit_pos == 0).then(|| match (data[idx >> 2] >> ((idx & 3) * 2)) & 3 {
-                    0 => BitState::Zero,
-                    1 => BitState::One,
-                    2 => BitState::X,
-                    _ => BitState::Z,
-                })
+                (bit_pos == 0).then(|| BitState::from_code((data[idx >> 2] >> ((idx & 3) * 2)) & 3))
             }
             Self::U8 { width, data } => {
                 if bit_pos >= usize::from(*width) {
-                    return None;
+                    return Some(BitState::Zero);
                 }
                 let bit = ((u64::from(data[idx]) >> bit_pos) & 1) != 0;
                 Some(if bit { BitState::One } else { BitState::Zero })
             }
             Self::U16 { width, data } => {
                 if bit_pos >= usize::from(*width) {
-                    return None;
+                    return Some(BitState::Zero);
                 }
                 let bit = ((u64::from(data[idx]) >> bit_pos) & 1) != 0;
                 Some(if bit { BitState::One } else { BitState::Zero })
             }
             Self::U32 { width, data } => {
                 if bit_pos >= usize::from(*width) {
-                    return None;
+                    return Some(BitState::Zero);
                 }
                 let bit = ((u64::from(data[idx]) >> bit_pos) & 1) != 0;
                 Some(if bit { BitState::One } else { BitState::Zero })
             }
             Self::U64 { width, data } => {
                 if bit_pos >= usize::from(*width) {
-                    return None;
+                    return Some(BitState::Zero);
                 }
                 let bit = ((data[idx] >> bit_pos) & 1) != 0;
                 Some(if bit { BitState::One } else { BitState::Zero })
+            }
+            Self::Packed4State {
+                width,
+                bytes_per_val,
+                data,
+            } => {
+                if bit_pos < *width as usize {
+                    let base = idx * bytes_per_val;
+                    let code = (data[base + (bit_pos >> 2)] >> ((bit_pos & 3) * 2)) & 3;
+                    Some(BitState::from_code(code))
+                } else {
+                    Some(BitState::Zero)
+                }
             }
             Self::Real(_) => None,
             Self::Generic(data) => data[idx].bit_at(bit_pos),
@@ -1280,6 +1943,26 @@ impl BlockValues {
                     v as f64
                 })
             }
+            Self::Packed4State {
+                width,
+                bytes_per_val,
+                data,
+            } => {
+                let base = idx * bytes_per_val;
+                let slice = &data[base..base + bytes_per_val];
+                if !packed_slice_is_two_state(slice) {
+                    return None;
+                }
+                if *width <= 64 {
+                    let raw = packed_slice_to_u64(*width, slice)?;
+                    return Some(if signed {
+                        sign_extend_u64(raw, *width as u8) as f64
+                    } else {
+                        raw as f64
+                    });
+                }
+                PackedBits::from_packed_slice(*width, slice).to_f64(signed)
+            }
             Self::Real(data) => Some(data[idx]),
             Self::Generic(data) => data[idx].to_f64(signed),
         }
@@ -1310,8 +1993,10 @@ impl BlockValues {
     #[inline]
     fn heap_bytes(&self) -> usize {
         match self {
-            Self::Bit2 { data, .. } | Self::Bit4 { data, .. } => data.len(),
-            Self::U8 { data, .. } => data.len(),
+            Self::Bit2 { data, .. }
+            | Self::Bit4 { data, .. }
+            | Self::U8 { data, .. }
+            | Self::Packed4State { data, .. } => data.len(),
             Self::U16 { data, .. } => data.len() * std::mem::size_of::<u16>(),
             Self::U32 { data, .. } => data.len() * std::mem::size_of::<u32>(),
             Self::U64 { data, .. } => data.len() * std::mem::size_of::<u64>(),
@@ -1321,7 +2006,8 @@ impl BlockValues {
                 let extra: usize = data
                     .iter()
                     .map(|v| match v {
-                        SignalValueKind::Bits(s) | SignalValueKind::Text(s) => s.capacity(),
+                        SignalValueKind::Bits(bits) => bits.heap_bytes(),
+                        SignalValueKind::Text(s) => s.len(),
                         _ => 0,
                     })
                     .sum();
@@ -1518,12 +2204,19 @@ impl LazySignalTrack {
     #[inline]
     fn data(&self) -> &WaveTransitionsData {
         self.loaded.get_or_init(|| {
-            // OnceLock guarantees this initializer runs at most once; taking the
-            // Arc releases the shared wellen backend once all lazy signals load.
-            let source = self.source.lock().unwrap_or_else(|e| e.into_inner()).take();
-            source
+            // OnceLock guarantees this initializer runs at most once on success;
+            // clearing the Arc after decoding releases the shared wellen backend
+            // once all lazy signals load while staying retry-safe on unwind.
+            let source = self
+                .source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let decoded = source
                 .map(|src| src.decode_one(self.signal_ref, self.bits))
-                .unwrap_or_default()
+                .unwrap_or_default();
+            *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            decoded
         })
     }
 }
@@ -1661,8 +2354,19 @@ impl BitSliceTrack {
 
     #[inline]
     fn bit_at(&self, idx: usize, bit_pos: usize) -> Option<BitState> {
-        if bit_pos >= self.width as usize {
+        if idx >= self.parent.len() {
             return None;
+        }
+        if self.width <= 1 {
+            return (bit_pos == 0)
+                .then(|| self.parent.bit_at(idx, self.lsb as usize))
+                .flatten();
+        }
+        if bit_pos >= self.width as usize {
+            return self
+                .parent
+                .bit_at(idx, self.lsb as usize)
+                .map(|_| BitState::Zero);
         }
         self.parent.bit_at(idx, self.lsb as usize + bit_pos)
     }
@@ -1673,6 +2377,16 @@ impl BitSliceTrack {
     }
 
     fn summarize_range(&self, start_idx: usize, end_idx: usize) -> Option<TransitionRangeSummary> {
+        self.summarize_range_impl(start_idx, end_idx, false)
+    }
+
+    fn summarize_range_impl(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        exact_all: bool,
+    ) -> Option<TransitionRangeSummary> {
+        const EXACT_SCAN_LIMIT: usize = 4_096;
         let parent_len = self.parent.len();
         let start = start_idx.min(parent_len);
         let end = end_idx.min(parent_len);
@@ -1710,35 +2424,63 @@ impl BitSliceTrack {
                     has_invalid_numeric: false,
                 });
             }
-            // Bits inside this slice toggled; compute tight numeric bounds for reasonable spans
-            // and use bit-mask envelope + strided samples for huge ranges.
+            // Bits inside this slice toggled; bits_or/bits_and/has_x/has_z are exact from
+            // `parent_summary`. Compute exact numeric bounds (skipping constant 1,024-entry
+            // blocks in O(1)) for exact/moderate ranges, falling back to strided sampling
+            // for numeric min/max only on huge zoomed-out ranges.
             let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut min_s, mut max_s) = (f64::INFINITY, f64::NEG_INFINITY);
-            let count = end - start;
-            let step = (count / 256).max(1);
-            let mut i = start;
-            while i < end {
-                if let Some(val) = self.extract_value(i)
-                    && let Some(raw) = val.to_u64()
-                {
-                    let u = raw as f64;
-                    let s = sign_extend_u64(raw, self.width as u8) as f64;
-                    min_u = min_u.min(u);
-                    max_u = max_u.max(u);
-                    min_s = min_s.min(s);
-                    max_s = max_s.max(s);
-                }
-                i += step;
-            }
-            if let Some(val) = self.extract_value(end - 1)
-                && let Some(raw) = val.to_u64()
-            {
+            let mut observe_raw = |raw: u64| {
                 let u = raw as f64;
                 let s = sign_extend_u64(raw, self.width as u8) as f64;
                 min_u = min_u.min(u);
                 max_u = max_u.max(u);
                 min_s = min_s.min(s);
                 max_s = max_s.max(s);
+            };
+            let count = end - start;
+            if exact_all || count <= EXACT_SCAN_LIMIT {
+                let mut cursor = start;
+                while cursor < end {
+                    let block_end = ((cursor / TRANSITION_BLOCK_SIZE) + 1) * TRANSITION_BLOCK_SIZE;
+                    let chunk_end = block_end.min(end);
+                    if chunk_end - cursor >= 64
+                        && let Some(cs) = self.parent.summarize_index_range(cursor, chunk_end)
+                        && cs.has_exact_u64_bits
+                    {
+                        let c_or = (cs.bits_or >> self.lsb) & mask;
+                        let c_and = (cs.bits_and >> self.lsb) & mask;
+                        if c_or == c_and {
+                            observe_raw(c_or);
+                            cursor = chunk_end;
+                            continue;
+                        }
+                    }
+                    for i in cursor..chunk_end {
+                        if let Some(val) = self.extract_value(i)
+                            && let Some(raw) = val.to_u64()
+                        {
+                            observe_raw(raw);
+                        }
+                    }
+                    cursor = chunk_end;
+                }
+            } else {
+                let step = (count / 256).max(1);
+                let mut i = start;
+                while i < end {
+                    if let Some(val) = self.extract_value(i)
+                        && let Some(raw) = val.to_u64()
+                    {
+                        observe_raw(raw);
+                    }
+                    i += step;
+                }
+                if let Some(val) = self.extract_value(end - 1)
+                    && let Some(raw) = val.to_u64()
+                {
+                    observe_raw(raw);
+                }
             }
             return Some(TransitionRangeSummary {
                 start_time_ps: parent_summary.start_time_ps,
@@ -1763,18 +2505,33 @@ impl BitSliceTrack {
         let first_time = self.parent.time_at(start)?;
         let mut acc = TransitionRangeSummary::from_parts(first_time, &first_val);
         let count = end - start;
-        let step = (count / 256).max(1);
-        let mut i = start + step;
-        while i < end {
-            if let (Some(t), Some(v)) = (self.parent.time_at(i), self.extract_value(i)) {
+        if exact_all || count <= EXACT_SCAN_LIMIT {
+            for i in (start + 1)..end {
+                if let (Some(t), Some(v)) = (self.parent.time_at(i), self.extract_value(i)) {
+                    acc.merge_parts(t, &v);
+                }
+            }
+        } else {
+            // Bounded sampling for huge ranges: never claim exact bit summaries or
+            // absence of X/Z/invalid states from strided samples.
+            let step = (count / 256).max(1);
+            let mut i = start + step;
+            while i < end {
+                if let (Some(t), Some(v)) = (self.parent.time_at(i), self.extract_value(i)) {
+                    acc.merge_parts(t, &v);
+                }
+                i += step;
+            }
+            if end - 1 > start
+                && let (Some(t), Some(v)) =
+                    (self.parent.time_at(end - 1), self.extract_value(end - 1))
+            {
                 acc.merge_parts(t, &v);
             }
-            i += step;
-        }
-        if end - 1 > start
-            && let (Some(t), Some(v)) = (self.parent.time_at(end - 1), self.extract_value(end - 1))
-        {
-            acc.merge_parts(t, &v);
+            acc.has_exact_u64_bits = false;
+            acc.has_x |= parent_summary.has_x;
+            acc.has_z |= parent_summary.has_z;
+            acc.has_invalid_numeric |= parent_summary.has_invalid_numeric;
         }
         acc.start_time_ps = parent_summary.start_time_ps;
         acc.end_time_ps = parent_summary.end_time_ps;
@@ -1785,7 +2542,7 @@ impl BitSliceTrack {
     fn global_summary(&self) -> Option<TransitionRangeSummary> {
         *self
             .cached_summary
-            .get_or_init(|| self.summarize_range(0, self.parent.len()))
+            .get_or_init(|| self.summarize_range_impl(0, self.parent.len(), true))
     }
 
     fn is_static(&self) -> bool {
@@ -1793,10 +2550,16 @@ impl BitSliceTrack {
         if len <= 1 {
             return true;
         }
-        if let Some(summary) = self.global_summary()
-            && summary.has_exact_u64_bits
+        // O(1) exact check when parent is <=64-bit two-state covering this slice.
+        if let Some(parent_summary) = self.parent.global_summary()
+            && parent_summary.has_exact_u64_bits
+            && self.width <= 64
+            && self.lsb.saturating_add(self.width) <= 64
         {
-            return summary.bits_or == summary.bits_and;
+            let mask = mask_u64_width(self.width as u8);
+            let slice_or = (parent_summary.bits_or >> self.lsb) & mask;
+            let slice_and = (parent_summary.bits_and >> self.lsb) & mask;
+            return slice_or == slice_and;
         }
         let Some(first) = self.extract_value(0) else {
             return true;
@@ -1817,25 +2580,15 @@ fn slice_signal_value(
     lsb: u32,
     width: u32,
 ) -> SignalValueKind {
-    let total = total_bits as usize;
-    let width_usize = width as usize;
-    let lsb_usize = lsb as usize;
     match value {
         SignalValueKind::U64 { value, .. } => {
-            let shifted = if lsb_usize >= 64 {
-                0
-            } else {
-                value >> lsb_usize
-            };
+            let shifted = if lsb >= 64 { 0 } else { value >> lsb };
             SignalValueKind::from_u64(shifted, width)
         }
-        SignalValueKind::Bits(bits) => {
-            let start = total - lsb_usize - width_usize;
-            let end = total - lsb_usize;
-            let padded = normalize_bit_width(bits, total);
-            SignalValueKind::from_bit_str(&padded[start..end], width)
+        SignalValueKind::Bits(bits) => bits.slice(total_bits, lsb, width),
+        SignalValueKind::Bit(bit) if width == 1 => {
+            SignalValueKind::Bit(if lsb == 0 { *bit } else { BitState::Zero })
         }
-        SignalValueKind::Bit(bit) if width == 1 => SignalValueKind::Bit(*bit),
         _ => SignalValueKind::Bit(BitState::X),
     }
 }
@@ -2717,15 +3470,8 @@ impl WaveSignal {
                     }
                 }
                 SignalValueKind::Bits(bits) => {
-                    let bytes = bits.as_bytes();
-                    let len = bytes.len();
                     for (bit_pos, out) in per_bit.iter_mut().enumerate() {
-                        let ch = if bit_pos < len {
-                            bytes[len - 1 - bit_pos] as char
-                        } else {
-                            '0'
-                        };
-                        let val = SignalValueKind::Bit(BitState::from_char(ch));
+                        let val = SignalValueKind::Bit(bits.bit_at(bit_pos));
                         if out.last().is_some_and(|prev| prev.value == val) {
                             continue;
                         }
@@ -2801,7 +3547,8 @@ pub struct HardwareSignalSpec {
 /// without allocating for all `<= 64`-bit signals.
 #[inline]
 pub fn extract_hardware_signal_value(words: &[u32], lsb: usize, width: u32) -> SignalValueKind {
-    let width_usize = width.max(1) as usize;
+    let width_u32 = width.max(1);
+    let width_usize = width_u32 as usize;
     if width_usize <= 1 {
         let bit = words
             .get(lsb / 32)
@@ -2834,15 +3581,17 @@ pub fn extract_hardware_signal_value(words: &[u32], lsb: usize, width: u32) -> S
         };
     }
 
-    let mut bit_str = String::with_capacity(width_usize);
-    for bit_i in (0..width_usize).rev() {
+    let mut data = vec![0u8; packed_byte_len(width_u32)];
+    for bit_i in 0..width_usize {
         let abs_bit = lsb + bit_i;
         let bit = words
             .get(abs_bit / 32)
             .is_some_and(|w| ((w >> (abs_bit % 32)) & 1) != 0);
-        bit_str.push(if bit { '1' } else { '0' });
+        if bit {
+            data[bit_i >> 2] |= 1u8 << ((bit_i & 3) * 2);
+        }
     }
-    SignalValueKind::Bits(bit_str)
+    SignalValueKind::Bits(PackedBits::from_packed_vec(width_u32, data))
 }
 
 /// Parsed, Lucid-mapped waveform ready for GUI rendering (from simulation traces or hardware captures).
@@ -4413,22 +5162,6 @@ fn slice_transitions(
     parent.slice_bits(total_bits, lsb, width)
 }
 
-fn normalize_bit_width(bits: &str, width: usize) -> String {
-    if bits.len() == width {
-        bits.to_owned()
-    } else if bits.len() < width {
-        let pad = width - bits.len();
-        let mut s = String::with_capacity(width);
-        for _ in 0..pad {
-            s.push('0');
-        }
-        s.push_str(bits);
-        s
-    } else {
-        bits[bits.len() - width..].to_owned()
-    }
-}
-
 fn decode_signal(
     wave: &wellen::simple::Waveform,
     signal_ref: SignalRef,
@@ -4443,8 +5176,13 @@ fn decode_signal(
 
 fn decode_wellen_bitvec(bv: wellen::BitVecRef<'_>, bits: u32) -> SignalValueKind {
     let target_bits = bits.max(1);
-    if target_bits == 1 && bv.width() == 1 {
-        return SignalValueKind::Bit(BitState::from_char(bv.get_bit(0).as_ascii()));
+    if target_bits == 1 {
+        let bit = if bv.width() == 0 {
+            BitState::Zero
+        } else {
+            BitState::from_char(bv.get_bit(0).as_ascii())
+        };
+        return SignalValueKind::Bit(bit);
     }
     if target_bits <= 64 {
         if let Some(bytes) = bv.be_bytes() {
@@ -4453,55 +5191,56 @@ fn decode_wellen_bitvec(bv: wellen::BitVecRef<'_>, bits: u32) -> SignalValueKind
             for &b in &bytes[start..] {
                 val = (val << 8) | u64::from(b);
             }
-            let mask = mask_u64_width(target_bits as u8);
-            val &= mask;
-            if target_bits == 1 {
-                return SignalValueKind::Bit(if (val & 1) != 0 {
-                    BitState::One
-                } else {
-                    BitState::Zero
-                });
-            }
+            val &= mask_u64_width(target_bits as u8);
             return SignalValueKind::U64 {
                 value: val,
                 width: target_bits as u8,
             };
         }
-        // Check if a 4-state/9-state BitVec actually contains only 0/1 bits so we can
-        // still avoid per-transition String allocation.
+        // Single pass packs 4-state bits inline while checking if the value is purely 2-state.
         let bv_w = bv.width().min(target_bits);
         let mut val = 0u64;
         let mut all_two_state = true;
+        let mut inline_bytes = [0u8; 16];
         for bit_i in 0..bv_w {
-            match bv.get_bit(bit_i).as_ascii() {
-                '0' => {}
-                '1' => val |= 1u64 << bit_i,
-                _ => {
-                    all_two_state = false;
-                    break;
-                }
+            let bit = BitState::from_char(bv.get_bit(bit_i).as_ascii());
+            inline_bytes[(bit_i as usize) >> 2] |= bit.code() << ((bit_i & 3) * 2);
+            match bit {
+                BitState::Zero => {}
+                BitState::One => val |= 1u64 << bit_i,
+                BitState::X | BitState::Z => all_two_state = false,
             }
         }
-        if all_two_state {
-            if target_bits == 1 {
-                return SignalValueKind::Bit(if (val & 1) != 0 {
-                    BitState::One
-                } else {
-                    BitState::Zero
-                });
-            }
-            return SignalValueKind::U64 {
+        return if all_two_state {
+            SignalValueKind::U64 {
                 value: val,
                 width: target_bits as u8,
-            };
+            }
+        } else {
+            SignalValueKind::Bits(PackedBits::from_inline(target_bits as u8, inline_bytes))
+        };
+    }
+
+    let mut packed = vec![0u8; packed_byte_len(target_bits)];
+    if let Some(be_bytes) = bv.be_bytes() {
+        for (byte_idx, &b) in be_bytes.iter().rev().enumerate() {
+            let dst_lo = byte_idx * 2;
+            if dst_lo >= packed.len() {
+                break;
+            }
+            packed[dst_lo] = EXPAND_NIBBLE_2BIT[(b & 0x0F) as usize];
+            if dst_lo + 1 < packed.len() {
+                packed[dst_lo + 1] = EXPAND_NIBBLE_2BIT[((b >> 4) & 0x0F) as usize];
+            }
+        }
+    } else {
+        let bv_w = bv.width().min(target_bits);
+        for bit_i in 0..bv_w {
+            let code = BitState::from_char(bv.get_bit(bit_i).as_ascii()).code();
+            packed[(bit_i as usize) >> 2] |= code << ((bit_i & 3) * 2);
         }
     }
-    let raw = bv.bit_string().to_ascii_lowercase();
-    if target_bits == 1 && raw.len() == 1 {
-        SignalValueKind::Bit(BitState::from_char(raw.chars().next().unwrap_or('x')))
-    } else {
-        SignalValueKind::Bits(normalize_bit_width(&raw, target_bits as usize))
-    }
+    SignalValueKind::Bits(PackedBits::from_packed_vec(target_bits, packed))
 }
 
 fn decode_wellen_signal(signal: &Signal, bits: u32, time_table_ps: &[u64]) -> WaveTransitions {
@@ -4521,7 +5260,7 @@ fn decode_wellen_signal_data(
         let value = match value_ref {
             SignalValueRef::BitVec(bv) => decode_wellen_bitvec(bv, bits),
             SignalValueRef::Real(r) => SignalValueKind::Real(r),
-            SignalValueRef::String(s) => SignalValueKind::Text(s.to_owned()),
+            SignalValueRef::String(s) => SignalValueKind::Text(s.into()),
             SignalValueRef::Event => SignalValueKind::Bit(BitState::One),
         };
         if let Some(last) = transitions.last_mut() {
@@ -4655,32 +5394,6 @@ fn group_is_empty(group: &WaveGroup) -> bool {
     group.signals.is_empty() && group.subgroups.iter().all(group_is_empty)
 }
 
-fn parse_signed_bigint(bits: &str) -> Option<BigInt> {
-    if bits.is_empty() || !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
-        return None;
-    }
-    let unsigned = BigUint::parse_bytes(bits.as_bytes(), 2)?;
-    if bits.starts_with('1') {
-        let modulus = BigInt::from(1u8) << bits.len();
-        Some(BigInt::from_biguint(Sign::Plus, unsigned) - modulus)
-    } else {
-        Some(BigInt::from_biguint(Sign::Plus, unsigned))
-    }
-}
-
-fn format_u64_bin(value: u64, width: u8) -> String {
-    let w = usize::from(width.max(1));
-    let mut out = String::with_capacity(w);
-    for bit_i in (0..w).rev() {
-        out.push(if ((value >> bit_i) & 1) != 0 {
-            '1'
-        } else {
-            '0'
-        });
-    }
-    out
-}
-
 fn format_u64_hex(value: u64, width: u8) -> String {
     let nibbles = usize::from(width.max(1)).div_ceil(4);
     let mut out = String::with_capacity(nibbles + 2);
@@ -4747,120 +5460,6 @@ fn format_u64(value: u64, width: u8, radix: ValueRadix, default_signed: bool) ->
             }
         }
     }
-}
-
-fn format_bits(bits: &str, radix: ValueRadix, default_signed: bool) -> String {
-    if bits.is_empty() {
-        return String::new();
-    }
-    if bits.len() <= 64
-        && let Some(val) = parse_u64_two_state(bits)
-    {
-        return format_u64(val, bits.len() as u8, radix, default_signed);
-    }
-    let all_zero_one = bits.bytes().all(|b| matches!(b, b'0' | b'1'));
-    match radix {
-        ValueRadix::Binary => format!("0b{bits}"),
-        ValueRadix::Hex => format_hex(bits),
-        ValueRadix::UnsignedDec => {
-            if all_zero_one {
-                BigUint::parse_bytes(bits.as_bytes(), 2)
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| format_hex(bits))
-            } else {
-                format_hex(bits)
-            }
-        }
-        ValueRadix::SignedDec => {
-            if all_zero_one {
-                parse_signed_bigint(bits)
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| format_hex(bits))
-            } else {
-                format_hex(bits)
-            }
-        }
-        ValueRadix::Analog => {
-            if all_zero_one {
-                if default_signed {
-                    parse_signed_bigint(bits)
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| format_hex(bits))
-                } else {
-                    BigUint::parse_bytes(bits.as_bytes(), 2)
-                        .map(|v| v.to_string())
-                        .unwrap_or_else(|| format_hex(bits))
-                }
-            } else {
-                format_hex(bits)
-            }
-        }
-        ValueRadix::Ascii => {
-            if !all_zero_one || bits.len() < 8 {
-                return format_hex(bits);
-            }
-            let padded_len = bits.len().div_ceil(8) * 8;
-            let padded = normalize_bit_width(bits, padded_len);
-            let mut text = String::new();
-            for chunk in padded.as_bytes().chunks(8) {
-                let s = std::str::from_utf8(chunk).unwrap_or("00000000");
-                let byte = u8::from_str_radix(s, 2).unwrap_or(0);
-                if byte.is_ascii_graphic() || byte == b' ' {
-                    text.push(byte as char);
-                } else {
-                    text.push('.');
-                }
-            }
-            format!("\"{text}\"")
-        }
-        ValueRadix::Enum => {
-            if all_zero_one && bits.len() <= 4 {
-                BigUint::parse_bytes(bits.as_bytes(), 2)
-                    .map(|v| v.to_string())
-                    .unwrap_or_else(|| format_hex(bits))
-            } else {
-                format_hex(bits)
-            }
-        }
-    }
-}
-
-fn format_hex(bits: &str) -> String {
-    let nibble_count = bits.len().div_ceil(4);
-    let pad = nibble_count * 4 - bits.len();
-    let pad_char = if pad > 0 && bits[..bits.len().min(4 - pad)].bytes().all(|b| b == b'z') {
-        'z'
-    } else {
-        '0'
-    };
-    let mut padded = String::with_capacity(nibble_count * 4);
-    for _ in 0..pad {
-        padded.push(pad_char);
-    }
-    padded.push_str(bits);
-
-    let mut out = String::with_capacity(nibble_count + 2);
-    out.push_str("0x");
-    for chunk in padded.as_bytes().chunks(4) {
-        if chunk.iter().any(|&b| !matches!(b, b'0' | b'1' | b'z')) {
-            out.push('X');
-        } else if chunk.iter().all(|&b| b == b'z') {
-            out.push('Z');
-        } else if chunk.contains(&b'z') {
-            out.push('z');
-        } else {
-            let mut val = 0u8;
-            for &b in chunk {
-                val = (val << 1) | u8::from(b == b'1');
-            }
-            let ch = match val {
-                0..=9 => (b'0' + val) as char,
-                _ => (b'A' + (val - 10)) as char,
-            };
-            out.push(ch);
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -5090,7 +5689,7 @@ b0011 %
 
     #[test]
     fn formats_two_state_bits_across_hex_dec_signed_and_binary() {
-        let val = SignalValueKind::Bits("11111011".to_owned());
+        let val = SignalValueKind::bits("11111011");
         assert_eq!(val.format(ValueRadix::Hex, false), "0xFB");
         assert_eq!(val.format(ValueRadix::UnsignedDec, false), "251");
         assert_eq!(val.format(ValueRadix::SignedDec, true), "-5");
@@ -5099,29 +5698,29 @@ b0011 %
         assert_eq!(val.format(ValueRadix::Analog, true), "-5");
 
         // >64-bit hex value (72 bits = 18 nibbles).
-        let wide = SignalValueKind::Bits(format!("1010{}", "0".repeat(64) + "1101"));
+        let wide = SignalValueKind::bits(&format!("1010{}", "0".repeat(64) + "1101"));
         assert_eq!(wide.format(ValueRadix::Hex, false), "0xA0000000000000000D");
     }
 
     #[test]
     fn formats_ascii_bit_strings() {
-        let ascii = SignalValueKind::Bits("0100100001101001".to_owned());
+        let ascii = SignalValueKind::bits("0100100001101001");
         assert_eq!(ascii.format(ValueRadix::Ascii, false), "\"Hi\"");
 
         // Non-printable bytes become `.`, and spaces stay visible.
-        let non_printable = SignalValueKind::Bits("000000000010000001111111".to_owned());
+        let non_printable = SignalValueKind::bits("000000000010000001111111");
         assert_eq!(non_printable.format(ValueRadix::Ascii, false), "\". .\"");
 
         // <8-bit values or four-state values fall back to hex.
-        let narrow = SignalValueKind::Bits("0101".to_owned());
+        let narrow = SignalValueKind::bits("0101");
         assert_eq!(narrow.format(ValueRadix::Ascii, false), "0x5");
-        let unknown = SignalValueKind::Bits("01001000xxxxxxxx".to_owned());
+        let unknown = SignalValueKind::bits("01001000xxxxxxxx");
         assert_eq!(unknown.format(ValueRadix::Ascii, false), "0x48XX");
     }
 
     #[test]
     fn detects_and_formats_four_state_x_and_z_values() {
-        let unknown = SignalValueKind::Bits("0101xxxx".to_owned());
+        let unknown = SignalValueKind::bits("0101xxxx");
         assert!(unknown.has_x());
         assert!(!unknown.has_z());
         assert!(!unknown.is_all_z());
@@ -5131,7 +5730,7 @@ b0011 %
         assert_eq!(unknown.format(ValueRadix::SignedDec, true), "0x5X");
         assert_eq!(unknown.format(ValueRadix::Analog, false), "0x5X");
 
-        let high_z = SignalValueKind::Bits("zzzzzzzz".to_owned());
+        let high_z = SignalValueKind::bits("zzzzzzzz");
         assert!(!high_z.has_x());
         assert!(high_z.has_z());
         assert!(high_z.is_all_z());
@@ -5139,7 +5738,7 @@ b0011 %
         assert_eq!(high_z.format(ValueRadix::Hex, false), "0xZZ");
 
         // Partial-Z nibble formats as lowercase `z`; mixed `xz` nibble formats as `X`.
-        let partial_and_mixed = SignalValueKind::Bits("01z0xz01".to_owned());
+        let partial_and_mixed = SignalValueKind::bits("01z0xz01");
         assert!(partial_and_mixed.has_x());
         assert!(partial_and_mixed.has_z());
         assert!(!partial_and_mixed.is_all_z());
@@ -5182,20 +5781,20 @@ b0011 %
         assert_eq!(real.to_f64(false), Some(3.125));
         assert_eq!(real.format(ValueRadix::Hex, false), "3.1250");
 
-        let text = SignalValueKind::Text("IDLE".to_owned());
+        let text = SignalValueKind::Text("IDLE".into());
         assert!(!text.is_two_state());
         assert_eq!(text.to_f64(false), None);
         assert_eq!(text.format(ValueRadix::Hex, false), "IDLE");
 
-        let empty = SignalValueKind::Bits(String::new());
+        let empty = SignalValueKind::bits("");
         assert!(!empty.is_all_z());
         assert_eq!(empty.to_f64(false), None);
         assert_eq!(empty.format(ValueRadix::Hex, false), "");
 
         // >64-bit unsigned and signed conversion to f64.
-        let big_unsigned = SignalValueKind::Bits(format!("1{}", "0".repeat(64)));
+        let big_unsigned = SignalValueKind::bits(&format!("1{}", "0".repeat(64)));
         assert_eq!(big_unsigned.to_f64(false), Some(2f64.powi(64)));
-        let big_signed = SignalValueKind::Bits("1".repeat(70));
+        let big_signed = SignalValueKind::bits(&"1".repeat(70));
         assert_eq!(big_signed.to_f64(true), Some(-1.0));
     }
 
@@ -5215,15 +5814,15 @@ b0011 %
             vec![
                 Transition {
                     time_ps: 10,
-                    value: SignalValueKind::Bits("11111100".to_owned()), // -4
+                    value: SignalValueKind::bits("11111100"), // -4
                 },
                 Transition {
                     time_ps: 20,
-                    value: SignalValueKind::Bits("xxxxxxxx".to_owned()),
+                    value: SignalValueKind::bits("xxxxxxxx"),
                 },
                 Transition {
                     time_ps: 30,
-                    value: SignalValueKind::Bits("00000111".to_owned()), // 7
+                    value: SignalValueKind::bits("00000111"), // 7
                 },
             ],
         );
@@ -5303,7 +5902,7 @@ b0011 %
             false,
             vec![Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("xxxx".to_owned()),
+                value: SignalValueKind::bits("xxxx"),
             }],
         );
         assert_eq!(all_x.numeric_range(), None);
@@ -5311,21 +5910,30 @@ b0011 %
 
     #[test]
     fn layout_struct_and_array_expansion_and_bit_slicing_cover_edge_cases() {
-        assert_eq!(normalize_bit_width("101", 3), "101");
-        assert_eq!(normalize_bit_width("101", 5), "00101");
-        assert_eq!(normalize_bit_width("110101", 4), "0101");
+        assert_eq!(
+            PackedBits::from_bit_str_normalized("101", 3).to_bit_string(),
+            "101"
+        );
+        assert_eq!(
+            PackedBits::from_bit_str_normalized("101", 5).to_bit_string(),
+            "00101"
+        );
+        assert_eq!(
+            PackedBits::from_bit_str_normalized("110101", 4).to_bit_string(),
+            "0101"
+        );
 
         // Struct with 1-bit flag (lsb 0), zero-width field (skipped), 4-bit signed field (lsb 1),
         // and nested 2x2-bit array (lsb 5). Total = 9 bits.
         let parent_transitions = WaveTransitions::from_vec(vec![
             Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("100111101".to_owned()),
+                value: SignalValueKind::bits("100111101"),
             },
             // Only the flag changes (bit 0: 1 -> 0); upper bits stay identical to test dedup.
             Transition {
                 time_ps: 10,
-                value: SignalValueKind::Bits("100111100".to_owned()),
+                value: SignalValueKind::bits("100111100"),
             },
         ]);
         let layout = Layout::Struct {
@@ -5380,18 +5988,18 @@ b0011 %
         assert_eq!(children[1].transitions.iter().count(), 1);
         assert_eq!(
             children[1].transitions.value_at_index(0),
-            Some(SignalValueKind::Bits("1110".to_owned()))
+            Some(SignalValueKind::bits("1110"))
         );
 
         assert_eq!(children[2].name, "pair");
         assert_eq!(children[2].children.len(), 2);
         assert_eq!(
             children[2].children[0].transitions.value_at_index(0),
-            Some(SignalValueKind::Bits("01".to_owned()))
+            Some(SignalValueKind::bits("01"))
         );
         assert_eq!(
             children[2].children[1].transitions.value_at_index(0),
-            Some(SignalValueKind::Bits("10".to_owned()))
+            Some(SignalValueKind::bits("10"))
         );
 
         // Array edge cases: len == 0, stride == 0, len > 32 -> no children.
@@ -5436,7 +6044,7 @@ b0011 %
         };
         let single_parent = WaveTransitions::from_vec(vec![Transition {
             time_ps: 0,
-            value: SignalValueKind::Bits("10".to_owned()),
+            value: SignalValueKind::bits("10"),
         }]);
         let bit_children = expand_layout_children(
             "p",
@@ -5552,7 +6160,7 @@ b0011 %
             (0..8)
                 .map(|i| Transition {
                     time_ps: i * 5,
-                    value: SignalValueKind::Bits(format!("{:02b}", i % 2)),
+                    value: SignalValueKind::bits(&format!("{:02b}", i % 2)),
                 })
                 .collect(),
         );
@@ -5849,12 +6457,12 @@ b0011 !
         assert_eq!(val.transitions.time_at(0), Some(0));
         assert_eq!(
             val.transitions.value_at_index(0),
-            Some(SignalValueKind::Bits("0010".to_owned()))
+            Some(SignalValueKind::bits("0010"))
         );
         assert_eq!(val.transitions.time_at(1), Some(20_000));
         assert_eq!(
             val.transitions.value_at_index(1),
-            Some(SignalValueKind::Bits("0011".to_owned()))
+            Some(SignalValueKind::bits("0011"))
         );
 
         let temp = &signals[1];
@@ -5870,11 +6478,11 @@ b0011 !
         let state = &signals[2];
         assert_eq!(
             state.transitions.value_at_index(0),
-            Some(SignalValueKind::Text("IDLE".to_owned()))
+            Some(SignalValueKind::Text("IDLE".into()))
         );
         assert_eq!(
             state.transitions.value_at_index(1),
-            Some(SignalValueKind::Text("RUN".to_owned()))
+            Some(SignalValueKind::Text("RUN".into()))
         );
     }
 
@@ -6030,10 +6638,10 @@ b0101 !
             ],
         );
 
-        let v0 = SignalValueKind::Bits("00".to_owned());
-        let v2 = SignalValueKind::Bits("10".to_owned());
-        let vx = SignalValueKind::Bits("1x".to_owned());
-        let v_unknown = SignalValueKind::Bits("101".to_owned());
+        let v0 = SignalValueKind::bits("00");
+        let v2 = SignalValueKind::bits("10");
+        let vx = SignalValueKind::bits("1x");
+        let v_unknown = SignalValueKind::bits("101");
 
         assert_eq!(
             v0.format_with_enum(ValueRadix::Enum, false, Some(&table)),
@@ -6134,27 +6742,27 @@ b0101 !
             vec![
                 Transition {
                     time_ps: 0,
-                    value: SignalValueKind::Bits("0000".to_owned()),
+                    value: SignalValueKind::bits("0000"),
                 },
                 Transition {
                     time_ps: 10_000,
-                    value: SignalValueKind::Bits("0001".to_owned()),
+                    value: SignalValueKind::bits("0001"),
                 },
                 Transition {
                     time_ps: 20_000,
-                    value: SignalValueKind::Bits("0010".to_owned()),
+                    value: SignalValueKind::bits("0010"),
                 },
                 Transition {
                     time_ps: 30_000,
-                    value: SignalValueKind::Bits("0001".to_owned()),
+                    value: SignalValueKind::bits("0001"),
                 },
                 Transition {
                     time_ps: 40_000,
-                    value: SignalValueKind::Bits("10x1".to_owned()),
+                    value: SignalValueKind::bits("10x1"),
                 },
                 Transition {
                     time_ps: 50_000,
-                    value: SignalValueKind::Bits("zzzz".to_owned()),
+                    value: SignalValueKind::bits("zzzz"),
                 },
             ],
         );
@@ -6189,11 +6797,11 @@ b0101 !
             vec![
                 Transition {
                     time_ps: 0,
-                    value: SignalValueKind::Bits("00000101".to_owned()), // +5
+                    value: SignalValueKind::bits("00000101"), // +5
                 },
                 Transition {
                     time_ps: 10_000,
-                    value: SignalValueKind::Bits("11111011".to_owned()), // -5
+                    value: SignalValueKind::bits("11111011"), // -5
                 },
             ],
         );
@@ -6262,7 +6870,7 @@ b0101 !
         assert_eq!(sigs[1].transitions.len(), 3); // 0001, 0010, 1111
         assert_eq!(
             sigs[1].transitions.value_at_index(2),
-            Some(SignalValueKind::Bits("1111".to_owned()))
+            Some(SignalValueKind::bits("1111"))
         );
     }
 
@@ -6326,15 +6934,15 @@ b0101 !
             transitions: vec![
                 Transition {
                     time_ps: 0,
-                    value: SignalValueKind::Bits("01x1".to_owned()),
+                    value: SignalValueKind::bits("01x1"),
                 },
                 Transition {
                     time_ps: 10,
-                    value: SignalValueKind::Bits("z101".to_owned()),
+                    value: SignalValueKind::bits("z101"),
                 },
                 Transition {
                     time_ps: 20,
-                    value: SignalValueKind::Bits("10".to_owned()), // narrow -> "0010"
+                    value: SignalValueKind::bits("10"), // narrow -> "0010"
                 },
             ]
             .into(),
@@ -6445,7 +7053,7 @@ b0101 !
     #[test]
     fn compact_u64_values_match_bits_formatting_numeric_and_bit_ops() {
         let u = SignalValueKind::from_u64(0xFB, 8);
-        let b = SignalValueKind::Bits("11111011".to_owned());
+        let b = SignalValueKind::bits("11111011");
         assert_eq!(u, b);
         assert_eq!(b, u);
         assert_eq!(u.to_u64(), Some(0xFB));
@@ -6470,7 +7078,7 @@ b0101 !
         let mut raw = Vec::with_capacity(n);
         for i in 0..n {
             let value = if i == 17_777 {
-                SignalValueKind::Bits("0000xxxx".to_owned())
+                SignalValueKind::bits("0000xxxx")
             } else if i == 35_123 {
                 SignalValueKind::from_u64(250, 8) // unsigned max 250, signed -6
             } else if i == 12_345 {
@@ -6614,7 +7222,7 @@ b0101 !
             },
             Transition {
                 time_ps: 10,
-                value: SignalValueKind::Bits("00x0".to_owned()),
+                value: SignalValueKind::bits("00x0"),
             },
         ]);
         assert_eq!(with_x.global_summary().unwrap().summarize_bit(1), None);
@@ -6680,10 +7288,7 @@ b0101 !
         assert_eq!(bus.name, "bus");
         assert_eq!(bus.bits, 4);
 
-        assert_eq!(
-            bus.value_at(0),
-            Some(SignalValueKind::Bits("xxxx".to_owned()))
-        );
+        assert_eq!(bus.value_at(0), Some(SignalValueKind::bits("xxxx")));
         assert_eq!(
             bus.value_at(10_000),
             Some(SignalValueKind::from_u64(0b0001, 4))
@@ -6694,10 +7299,7 @@ b0101 !
             Some(SignalValueKind::from_u64(0b1000, 4))
         );
         assert_eq!(bus.value_at(20_000).and_then(|v| v.to_u64()), Some(8));
-        assert_eq!(
-            bus.value_at(30_000),
-            Some(SignalValueKind::Bits("10z0".to_owned()))
-        );
+        assert_eq!(bus.value_at(30_000), Some(SignalValueKind::bits("10z0")));
         assert_eq!(
             bus.value_at(40_000),
             Some(SignalValueKind::from_u64(0b0101, 4))
@@ -7040,5 +7642,343 @@ b00100001 %
         assert_eq!(slow_mid.bits_or, 1);
         assert_eq!(slow_mid.bits_and, 1);
         assert_eq!(slow_mid.numeric_range(false), Some((1.0, 1.0)));
+    }
+
+    #[test]
+    fn packed_two_bit_wide_and_four_state_storage_slashes_memory_and_round_trips() {
+        // SignalValueKind stays compact (24 bytes, down from 32 bytes).
+        assert_eq!(std::mem::size_of::<SignalValueKind>(), 24);
+
+        // <=64-bit 4-state PackedBits stays completely inline (0 heap bytes).
+        let inline_64 = PackedBits::from_bit_str(&format!("10xz{}", "01xz".repeat(15)));
+        assert_eq!(inline_64.width(), 64);
+        assert_eq!(inline_64.heap_bytes(), 0);
+        assert!(inline_64.has_x());
+        assert!(inline_64.has_z());
+        assert!(!inline_64.is_all_z());
+        assert!(!inline_64.is_two_state());
+        assert_eq!(inline_64.bit_at(0), BitState::Z);
+        assert_eq!(inline_64.bit_at(1), BitState::X);
+        assert_eq!(inline_64.bit_at(2), BitState::One);
+        assert_eq!(inline_64.bit_at(3), BitState::Zero);
+        assert_eq!(inline_64.bit_at(63), BitState::One);
+        assert_eq!(inline_64.bit_at(64), BitState::Zero);
+
+        // Partial-byte all-Z checks (width not a multiple of 4).
+        let all_z_5 = PackedBits::from_bit_str("zzzzz");
+        assert!(all_z_5.is_all_z());
+        assert!(all_z_5.has_z());
+        assert!(!all_z_5.has_x());
+        assert_eq!(
+            SignalValueKind::Bits(all_z_5).format(ValueRadix::Hex, false),
+            "0xZZ"
+        );
+
+        // >64-bit 128-bit PackedBits uses exact 32 heap bytes (2 bits/bit vs 128 B ASCII).
+        let wide_2state_str = format!("1010{}1101", "0".repeat(120));
+        let wide_2state = PackedBits::from_bit_str(&wide_2state_str);
+        assert_eq!(wide_2state.width(), 128);
+        assert_eq!(wide_2state.heap_bytes(), 32);
+        assert!(wide_2state.is_two_state());
+        assert!(!wide_2state.has_x());
+        assert!(!wide_2state.has_z());
+        assert_eq!(wide_2state.to_u64(), None);
+        assert_eq!(wide_2state.to_bit_string(), wide_2state_str);
+        let wide_val = SignalValueKind::Bits(wide_2state);
+        assert_eq!(
+            wide_val.format(ValueRadix::Hex, false),
+            "0xA000000000000000000000000000000D"
+        );
+        assert_eq!(
+            wide_val.format(ValueRadix::Binary, false),
+            format!("0b{wide_2state_str}")
+        );
+        assert!(wide_val.matches_query(
+            &parse_value_query("0xA000000000000000000000000000000D", None).unwrap(),
+            false
+        ));
+
+        // 128-bit 4-state columnar block: 4,096 transitions must stay < 40 B/transition
+        // (4 B delta time + 32 B packed 2-bit data + ~1.3 B summaries vs 168 B/transition before).
+        let n = 4_096usize;
+        let mut wide_transitions = Vec::with_capacity(n);
+        for i in 0..n {
+            let pat = match i % 4 {
+                0 => format!("1010{}0011", "0".repeat(120)),
+                1 => format!("xxxx{}zzzz", "10".repeat(60)),
+                2 => format!("0101{}1100", "1".repeat(120)),
+                _ => "z".repeat(128),
+            };
+            wide_transitions.push(Transition {
+                time_ps: (i as u64) * 1_000,
+                value: SignalValueKind::bits(&pat),
+            });
+        }
+        let wide_series = WaveTransitions::from_vec(wide_transitions);
+        let wide_bpt = wide_series.memory_bytes() as f64 / n as f64;
+        assert!(
+            wide_bpt < 40.0,
+            "128-bit 4-state bus should be < 40 B/transition (was {wide_bpt:.2})"
+        );
+        assert_eq!(
+            wide_series
+                .value_at_index(0)
+                .unwrap()
+                .format(ValueRadix::Hex, false),
+            "0xA0000000000000000000000000000003"
+        );
+        assert!(wide_series.value_at_index(1).unwrap().has_x());
+        assert!(wide_series.value_at_index(1).unwrap().has_z());
+        assert!(wide_series.value_at_index(3).unwrap().is_all_z());
+        assert_eq!(wide_series.bit_at(1, 0), Some(BitState::Z));
+        assert_eq!(wide_series.bit_at(1, 127), Some(BitState::X));
+
+        // Zero-copy slice of a 128-bit Packed4State series extracts exact lower and upper halves.
+        let low_slice = wide_series.slice_bits(128, 0, 8);
+        let high_slice = wide_series.slice_bits(128, 120, 8);
+        assert_eq!(low_slice.memory_bytes(), 0);
+        assert_eq!(
+            low_slice.value_at_index(0),
+            Some(SignalValueKind::from_u64(0x03, 8))
+        );
+        assert_eq!(
+            high_slice.value_at_index(0),
+            Some(SignalValueKind::from_u64(0xA0, 8))
+        );
+        assert_eq!(
+            high_slice.value_at_index(1),
+            Some(SignalValueKind::bits("xxxx1010"))
+        );
+        assert!(low_slice.value_at_index(3).unwrap().is_all_z());
+
+        // 8-bit mixed 2-state + 4-state block packs into Packed4State at 2 B/transition
+        // (< 9 B/transition total vs 48 B/transition before) and decodes 2-state entries as U64.
+        let mut mixed_8 = Vec::with_capacity(n);
+        for i in 0..n {
+            let value = if i % 256 == 0 {
+                SignalValueKind::bits("0000xxxx")
+            } else {
+                SignalValueKind::from_u64((i & 0xFF) as u64, 8)
+            };
+            mixed_8.push(Transition {
+                time_ps: (i as u64) * 500,
+                value,
+            });
+        }
+        let mixed_series = WaveTransitions::from_vec(mixed_8);
+        let mixed_bpt = mixed_series.memory_bytes() as f64 / n as f64;
+        assert!(
+            mixed_bpt < 9.0,
+            "8-bit mixed 4-state bus should be < 9 B/transition (was {mixed_bpt:.2})"
+        );
+        assert_eq!(
+            mixed_series.value_at_index(0),
+            Some(SignalValueKind::bits("0000xxxx"))
+        );
+        assert_eq!(
+            mixed_series.value_at_index(5),
+            Some(SignalValueKind::U64 { value: 5, width: 8 })
+        );
+        assert_eq!(mixed_series.to_f64_at(0, false), None);
+        assert_eq!(mixed_series.to_f64_at(255, true), Some(-1.0));
+        assert_eq!(mixed_series.to_f64_at(255, false), Some(255.0));
+
+        // Direct VCD decoding of wide (>64-bit) 2-state and 4-state signals via wellen.
+        let vcd = r#"$timescale 1ns $end
+$scope module TOP $end
+$scope module wide_dut $end
+$var wire 128 ! wide_bus $end
+$var wire 8 " state_bus $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+bxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx !
+bxxxx0101 "
+#10
+b10100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001101 !
+b10100101 "
+#20
+bzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz !
+bzzzzzzzz "
+"#;
+        let file = TempVcd::write("wide_4state.vcd", vcd);
+        let wf = load_waveform(
+            file.path(),
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("wide_dut"),
+                ports: &[],
+                name_map: None,
+                sim_time_ps_hint: 0,
+            },
+        )
+        .unwrap();
+        let wide_sig = wf
+            .groups
+            .iter()
+            .flat_map(|g| g.signals.iter())
+            .find(|s| s.name == "wide_bus")
+            .unwrap();
+        let state_sig = wf
+            .groups
+            .iter()
+            .flat_map(|g| g.signals.iter())
+            .find(|s| s.name == "state_bus")
+            .unwrap();
+        assert!(wide_sig.value_at(0).unwrap().has_x());
+        assert_eq!(
+            wide_sig
+                .value_at(10_000)
+                .unwrap()
+                .format(ValueRadix::Hex, false),
+            "0xA000000000000000000000000000000D"
+        );
+        assert!(wide_sig.value_at(20_000).unwrap().is_all_z());
+        assert_eq!(
+            state_sig
+                .value_at(0)
+                .unwrap()
+                .format(ValueRadix::Hex, false),
+            "0xX5"
+        );
+        assert_eq!(
+            state_sig.value_at(10_000),
+            Some(SignalValueKind::U64 {
+                value: 0xA5,
+                width: 8
+            })
+        );
+        assert!(state_sig.value_at(20_000).unwrap().is_all_z());
+    }
+
+    #[test]
+    fn bit_slice_wide_and_four_state_summaries_never_miss_pulses_or_xz() {
+        // 128-bit parent with 1,000 transitions where upper slice [120..128) pulses at index 1
+        // and goes X at index 3 (both between old stride samples).
+        let mut transitions = Vec::with_capacity(1_000);
+        for i in 0..1_000usize {
+            let hi = match i {
+                1 => "11111111", // 255 pulse at index 1
+                3 => "xxxx0000", // X glitch at index 3
+                _ => "00000001", // steady 1 everywhere else
+            };
+            let lo = format!("{:08b}", (i & 0xFF) as u8);
+            let full = format!("{hi}{}{lo}", "0".repeat(112));
+            transitions.push(Transition {
+                time_ps: (i as u64) * 10,
+                value: SignalValueKind::bits(&full),
+            });
+        }
+        let parent = WaveTransitions::from_vec(transitions);
+        let hi_slice = parent.slice_bits(128, 120, 8);
+
+        // Must never falsely mark toggling/X slice as static.
+        assert!(!hi_slice.is_static_series());
+        let range = hi_slice.summarize_index_range(0, 1_000).unwrap();
+        assert!(range.has_x);
+        assert!(range.has_invalid_numeric);
+        assert!(!range.has_exact_u64_bits);
+        assert_eq!(range.numeric_range(false), Some((1.0, 255.0)));
+
+        let global = hi_slice.global_summary().unwrap();
+        assert!(global.has_x);
+        assert_eq!(global.numeric_range(false), Some((1.0, 255.0)));
+
+        // >4,096 transitions on a 4-state parent with a single pulse at index 1:
+        // global_summary() and is_static_series() stay exact, while bounded summarize_index_range
+        // must never falsely claim has_exact_u64_bits == true or hide parent has_x/has_z.
+        let big_n = 5_000usize;
+        let mut big_4state = Vec::with_capacity(big_n);
+        for i in 0..big_n {
+            let value = match i {
+                1 => SignalValueKind::bits("01010000"), // upper nibble pulses to 0x5
+                2 => SignalValueKind::bits("0000xxxx"), // lower nibble goes X
+                _ => SignalValueKind::from_u64((i & 0x0F) as u64, 8),
+            };
+            big_4state.push(Transition {
+                time_ps: (i as u64) * 10,
+                value,
+            });
+        }
+        let big_parent = WaveTransitions::from_vec(big_4state);
+        let upper_nibble = big_parent.slice_bits(8, 4, 4);
+        assert!(!upper_nibble.is_static_series());
+        let big_global = upper_nibble.global_summary().unwrap();
+        assert_eq!(big_global.numeric_range(false), Some((0.0, 5.0)));
+        assert!(!big_global.has_x);
+        let big_range = upper_nibble.summarize_index_range(0, big_n).unwrap();
+        assert!(!big_range.has_exact_u64_bits);
+        assert!(big_range.has_x);
+        assert!(big_range.has_invalid_numeric);
+    }
+
+    #[test]
+    fn bit_at_out_of_bounds_parity_and_non_nibble_wide_packed_bits() {
+        // bit_at parity across U8, U16, U32, U64, Packed4State, Generic, and BitSliceTrack:
+        // multi-bit vectors read BitState::Zero at bit_pos >= width, matching SignalValueKind::bit_at.
+        let u8_series = WaveTransitions::from_vec(vec![Transition {
+            time_ps: 0,
+            value: SignalValueKind::from_u64(0xA5, 8),
+        }]);
+        let packed_series = WaveTransitions::from_vec(vec![
+            Transition {
+                time_ps: 0,
+                value: SignalValueKind::from_u64(0xA5, 8),
+            },
+            Transition {
+                time_ps: 10,
+                value: SignalValueKind::bits("1010xxxx"),
+            },
+        ]);
+        let generic_series = WaveTransitions::from_vec(vec![
+            Transition {
+                time_ps: 0,
+                value: SignalValueKind::from_u64(0xA5, 8),
+            },
+            Transition {
+                time_ps: 10,
+                value: SignalValueKind::Text("MIXED".into()),
+            },
+        ]);
+        let slice_4 = u8_series.slice_bits(8, 0, 4);
+        let slice_1 = u8_series.slice_bits(8, 0, 1);
+
+        assert_eq!(u8_series.bit_at(0, 10), Some(BitState::Zero));
+        assert_eq!(packed_series.bit_at(0, 10), Some(BitState::Zero));
+        assert_eq!(generic_series.bit_at(0, 10), Some(BitState::Zero));
+        assert_eq!(slice_4.bit_at(0, 10), Some(BitState::Zero));
+        // 1-bit slices match SignalValueKind::Bit::bit_at (None for bit_pos > 0).
+        assert_eq!(slice_1.bit_at(0, 0), Some(BitState::One));
+        assert_eq!(slice_1.bit_at(0, 1), None);
+        // slice_signal_value on 1-bit value with lsb > 0 yields Zero.
+        assert_eq!(
+            slice_signal_value(&SignalValueKind::Bit(BitState::One), 4, 1, 1),
+            SignalValueKind::Bit(BitState::Zero)
+        );
+
+        // Non-multiple-of-4 >64-bit widths (65-bit and 70-bit).
+        let u65_str = format!("1{}1", "0".repeat(63)); // 2^64 + 1
+        let u65 = SignalValueKind::bits(&u65_str);
+        assert_eq!(u65.to_u64(), None);
+        assert_eq!(u65.format(ValueRadix::Hex, false), "0x10000000000000001");
+        assert_eq!(
+            u65.format(ValueRadix::UnsignedDec, false),
+            "18446744073709551617"
+        );
+        assert!(u65.matches_query(
+            &parse_value_query("18446744073709551617", None).unwrap(),
+            false
+        ));
+
+        let s70_neg1 = SignalValueKind::bits(&"1".repeat(70)); // -1 in 70-bit two's complement
+        assert_eq!(s70_neg1.format(ValueRadix::SignedDec, true), "-1");
+        assert_eq!(s70_neg1.to_f64(true), Some(-1.0));
+        assert!(s70_neg1.matches_query(&parse_value_query("-1", None).unwrap(), true));
+
+        let s70_neg5 = SignalValueKind::bits(&format!("{}1011", "1".repeat(66))); // -5
+        assert_eq!(s70_neg5.format(ValueRadix::SignedDec, true), "-5");
+        assert_eq!(s70_neg5.to_f64(true), Some(-5.0));
+        assert!(s70_neg5.matches_query(&parse_value_query("-5", None).unwrap(), true));
     }
 }

@@ -1982,15 +1982,15 @@ mod tests {
         let transitions = WaveTransitions::from_vec(vec![
             Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("00000000".to_owned()),
+                value: SignalValueKind::bits("00000000"),
             },
             Transition {
                 time_ps: 1,
-                value: SignalValueKind::Bits("11111111".to_owned()),
+                value: SignalValueKind::bits("11111111"),
             },
             Transition {
                 time_ps: 2,
-                value: SignalValueKind::Bits("00000000".to_owned()),
+                value: SignalValueKind::bits("00000000"),
             },
         ]);
         let (min_v, max_v, first_v, last_v, any_invalid) =
@@ -2004,11 +2004,11 @@ mod tests {
         let with_x = WaveTransitions::from_vec(vec![
             Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("00000001".to_owned()),
+                value: SignalValueKind::bits("00000001"),
             },
             Transition {
                 time_ps: 1,
-                value: SignalValueKind::Bits("0000xxxx".to_owned()),
+                value: SignalValueKind::bits("0000xxxx"),
             },
         ]);
         let (_, _, _, _, any_invalid_x) = summarize_analog_column(&with_x, 0, with_x.len(), false);
