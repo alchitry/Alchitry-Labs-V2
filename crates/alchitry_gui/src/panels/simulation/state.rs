@@ -2225,11 +2225,11 @@ def helper():
         assert_eq!(bit2.name, "led[2]");
         assert_eq!(
             bit2.value_at(0),
-            Some(&SignalValueKind::Bit(alchitry_waveform::BitState::One))
+            Some(SignalValueKind::Bit(alchitry_waveform::BitState::One))
         );
         assert_eq!(
             bit2.value_at(10_000),
-            Some(&SignalValueKind::Bit(alchitry_waveform::BitState::Zero))
+            Some(SignalValueKind::Bit(alchitry_waveform::BitState::Zero))
         );
         vp.pin_signal("ports/led/[2]");
         let pinned_rows = flatten_visible_rows_cached(&wave, &vp, &mut cache);

@@ -3852,6 +3852,7 @@ impl HardwareDebuggerPanel {
                     }
 
                     let bit_value_text = parent_value_at_inspect
+                        .as_ref()
                         .and_then(|val| val.bit_at(bit as usize))
                         .map(|b| b.as_str().to_owned())
                         .unwrap_or_else(|| "—".to_owned());

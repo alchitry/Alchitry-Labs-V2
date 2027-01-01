@@ -1722,17 +1722,18 @@ impl SimulationPanel {
                         SignalRole::Internal => ("·", theme.success.alpha(0.85)),
                     };
                     let active_val = signal.value_at(inspect_ps);
-                    let decoded_enum = active_val.and_then(|val| {
+                    let decoded_enum = active_val.as_ref().and_then(|val| {
                         (*radix == ValueRadix::Enum)
                             .then(|| enum_table.as_deref().and_then(|t| t.decode_value(val)))
                             .flatten()
                     });
                     let live_value = active_val
+                        .as_ref()
                         .map(|val| {
                             val.format_with_enum(*radix, signal.signed, enum_table.as_deref())
                         })
                         .unwrap_or_else(|| "—".to_owned());
-                    let value_tooltip = active_val.and_then(|val| {
+                    let value_tooltip = active_val.as_ref().and_then(|val| {
                         let state_name = decoded_enum?;
                         let raw_hex = val.format(ValueRadix::Hex, signal.signed);
                         let raw_dec = val.format(ValueRadix::UnsignedDec, signal.signed);

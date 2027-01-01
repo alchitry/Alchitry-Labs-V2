@@ -1795,7 +1795,7 @@ fn waveform_decodes_lucid_fsm_state_names_and_supports_raw_radix_override(cx: &m
             let val = state_sig.value_at(ps).unwrap();
             sim.viewport.format_signal_value(
                 &state_sig,
-                val,
+                &val,
                 sim.viewport.effective_radix(&state_sig),
             )
         };
@@ -1827,7 +1827,7 @@ fn waveform_decodes_lucid_fsm_state_names_and_supports_raw_radix_override(cx: &m
             assert_eq!(radix, alchitry_waveform::ValueRadix::Hex);
             let val = state_sig.value_at(20_000).unwrap();
             assert_eq!(
-                sim.viewport.format_signal_value(&state_sig, val, radix),
+                sim.viewport.format_signal_value(&state_sig, &val, radix),
                 "0x2"
             );
 
@@ -1836,7 +1836,7 @@ fn waveform_decodes_lucid_fsm_state_names_and_supports_raw_radix_override(cx: &m
             assert_eq!(auto_radix, alchitry_waveform::ValueRadix::Enum);
             assert_eq!(
                 sim.viewport
-                    .format_signal_value(&state_sig, val, auto_radix),
+                    .format_signal_value(&state_sig, &val, auto_radix),
                 "TX_BYTE"
             );
         }

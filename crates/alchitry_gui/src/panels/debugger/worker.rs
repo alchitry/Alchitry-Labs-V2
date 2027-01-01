@@ -1290,11 +1290,11 @@ mod tests {
         assert_eq!(frame.waveform.duration_ps, 10_000_000_000_000);
         assert_eq!(
             frame.waveform.groups[0].signals[0].value_at(0),
-            Some(&SignalValueKind::Bit(BitState::One))
+            Some(SignalValueKind::Bit(BitState::One))
         );
         assert_eq!(
             frame.waveform.groups[0].signals[1].value_at(0),
-            Some(&SignalValueKind::Bit(BitState::One))
+            Some(SignalValueKind::Bit(BitState::One))
         );
 
         cmd_tx.send_blocking(DebuggerCommand::Stop).unwrap();
@@ -1588,7 +1588,7 @@ mod tests {
         );
         assert_eq!(
             waveform.groups[0].signals[0].value_at(0),
-            Some(&SignalValueKind::Bit(BitState::One))
+            Some(SignalValueKind::Bit(BitState::One))
         );
         assert!(
             frame_slot.take().is_none(),

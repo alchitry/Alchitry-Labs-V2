@@ -736,11 +736,11 @@ pub(crate) fn snap_to_nearest_edge(
     let idx = signal.transitions.partition_point_time_lt(raw_ps);
     let mut best: Option<(f32, u64)> = None;
     for candidate_idx in [idx.checked_sub(1), Some(idx)].into_iter().flatten() {
-        if let Some(t) = signal.transitions.get(candidate_idx) {
-            let x = viewport.time_to_x(t.time_ps as f64, width_px);
+        if let Some(time_ps) = signal.transitions.time_at(candidate_idx) {
+            let x = viewport.time_to_x(time_ps as f64, width_px);
             let dist = (x - click_x).abs();
             if dist <= threshold_px && best.is_none_or(|(best_dist, _)| dist < best_dist) {
-                best = Some((dist, t.time_ps));
+                best = Some((dist, time_ps));
             }
         }
     }
@@ -1826,13 +1826,9 @@ fn summarize_analog_column(
     let Some((min_v, max_v)) = summary.numeric_range(signed) else {
         return (None, None, None, None, summary.has_invalid_numeric);
     };
-    let first_v = transitions
-        .get(start_idx)
-        .and_then(|t| t.value.to_f64(signed))
-        .or(Some(min_v));
+    let first_v = transitions.to_f64_at(start_idx, signed).or(Some(min_v));
     let last_v = transitions
-        .get(end_idx.saturating_sub(1))
-        .and_then(|t| t.value.to_f64(signed))
+        .to_f64_at(end_idx.saturating_sub(1), signed)
         .or(Some(max_v));
     (
         Some(min_v),
