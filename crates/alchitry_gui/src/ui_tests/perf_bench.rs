@@ -824,23 +824,18 @@ fn perf_bench_hardware_debugger_live_streaming_144fps(cx: &mut TestAppContext) {
         panel.update(cx, |panel, cx| {
             panel.apply_streaming_frame(
                 StreamingFrame {
-                    status: CoreStatus {
-                        state: CaptureState::Streaming,
-                        wrapped: false,
-                        overflow_seen: false,
-                        fifo_avail_words: 0,
-                        last_fill: 0,
-                        sample_count: 100_000,
-                        write_ptr: 0,
-                        trigger_pos: 0,
-                        dropped_cycles: 0,
-                    },
+                    status: CoreStatus::streaming_snapshot(
+                        CaptureState::Streaming,
+                        false,
+                        100_000,
+                        0,
+                    ),
                     waveform: initial_wave,
                     cycle_mode: false,
                     captured_samples: 100_000,
                     dropped_cycles: 0,
                     streaming_update: false,
-                    telemetry: StreamTelemetry {
+                    telemetry: Some(StreamTelemetry {
                         bytes_per_sec: 450_000.0,
                         max_bytes_per_sec: 703_125.0,
                         utilization: 0.64,
@@ -852,7 +847,7 @@ fn perf_bench_hardware_debugger_live_streaming_144fps(cx: &mut TestAppContext) {
                         dropped_cycles: 0,
                         seq_gaps: 0,
                         streaming: true,
-                    },
+                    }),
                 },
                 cx,
             );
@@ -879,23 +874,13 @@ fn perf_bench_hardware_debugger_live_streaming_144fps(cx: &mut TestAppContext) {
                 next_cyc += 1;
             }
             frames.push(StreamingFrame {
-                status: CoreStatus {
-                    state: CaptureState::Streaming,
-                    wrapped: false,
-                    overflow_seen: false,
-                    fifo_avail_words: 0,
-                    last_fill: 0,
-                    sample_count: next_cyc,
-                    write_ptr: 0,
-                    trigger_pos: 0,
-                    dropped_cycles: 0,
-                },
+                status: CoreStatus::streaming_snapshot(CaptureState::Streaming, false, next_cyc, 0),
                 waveform: Arc::new(builder.snapshot(&[], None, Vec::new())),
                 cycle_mode: false,
                 captured_samples: next_cyc,
                 dropped_cycles: 0,
                 streaming_update: true,
-                telemetry: StreamTelemetry {
+                telemetry: Some(StreamTelemetry {
                     bytes_per_sec: 480_000.0 + (f as f64 * 1_000.0),
                     max_bytes_per_sec: 703_125.0,
                     utilization: (0.68 + (f as f32 * 0.002)).min(0.99),
@@ -907,7 +892,7 @@ fn perf_bench_hardware_debugger_live_streaming_144fps(cx: &mut TestAppContext) {
                     dropped_cycles: 0,
                     seq_gaps: 0,
                     streaming: true,
-                },
+                }),
             });
         }
 

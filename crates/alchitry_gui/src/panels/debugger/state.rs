@@ -10,7 +10,7 @@ use alchitry_interface::debugger::{
     CAP_WORD_RLE, CoreInfo, DebugProfile, DecodedCapture, TriggerRule,
 };
 use alchitry_project::{DebugManifest, ManifestSignal};
-use alchitry_waveform::{HardwareSignalSpec, LoadedWaveform, OverflowGap, ValueRadix};
+use alchitry_waveform::{HardwareSignalSpec, LoadedWaveform, ValueRadix};
 
 /// Runtime per-signal UI configuration row in the Hardware Debugger panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,19 +470,14 @@ impl HardwareDebuggerState {
         ((u32::from(max_post) * post_pct) / 100) as u16
     }
 
-    /// Looks up a captured waveform signal by its full Lucid path.
+    /// Looks up a captured waveform signal by its full Lucid path in O(1).
     pub fn wave_signal(&self, lucid_path: &str) -> Option<&alchitry_waveform::WaveSignal> {
         let wave = self.last_waveform.as_ref()?;
-        if let Some(&(g_idx, s_idx)) = self.waveform_signal_index.get(lucid_path)
-            && let Some(sig) = wave.groups.get(g_idx).and_then(|g| g.signals.get(s_idx))
-            && sig.full_path == lucid_path
-        {
-            return Some(sig);
-        }
+        let &(g_idx, s_idx) = self.waveform_signal_index.get(lucid_path)?;
         wave.groups
-            .iter()
-            .flat_map(|group| group.signals.iter())
-            .find(|sig| sig.full_path == lucid_path)
+            .get(g_idx)
+            .and_then(|g| g.signals.get(s_idx))
+            .filter(|sig| sig.full_path == lucid_path)
     }
 
     fn rebuild_waveform_signal_index(&mut self, wave: &LoadedWaveform) {
@@ -590,49 +585,13 @@ impl HardwareDebuggerState {
         );
     }
 
-    /// Converts a decoded hardware capture into a [`LoadedWaveform`] and caches it.
+    /// Converts a decoded hardware capture into a [`LoadedWaveform`] and caches it,
+    /// delegating directly to the production worker waveform builder.
     pub fn apply_decoded_capture(&mut self, capture: &DecodedCapture) -> Arc<LoadedWaveform> {
         let cycle_mode = self.is_cycle_mode();
         let period_ps = self.sample_period_ps();
         let specs = self.build_hardware_signal_specs();
-
-        let sample_slices: Vec<(u64, &[u32])> = capture
-            .samples
-            .iter()
-            .map(|s| (s.cycle, s.words.as_slice()))
-            .collect();
-
-        let trigger_cycle = capture
-            .trigger_index
-            .and_then(|idx| capture.samples.get(idx).map(|s| s.cycle));
-
-        let overflow_gaps = if capture.dropped_cycles > 0 {
-            let end_ps = if let (Some(first), Some(last)) = (
-                capture.samples.iter().map(|s| s.cycle).min(),
-                capture.samples.iter().map(|s| s.cycle).max(),
-            ) {
-                last.saturating_sub(first)
-                    .saturating_add(1)
-                    .saturating_mul(period_ps)
-            } else {
-                period_ps
-            };
-            vec![OverflowGap {
-                start_time_ps: end_ps.saturating_sub(period_ps),
-                end_time_ps: end_ps,
-                dropped_cycles: capture.dropped_cycles,
-            }]
-        } else {
-            Vec::new()
-        };
-
-        let wave = Arc::new(LoadedWaveform::from_hardware_capture(
-            &specs,
-            &sample_slices,
-            period_ps,
-            trigger_cycle,
-            overflow_gaps,
-        ));
+        let wave = super::worker::build_waveform_from_decoded(&specs, period_ps, capture);
         self.apply_prebuilt_waveform(
             wave.clone(),
             cycle_mode,

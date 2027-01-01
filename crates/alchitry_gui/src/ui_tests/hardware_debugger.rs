@@ -1578,18 +1578,9 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
             builder.push_sample(c, &[word]);
         }
 
-        let make_status =
-            |state: CaptureState, overflow: bool, dropped: u32, samples: u64| CoreStatus {
-                state,
-                wrapped: false,
-                overflow_seen: overflow,
-                fifo_avail_words: 0,
-                write_ptr: 0,
-                last_fill: 0,
-                sample_count: samples,
-                trigger_pos: 0,
-                dropped_cycles: dropped,
-            };
+        let make_status = |state: CaptureState, overflow: bool, dropped: u32, samples: u64| {
+            CoreStatus::streaming_snapshot(state, overflow, samples, dropped)
+        };
 
         // Frame 1: clean live stream at 42% bandwidth, 0 drops.
         let frame1 = StreamingFrame {
@@ -1598,7 +1589,7 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
             cycle_mode: false,
             captured_samples: 200,
             dropped_cycles: 0,
-            telemetry: StreamTelemetry {
+            telemetry: Some(StreamTelemetry {
                 bytes_per_sec: 750_000.0,
                 max_bytes_per_sec: 1_785_000.0,
                 utilization: 0.42,
@@ -1610,7 +1601,7 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
                 dropped_cycles: 0,
                 seq_gaps: 0,
                 streaming: true,
-            },
+            }),
             streaming_update: true,
         };
         panel.update(cx, |panel, cx| panel.apply_streaming_frame(frame1, cx));
@@ -1643,7 +1634,7 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
             cycle_mode: false,
             captured_samples: 400,
             dropped_cycles: 42,
-            telemetry: StreamTelemetry {
+            telemetry: Some(StreamTelemetry {
                 bytes_per_sec: 1_750_000.0,
                 max_bytes_per_sec: 1_785_000.0,
                 utilization: 0.98,
@@ -1655,7 +1646,7 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
                 dropped_cycles: 42,
                 seq_gaps: 0,
                 streaming: true,
-            },
+            }),
             streaming_update: true,
         };
         panel.update(cx, |panel, cx| panel.apply_streaming_frame(frame2, cx));
@@ -1704,7 +1695,7 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
             cycle_mode: false,
             captured_samples: 600,
             dropped_cycles: 42,
-            telemetry: StreamTelemetry {
+            telemetry: Some(StreamTelemetry {
                 bytes_per_sec: 0.0,
                 max_bytes_per_sec: 1_785_000.0,
                 utilization: 0.0,
@@ -1716,7 +1707,7 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
                 dropped_cycles: 42,
                 seq_gaps: 0,
                 streaming: false,
-            },
+            }),
             streaming_update: true,
         };
         panel.update(cx, |panel, cx| panel.apply_streaming_frame(frame3, cx));
@@ -1772,6 +1763,227 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
             Some("BW 0% · 0 B/s")
         );
         assert_eq!(window.find("dbg-drop-indicator").label(), Some("0 drops"));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hardware_debugger_stream_slot_coalescing_pan_error_preservation_and_link_errors(
+    cx: &mut TestAppContext,
+) {
+    use std::sync::Arc;
+
+    use alchitry_waveform::StreamingWaveformBuilder;
+    use gpui_kit::{MouseButton, point, px, test::TestEventExt};
+
+    use crate::panels::debugger::{
+        HardwareDebuggerPanel,
+        worker::{DebuggerEvent, StreamTelemetry, StreamingFrame, StreamingFrameSlot},
+    };
+
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+
+        fast_click(window, "hardware-debugger", cx);
+        fast_click(window, "dbg-tab-capture", cx);
+
+        let panel = shell.read(cx).hardware_debuggers[0].clone();
+        let specs = panel.update(cx, |panel, cx| {
+            let sigs = manifest_signals_from_specs(&[("a", 1), ("bus", 8)]);
+            let manifest = DebugManifest {
+                schema_hash: 0x1122_3344,
+                board: "Au".into(),
+                profile: ResolvedDebugProfile::Balanced,
+                transport: alchitry_project::DebugTransportChoice::Jtag,
+                probe_width: 16,
+                capture_width: 16,
+                ram_width: 24,
+                ram_depth: 1024,
+                page_words: 0,
+                jtag_chain: 4,
+                clock_signal: "clk".into(),
+                clock_freq_hz: Some(100_000_000),
+                signals: sigs,
+            };
+            let info = CoreInfo {
+                protocol_version: 1,
+                schema_hash: 0x1122_3344,
+                profile: DebugProfile::Balanced,
+                probe_width: 16,
+                capture_width: 16,
+                ram_width: 24,
+                ram_depth: 1024,
+                page_words: 0,
+                capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_PRETRIGGER,
+            };
+            panel.state.attach(info, Some(manifest));
+            panel.state.streaming_mode = true;
+            panel.live_follow = true;
+            let specs = panel.state.build_hardware_signal_specs();
+            cx.notify();
+            specs
+        });
+
+        let period_ps = 10_000u64;
+        let mut builder = StreamingWaveformBuilder::new(specs, period_ps, 4_096);
+        for c in 0..100u64 {
+            builder.push_sample(c, &[(c & 1) as u32 | (((c & 0xFF) as u32) << 1)]);
+        }
+
+        // 1. Exercise the real `StreamFrameReady` -> `StreamingFrameSlot::take()` coalescing batch path.
+        let slot = StreamingFrameSlot::default();
+        let initial_frame = StreamingFrame {
+            status: CoreStatus::streaming_snapshot(CaptureState::Streaming, false, 100, 0),
+            waveform: Arc::new(builder.snapshot(&[], None, Vec::new())),
+            cycle_mode: false,
+            captured_samples: 100,
+            dropped_cycles: 0,
+            telemetry: Some(StreamTelemetry {
+                bytes_per_sec: 400_000.0,
+                max_bytes_per_sec: 1_750_000.0,
+                utilization: 0.23,
+                peak_utilization: 0.23,
+                slot_fill: 0.25,
+                total_words: 100,
+                overflow_seen: false,
+                dropping_now: false,
+                dropped_cycles: 0,
+                seq_gaps: 0,
+                streaming: true,
+            }),
+            streaming_update: false,
+        };
+        assert!(slot.publish(initial_frame));
+        assert!(slot.is_pending());
+
+        let mut batch = vec![DebuggerEvent::StreamFrameReady];
+        HardwareDebuggerPanel::coalesce_worker_event(&mut batch, DebuggerEvent::StreamFrameReady);
+        assert_eq!(
+            batch.len(),
+            1,
+            "consecutive StreamFrameReady events must coalesce"
+        );
+
+        panel.update(cx, |panel, cx| {
+            assert!(panel.apply_worker_event_batch(batch, &slot, window, cx));
+        });
+        assert!(!slot.is_pending(), "batch drain must consume slot");
+        assert_eq!(
+            panel.read(cx).live_status.as_ref().map(|s| s.sample_count),
+            Some(100)
+        );
+        window.render_frame(cx);
+
+        // 2. B18: A command error arriving mid-stream must NOT be cleared by continuation frames.
+        for c in 100..150u64 {
+            builder.push_sample(c, &[(c & 1) as u32 | (((c & 0xFF) as u32) << 1)]);
+        }
+        let cont_frame = StreamingFrame {
+            status: CoreStatus::streaming_snapshot(CaptureState::Streaming, false, 150, 0),
+            waveform: Arc::new(builder.snapshot(&[], None, Vec::new())),
+            cycle_mode: false,
+            captured_samples: 150,
+            dropped_cycles: 0,
+            telemetry: Some(StreamTelemetry {
+                bytes_per_sec: 420_000.0,
+                max_bytes_per_sec: 1_750_000.0,
+                utilization: 0.24,
+                peak_utilization: 0.24,
+                slot_fill: 0.25,
+                total_words: 150,
+                overflow_seen: false,
+                dropping_now: false,
+                dropped_cycles: 0,
+                seq_gaps: 0,
+                streaming: true,
+            }),
+            streaming_update: true,
+        };
+        assert!(slot.publish(cont_frame));
+        let mut err_and_frame = vec![DebuggerEvent::Error("ForceTrigger failed".to_owned())];
+        HardwareDebuggerPanel::coalesce_worker_event(
+            &mut err_and_frame,
+            DebuggerEvent::StreamFrameReady,
+        );
+        panel.update(cx, |panel, cx| {
+            panel.apply_worker_event_batch(err_and_frame, &slot, window, cx);
+        });
+        assert_eq!(
+            panel.read(cx).last_error.as_deref(),
+            Some("ForceTrigger failed"),
+            "continuation streaming frames must preserve command errors"
+        );
+        assert_eq!(
+            panel.read(cx).live_status.as_ref().map(|s| s.sample_count),
+            Some(150)
+        );
+
+        // 3. B17: Intra-burst sequence gaps render as "Link err · N", NOT "Dropped".
+        let link_err_batch = vec![DebuggerEvent::Telemetry(StreamTelemetry {
+            bytes_per_sec: 420_000.0,
+            max_bytes_per_sec: 1_750_000.0,
+            utilization: 0.24,
+            peak_utilization: 0.24,
+            slot_fill: 0.25,
+            total_words: 150,
+            overflow_seen: false,
+            dropping_now: false,
+            dropped_cycles: 0,
+            seq_gaps: 3,
+            streaming: true,
+        })];
+        panel.update(cx, |panel, cx| {
+            panel.apply_worker_event_batch(link_err_batch, &slot, window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("dbg-drop-indicator").label(),
+            Some("Link err · 3")
+        );
+
+        // 4. Drag-panning the debugger waveform canvas disables live Follow mode.
+        assert!(panel.read(cx).live_follow);
+        let canvas_bounds = window.find("dbg-capture-waveform-pane").bounds();
+        let drag_start = canvas_bounds.center();
+        let drag_end = point(drag_start.x + px(48.0), drag_start.y);
+        window.pointer_move(drag_start, None, cx);
+        window.pointer_down(drag_start, MouseButton::Left, cx);
+        window.pointer_move(drag_end, Some(MouseButton::Left), cx);
+        window.pointer_up(drag_end, MouseButton::Left, cx);
+        window.render_frame(cx);
+        assert!(
+            !panel.read(cx).live_follow,
+            "dragging the debugger waveform canvas must disable live_follow"
+        );
+
+        // 5. Starting a fresh capture (`streaming_update: false`) clears `last_error`.
+        let fresh_capture = StreamingFrame {
+            status: CoreStatus::streaming_snapshot(CaptureState::Done, false, 150, 0),
+            waveform: Arc::new(builder.snapshot(&[], None, Vec::new())),
+            cycle_mode: false,
+            captured_samples: 150,
+            dropped_cycles: 0,
+            telemetry: None,
+            streaming_update: false,
+        };
+        panel.update(cx, |panel, cx| {
+            panel.apply_worker_event_batch(
+                vec![DebuggerEvent::CaptureReady(fresh_capture)],
+                &slot,
+                window,
+                cx,
+            );
+        });
+        assert!(
+            panel.read(cx).last_error.is_none(),
+            "fresh non-continuation CaptureReady must clear previous command errors"
+        );
     })
     .unwrap();
 }

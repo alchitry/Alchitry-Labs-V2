@@ -114,9 +114,13 @@ impl JtagDebugTransport {
         opcode | (self.core_id & 0x0F)
     }
 
+    fn shift_dr_bytes(jtag: &mut XilinxJtag, tx: &[u8], rx: Option<&mut [u8]>) -> Result<()> {
+        jtag.jtag_mut().shift_dr(tx.len() * 8, tx, rx, |_| {})
+    }
+
     fn shift_bytes(&mut self, tx: &[u8], rx: Option<&mut [u8]>) -> Result<()> {
         self.ensure_ir()?;
-        self.jtag.jtag_mut().shift_dr(tx.len() * 8, tx, rx, |_| {})
+        Self::shift_dr_bytes(&mut self.jtag, tx, rx)
     }
 }
 
@@ -171,11 +175,10 @@ impl DebugTransport for JtagDebugTransport {
             self.stream_rx_buf.resize(total, 0);
         }
         self.stream_tx_buf[0] = self.cmd(OP_STREAM_BURST);
-        self.jtag.jtag_mut().shift_dr(
-            total * 8,
+        Self::shift_dr_bytes(
+            &mut self.jtag,
             &self.stream_tx_buf,
             Some(&mut self.stream_rx_buf),
-            |_| {},
         )?;
         parse_micro_frames(&self.stream_rx_buf[1..])
     }
@@ -272,6 +275,12 @@ impl<T: DebugTransport> DebugClient<T> {
             trigger_pos: trig_pos,
             dropped_cycles: dropped,
         })
+    }
+
+    /// Reads only the non-destructive `REG_DROPPED_TOTAL` counter (1 register round-trip),
+    /// safe to issue at a low cadence during live streaming without disturbing `stream_fifo`.
+    pub fn read_dropped_cycles(&mut self) -> Result<u32> {
+        self.transport.read_reg(REG_DROPPED_TOTAL)
     }
 
     /// Programs per-signal trigger rules, post-trigger depth, holdoff, and decimation divider.

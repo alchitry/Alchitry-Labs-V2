@@ -76,6 +76,25 @@ const RAM_DEPTH_OPTIONS: &[u32] = &[256, 512, 1024, 2048, 4096, 8192, 16384, 327
 const PRE_TRIGGER_PRESETS: &[u8] = &[0, 25, 50, 75, 90];
 const MAX_HIERARCHY_DEPTH: usize = 6;
 const FULL_CAPTURE_WARN_BITS: u32 = 128;
+const BW_DANGER_PCT: f32 = 88.0;
+const BW_WARN_PCT: f32 = 65.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DropState {
+    Clean,
+    Dropping {
+        dropped_cycles: u32,
+        seq_gaps: u32,
+    },
+    Dropped {
+        dropped_cycles: u32,
+        overflow_seen: bool,
+        seq_gaps: u32,
+    },
+    LinkError {
+        seq_gaps: u32,
+    },
+}
 
 /// Shared single-row height for the Probe Setup and Capture main toolbars.
 /// Scales with `window.rem_size()` so medium-sized `BoardConnectionControls`
@@ -898,52 +917,73 @@ impl HardwareDebuggerPanel {
                 while let Ok(first) = evt_rx.recv().await {
                     let mut batch = vec![first];
                     while let Ok(next) = evt_rx.try_recv() {
-                        match (batch.last(), &next) {
-                            (
-                                Some(DebuggerEvent::StreamFrameReady),
-                                DebuggerEvent::StreamFrameReady,
-                            )
-                            | (Some(DebuggerEvent::Telemetry(_)), DebuggerEvent::Telemetry(_))
-                            | (Some(DebuggerEvent::Status(_)), DebuggerEvent::Status(_)) => {
-                                if let Some(last) = batch.last_mut() {
-                                    *last = next;
-                                }
-                            }
-                            _ => batch.push(next),
-                        }
+                        Self::coalesce_worker_event(&mut batch, next);
                     }
                     let keep_going = panel.update_in(cx, |panel, window, cx| {
                         if task_stop.load(Ordering::Relaxed) {
                             return false;
                         }
-                        let mut applied_any = false;
-                        for event in batch {
-                            match event {
-                                DebuggerEvent::StreamFrameReady => {
-                                    if let Some(frame) = streaming_frame_slot.take() {
-                                        panel.apply_streaming_frame_inner(frame);
-                                        applied_any = true;
-                                    }
-                                }
-                                other => {
-                                    panel.handle_worker_event(other, window, cx);
-                                    applied_any = true;
-                                }
-                            }
-                        }
-                        if applied_any {
-                            cx.notify();
-                        }
+                        panel.apply_worker_event_batch(batch, &streaming_frame_slot, window, cx);
                         true
                     });
                     if !matches!(keep_going, Ok(true)) {
                         break;
                     }
                 }
+                // B19: If the worker channel closed unexpectedly before sending `Closed`,
+                // tear down the connected UI state so the panel never stays stuck connected.
+                if !task_stop.load(Ordering::Relaxed) {
+                    let _ = panel.update_in(cx, |panel, window, cx| {
+                        if !task_stop.load(Ordering::Relaxed) && panel.connection.is_some() {
+                            panel.handle_worker_event(DebuggerEvent::Closed, window, cx);
+                        }
+                    });
+                }
             })
             .detach();
         }
         cx.notify();
+    }
+
+    pub(crate) fn coalesce_worker_event(batch: &mut Vec<DebuggerEvent>, next: DebuggerEvent) {
+        match (batch.last(), &next) {
+            (Some(DebuggerEvent::StreamFrameReady), DebuggerEvent::StreamFrameReady)
+            | (Some(DebuggerEvent::Telemetry(_)), DebuggerEvent::Telemetry(_))
+            | (Some(DebuggerEvent::Status(_)), DebuggerEvent::Status(_)) => {
+                if let Some(last) = batch.last_mut() {
+                    *last = next;
+                }
+            }
+            _ => batch.push(next),
+        }
+    }
+
+    pub(crate) fn apply_worker_event_batch(
+        &mut self,
+        batch: Vec<DebuggerEvent>,
+        streaming_frame_slot: &StreamingFrameSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut applied_any = false;
+        for event in batch {
+            match event {
+                DebuggerEvent::StreamFrameReady => {
+                    if let Some(frame) = streaming_frame_slot.take() {
+                        self.apply_streaming_frame_inner(frame);
+                        applied_any = true;
+                    }
+                }
+                other => {
+                    self.handle_worker_event_inner(other, window, cx);
+                    applied_any = true;
+                }
+            }
+        }
+        if applied_any {
+            cx.notify();
+        }
+        applied_any
     }
 
     pub(crate) fn disconnect(&mut self, reason: Option<&str>, cx: &mut Context<Self>) {
@@ -1139,12 +1179,18 @@ impl HardwareDebuggerPanel {
     }
 
     fn apply_streaming_frame_inner(&mut self, frame: StreamingFrame) {
-        self.last_error = None;
+        // B18: Only clear `last_error` when starting a fresh capture/first frame, so
+        // command errors (e.g., failed ForceTrigger) aren't wiped within 7 ms by live frames.
+        if !frame.streaming_update {
+            self.last_error = None;
+        }
         if !frame.streaming_update || frame.status.state != CaptureState::Streaming {
             self.pending_capture_mode = None;
         }
         self.live_status = Some(frame.status);
-        self.stream_telemetry = Some(frame.telemetry);
+        if let Some(telemetry) = frame.telemetry {
+            self.stream_telemetry = Some(telemetry);
+        }
         self.last_capture_samples = Some(frame.captured_samples);
         self.last_capture_dropped = frame.dropped_cycles;
         let had_waveform = self.state.last_waveform.is_some();
@@ -1183,7 +1229,7 @@ impl HardwareDebuggerPanel {
         }
     }
 
-    fn handle_worker_event(
+    fn handle_worker_event_inner(
         &mut self,
         event: DebuggerEvent,
         _window: &mut Window,
@@ -1213,35 +1259,10 @@ impl HardwareDebuggerPanel {
                 self.stream_telemetry = Some(telemetry);
             }
             DebuggerEvent::StreamFrameReady => {
-                // Handled in the coalescing loop via `StreamingFrameSlot::take()`.
+                // Handled in `apply_worker_event_batch` via `StreamingFrameSlot::take()`.
             }
-            DebuggerEvent::CaptureReady {
-                status,
-                waveform,
-                cycle_mode,
-                captured_samples,
-                dropped_cycles,
-                telemetry,
-                streaming_update,
-            } => {
-                self.last_error = None;
-                if !streaming_update || status.state != CaptureState::Streaming {
-                    self.pending_capture_mode = None;
-                }
-                self.live_status = Some(status);
-                if let Some(telemetry) = telemetry {
-                    self.stream_telemetry = Some(telemetry);
-                }
-                self.last_capture_samples = Some(captured_samples);
-                self.last_capture_dropped = dropped_cycles;
-                let had_waveform = self.state.last_waveform.is_some();
-                self.state.apply_prebuilt_waveform(
-                    waveform,
-                    cycle_mode,
-                    captured_samples,
-                    dropped_cycles,
-                );
-                self.sync_viewport_for_capture(streaming_update, had_waveform);
+            DebuggerEvent::CaptureReady(frame) => {
+                self.apply_streaming_frame_inner(frame);
             }
             DebuggerEvent::Error(err) => {
                 self.pending_capture_mode = None;
@@ -1259,6 +1280,15 @@ impl HardwareDebuggerPanel {
                 self.notify_tab_group(cx);
             }
         }
+    }
+
+    fn handle_worker_event(
+        &mut self,
+        event: DebuggerEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.handle_worker_event_inner(event, window, cx);
         cx.notify();
     }
 
@@ -2658,6 +2688,210 @@ impl HardwareDebuggerPanel {
             .into_any_element()
     }
 
+    fn render_stream_meters(
+        &self,
+        is_streaming_active: bool,
+        cx: &Context<Self>,
+    ) -> (Option<AnyElement>, Option<AnyElement>) {
+        let theme = cx.theme();
+        let show_stream_meters =
+            self.state.streaming_mode || is_streaming_active || self.stream_telemetry.is_some();
+        let telemetry_snapshot = self.stream_telemetry;
+        let dropped_total = telemetry_snapshot.map_or(self.last_capture_dropped, |t| {
+            t.dropped_cycles.max(self.last_capture_dropped)
+        });
+        let overflow_seen = telemetry_snapshot.is_some_and(|t| t.overflow_seen)
+            || self.live_status.as_ref().is_some_and(|s| s.overflow_seen);
+        let has_drops =
+            telemetry_snapshot.is_some_and(|t| t.has_drops()) || dropped_total > 0 || overflow_seen;
+        let has_link_errors = telemetry_snapshot.is_some_and(|t| t.has_link_errors());
+        let seq_gaps = telemetry_snapshot.map_or(0, |t| t.seq_gaps);
+        let dropping_now = telemetry_snapshot.is_some_and(|t| t.dropping_now);
+
+        let bandwidth_meter: Option<AnyElement> = show_stream_meters.then(|| {
+            let (util_pct, rate_str, bar_color, tooltip_text) = match telemetry_snapshot {
+                Some(t) => {
+                    let pct = (t.utilization * 100.0).clamp(0.0, 100.0);
+                    let color = if t.dropping_now || pct >= BW_DANGER_PCT {
+                        theme.danger
+                    } else if pct >= BW_WARN_PCT {
+                        theme.warning
+                    } else {
+                        theme.success
+                    };
+                    let rate = format_bandwidth_bps(t.bytes_per_sec);
+                    let max_rate = format_bandwidth_bps(t.max_bytes_per_sec.max(t.bytes_per_sec));
+                    let tip = format!(
+                        "Link bandwidth: {rate} / {max_rate} ({pct:.0}% used, peak {:.0}%, burst slot fill {:.0}%)\n\
+                         FPGA FIFO overflow: {} · Dropped cycles: {} · Link framing gaps: {}",
+                        (t.peak_utilization * 100.0).clamp(0.0, 100.0),
+                        (t.slot_fill * 100.0).clamp(0.0, 100.0),
+                        if overflow_seen { "YES" } else { "no" },
+                        dropped_total,
+                        t.seq_gaps,
+                    );
+                    (pct, format!("{pct:.0}% · {rate}"), color, tip)
+                }
+                None => (
+                    0.0_f32,
+                    "0% · 0 B/s".to_owned(),
+                    theme.muted_foreground,
+                    "Live stream link bandwidth utilization (waiting for stream)".to_owned(),
+                ),
+            };
+            let bar_w_px = 52.0_f32;
+            let fill_w_px = ((util_pct / 100.0) * bar_w_px).clamp(0.0, bar_w_px);
+            let bw_aria = format!("BW {rate_str}");
+            div()
+                .id("dbg-bandwidth-meter")
+                .test_support()
+                .aria_label(bw_aria)
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(if dropping_now {
+                    theme.danger.alpha(0.5)
+                } else {
+                    theme.border
+                })
+                .bg(theme.muted.alpha(0.28))
+                .tooltip(move |window, cx| labs_tooltip(tooltip_text.clone(), window, cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child("BW"),
+                )
+                .child(
+                    div()
+                        .w(px(bar_w_px))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(fill_w_px))
+                                .rounded_full()
+                                .bg(bar_color),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .text_color(theme.foreground)
+                        .child(rate_str),
+                )
+                .into_any_element()
+        });
+
+        let drop_state = if dropping_now {
+            DropState::Dropping {
+                dropped_cycles: dropped_total,
+                seq_gaps,
+            }
+        } else if has_drops {
+            DropState::Dropped {
+                dropped_cycles: dropped_total,
+                overflow_seen,
+                seq_gaps,
+            }
+        } else if has_link_errors {
+            DropState::LinkError { seq_gaps }
+        } else {
+            DropState::Clean
+        };
+
+        let show_drop_indicator = show_stream_meters || drop_state != DropState::Clean;
+        let drop_indicator: Option<AnyElement> = show_drop_indicator.then(|| {
+            let (label, color, tip) = match drop_state {
+                DropState::Dropping {
+                    dropped_cycles,
+                    seq_gaps,
+                } => {
+                    let text = if dropped_cycles > 0 {
+                        format!("DROPPING · {dropped_cycles} cyc")
+                    } else {
+                        "DROPPING DATA".to_owned()
+                    };
+                    let tip = if seq_gaps > 0 {
+                        format!(
+                            "Data is being dropped: FPGA stream FIFO overflowed (also saw {seq_gaps} link framing gap(s)). Enable RLE/Delta, mask unused signals, or increase Decim ÷."
+                        )
+                    } else {
+                        "Data is being dropped: FPGA stream FIFO overflowed. Enable RLE/Delta, mask unused signals, or increase Decim ÷.".to_owned()
+                    };
+                    (text, theme.danger, tip)
+                }
+                DropState::Dropped {
+                    dropped_cycles,
+                    overflow_seen,
+                    seq_gaps,
+                } => {
+                    let text = if dropped_cycles > 0 {
+                        format!("Dropped {dropped_cycles} cyc")
+                    } else {
+                        "FIFO overflow".to_owned()
+                    };
+                    (
+                        text,
+                        theme.danger,
+                        format!(
+                            "Data loss occurred during capture (FIFO overflow: {}, dropped cycles: {}, link framing gaps: {}).",
+                            if overflow_seen { "yes" } else { "no" },
+                            dropped_cycles,
+                            seq_gaps
+                        ),
+                    )
+                }
+                DropState::LinkError { seq_gaps } => (
+                    format!("Link err · {seq_gaps}"),
+                    theme.warning,
+                    format!(
+                        "Link framing integrity warning: {seq_gaps} intra-burst micro-frame sequence gap(s) detected (not an FPGA FIFO overflow). Check JTAG cable or lower TCK frequency."
+                    ),
+                ),
+                DropState::Clean => (
+                    "0 drops".to_owned(),
+                    theme.success,
+                    "No dropped cycles, FIFO overflows, or link framing errors detected.".to_owned(),
+                ),
+            };
+            div()
+                .id("dbg-drop-indicator")
+                .test_support()
+                .aria_label(label.clone())
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(color.alpha(0.45))
+                .bg(color.alpha(0.14))
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .font_semibold()
+                .whitespace_nowrap()
+                .text_color(color)
+                .tooltip(move |window, cx| labs_tooltip(tip.clone(), window, cx))
+                .child(div().size(px(6.)).rounded_full().bg(color))
+                .child(label)
+                .into_any_element()
+        });
+
+        (bandwidth_meter, drop_indicator)
+    }
+
     fn render_capture_view(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let connected = self.connection.is_some();
@@ -3033,166 +3267,7 @@ impl HardwareDebuggerPanel {
             }
         });
 
-        let show_stream_meters =
-            self.state.streaming_mode || is_streaming_active || self.stream_telemetry.is_some();
-        let telemetry_snapshot = self.stream_telemetry;
-        let dropped_total = telemetry_snapshot.map_or(self.last_capture_dropped, |t| {
-            t.dropped_cycles.max(self.last_capture_dropped)
-        });
-        let overflow_seen = telemetry_snapshot.is_some_and(|t| t.overflow_seen)
-            || self.live_status.as_ref().is_some_and(|s| s.overflow_seen);
-        let seq_gaps = telemetry_snapshot.map_or(0, |t| t.seq_gaps);
-        let dropping_now = telemetry_snapshot.is_some_and(|t| t.dropping_now);
-
-        let bandwidth_meter: Option<AnyElement> = show_stream_meters.then(|| {
-            let (util_pct, rate_str, bar_color, tooltip_text) = match telemetry_snapshot {
-                Some(t) => {
-                    let pct = (t.utilization * 100.0).clamp(0.0, 100.0);
-                    let color = if t.dropping_now || pct >= 88.0 {
-                        theme.danger
-                    } else if pct >= 65.0 {
-                        theme.warning
-                    } else {
-                        theme.success
-                    };
-                    let rate = format_bandwidth_bps(t.bytes_per_sec);
-                    let max_rate = format_bandwidth_bps(t.max_bytes_per_sec.max(t.bytes_per_sec));
-                    let tip = format!(
-                        "Link bandwidth: {rate} / {max_rate} ({pct:.0}% used, peak {:.0}%, burst slot fill {:.0}%)\n\
-                         FPGA FIFO overflow: {} · Dropped cycles: {} · Frame gaps: {}",
-                        (t.peak_utilization * 100.0).clamp(0.0, 100.0),
-                        (t.slot_fill * 100.0).clamp(0.0, 100.0),
-                        if overflow_seen { "YES" } else { "no" },
-                        dropped_total,
-                        t.seq_gaps,
-                    );
-                    (pct, format!("{pct:.0}% · {rate}"), color, tip)
-                }
-                None => (
-                    0.0_f32,
-                    "0% · 0 B/s".to_owned(),
-                    theme.muted_foreground,
-                    "Live stream link bandwidth utilization (waiting for stream)".to_owned(),
-                ),
-            };
-            let bar_w_px = 52.0_f32;
-            let fill_w_px = ((util_pct / 100.0) * bar_w_px).clamp(0.0, bar_w_px);
-            let bw_aria = format!("BW {rate_str}");
-            div()
-                .id("dbg-bandwidth-meter")
-                .test_support()
-                .aria_label(bw_aria)
-                .flex()
-                .items_center()
-                .gap_1p5()
-                .px_2()
-                .py_0p5()
-                .rounded_sm()
-                .border_1()
-                .border_color(if dropping_now {
-                    theme.danger.alpha(0.5)
-                } else {
-                    theme.border
-                })
-                .bg(theme.muted.alpha(0.28))
-                .tooltip(move |window, cx| labs_tooltip(tooltip_text.clone(), window, cx))
-                .child(
-                    div()
-                        .text_xs()
-                        .font_semibold()
-                        .text_color(theme.muted_foreground)
-                        .child("BW"),
-                )
-                .child(
-                    div()
-                        .w(px(bar_w_px))
-                        .h(px(7.))
-                        .rounded_full()
-                        .bg(theme.muted)
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(px(fill_w_px))
-                                .rounded_full()
-                                .bg(bar_color),
-                        ),
-                )
-                .child(
-                    div()
-                        .font_family(theme.mono_font_family.clone())
-                        .text_xs()
-                        .whitespace_nowrap()
-                        .text_color(theme.foreground)
-                        .child(rate_str),
-                )
-                .into_any_element()
-        });
-
-        let show_drop_indicator =
-            show_stream_meters || dropped_total > 0 || overflow_seen || seq_gaps > 0;
-        let drop_indicator: Option<AnyElement> = show_drop_indicator.then(|| {
-            let (label, color, tip) = if dropping_now {
-                let text = if dropped_total > 0 {
-                    format!("DROPPING · {dropped_total} cyc")
-                } else if seq_gaps > 0 {
-                    format!("DROPPING · {seq_gaps} gaps")
-                } else {
-                    "DROPPING DATA".to_owned()
-                };
-                (
-                    text,
-                    theme.danger,
-                    "Data is being dropped: FPGA stream FIFO overflowed or host link is saturated. Enable RLE/Delta, mask unused signals, or increase Decim ÷.".to_owned(),
-                )
-            } else if dropped_total > 0 || overflow_seen || seq_gaps > 0 {
-                let text = if dropped_total > 0 {
-                    format!("Dropped {dropped_total} cyc")
-                } else if seq_gaps > 0 {
-                    format!("Dropped · {seq_gaps} gaps")
-                } else {
-                    "FIFO overflow".to_owned()
-                };
-                (
-                    text,
-                    theme.danger,
-                    format!(
-                        "Data loss occurred during capture (FIFO overflow: {}, dropped cycles: {}, frame sequence gaps: {}).",
-                        if overflow_seen { "yes" } else { "no" },
-                        dropped_total,
-                        seq_gaps
-                    ),
-                )
-            } else {
-                (
-                    "0 drops".to_owned(),
-                    theme.success,
-                    "No dropped cycles, FIFO overflows, or frame gaps detected.".to_owned(),
-                )
-            };
-            div()
-                .id("dbg-drop-indicator")
-                .test_support()
-                .aria_label(label.clone())
-                .flex()
-                .items_center()
-                .gap_1()
-                .px_2()
-                .py_0p5()
-                .rounded_full()
-                .border_1()
-                .border_color(color.alpha(0.45))
-                .bg(color.alpha(0.14))
-                .font_family(theme.mono_font_family.clone())
-                .text_xs()
-                .font_semibold()
-                .whitespace_nowrap()
-                .text_color(color)
-                .tooltip(move |window, cx| labs_tooltip(tip.clone(), window, cx))
-                .child(div().size(px(6.)).rounded_full().bg(color))
-                .child(label)
-                .into_any_element()
-        });
+        let (bandwidth_meter, drop_indicator) = self.render_stream_meters(is_streaming_active, cx);
 
         let row2 = div()
             .flex_none()

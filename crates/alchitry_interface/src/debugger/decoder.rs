@@ -1469,6 +1469,7 @@ enum StreamingDecoderState {
 /// transition memory bounded via a rolling window.
 pub struct StreamingCaptureDecoder {
     state: StreamingDecoderState,
+    drained_incremental: bool,
 }
 
 impl StreamingCaptureDecoder {
@@ -1541,7 +1542,10 @@ impl StreamingCaptureDecoder {
             }
         };
 
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            drained_incremental: false,
+        })
     }
 
     /// Feeds newly received 32-bit transport stream words into the incremental decoder.
@@ -1685,7 +1689,11 @@ impl StreamingCaptureDecoder {
     /// without cloning history, keeping the latest sample state intact for RLE
     /// deduplication. Returns the latest committed cycle index (including any
     /// O(1) RLE repeat advance) if at least one sample has been committed.
+    ///
+    /// **Note:** Mutually exclusive with [`Self::snapshot`], which expects the
+    /// full committed history to remain inside the decoder's internal buffer.
     pub fn drain_incremental(&mut self, out: &mut Vec<DecodedSample>) -> Option<u64> {
+        self.drained_incremental = true;
         let buf = match &mut self.state {
             StreamingDecoderState::SimpleRaw { buf, .. }
             | StreamingDecoderState::FullRaw { buf, .. }
@@ -1737,7 +1745,14 @@ impl StreamingCaptureDecoder {
 
     /// Produces a sparse [`DecodedCapture`] snapshot for UI rendering without
     /// consuming any partially received packet or page bytes.
+    ///
+    /// **Note:** Mutually exclusive with [`Self::drain_incremental`]; once samples
+    /// have been drained incrementally, the decoder no longer retains prior history.
     pub fn snapshot(&self, status: &CoreStatus) -> DecodedCapture {
+        debug_assert!(
+            !self.drained_incremental,
+            "StreamingCaptureDecoder::snapshot() must not be called after drain_incremental()"
+        );
         match &self.state {
             StreamingDecoderState::SimpleRaw {
                 probe_width, buf, ..
