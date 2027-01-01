@@ -230,7 +230,7 @@ impl TestEntry {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct WaveformTimeWindow {
     pub(crate) start_time_ps: u64,
-    pub(crate) duration_ps: u64,
+    pub(crate) end_time_ps: u64,
     pub(crate) view_start_ps: f64,
     pub(crate) view_end_ps: f64,
     pub(crate) cursor_ps: Option<u64>,
@@ -261,7 +261,7 @@ impl WaveformTimeWindow {
         let frac = (f64::from(x) / f64::from(width_px)).clamp(0.0, 1.0);
         let t = self.view_start_ps + frac * self.visible_span_ps();
         let lo = self.start_time_ps as f64;
-        let hi = self.duration_ps.max(self.start_time_ps) as f64;
+        let hi = self.end_time_ps.max(self.start_time_ps) as f64;
         t.round().clamp(lo, hi) as u64
     }
 }
@@ -270,7 +270,7 @@ impl WaveformTimeWindow {
 #[derive(Clone, Debug)]
 pub(crate) struct WaveformViewport {
     pub(crate) start_time_ps: u64,
-    pub(crate) duration_ps: u64,
+    pub(crate) end_time_ps: u64,
     pub(crate) view_start_ps: f64,
     pub(crate) view_end_ps: f64,
     pub(crate) cursor_ps: Option<u64>,
@@ -295,7 +295,7 @@ impl Default for WaveformViewport {
     fn default() -> Self {
         Self {
             start_time_ps: 0,
-            duration_ps: 100_000,
+            end_time_ps: 100_000,
             view_start_ps: 0.0,
             view_end_ps: 100_000.0,
             cursor_ps: None,
@@ -334,7 +334,7 @@ impl WaveformViewport {
     pub(crate) fn time_window(&self) -> WaveformTimeWindow {
         WaveformTimeWindow {
             start_time_ps: self.start_time_ps,
-            duration_ps: self.duration_ps,
+            end_time_ps: self.end_time_ps,
             view_start_ps: self.view_start_ps,
             view_end_ps: self.view_end_ps,
             cursor_ps: self.cursor_ps,
@@ -348,7 +348,7 @@ impl WaveformViewport {
     #[inline]
     pub(crate) fn time_bounds(&self) -> (f64, f64, f64) {
         let start = self.start_time_ps as f64;
-        let end = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
+        let end = self.end_time_ps.max(self.start_time_ps.saturating_add(1)) as f64;
         let total = (end - start).max(1.0);
         (start, end, total)
     }
@@ -368,7 +368,7 @@ impl WaveformViewport {
         failure_time_ps: Option<u64>,
     ) {
         self.start_time_ps = wave.start_time_ps;
-        self.duration_ps = wave.duration_ps.max(wave.start_time_ps.saturating_add(1));
+        self.end_time_ps = wave.end_time_ps.max(wave.start_time_ps.saturating_add(1));
         self.seed_group_defaults(&wave.groups);
         self.fit_to_duration();
         self.ref_cursor_ps = None;
@@ -377,7 +377,7 @@ impl WaveformViewport {
             failure_time_ps
                 .filter(|&t| t > 0)
                 .map_or(self.start_time_ps, |t| {
-                    t.clamp(self.start_time_ps, self.duration_ps)
+                    t.clamp(self.start_time_ps, self.end_time_ps)
                 }),
         );
     }
@@ -404,7 +404,7 @@ impl WaveformViewport {
             self.seed_group_defaults(&wave.groups);
         }
         self.start_time_ps = wave.start_time_ps;
-        self.duration_ps = wave.duration_ps.max(wave.start_time_ps.saturating_add(1));
+        self.end_time_ps = wave.end_time_ps.max(wave.start_time_ps.saturating_add(1));
         self.fit_to_duration();
         self.ref_cursor_ps = None;
         self.hover_ps = None;
@@ -412,7 +412,7 @@ impl WaveformViewport {
             failure_time_ps
                 .filter(|&t| t > 0)
                 .map_or(self.start_time_ps, |t| {
-                    t.clamp(self.start_time_ps, self.duration_ps)
+                    t.clamp(self.start_time_ps, self.end_time_ps)
                 }),
         );
     }
@@ -635,7 +635,7 @@ impl WaveformViewport {
 
     /// Moves cursor to `time_ps` and recenters the viewport if `time_ps` is outside the visible span.
     pub(crate) fn jump_to_time(&mut self, time_ps: u64) {
-        let clamped = time_ps.clamp(self.start_time_ps, self.duration_ps.max(self.start_time_ps));
+        let clamped = time_ps.clamp(self.start_time_ps, self.end_time_ps.max(self.start_time_ps));
         self.cursor_ps = Some(clamped);
         let t = clamped as f64;
         if t < self.view_start_ps || t > self.view_end_ps {
@@ -1821,7 +1821,7 @@ mod tests {
     #[test]
     fn viewport_zoom_pan_and_delta_math_work() {
         let mut vp = WaveformViewport {
-            duration_ps: 100_000,
+            end_time_ps: 100_000,
             ..Default::default()
         };
         vp.fit_to_duration();
@@ -1925,7 +1925,7 @@ def helper():
 
         LoadedWaveform {
             start_time_ps: 0,
-            duration_ps: 100_000,
+            end_time_ps: 100_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
             groups: vec![
@@ -2090,7 +2090,7 @@ def helper():
     #[test]
     fn waveform_viewport_coords_pan_jump_radix_and_delta_edge_cases() {
         let mut vp = WaveformViewport {
-            duration_ps: 100_000,
+            end_time_ps: 100_000,
             view_start_ps: 10_000.0,
             view_end_ps: 30_000.0,
             ..Default::default()
@@ -2105,7 +2105,7 @@ def helper():
         assert!((vp.view_start_ps - 20_000.0).abs() < 1e-3);
         assert!((vp.view_end_ps - 40_000.0).abs() < 1e-3);
 
-        // jump_to_time recenters when outside visible span and clamps to duration_ps.
+        // jump_to_time recenters when outside visible span and clamps to end_time_ps.
         vp.jump_to_time(200_000);
         assert_eq!(vp.cursor_ps, Some(100_000));
         assert!(vp.view_start_ps <= 100_000.0 && 100_000.0 <= vp.view_end_ps);
@@ -2133,7 +2133,7 @@ def helper():
         // Rolling non-zero start window: time_bounds, is_showing_full_span, roll_to_end, clamp_to_bounds.
         let mut rolling = WaveformViewport {
             start_time_ps: 50_000,
-            duration_ps: 150_000,
+            end_time_ps: 150_000,
             ..Default::default()
         };
         assert_eq!(rolling.time_bounds(), (50_000.0, 150_000.0, 100_000.0));
@@ -2295,7 +2295,7 @@ def helper():
         .into();
         let wave = Arc::new(LoadedWaveform {
             start_time_ps: 0,
-            duration_ps: 20_000,
+            end_time_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
             groups: vec![WaveGroup {
@@ -2437,7 +2437,7 @@ def helper():
         .into();
         let partial_wave = Arc::new(LoadedWaveform {
             start_time_ps: 0,
-            duration_ps: 20_000,
+            end_time_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
             groups: vec![WaveGroup {
@@ -2489,7 +2489,7 @@ def helper():
         .into();
         let enum_wave = Arc::new(LoadedWaveform {
             start_time_ps: 0,
-            duration_ps: 20_000,
+            end_time_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
             groups: vec![WaveGroup {

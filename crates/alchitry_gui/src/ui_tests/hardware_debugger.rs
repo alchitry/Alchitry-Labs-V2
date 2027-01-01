@@ -435,7 +435,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             panel.state.apply_decoded_capture(&grown_capture);
             panel.sync_viewport_for_capture(true, true);
             assert_eq!(
-                panel.waveform_viewport.borrow().duration_ps,
+                panel.waveform_viewport.borrow().end_time_ps,
                 10_000_000_000_000
             );
             assert!(

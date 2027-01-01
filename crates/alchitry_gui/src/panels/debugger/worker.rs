@@ -524,7 +524,7 @@ pub(crate) fn build_waveform_from_decoded(
         trigger_cycle,
         Vec::new(),
     );
-    wave.overflow_gaps = hardware_overflow_gap(wave.duration_ps, period, capture.dropped_cycles);
+    wave.overflow_gaps = hardware_overflow_gap(wave.end_time_ps, period, capture.dropped_cycles);
     Arc::new(wave)
 }
 
@@ -648,12 +648,10 @@ impl ActiveCapture {
         if wave.groups.is_empty() {
             return None;
         }
-        wave.overflow_gaps = hardware_overflow_gap(wave.duration_ps, period, dropped_cycles);
-        let captured_samples = builder.cycle_span().max(
-            wave.duration_ps
-                .saturating_sub(wave.start_time_ps)
-                .div_ceil(period),
-        );
+        wave.overflow_gaps = hardware_overflow_gap(wave.end_time_ps, period, dropped_cycles);
+        let captured_samples = builder
+            .cycle_span()
+            .max(wave.duration_ps().div_ceil(period));
         Some((Arc::new(wave), captured_samples))
     }
 }
@@ -1383,7 +1381,7 @@ mod tests {
         assert_eq!(frame.waveform.overflow_gaps.len(), 1);
         assert_eq!(frame.waveform.overflow_gaps[0].dropped_cycles, 42);
         assert_eq!(frame.captured_samples, 1_000_000_000);
-        assert_eq!(frame.waveform.duration_ps, 10_000_000_000_000);
+        assert_eq!(frame.waveform.end_time_ps, 10_000_000_000_000);
         assert_eq!(
             frame.waveform.groups[0].signals[0].value_at(0),
             Some(SignalValueKind::Bit(BitState::One))

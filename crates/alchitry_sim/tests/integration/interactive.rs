@@ -421,7 +421,7 @@ fn interactive_sim_step_uart_loopback_and_vcd_capture() {
             },
         )
         .expect("captured VCD should load cleanly");
-        assert_eq!(loaded.duration_ps, 640_000);
+        assert_eq!(loaded.end_time_ps, 640_000);
         assert!(!loaded.groups.is_empty());
 
         // Capture a live real-time duration (200 ms) while running and verify pacing + valid VCD.
@@ -460,7 +460,7 @@ fn interactive_sim_step_uart_loopback_and_vcd_capture() {
         )
         .expect("timed captured VCD should load cleanly");
         assert_eq!(
-            loaded_timed.duration_ps,
+            loaded_timed.end_time_ps,
             timed_cap.cycles.saturating_mul(10_000)
         );
     }

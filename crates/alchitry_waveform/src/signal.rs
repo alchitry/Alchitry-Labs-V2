@@ -690,7 +690,10 @@ pub fn extract_hardware_signal_value(words: &[u32], lsb: usize, width: u32) -> S
 #[derive(Clone, Debug)]
 pub struct LoadedWaveform {
     pub start_time_ps: u64,
-    pub duration_ps: u64,
+    /// Exclusive upper-bound timestamp of the waveform timeline in picoseconds.
+    /// For rolling streaming captures with a non-zero `start_time_ps`, use
+    /// [`Self::duration_ps`] to get the elapsed window span (`end_time_ps - start_time_ps`).
+    pub end_time_ps: u64,
     pub clock_period_ps: Option<u64>,
     pub clock_rising_edges_ps: Vec<u64>,
     pub groups: Vec<WaveGroup>,
@@ -699,9 +702,15 @@ pub struct LoadedWaveform {
 }
 
 impl LoadedWaveform {
+    /// Returns the total timeline span (`end_time_ps - start_time_ps`) in picoseconds.
+    #[inline]
+    pub fn duration_ps(&self) -> u64 {
+        self.end_time_ps.saturating_sub(self.start_time_ps)
+    }
+
     /// Builds a [`LoadedWaveform`] directly from pre-populated signal groups
     /// (for example, live samples captured by an on-chip debugger).
-    pub fn from_groups(duration_ps: u64, mut groups: Vec<WaveGroup>) -> Self {
+    pub fn from_groups(end_time_ps: u64, mut groups: Vec<WaveGroup>) -> Self {
         let mut clock_period_ps = None;
         let mut clock_rising_edges_ps = Vec::new();
         if let Some(primary) = find_primary_clock(&groups) {
@@ -711,7 +720,7 @@ impl LoadedWaveform {
         groups.retain(|group| !group_is_empty(group));
         Self {
             start_time_ps: 0,
-            duration_ps: duration_ps.max(1),
+            end_time_ps: end_time_ps.max(1),
             clock_period_ps,
             clock_rising_edges_ps,
             groups,
@@ -733,7 +742,7 @@ impl LoadedWaveform {
         if samples.is_empty() || signals.is_empty() {
             return Self {
                 start_time_ps: 0,
-                duration_ps: period,
+                end_time_ps: period,
                 clock_period_ps: Some(period),
                 clock_rising_edges_ps: Vec::new(),
                 groups: Vec::new(),
@@ -755,7 +764,7 @@ impl LoadedWaveform {
         let first_cycle = ordered.first().map_or(0, |(c, _)| *c);
         let last_cycle = ordered.last().map_or(first_cycle, |(c, _)| *c);
         let cycle_span = last_cycle.saturating_sub(first_cycle);
-        let duration_ps = cycle_span
+        let end_time_ps = cycle_span
             .saturating_add(1)
             .saturating_mul(period)
             .max(period);
@@ -807,7 +816,7 @@ impl LoadedWaveform {
         groups.retain(|g| !group_is_empty(g));
         Self {
             start_time_ps: 0,
-            duration_ps,
+            end_time_ps,
             clock_period_ps: Some(period),
             clock_rising_edges_ps: rising_edges,
             groups,

@@ -914,8 +914,8 @@ mod tests {
         assert_eq!(delta_sig.numeric_range(), Some((-2.0, -1.0)));
         assert_eq!(wave.groups[0].signals[1].default_radix, ValueRadix::Enum);
         assert_eq!(
-            wave.overflow_gaps[0].end_time_ps, wave.duration_ps,
-            "OverflowGap end_time_ps must match actual cycle-based duration_ps"
+            wave.overflow_gaps[0].end_time_ps, wave.end_time_ps,
+            "OverflowGap end_time_ps must match actual cycle-based end_time_ps"
         );
     }
 }

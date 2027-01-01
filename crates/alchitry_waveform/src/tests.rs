@@ -661,7 +661,8 @@ fn loaded_waveform_from_groups_clamps_duration_prunes_empty_and_finds_nested_clo
         },
     ];
     let wave = LoadedWaveform::from_groups(0, groups);
-    assert_eq!(wave.duration_ps, 1);
+    assert_eq!(wave.end_time_ps, 1);
+    assert_eq!(wave.duration_ps(), 1);
     assert_eq!(wave.groups.len(), 1);
     assert_eq!(wave.groups[0].id, "parent");
     assert_eq!(wave.clock_period_ps, Some(10));
@@ -795,7 +796,7 @@ fn loads_vcd_and_unwraps_top_scope() {
     )
     .unwrap();
 
-    assert_eq!(loaded.duration_ps, 30_000);
+    assert_eq!(loaded.end_time_ps, 30_000);
     let ports_group = &loaded.groups[0];
     assert_eq!(ports_group.label, "Ports");
     assert!(ports_group.default_expanded);
@@ -1386,7 +1387,7 @@ fn loaded_waveform_from_hardware_capture_builds_transitions_trigger_and_overflow
     }];
 
     let wf = LoadedWaveform::from_hardware_capture(&specs, &samples, 10_000, Some(102), gaps);
-    assert_eq!(wf.duration_ps, 40_000);
+    assert_eq!(wf.end_time_ps, 40_000);
     assert_eq!(wf.clock_period_ps, Some(10_000));
     assert_eq!(wf.clock_rising_edges_ps, vec![0, 10_000, 20_000, 30_000]);
     assert_eq!(
@@ -1435,7 +1436,7 @@ fn from_hardware_capture_handles_u64_max_span_out_of_window_trigger_and_unsorted
     // 2. Full u64::MAX cycle span must not panic with `+ 1` overflow
     let max_samples: Vec<(u64, &[u32])> = vec![(0, &s0), (u64::MAX, &s1)];
     let max_wf = LoadedWaveform::from_hardware_capture(&specs, &max_samples, 1, None, vec![]);
-    assert_eq!(max_wf.duration_ps, u64::MAX);
+    assert_eq!(max_wf.end_time_ps, u64::MAX);
 
     // 3. Out-of-window trigger_cycle (before first_cycle or after last_cycle) must be None,
     //    not clamped to time_ps = 0!
@@ -1690,7 +1691,8 @@ fn streaming_waveform_builder_matches_batch_and_shares_unchanged_tracks() {
         .collect();
     let batch = LoadedWaveform::from_hardware_capture(&specs, &slices, 10_000, None, Vec::new());
 
-    assert_eq!(snap1.duration_ps, batch.duration_ps);
+    assert_eq!(snap1.end_time_ps, batch.end_time_ps);
+    assert_eq!(snap1.duration_ps(), batch.duration_ps());
     assert_eq!(
         snap1.groups[0].signals[0].transitions,
         batch.groups[0].signals[0].transitions
@@ -1710,7 +1712,7 @@ fn streaming_waveform_builder_matches_batch_and_shares_unchanged_tracks() {
         flag_key_before,
         "unchanged signal should reuse its immutable transition Arc across streaming frames"
     );
-    assert_eq!(snap2.duration_ps, 2_001 * 10_000);
+    assert_eq!(snap2.end_time_ps, 2_001 * 10_000);
 
     // Trigger rolling eviction (> 2_048 transitions) and verify start_time_ps advances cleanly.
     for c in 2_001..5_500u64 {
@@ -1721,7 +1723,12 @@ fn streaming_waveform_builder_matches_batch_and_shares_unchanged_tracks() {
         snap3.start_time_ps > 0,
         "evicted rolling stream should advance start_time_ps"
     );
-    assert_eq!(snap3.duration_ps, 5_500 * 10_000);
+    assert_eq!(snap3.end_time_ps, 5_500 * 10_000);
+    assert_eq!(
+        snap3.duration_ps(),
+        snap3.end_time_ps - snap3.start_time_ps,
+        "duration_ps() should return elapsed window span for non-zero start_time_ps"
+    );
 }
 
 #[test]

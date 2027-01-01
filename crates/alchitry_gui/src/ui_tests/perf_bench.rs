@@ -117,7 +117,7 @@ fn synthetic_lucid_source(lines: usize) -> String {
 
 fn synthetic_waveform(signal_count: usize, transitions_per_signal: usize) -> Arc<LoadedWaveform> {
     let step_ps = 10_000u64;
-    let duration_ps = (transitions_per_signal as u64) * step_ps;
+    let end_time_ps = (transitions_per_signal as u64) * step_ps;
     let mut signals = Vec::with_capacity(signal_count);
 
     // Primary clock
@@ -203,7 +203,7 @@ fn synthetic_waveform(signal_count: usize, transitions_per_signal: usize) -> Arc
     }
 
     Arc::new(LoadedWaveform::from_groups(
-        duration_ps,
+        end_time_ps,
         vec![WaveGroup {
             id: "ports".to_owned(),
             label: "Ports".to_owned(),
@@ -365,7 +365,7 @@ fn perf_bench_simulation_waveform_hover_pan_zoom(cx: &mut TestAppContext) {
                 message: None,
                 traceback: None,
                 location: None,
-                sim_time_ps: wave.duration_ps,
+                sim_time_ps: wave.end_time_ps,
                 wall_ms: 42,
                 waveform: None,
                 output: "PASS stress_waveform\n".to_owned(),
@@ -380,7 +380,7 @@ fn perf_bench_simulation_waveform_hover_pan_zoom(cx: &mut TestAppContext) {
                 sim.selected_test = Some(0);
                 sim.viewport.scope_filter = SignalScopeFilter::All;
                 sim.viewport.expanded_groups.insert("ports".to_owned());
-                sim.viewport.duration_ps = wave.duration_ps;
+                sim.viewport.end_time_ps = wave.end_time_ps;
                 sim.viewport.fit_to_duration();
             }
             let panel = shell.open_simulation_panel(window, cx);
@@ -393,7 +393,7 @@ fn perf_bench_simulation_waveform_hover_pan_zoom(cx: &mut TestAppContext) {
         let zoomed_out_hover = measure_frames(window, cx, 3, 40, |i, _, cx| {
             shell.update(cx, |shell, cx| {
                 shell.shared.simulation.borrow_mut().viewport.hover_ps =
-                    Some(((i as u64) * 500_000) % wave.duration_ps);
+                    Some(((i as u64) * 500_000) % wave.end_time_ps);
                 sim_panel.update(cx, |_, cx| cx.notify());
             });
         });
@@ -678,7 +678,7 @@ fn perf_bench_simulation_waveform_huge_250k_and_analog(cx: &mut TestAppContext) 
                 message: None,
                 traceback: None,
                 location: None,
-                sim_time_ps: wave.duration_ps,
+                sim_time_ps: wave.end_time_ps,
                 wall_ms: 120,
                 waveform: None,
                 output: "PASS huge_250k_waveform\n".to_owned(),
@@ -699,7 +699,7 @@ fn perf_bench_simulation_waveform_huge_250k_and_analog(cx: &mut TestAppContext) 
                         .radix_overrides
                         .insert(format!("ports/sig_{idx:03}"), ValueRadix::Analog);
                 }
-                sim.viewport.duration_ps = wave.duration_ps;
+                sim.viewport.end_time_ps = wave.end_time_ps;
                 sim.viewport.fit_to_duration();
             }
             let panel = shell.open_simulation_panel(window, cx);
@@ -713,7 +713,7 @@ fn perf_bench_simulation_waveform_huge_250k_and_analog(cx: &mut TestAppContext) 
             shell.update(cx, |shell, cx| {
                 let mut sim = shell.shared.simulation.borrow_mut();
                 let start = (i as f64) * 5_000_000.0;
-                let span = (wave.duration_ps as f64) * 0.75;
+                let span = (wave.end_time_ps as f64) * 0.75;
                 sim.viewport.view_start_ps = start;
                 sim.viewport.view_end_ps = start + span;
                 sim.viewport.hover_ps = Some((start + span * 0.5) as u64);
@@ -852,9 +852,9 @@ fn perf_bench_hardware_debugger_live_streaming_144fps(cx: &mut TestAppContext) {
                 cx,
             );
             // Zoom to a crisp oscilloscope timebase window (400 cycles = 4 us)
-            let dur = panel.waveform_viewport.borrow().duration_ps as f64;
-            panel.waveform_viewport.borrow_mut().view_start_ps = dur - 4_000_000.0;
-            panel.waveform_viewport.borrow_mut().view_end_ps = dur;
+            let end_ps = panel.waveform_viewport.borrow().end_time_ps as f64;
+            panel.waveform_viewport.borrow_mut().view_start_ps = end_ps - 4_000_000.0;
+            panel.waveform_viewport.borrow_mut().view_end_ps = end_ps;
             cx.notify();
         });
         window.render_frame(cx);

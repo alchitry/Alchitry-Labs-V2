@@ -236,8 +236,8 @@ pub fn waveform_signals(state: &mut ServerState, args: Value) -> ToolOutcome {
 
     ToolOutcome::ok(json!({
         "trace": trace_path.display().to_string(),
-        "durationPs": waveform.duration_ps,
-        "durationFormatted": format_time_ps(waveform.duration_ps),
+        "durationPs": waveform.duration_ps(),
+        "durationFormatted": format_time_ps(waveform.duration_ps()),
         "clockPeriodPs": waveform.clock_period_ps,
         "clockEdgeCount": waveform.clock_rising_edges_ps.len(),
         "totalMatched": total_matched,
@@ -293,7 +293,7 @@ pub fn waveform_query(state: &mut ServerState, args: Value) -> ToolOutcome {
     }
 
     let start_ps = args.start_ps.unwrap_or(0);
-    let end_ps = args.end_ps.unwrap_or(waveform.duration_ps);
+    let end_ps = args.end_ps.unwrap_or(waveform.end_time_ps);
     let max_transitions = args.max_transitions.unwrap_or(100).clamp(1, 2_000);
 
     let mut results = Vec::new();
@@ -374,7 +374,7 @@ pub fn waveform_query(state: &mut ServerState, args: Value) -> ToolOutcome {
 
     ToolOutcome::ok(json!({
         "trace": trace_path.display().to_string(),
-        "durationPs": waveform.duration_ps,
+        "durationPs": waveform.duration_ps(),
         "clockPeriodPs": waveform.clock_period_ps,
         "window": {
             "startPs": start_ps,

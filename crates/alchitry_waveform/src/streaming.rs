@@ -204,7 +204,7 @@ impl StreamingWaveformBuilder {
         let Some(origin_cycle) = origin else {
             return LoadedWaveform {
                 start_time_ps: 0,
-                duration_ps: period,
+                end_time_ps: period,
                 clock_period_ps: Some(period),
                 clock_rising_edges_ps: Vec::new(),
                 groups: Vec::new(),
@@ -221,7 +221,7 @@ impl StreamingWaveformBuilder {
             last_cycle = last_cycle.max(end_c);
         }
         let cycle_span = last_cycle.saturating_sub(origin_cycle);
-        let duration_ps = cycle_span
+        let end_time_ps = cycle_span
             .saturating_add(1)
             .saturating_mul(period)
             .max(period);
@@ -250,7 +250,7 @@ impl StreamingWaveformBuilder {
                 children: Vec::new(),
             });
         }
-        start_time_ps = start_time_ps.min(duration_ps.saturating_sub(period));
+        start_time_ps = start_time_ps.min(end_time_ps.saturating_sub(period));
 
         let rising_edges = if !any_evicted && cycle_span <= 65_535 {
             (0..=cycle_span).map(|c| c.saturating_mul(period)).collect()
@@ -270,7 +270,7 @@ impl StreamingWaveformBuilder {
 
         LoadedWaveform {
             start_time_ps,
-            duration_ps,
+            end_time_ps,
             clock_period_ps: Some(period),
             clock_rising_edges_ps: rising_edges,
             groups,

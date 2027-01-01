@@ -1129,9 +1129,9 @@ impl HardwareDebuggerPanel {
         let was_showing_full_span = vp.is_showing_full_span();
 
         let new_start = wave.start_time_ps;
-        let new_duration = wave.duration_ps.max(new_start.saturating_add(1));
+        let new_end = wave.end_time_ps.max(new_start.saturating_add(1));
         vp.start_time_ps = new_start;
-        vp.duration_ps = new_duration;
+        vp.end_time_ps = new_end;
 
         if !streaming_update || !had_waveform || vp.view_end_ps <= vp.view_start_ps {
             vp.fit_to_duration();
@@ -1146,7 +1146,7 @@ impl HardwareDebuggerPanel {
             // Live streaming auto-follows the growing trace while the user is
             // viewing the full timeline.
             vp.fit_to_duration();
-        } else if self.live_follow && (new_duration as f64) > prev_end {
+        } else if self.live_follow && (new_end as f64) > prev_end {
             // Oscilloscope roll mode: keep the user's chosen timebase span pinned
             // to the live leading edge as new samples stream in.
             let span = vp.visible_span_ps();
@@ -1193,7 +1193,7 @@ impl HardwareDebuggerPanel {
         };
         let mut vp = self.waveform_viewport.borrow_mut();
         vp.start_time_ps = wave.start_time_ps;
-        vp.duration_ps = wave.duration_ps.max(wave.start_time_ps.saturating_add(1));
+        vp.end_time_ps = wave.end_time_ps.max(wave.start_time_ps.saturating_add(1));
         let (_, _, total) = vp.time_bounds();
         let span = vp.visible_span_ps();
         if span >= total * VIEWPORT_FULL_SPAN_END_TOL {

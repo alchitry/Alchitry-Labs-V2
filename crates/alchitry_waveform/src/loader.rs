@@ -53,7 +53,7 @@ pub fn load_waveform(
         .collect::<Vec<_>>()
         .into();
     let table_end_ps = time_table_ps.last().copied().unwrap_or(0);
-    let duration_ps = table_end_ps.max(options.sim_time_ps_hint).max(1);
+    let end_time_ps = table_end_ps.max(options.sim_time_ps_hint).max(1);
 
     let root_scope = select_root_scope(wave.hierarchy(), options.target_module)
         .ok_or_else(|| "waveform contains no signal scopes".to_owned())?;
@@ -88,7 +88,7 @@ pub fn load_waveform(
         promote_fallback_clock(&mut groups);
     }
 
-    Ok(LoadedWaveform::from_groups(duration_ps, groups))
+    Ok(LoadedWaveform::from_groups(end_time_ps, groups))
 }
 
 pub(crate) fn convert_to_ps(raw: u64, timescale: Option<wellen::Timescale>) -> u64 {

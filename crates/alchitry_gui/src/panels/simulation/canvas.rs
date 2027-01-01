@@ -68,7 +68,7 @@ struct RowCacheViewportSig {
     analog_range_bits: Option<(u64, u64)>,
     view_start_bits: u64,
     view_end_bits: u64,
-    duration_ps: u64,
+    end_time_ps: u64,
     origin_x_bits: u32,
     width_bits: u32,
     row_h_bits: u32,
@@ -999,7 +999,7 @@ pub(crate) fn paint_signal_row_with_palette(
         analog_range_bits,
         view_start_bits: viewport.view_start_ps.to_bits(),
         view_end_bits: viewport.view_end_ps.to_bits(),
-        duration_ps: viewport.duration_ps,
+        end_time_ps: viewport.end_time_ps,
         origin_x_bits: f32::from(row_bounds.origin.x).to_bits(),
         width_bits: f32::from(row_bounds.size.width).to_bits(),
         row_h_bits: f32::from(row_bounds.size.height).to_bits(),
@@ -1023,7 +1023,7 @@ pub(crate) fn paint_signal_row_with_palette(
     let end_ps = viewport
         .view_end_ps
         .ceil()
-        .clamp(0.0, viewport.duration_ps as f64) as u64;
+        .clamp(0.0, viewport.end_time_ps as f64) as u64;
 
     // Find the first transition active at or before `view_start_ps`.
     let first_after_start = transitions.partition_point_time_le(start_ps);
@@ -1108,9 +1108,9 @@ fn segment_x_span(
 ) -> (f32, f32) {
     let t0 = transitions.time_at(idx).unwrap_or(0) as f64;
     let t1 = if idx + 1 < end_idx {
-        transitions.time_at(idx + 1).unwrap_or(viewport.duration_ps) as f64
+        transitions.time_at(idx + 1).unwrap_or(viewport.end_time_ps) as f64
     } else {
-        viewport.duration_ps as f64
+        viewport.end_time_ps as f64
     };
     let x0 = viewport.time_to_x(t0, width_px).clamp(0.0, width_px);
     let x1 = viewport.time_to_x(t1, width_px).clamp(0.0, width_px);
@@ -1864,9 +1864,9 @@ fn build_bus_trace(
                 let end_t = if next_i < end_idx {
                     transitions
                         .time_at(next_i)
-                        .map_or(viewport.duration_ps as f64, |t| t as f64)
+                        .map_or(viewport.end_time_ps as f64, |t| t as f64)
                 } else {
-                    viewport.duration_ps as f64
+                    viewport.end_time_ps as f64
                 };
                 x1 = viewport.time_to_x(end_t, width_px).clamp(0.0, width_px);
                 seg_w = x1 - x0;
@@ -2299,7 +2299,7 @@ mod tests {
         let end_idx = transitions.len();
         let vp = WaveformTimeWindow {
             start_time_ps: 0,
-            duration_ps: 10_000,
+            end_time_ps: 10_000,
             view_start_ps: 0.0,
             view_end_ps: 10_000.0,
             cursor_ps: None,
@@ -2388,7 +2388,7 @@ mod tests {
         };
         let vp = WaveformTimeWindow {
             start_time_ps: 0,
-            duration_ps: 1_000,
+            end_time_ps: 1_000,
             view_start_ps: 0.0,
             view_end_ps: 1_000.0,
             cursor_ps: None,
@@ -2428,7 +2428,7 @@ mod tests {
             analog_range_bits: None,
             view_start_bits: 0.0_f64.to_bits(),
             view_end_bits: 100.0_f64.to_bits(),
-            duration_ps: 100,
+            end_time_ps: 100,
             origin_x_bits: 0.0_f32.to_bits(),
             width_bits: 500.0_f32.to_bits(),
             row_h_bits: 26.0_f32.to_bits(),
