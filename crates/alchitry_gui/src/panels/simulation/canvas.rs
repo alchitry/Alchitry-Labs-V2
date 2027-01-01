@@ -1228,6 +1228,10 @@ fn build_single_bit_trace(
     let y_mid = (y_hi + y_lo) * 0.5;
     let line_w = if is_clock { 1.1 } else { 1.5 };
 
+    // Zero-copy 1-bit struct/array slices share their parent's transition index space, so
+    // route them through bit_index = Some(0) to coalesce sibling-only parent changes cleanly.
+    let bit_index = bit_index.or_else(|| transitions.is_slice().then_some(0));
+
     let visible_len = end_idx.saturating_sub(start_idx);
     let max_segments = (width_px.ceil() as usize).saturating_mul(2).max(64);
 
@@ -1374,17 +1378,16 @@ fn build_single_bit_trace(
             }
         };
         while i < end_idx {
-            let Some(first_t) = transitions.get(i) else {
+            let Some(bit) = transitions.bit_at(i, bit_pos as usize) else {
                 break;
             };
-            let bit = extract_bit_state(&first_t.value, Some(bit_pos));
             let (x0, mut x1) = segment_x_span(transitions, i, end_idx, viewport, width_px);
             let mut next_i = i + 1;
             while next_i < end_idx {
-                let Some(nt) = transitions.get(next_i) else {
+                let Some(next_bit) = transitions.bit_at(next_i, bit_pos as usize) else {
                     break;
                 };
-                if extract_bit_state(&nt.value, Some(bit_pos)) != bit {
+                if next_bit != bit {
                     break;
                 }
                 let (_, nx1) = segment_x_span(transitions, next_i, end_idx, viewport, width_px);
@@ -1506,10 +1509,12 @@ fn build_bus_trace(
     let capsule_h = (y_bot - y_top).max(2.0);
     let normal_text_color = theme.foreground.alpha(0.92);
 
+    let is_slice = transitions.is_slice();
     let mut i = start_idx;
     while i < end_idx {
-        let (x0, x1) = segment_x_span(transitions, i, end_idx, viewport, width_px);
-        let seg_w = x1 - x0;
+        let (x0, mut x1) = segment_x_span(transitions, i, end_idx, viewport, width_px);
+        let mut next_i = i + 1;
+        let mut seg_w = x1 - x0;
 
         // Coalesce ultra-dense or sub-pixel bus transitions (< 4.5 px, including
         // zero-pixel bursts in multi-second traces) into a visible activity band.
@@ -1517,34 +1522,84 @@ fn build_bus_trace(
             let band_start = x0;
             let (j, band_end) =
                 advance_dense_burst(transitions, i + 1, end_idx, x1, 5.0, viewport, width_px);
-            // Exact O(1) hierarchical X-value detection across the entire burst.
-            let any_x = transitions
-                .summarize_index_range(i, j)
-                .is_some_and(|s| s.has_x);
-            let raw_w = (band_end - band_start).max(0.0);
-            let draw_w = raw_w.max(2.0).min(width_px);
-            let draw_x = band_start.min((width_px - draw_w).max(0.0));
-            let band_color = if any_x { theme.danger } else { color };
-            let alpha = if raw_w < 3.0 { 0.65 } else { 0.28 };
-            out.push_fill(
-                Bounds::new(
-                    point(px(origin_x + draw_x), px(y_top)),
-                    size(px(draw_w), px(capsule_h)),
-                ),
-                band_color.alpha(alpha),
-            );
-            i = j;
-            continue;
+            let burst_summary = transitions.summarize_index_range(i, j);
+            // If a zero-copy struct/array slice stayed completely constant across a dense burst
+            // of sibling field changes, draw a solid bus capsule instead of fake hatching.
+            if is_slice
+                && burst_summary.is_some_and(|s| s.has_exact_u64_bits && s.bits_or == s.bits_and)
+            {
+                x1 = band_end;
+                seg_w = x1 - x0;
+                next_i = j;
+            } else {
+                // Exact O(1) hierarchical X-value detection across the entire burst.
+                let any_x = burst_summary.is_some_and(|s| s.has_x);
+                let raw_w = (band_end - band_start).max(0.0);
+                let draw_w = raw_w.max(2.0).min(width_px);
+                let draw_x = band_start.min((width_px - draw_w).max(0.0));
+                let band_color = if any_x { theme.danger } else { color };
+                let alpha = if raw_w < 3.0 { 0.65 } else { 0.28 };
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + draw_x), px(y_top)),
+                        size(px(draw_w), px(capsule_h)),
+                    ),
+                    band_color.alpha(alpha),
+                );
+                i = j;
+                continue;
+            }
         }
-        if seg_w <= 0.1 {
-            i += 1;
-            continue;
-        }
-
-        let Some(transition) = transitions.get(i) else {
+        let Some(value_owned) = transitions.value_at_index(i) else {
             break;
         };
-        let value = &transition.value;
+        if is_slice {
+            while next_i < end_idx {
+                let (nx0, nx1) = segment_x_span(transitions, next_i, end_idx, viewport, width_px);
+                let n_w = nx1 - nx0;
+                if n_w < 4.5 && next_i + 1 < end_idx {
+                    let (j, _) = advance_dense_burst(
+                        transitions,
+                        next_i + 1,
+                        end_idx,
+                        nx1,
+                        5.0,
+                        viewport,
+                        width_px,
+                    );
+                    if transitions
+                        .summarize_index_range(next_i, j)
+                        .is_some_and(|s| s.has_exact_u64_bits && s.bits_or == s.bits_and)
+                        && transitions.value_at_index(next_i).as_ref() == Some(&value_owned)
+                    {
+                        next_i = j;
+                        continue;
+                    }
+                    break;
+                }
+                if transitions.value_at_index(next_i).as_ref() == Some(&value_owned) {
+                    next_i += 1;
+                } else {
+                    break;
+                }
+            }
+            if next_i > i + 1 {
+                let end_t = if next_i < end_idx {
+                    transitions
+                        .time_at(next_i)
+                        .map_or(viewport.duration_ps as f64, |t| t as f64)
+                } else {
+                    viewport.duration_ps as f64
+                };
+                x1 = viewport.time_to_x(end_t, width_px).clamp(0.0, width_px);
+                seg_w = x1 - x0;
+            }
+        }
+        if seg_w <= 0.1 {
+            i = next_i;
+            continue;
+        }
+        let value = &value_owned;
         if value.is_all_z() {
             let mut dash_x = x0;
             while dash_x < x1 {
@@ -1558,7 +1613,7 @@ fn build_bus_trace(
                 );
                 dash_x += 8.0;
             }
-            i += 1;
+            i = next_i;
             continue;
         }
 
@@ -1607,7 +1662,7 @@ fn build_bus_trace(
             }
         }
 
-        i += 1;
+        i = next_i;
     }
 }
 

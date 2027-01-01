@@ -1381,23 +1381,6 @@ impl TransitionBlock {
     }
 
     #[inline]
-    fn get(&self, idx: usize) -> Option<Transition> {
-        let time_ps = self.times.get(idx)?;
-        let value = self.values.get(idx)?;
-        Some(Transition { time_ps, value })
-    }
-
-    #[inline]
-    fn first(&self) -> Option<Transition> {
-        self.get(0)
-    }
-
-    #[inline]
-    fn last(&self) -> Option<Transition> {
-        self.len().checked_sub(1).and_then(|i| self.get(i))
-    }
-
-    #[inline]
     fn last_value_eq(&self, value: &SignalValueKind) -> bool {
         self.len()
             .checked_sub(1)
@@ -1642,10 +1625,226 @@ impl WaveTransitionsData {
     }
 }
 
+/// Zero-copy bit-range slice view (`[lsb .. lsb + width)`) over a parent [`WaveTransitions`].
+///
+/// Nested struct/array slices are flattened directly onto the root parent so even deeply
+/// nested children have O(1) indirection and allocate zero transition memory.
+struct BitSliceTrack {
+    parent: WaveTransitions,
+    total_bits: u32,
+    lsb: u32,
+    width: u32,
+    cached_summary: OnceLock<Option<TransitionRangeSummary>>,
+}
+
+impl std::fmt::Debug for BitSliceTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BitSliceTrack")
+            .field("total_bits", &self.total_bits)
+            .field("lsb", &self.lsb)
+            .field("width", &self.width)
+            .finish()
+    }
+}
+
+impl BitSliceTrack {
+    #[inline]
+    fn extract_value(&self, idx: usize) -> Option<SignalValueKind> {
+        let val = self.parent.value_at_index(idx)?;
+        Some(slice_signal_value(
+            &val,
+            self.total_bits,
+            self.lsb,
+            self.width,
+        ))
+    }
+
+    #[inline]
+    fn bit_at(&self, idx: usize, bit_pos: usize) -> Option<BitState> {
+        if bit_pos >= self.width as usize {
+            return None;
+        }
+        self.parent.bit_at(idx, self.lsb as usize + bit_pos)
+    }
+
+    #[inline]
+    fn to_f64_at(&self, idx: usize, signed: bool) -> Option<f64> {
+        self.extract_value(idx)?.to_f64(signed)
+    }
+
+    fn summarize_range(&self, start_idx: usize, end_idx: usize) -> Option<TransitionRangeSummary> {
+        let parent_len = self.parent.len();
+        let start = start_idx.min(parent_len);
+        let end = end_idx.min(parent_len);
+        if start >= end {
+            return None;
+        }
+        let parent_summary = self.parent.summarize_index_range(start, end)?;
+
+        // Fast O(1) path for <= 64-bit two-state slices: shift & mask bits_or / bits_and.
+        if parent_summary.has_exact_u64_bits
+            && self.width <= 64
+            && self.lsb.saturating_add(self.width) <= 64
+        {
+            let mask = mask_u64_width(self.width as u8);
+            let slice_or = (parent_summary.bits_or >> self.lsb) & mask;
+            let slice_and = (parent_summary.bits_and >> self.lsb) & mask;
+            if slice_or == slice_and {
+                // Every transition in `[start..end)` has the exact same constant slice value!
+                let u = slice_or as f64;
+                let s = sign_extend_u64(slice_or, self.width as u8) as f64;
+                return Some(TransitionRangeSummary {
+                    start_time_ps: parent_summary.start_time_ps,
+                    end_time_ps: parent_summary.end_time_ps,
+                    min_unsigned: u,
+                    max_unsigned: u,
+                    min_signed: s,
+                    max_signed: s,
+                    max_gap_ps: parent_summary.max_gap_ps,
+                    bits_or: slice_or,
+                    bits_and: slice_and,
+                    has_exact_u64_bits: true,
+                    has_numeric: true,
+                    has_x: false,
+                    has_z: false,
+                    has_invalid_numeric: false,
+                });
+            }
+            // Bits inside this slice toggled; compute tight numeric bounds for reasonable spans
+            // and use bit-mask envelope + strided samples for huge ranges.
+            let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut min_s, mut max_s) = (f64::INFINITY, f64::NEG_INFINITY);
+            let count = end - start;
+            let step = (count / 256).max(1);
+            let mut i = start;
+            while i < end {
+                if let Some(val) = self.extract_value(i)
+                    && let Some(raw) = val.to_u64()
+                {
+                    let u = raw as f64;
+                    let s = sign_extend_u64(raw, self.width as u8) as f64;
+                    min_u = min_u.min(u);
+                    max_u = max_u.max(u);
+                    min_s = min_s.min(s);
+                    max_s = max_s.max(s);
+                }
+                i += step;
+            }
+            if let Some(val) = self.extract_value(end - 1)
+                && let Some(raw) = val.to_u64()
+            {
+                let u = raw as f64;
+                let s = sign_extend_u64(raw, self.width as u8) as f64;
+                min_u = min_u.min(u);
+                max_u = max_u.max(u);
+                min_s = min_s.min(s);
+                max_s = max_s.max(s);
+            }
+            return Some(TransitionRangeSummary {
+                start_time_ps: parent_summary.start_time_ps,
+                end_time_ps: parent_summary.end_time_ps,
+                min_unsigned: min_u,
+                max_unsigned: max_u,
+                min_signed: min_s,
+                max_signed: max_s,
+                max_gap_ps: parent_summary.max_gap_ps,
+                bits_or: slice_or,
+                bits_and: slice_and,
+                has_exact_u64_bits: true,
+                has_numeric: min_u.is_finite(),
+                has_x: false,
+                has_z: false,
+                has_invalid_numeric: false,
+            });
+        }
+
+        // General path for wide (>64-bit) or 4-state parent ranges.
+        let first_val = self.extract_value(start)?;
+        let first_time = self.parent.time_at(start)?;
+        let mut acc = TransitionRangeSummary::from_parts(first_time, &first_val);
+        let count = end - start;
+        let step = (count / 256).max(1);
+        let mut i = start + step;
+        while i < end {
+            if let (Some(t), Some(v)) = (self.parent.time_at(i), self.extract_value(i)) {
+                acc.merge_parts(t, &v);
+            }
+            i += step;
+        }
+        if end - 1 > start
+            && let (Some(t), Some(v)) = (self.parent.time_at(end - 1), self.extract_value(end - 1))
+        {
+            acc.merge_parts(t, &v);
+        }
+        acc.start_time_ps = parent_summary.start_time_ps;
+        acc.end_time_ps = parent_summary.end_time_ps;
+        acc.max_gap_ps = parent_summary.max_gap_ps;
+        Some(acc)
+    }
+
+    fn global_summary(&self) -> Option<TransitionRangeSummary> {
+        *self
+            .cached_summary
+            .get_or_init(|| self.summarize_range(0, self.parent.len()))
+    }
+
+    fn is_static(&self) -> bool {
+        let len = self.parent.len();
+        if len <= 1 {
+            return true;
+        }
+        if let Some(summary) = self.global_summary()
+            && summary.has_exact_u64_bits
+        {
+            return summary.bits_or == summary.bits_and;
+        }
+        let Some(first) = self.extract_value(0) else {
+            return true;
+        };
+        for i in 1..len {
+            if self.extract_value(i).as_ref() != Some(&first) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[inline]
+fn slice_signal_value(
+    value: &SignalValueKind,
+    total_bits: u32,
+    lsb: u32,
+    width: u32,
+) -> SignalValueKind {
+    let total = total_bits as usize;
+    let width_usize = width as usize;
+    let lsb_usize = lsb as usize;
+    match value {
+        SignalValueKind::U64 { value, .. } => {
+            let shifted = if lsb_usize >= 64 {
+                0
+            } else {
+                value >> lsb_usize
+            };
+            SignalValueKind::from_u64(shifted, width)
+        }
+        SignalValueKind::Bits(bits) => {
+            let start = total - lsb_usize - width_usize;
+            let end = total - lsb_usize;
+            let padded = normalize_bit_width(bits, total);
+            SignalValueKind::from_bit_str(&padded[start..end], width)
+        }
+        SignalValueKind::Bit(bit) if width == 1 => SignalValueKind::Bit(*bit),
+        _ => SignalValueKind::Bit(BitState::X),
+    }
+}
+
 #[derive(Clone, Debug)]
 enum WaveTransitionsStorage {
     Loaded(WaveTransitionsData),
     Lazy(Arc<LazySignalTrack>),
+    BitSlice(Arc<BitSliceTrack>),
 }
 
 impl Default for WaveTransitionsStorage {
@@ -1657,8 +1856,8 @@ impl Default for WaveTransitionsStorage {
 /// Weak identity handle to a [`WaveTransitions`] block list for ABA-safe render caches.
 pub type WaveTransitionsWeak = std::sync::Weak<[Arc<TransitionBlock>]>;
 
-/// O(1)-clonable, columnar block-chunked transition series with hierarchical LOD summaries
-/// and optional lazy on-demand decoding from `wellen` FST/VCD files.
+/// O(1)-clonable, columnar block-chunked transition series with hierarchical LOD summaries,
+/// optional lazy on-demand decoding from `wellen` FST/VCD files, and zero-copy bit-range slices.
 ///
 /// Stores timestamps and values in separate typed columns (`DeltaU32`/`AbsoluteU64` ×
 /// `Bit2`/`Bit4`/`U8`/`U16`/`U32`/`U64`/`Real`/`Generic`), providing 4×–10× lower RAM usage
@@ -1696,11 +1895,44 @@ impl WaveTransitions {
         }
     }
 
+    /// Creates a zero-copy bit-range slice view (`[lsb .. lsb + width)`) sharing this
+    /// transition series without copying or duplicating transition blocks.
+    pub fn slice_bits(&self, total_bits: u32, lsb: u32, width: u32) -> Self {
+        if width == 0 || lsb.checked_add(width).is_none_or(|end| end > total_bits) {
+            return Self::default();
+        }
+        // Flatten nested struct/array slices directly onto the root parent for O(1) indirection.
+        let (root_parent, root_total_bits, root_lsb) = match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => (
+                slice.parent.clone(),
+                slice.total_bits,
+                slice.lsb.saturating_add(lsb),
+            ),
+            _ => (self.clone(), total_bits, lsb),
+        };
+        if root_lsb
+            .checked_add(width)
+            .is_none_or(|end| end > root_total_bits)
+        {
+            return Self::default();
+        }
+        Self {
+            storage: WaveTransitionsStorage::BitSlice(Arc::new(BitSliceTrack {
+                parent: root_parent,
+                total_bits: root_total_bits,
+                lsb: root_lsb,
+                width,
+                cached_summary: OnceLock::new(),
+            })),
+        }
+    }
+
     #[inline]
-    fn data(&self) -> &WaveTransitionsData {
+    fn root_data(&self) -> &WaveTransitionsData {
         match &self.storage {
             WaveTransitionsStorage::Loaded(data) => data,
             WaveTransitionsStorage::Lazy(track) => track.data(),
+            WaveTransitionsStorage::BitSlice(slice) => slice.parent.root_data(),
         }
     }
 
@@ -1712,11 +1944,21 @@ impl WaveTransitions {
         Self::from_data(WaveTransitionsData::from_blocks(blocks))
     }
 
+    /// Returns `true` if this series is a zero-copy bit-range slice over a parent signal.
+    #[inline]
+    pub fn is_slice(&self) -> bool {
+        matches!(self.storage, WaveTransitionsStorage::BitSlice(_))
+    }
+
     /// Returns `true` if this series is backed by a lazy waveform reader (whether or not
     /// it has been materialized yet).
     #[inline]
     pub fn is_lazy(&self) -> bool {
-        matches!(self.storage, WaveTransitionsStorage::Lazy(_))
+        match &self.storage {
+            WaveTransitionsStorage::Lazy(_) => true,
+            WaveTransitionsStorage::BitSlice(slice) => slice.parent.is_lazy(),
+            WaveTransitionsStorage::Loaded(_) => false,
+        }
     }
 
     /// Returns `true` if transitions are currently materialized in memory (does not trigger loading).
@@ -1725,6 +1967,7 @@ impl WaveTransitions {
         match &self.storage {
             WaveTransitionsStorage::Loaded(_) => true,
             WaveTransitionsStorage::Lazy(track) => track.is_loaded(),
+            WaveTransitionsStorage::BitSlice(slice) => slice.parent.is_loaded(),
         }
     }
 
@@ -1734,22 +1977,25 @@ impl WaveTransitions {
     fn is_non_bit_vector_without_loading(&self) -> Option<bool> {
         match &self.storage {
             WaveTransitionsStorage::Lazy(track) if !track.is_loaded() => Some(!track.is_bit_vector),
+            WaveTransitionsStorage::BitSlice(slice) => {
+                slice.parent.is_non_bit_vector_without_loading()
+            }
             _ => None,
         }
     }
 
     #[inline]
     pub fn len(&self) -> usize {
-        self.data().len
+        self.root_data().len
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.data().len == 0
+        self.root_data().len == 0
     }
 
-    /// Total heap memory in bytes currently occupied by this transition series' blocks and
-    /// summaries. Returns `0` for unloaded lazy signals without triggering decoding.
+    /// Total heap memory in bytes owned directly by this transition series' blocks and
+    /// summaries. Returns `0` for unloaded lazy signals and zero-copy bit-range slices.
     pub fn memory_bytes(&self) -> usize {
         match &self.storage {
             WaveTransitionsStorage::Loaded(data) => data.memory_bytes(),
@@ -1757,30 +2003,41 @@ impl WaveTransitions {
                 .loaded
                 .get()
                 .map_or(0, WaveTransitionsData::memory_bytes),
+            WaveTransitionsStorage::BitSlice(_) => 0,
         }
     }
 
     /// Stable pointer identity of the underlying immutable block list for render caches.
     #[inline]
     pub fn identity_ptr(&self) -> usize {
-        Arc::as_ptr(&self.data().blocks) as *const () as usize
+        let base = Arc::as_ptr(&self.root_data().blocks) as *const () as usize;
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => {
+                let tag = ((slice.lsb as usize) << 16) ^ (slice.width as usize);
+                base.rotate_left(7) ^ tag.wrapping_mul(0x9E37_79B9)
+            }
+            _ => base,
+        }
     }
 
     /// Weak handle to the underlying block list for ABA-safe cache validation.
     #[inline]
     pub fn downgrade(&self) -> std::sync::Weak<[Arc<TransitionBlock>]> {
-        Arc::downgrade(&self.data().blocks)
+        Arc::downgrade(&self.root_data().blocks)
     }
 
     #[inline]
     pub fn matches_weak(&self, weak: &std::sync::Weak<[Arc<TransitionBlock>]>) -> bool {
         weak.upgrade()
-            .is_some_and(|cached| Arc::ptr_eq(&cached, &self.data().blocks))
+            .is_some_and(|cached| Arc::ptr_eq(&cached, &self.root_data().blocks))
     }
 
     #[inline]
     pub fn global_summary(&self) -> Option<TransitionRangeSummary> {
-        self.data().summary
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => slice.global_summary(),
+            _ => self.root_data().summary,
+        }
     }
 
     /// Returns the timestamp at `idx` in O(1) without decoding the value column.
@@ -1788,56 +2045,71 @@ impl WaveTransitions {
     pub fn time_at(&self, idx: usize) -> Option<u64> {
         let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
         let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.data().blocks.get(block_idx)?.time_at(local_idx)
+        self.root_data().blocks.get(block_idx)?.time_at(local_idx)
     }
 
     /// Returns the value at `idx` in O(1) without allocating for compact/numeric types.
     #[inline]
     pub fn value_at_index(&self, idx: usize) -> Option<SignalValueKind> {
-        let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
-        let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.data().blocks.get(block_idx)?.value_at(local_idx)
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => slice.extract_value(idx),
+            _ => {
+                let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
+                let local_idx = idx & TRANSITION_BLOCK_MASK;
+                self.root_data().blocks.get(block_idx)?.value_at(local_idx)
+            }
+        }
     }
 
     /// Extracts bit `bit_pos` (LSB = 0) at `idx` directly from the typed value column.
     #[inline]
     pub fn bit_at(&self, idx: usize, bit_pos: usize) -> Option<BitState> {
-        let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
-        let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.data()
-            .blocks
-            .get(block_idx)?
-            .values
-            .bit_at(local_idx, bit_pos)
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => slice.bit_at(idx, bit_pos),
+            _ => {
+                let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
+                let local_idx = idx & TRANSITION_BLOCK_MASK;
+                self.root_data()
+                    .blocks
+                    .get(block_idx)?
+                    .values
+                    .bit_at(local_idx, bit_pos)
+            }
+        }
     }
 
     /// Reads the numeric `f64` value at `idx` directly from the typed value column.
     #[inline]
     pub fn to_f64_at(&self, idx: usize, signed: bool) -> Option<f64> {
-        let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
-        let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.data()
-            .blocks
-            .get(block_idx)?
-            .values
-            .to_f64(local_idx, signed)
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => slice.to_f64_at(idx, signed),
+            _ => {
+                let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
+                let local_idx = idx & TRANSITION_BLOCK_MASK;
+                self.root_data()
+                    .blocks
+                    .get(block_idx)?
+                    .values
+                    .to_f64(local_idx, signed)
+            }
+        }
     }
 
     #[inline]
     pub fn get(&self, idx: usize) -> Option<Transition> {
-        let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
-        let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.data().blocks.get(block_idx)?.get(local_idx)
+        let time_ps = self.time_at(idx)?;
+        let value = self.value_at_index(idx)?;
+        Some(Transition { time_ps, value })
     }
 
     #[inline]
     pub fn first(&self) -> Option<Transition> {
-        self.data().blocks.first()?.first()
+        self.get(0)
     }
 
     #[inline]
     pub fn last(&self) -> Option<Transition> {
-        self.data().blocks.last()?.last()
+        self.len().checked_sub(1).and_then(|i| self.get(i))
     }
 
     /// Returns the first index `i` where `time_at(i) > time_ps` (matching
@@ -1862,7 +2134,7 @@ impl WaveTransitions {
         time_ps: u64,
         inclusive: bool,
     ) -> usize {
-        let data = self.data();
+        let data = self.root_data();
         if start_idx >= data.len {
             return data.len;
         }
@@ -1922,7 +2194,7 @@ impl WaveTransitions {
     /// leaping across 32,768-transition super-blocks, 1,024-transition blocks, and
     /// 64-transition subchunks in O(log N) / O(1) time.
     pub fn advance_dense_index(&self, start_idx: usize, end_idx: usize, max_gap_ps: u64) -> usize {
-        let data = self.data();
+        let data = self.root_data();
         let end_idx = end_idx.min(data.len);
         if max_gap_ps == 0 || start_idx + 1 >= end_idx {
             return start_idx.min(end_idx);
@@ -1997,7 +2269,10 @@ impl WaveTransitions {
         start_idx: usize,
         end_idx: usize,
     ) -> Option<TransitionRangeSummary> {
-        let data = self.data();
+        if let WaveTransitionsStorage::BitSlice(slice) = &self.storage {
+            return slice.summarize_range(start_idx, end_idx);
+        }
+        let data = self.root_data();
         let start = start_idx.min(data.len);
         let end = end_idx.min(data.len);
         if start >= end {
@@ -2056,6 +2331,14 @@ impl WaveTransitions {
         acc
     }
 
+    /// Returns `true` if this series has 0 or 1 distinct values (handling zero-copy slices in O(1)).
+    pub fn is_static_series(&self) -> bool {
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => slice.is_static(),
+            _ => self.len() <= 1,
+        }
+    }
+
     #[inline]
     pub fn iter(&self) -> WaveTransitionsIter<'_> {
         self.iter_range(0..self.len())
@@ -2066,10 +2349,18 @@ impl WaveTransitions {
         let len = self.len();
         let start = range.start.min(len);
         let end = range.end.min(len).max(start);
+        let dedup_slice = self.is_slice();
+        let prev_front_val = if dedup_slice && start > 0 {
+            self.value_at_index(start - 1)
+        } else {
+            None
+        };
         WaveTransitionsIter {
             series: self,
             front: start,
             back: end,
+            dedup_slice,
+            prev_front_val,
         }
     }
 }
@@ -2078,6 +2369,8 @@ pub struct WaveTransitionsIter<'a> {
     series: &'a WaveTransitions,
     front: usize,
     back: usize,
+    dedup_slice: bool,
+    prev_front_val: Option<SignalValueKind>,
 }
 
 impl Iterator for WaveTransitionsIter<'_> {
@@ -2085,33 +2378,49 @@ impl Iterator for WaveTransitionsIter<'_> {
 
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
+        while self.front < self.back {
+            let item = self.series.get(self.front)?;
+            self.front += 1;
+            if self.dedup_slice {
+                if self.prev_front_val.as_ref() == Some(&item.value) {
+                    continue;
+                }
+                self.prev_front_val = Some(item.value.clone());
+            }
+            return Some(item);
         }
-        let item = self.series.get(self.front)?;
-        self.front += 1;
-        Some(item)
+        None
     }
 
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         let rem = self.back.saturating_sub(self.front);
-        (rem, Some(rem))
+        if self.dedup_slice {
+            (0, Some(rem))
+        } else {
+            (rem, Some(rem))
+        }
     }
 }
 
 impl DoubleEndedIterator for WaveTransitionsIter<'_> {
     #[inline]
     fn next_back(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
+        while self.front < self.back {
+            self.back -= 1;
+            let idx = self.back;
+            let item = self.series.get(idx)?;
+            if self.dedup_slice
+                && idx > 0
+                && self.series.value_at_index(idx - 1).as_ref() == Some(&item.value)
+            {
+                continue;
+            }
+            return Some(item);
         }
-        self.back -= 1;
-        self.series.get(self.back)
+        None
     }
 }
-
-impl ExactSizeIterator for WaveTransitionsIter<'_> {}
 
 impl<'a> IntoIterator for &'a WaveTransitions {
     type Item = Transition;
@@ -2131,13 +2440,15 @@ impl From<Vec<Transition>> for WaveTransitions {
 
 impl PartialEq for WaveTransitions {
     fn eq(&self, other: &Self) -> bool {
-        let a = self.data();
-        let b = other.data();
-        if a.len != b.len {
-            return false;
-        }
-        if Arc::ptr_eq(&a.blocks, &b.blocks) {
-            return true;
+        if !self.is_slice() && !other.is_slice() {
+            let a = self.root_data();
+            let b = other.root_data();
+            if a.len != b.len {
+                return false;
+            }
+            if Arc::ptr_eq(&a.blocks, &b.blocks) {
+                return true;
+            }
         }
         self.iter().eq(other.iter())
     }
@@ -2145,13 +2456,19 @@ impl PartialEq for WaveTransitions {
 
 impl PartialEq<Vec<Transition>> for WaveTransitions {
     fn eq(&self, other: &Vec<Transition>) -> bool {
-        self.len() == other.len() && self.iter().eq(other.iter().cloned())
+        if !self.is_slice() && self.len() != other.len() {
+            return false;
+        }
+        self.iter().eq(other.iter().cloned())
     }
 }
 
 impl PartialEq<[Transition]> for WaveTransitions {
     fn eq(&self, other: &[Transition]) -> bool {
-        self.len() == other.len() && self.iter().eq(other.iter().cloned())
+        if !self.is_slice() && self.len() != other.len() {
+            return false;
+        }
+        self.iter().eq(other.iter().cloned())
     }
 }
 
@@ -2185,13 +2502,41 @@ impl WaveSignal {
     /// Returns the previous transition strictly before `time_ps`.
     pub fn prev_edge(&self, time_ps: u64) -> Option<u64> {
         let idx = self.transitions.partition_point_time_lt(time_ps);
-        idx.checked_sub(1).and_then(|i| self.transitions.time_at(i))
+        if !self.transitions.is_slice() {
+            return idx.checked_sub(1).and_then(|i| self.transitions.time_at(i));
+        }
+        if idx == 0 {
+            return None;
+        }
+        for i in (0..idx).rev() {
+            if i == 0 {
+                return self.transitions.time_at(0);
+            }
+            if self.transitions.value_at_index(i) != self.transitions.value_at_index(i - 1) {
+                return self.transitions.time_at(i);
+            }
+        }
+        None
     }
 
     /// Returns the next transition strictly after `time_ps`.
     pub fn next_edge(&self, time_ps: u64) -> Option<u64> {
         let idx = self.transitions.partition_point_time_le(time_ps);
-        self.transitions.time_at(idx)
+        if !self.transitions.is_slice() {
+            return self.transitions.time_at(idx);
+        }
+        let mut prev_val = idx
+            .checked_sub(1)
+            .and_then(|i| self.transitions.value_at_index(i));
+        let len = self.transitions.len();
+        for i in idx..len {
+            let cur_val = self.transitions.value_at_index(i);
+            if cur_val != prev_val {
+                return self.transitions.time_at(i);
+            }
+            prev_val = cur_val;
+        }
+        None
     }
 
     /// Returns the previous transition strictly before `time_ps` where bit `bit_index` changed value,
@@ -2277,13 +2622,13 @@ impl WaveSignal {
         self.numeric_range_signed(self.signed)
     }
 
-    /// Returns `true` if this signal never changes value (0 or 1 transitions).
+    /// Returns `true` if this signal never changes value (0 or 1 distinct values).
     ///
-    /// For lazily loaded signals, computes exact staticness on demand.
+    /// For lazily loaded signals and zero-copy bit slices, computes exact staticness on demand.
     #[inline]
     pub fn is_static(&self) -> bool {
-        if self.transitions.is_lazy() {
-            self.transitions.len() <= 1
+        if self.transitions.is_lazy() || self.transitions.is_slice() {
+            self.transitions.is_static_series()
         } else {
             self.is_static
         }
@@ -3986,7 +4331,7 @@ fn expand_layout_children(
                 let name = format!("{parent_name}[{index}]");
                 let id = format!("{parent_id}/[{index}]");
                 let full_path = format!("{parent_path}[{index}]");
-                let is_static = elem_transitions.len() <= 1;
+                let is_static = elem_transitions.is_static_series();
                 let elem_signed = signed && matches!(elem.as_ref(), Layout::Bits);
                 let nested = expand_layout_children(
                     &id,
@@ -4028,7 +4373,7 @@ fn expand_layout_children(
                     slice_transitions(parent_transitions, total_bits, abs_lsb, *m_bits);
                 let id = format!("{parent_id}.{member_name}");
                 let full_path = format!("{parent_path}.{member_name}");
-                let is_static = member_transitions.len() <= 1;
+                let is_static = member_transitions.is_static_series();
                 let nested = expand_layout_children(
                     &id,
                     &full_path,
@@ -4065,47 +4410,7 @@ fn slice_transitions(
     lsb: u32,
     width: u32,
 ) -> WaveTransitions {
-    let mut out: Vec<Transition> = Vec::new();
-    let total = total_bits as usize;
-    let width_usize = width as usize;
-    let lsb_usize = lsb as usize;
-    if width_usize == 0
-        || lsb_usize
-            .checked_add(width_usize)
-            .is_none_or(|end| end > total)
-    {
-        return WaveTransitions::default();
-    }
-    let start = total - lsb_usize - width_usize;
-    let end = total - lsb_usize;
-
-    for transition in parent {
-        let sliced = match &transition.value {
-            SignalValueKind::U64 { value, .. } => {
-                let shifted = if lsb_usize >= 64 {
-                    0
-                } else {
-                    value >> lsb_usize
-                };
-                SignalValueKind::from_u64(shifted, width)
-            }
-            SignalValueKind::Bits(bits) => {
-                let padded = normalize_bit_width(bits, total);
-                let slice = &padded[start..end];
-                SignalValueKind::from_bit_str(slice, width)
-            }
-            SignalValueKind::Bit(bit) if width == 1 => SignalValueKind::Bit(*bit),
-            _ => continue,
-        };
-        if out.last().is_some_and(|prev| prev.value == sliced) {
-            continue;
-        }
-        out.push(Transition {
-            time_ps: transition.time_ps,
-            value: sliced,
-        });
-    }
-    WaveTransitions::from_vec(out)
+    parent.slice_bits(total_bits, lsb, width)
 }
 
 fn normalize_bit_width(bits: &str, width: usize) -> String {
@@ -5065,11 +5370,14 @@ b0011 %
             Some(SignalValueKind::Bit(BitState::Zero))
         );
 
-        // `delta` didn't change at t=10, so slice_transitions deduplicates it to 1 transition.
+        // `delta` didn't change at t=10: zero-copy slice reports static and yields 1 deduplicated transition.
         assert_eq!(children[1].name, "delta");
         assert!(children[1].signed);
         assert_eq!(children[1].default_radix, ValueRadix::SignedDec);
-        assert_eq!(children[1].transitions.len(), 1);
+        assert!(children[1].is_static());
+        assert!(children[1].transitions.is_slice());
+        assert_eq!(children[1].transitions.memory_bytes(), 0);
+        assert_eq!(children[1].transitions.iter().count(), 1);
         assert_eq!(
             children[1].transitions.value_at_index(0),
             Some(SignalValueKind::Bits("1110".to_owned()))
@@ -6639,5 +6947,98 @@ b00100001 %
         assert!(gamma.is_static());
         assert!(gamma.transitions.is_loaded());
         assert_eq!(gamma.value_at(0), Some(SignalValueKind::from_u64(0x30, 8)));
+    }
+
+    #[test]
+    fn zero_copy_struct_and_array_slices_share_parent_without_duplicating_memory() {
+        // 4,096 transitions on a 24-bit packed struct:
+        // - `fast` (lsb 0, 8 bits): increments every transition
+        // - `slow` (lsb 8, 8 bits): changes every 1,000 transitions
+        // - `const_arr` (lsb 16, 2 x 4 bits): stays constant `[0xA, 0x5]`
+        let n = 4_096usize;
+        let raw: Vec<Transition> = (0..n)
+            .map(|i| {
+                let fast = (i & 0xFF) as u64;
+                let slow = ((i / 1_000) & 0xFF) as u64;
+                let arr = 0x5Au64; // [0]=0xA, [1]=0x5
+                Transition {
+                    time_ps: (i as u64) * 10,
+                    value: SignalValueKind::from_u64(fast | (slow << 8) | (arr << 16), 24),
+                }
+            })
+            .collect();
+        let parent = WaveTransitions::from_vec(raw);
+        assert!(parent.memory_bytes() > 0);
+
+        let layout = Layout::Struct {
+            members: vec![
+                ("fast".to_owned(), 0, 8, false, Layout::Bits),
+                ("slow".to_owned(), 8, 8, false, Layout::Bits),
+                (
+                    "const_arr".to_owned(),
+                    16,
+                    8,
+                    false,
+                    Layout::Array {
+                        len: 2,
+                        stride: 4,
+                        elem: Box::new(Layout::Bits),
+                    },
+                ),
+            ],
+        };
+        let children = expand_layout_children(
+            "ports/pkt",
+            "top.pkt",
+            "pkt",
+            &layout,
+            0,
+            24,
+            false,
+            SignalRole::Output,
+            &parent,
+        );
+        assert_eq!(children.len(), 3);
+        let fast = &children[0];
+        let slow = &children[1];
+        let arr = &children[2];
+        let arr0 = &arr.children[0];
+        let arr1 = &arr.children[1];
+
+        // Every direct and nested child must own 0 transition bytes (100% shared with parent).
+        for child in [fast, slow, arr, arr0, arr1] {
+            assert!(child.transitions.is_slice());
+            assert_eq!(child.transitions.memory_bytes(), 0);
+        }
+
+        // Exact values, staticness, deduplicated iteration, and edge navigation.
+        assert!(!fast.is_static());
+        assert!(!slow.is_static());
+        assert!(arr.is_static());
+        assert!(arr0.is_static());
+        assert!(arr1.is_static());
+        assert_eq!(
+            arr0.value_at(25_000),
+            Some(SignalValueKind::from_u64(0xA, 4))
+        );
+        assert_eq!(
+            arr1.value_at(25_000),
+            Some(SignalValueKind::from_u64(0x5, 4))
+        );
+        assert_eq!(arr0.transitions.iter().count(), 1);
+        assert_eq!(slow.transitions.iter().count(), 5); // changes at 0, 1000, 2000, 3000, 4000
+        assert_eq!(slow.next_edge(0), Some(10_000));
+        assert_eq!(slow.next_edge(10_000), Some(20_000));
+        assert_eq!(slow.prev_edge(15_000), Some(10_000));
+        assert_eq!(slow.prev_edge(10_000), Some(0));
+
+        // Hierarchical summaries on constant slice ranges are exact in O(1).
+        let slow_mid = slow
+            .transitions
+            .summarize_index_range(1_000, 2_000)
+            .unwrap();
+        assert_eq!(slow_mid.bits_or, 1);
+        assert_eq!(slow_mid.bits_and, 1);
+        assert_eq!(slow_mid.numeric_range(false), Some((1.0, 1.0)));
     }
 }
