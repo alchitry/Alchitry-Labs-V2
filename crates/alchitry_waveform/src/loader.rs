@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 
 use lucid_sv::{NameMap, SignalName};
@@ -11,6 +11,7 @@ use wellen::{
 };
 
 use crate::{
+    block::push_dedup_transition,
     packed_bits::{BitState, EXPAND_NIBBLE_2BIT, PackedBits, packed_byte_len},
     signal::{Layout, LoadedWaveform, PortShape, ScopeStyle, SignalRole, WaveGroup, WaveSignal},
     transitions::{LazyWaveSource, WaveTransitions, WaveTransitionsData},
@@ -67,27 +68,21 @@ pub fn load_waveform(
         wave.load_signals_multi_threaded(&eager_refs);
     }
 
-    let source = Arc::new(LazyWaveSource {
-        wave: Mutex::new(wave),
-        time_table_ps: Arc::clone(&time_table_ps),
-    });
+    let source = Arc::new(LazyWaveSource::new_pending(Arc::clone(&time_table_ps)));
 
-    let mut groups = {
-        let mut wave_guard = source.wave.lock().unwrap_or_else(|e| e.into_inner());
-        let built = build_root_groups(
-            &wave_guard,
-            &source,
-            root_scope,
-            &time_table_ps,
-            options,
-            name_lookup.as_ref(),
-        );
-        // Release wellen's copies of eagerly decoded signals immediately so RAM is never doubled.
-        if !eager_refs.is_empty() {
-            wave_guard.unload_signals(&eager_refs);
-        }
-        built
-    };
+    let mut groups = build_root_groups(
+        &wave,
+        &source,
+        root_scope,
+        &time_table_ps,
+        options,
+        name_lookup.as_ref(),
+    );
+    // Release wellen's copies of eagerly decoded signals immediately so RAM is never doubled.
+    if !eager_refs.is_empty() {
+        wave.unload_signals(&eager_refs);
+    }
+    source.attach_wave(wave);
 
     if find_primary_clock(&groups).is_none() {
         promote_fallback_clock(&mut groups);
@@ -536,7 +531,6 @@ fn build_root_groups(
             if is_clock {
                 role = SignalRole::Clock;
             }
-            let is_static = transitions.len() <= 1;
             let default_radix = default_radix_for(port.bits, port.signed);
             let id = format!("ports/{}", port.lucid_name);
             let full_path = format!("{root_name}.{}", port.lucid_name);
@@ -559,7 +553,6 @@ fn build_root_groups(
                 signed: port.signed,
                 role,
                 is_clock,
-                is_static,
                 default_radix,
                 transitions,
                 children,
@@ -891,19 +884,19 @@ fn build_scope_signals(
             .map(|sig| sig.lucid_name.clone())
             .unwrap_or_else(|| sv_name.to_owned());
         let bits = var.length(hierarchy).unwrap_or(1);
-        let (transitions, is_clock, is_static) = if let Some(source) = lazy_source {
+        let (transitions, is_clock) = if let Some(source) = lazy_source {
             let transitions = WaveTransitions::lazy(
                 Arc::clone(source),
                 var.signal_ref(),
                 bits,
                 var_type_is_bit_vector(var.var_type()),
+                display_name.clone(),
             );
-            (transitions, false, false)
+            (transitions, false)
         } else {
             let transitions = decode_signal(wave, var.signal_ref(), bits, time_table_ps);
             let is_clock = bits == 1 && is_clock_signal(&display_name, &transitions);
-            let is_static = transitions.len() <= 1;
-            (transitions, is_clock, is_static)
+            (transitions, is_clock)
         };
         let role = if is_clock {
             SignalRole::Clock
@@ -921,7 +914,6 @@ fn build_scope_signals(
             signed,
             role,
             is_clock,
-            is_static,
             default_radix,
             transitions,
             children: Vec::new(),
@@ -1010,7 +1002,6 @@ pub(crate) fn expand_layout_children(
                 let name = format!("{parent_name}[{index}]");
                 let id = format!("{parent_id}/[{index}]");
                 let full_path = format!("{parent_path}[{index}]");
-                let is_static = elem_transitions.is_static_series();
                 let elem_signed = signed && matches!(elem.as_ref(), Layout::Bits);
                 let nested = expand_layout_children(
                     &id,
@@ -1031,7 +1022,6 @@ pub(crate) fn expand_layout_children(
                     signed: elem_signed,
                     role,
                     is_clock: false,
-                    is_static,
                     default_radix: default_radix_for(*stride, elem_signed),
                     transitions: elem_transitions,
                     children: nested,
@@ -1052,7 +1042,6 @@ pub(crate) fn expand_layout_children(
                     slice_transitions(parent_transitions, total_bits, abs_lsb, *m_bits);
                 let id = format!("{parent_id}.{member_name}");
                 let full_path = format!("{parent_path}.{member_name}");
-                let is_static = member_transitions.is_static_series();
                 let nested = expand_layout_children(
                     &id,
                     &full_path,
@@ -1072,7 +1061,6 @@ pub(crate) fn expand_layout_children(
                     signed: *m_signed,
                     role,
                     is_clock: false,
-                    is_static,
                     default_radix: default_radix_for(*m_bits, *m_signed),
                     transitions: member_transitions,
                     children: nested,
@@ -1193,24 +1181,7 @@ pub(crate) fn decode_wellen_signal_data(
             SignalValueRef::String(s) => SignalValueKind::Text(s.into()),
             SignalValueRef::Event => SignalValueKind::Bit(BitState::One),
         };
-        if let Some(last) = transitions.last_mut() {
-            if last.time_ps == time_ps {
-                // Keep final settled delta value at the same timestamp; drop if it settled back
-                // to the previous transition's value.
-                last.value = value;
-                if transitions.len() >= 2
-                    && transitions[transitions.len() - 2].value
-                        == transitions[transitions.len() - 1].value
-                {
-                    transitions.pop();
-                }
-                continue;
-            }
-            if last.value == value {
-                continue;
-            }
-        }
-        transitions.push(Transition { time_ps, value });
+        push_dedup_transition(&mut transitions, time_ps, value, None);
     }
     WaveTransitionsData::from_vec(transitions)
 }
@@ -1229,9 +1200,7 @@ pub(crate) fn is_clock_signal(name: &str, transitions: &WaveTransitions) -> bool
     if transitions.len() < 4 {
         return false;
     }
-    let lower = name.to_ascii_lowercase();
-    let looks_like_clk_name =
-        lower == "clk" || lower == "clock" || lower.ends_with("_clk") || lower.starts_with("clk_");
+    let looks_like_clk_name = looks_like_clock_name(name);
 
     let mut alternating_count = 0usize;
     let mut half_periods = Vec::new();

@@ -12,7 +12,7 @@ use crate::{
     panels::simulation::{
         canvas::{
             RULER_HEIGHT_PX, WaveformPalette, paint_ruler, paint_signal_row_with_palette,
-            signal_color_palette, snap_to_nearest_bit_edge, snap_to_nearest_edge,
+            signal_color_palette, snap_to_nearest_edge,
         },
         state::WaveformViewport,
     },
@@ -589,13 +589,14 @@ impl DebuggerWaveformCanvas {
                             && let Some(signal) = &row.signal
                         {
                             let tw = vp.time_window();
-                            let snapped = match row.bit_index {
-                                Some(bit) => snap_to_nearest_bit_edge(
-                                    signal, bit, tw, local_x, width_px, 7.0,
-                                ),
-                                None => snap_to_nearest_edge(signal, tw, local_x, width_px, 7.0),
-                            };
-                            if let Some(snapped) = snapped {
+                            if let Some(snapped) = snap_to_nearest_edge(
+                                signal,
+                                row.bit_index,
+                                tw,
+                                local_x,
+                                width_px,
+                                7.0,
+                            ) {
                                 clicked_ps = snapped;
                             }
                         }

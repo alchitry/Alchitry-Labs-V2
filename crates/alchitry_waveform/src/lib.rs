@@ -10,17 +10,16 @@ mod value;
 #[cfg(test)]
 mod tests;
 
-pub use block::TransitionBlock;
 pub use loader::{WaveformLoadOptions, load_waveform};
 pub use packed_bits::{BitState, PackedBits};
 pub use signal::{
     HardwareSignalSpec, Layout, LoadedWaveform, MAX_EXPANDABLE_BIT_CHILDREN, OverflowGap,
     PortShape, ScopeStyle, SignalRole, TriggerMarker, WaveGroup, WaveSignal,
-    extract_hardware_signal_value, format_time_ps,
+    extract_hardware_signal_value, format_time_ps, hardware_overflow_gap,
 };
 pub use streaming::StreamingWaveformBuilder;
 pub use summary::{TRANSITION_BLOCK_SIZE, TRANSITION_SUBCHUNK_SIZE, TransitionRangeSummary};
-pub use transitions::{WaveTransitions, WaveTransitionsIter, WaveTransitionsWeak};
+pub use transitions::{TransitionsId, TransitionsKey, WaveTransitions, WaveTransitionsIter};
 pub use value::{
     EnumStateTable, SignalValueKind, Transition, ValueRadix, ValueSearchQuery, parse_value_query,
 };

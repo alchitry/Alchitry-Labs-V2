@@ -169,7 +169,6 @@ fn make_signal(
             SignalRole::Internal
         },
         is_clock,
-        is_static: transitions.len() <= 1,
         default_radix: default_radix_for(bits, signed),
         transitions,
         children: Vec::new(),
@@ -1468,7 +1467,6 @@ fn expands_multibit_signal_into_individual_bit_traces_with_dedup_and_4state() {
         signed: false,
         role: SignalRole::Output,
         is_clock: false,
-        is_static: false,
         default_radix: ValueRadix::Hex,
         transitions: vec![
             Transition {
@@ -1497,7 +1495,7 @@ fn expands_multibit_signal_into_individual_bit_traces_with_dedup_and_4state() {
     assert_eq!(bits[0].name, "bus[0]");
     assert_eq!(bits[0].full_path, "top.bus[0]");
     assert_eq!(bits[0].bits, 1);
-    assert!(!bits[0].is_static);
+    assert!(!bits[0].is_static());
     assert_eq!(
         bits[0].transitions,
         vec![
@@ -1703,13 +1701,13 @@ fn streaming_waveform_builder_matches_batch_and_shares_unchanged_tracks() {
     );
 
     // Push more cycles where only `counter` changes: `flag` must structurally share its block Arc.
-    let flag_ptr_before = snap1.groups[0].signals[0].transitions.identity_ptr();
+    let flag_key_before = snap1.groups[0].signals[0].transitions.cache_key();
     builder.push_sample(1_500, &[0xAA << 1]);
     builder.advance_to_cycle(2_000);
     let snap2 = builder.snapshot(&[], None, Vec::new());
     assert_eq!(
-        snap2.groups[0].signals[0].transitions.identity_ptr(),
-        flag_ptr_before,
+        snap2.groups[0].signals[0].transitions.cache_key(),
+        flag_key_before,
         "unchanged signal should reuse its immutable transition Arc across streaming frames"
     );
     assert_eq!(snap2.duration_ps, 2_001 * 10_000);
@@ -2518,4 +2516,498 @@ fn bit_at_out_of_bounds_parity_and_non_nibble_wide_packed_bits() {
     assert_eq!(s70_neg5.format(ValueRadix::SignedDec, true), "-5");
     assert_eq!(s70_neg5.to_f64(true), Some(-5.0));
     assert!(s70_neg5.matches_query(&parse_value_query("-5", None).unwrap(), true));
+}
+
+#[test]
+fn lazy_internal_clock_detection_and_background_batch_preload() {
+    let mut vcd = String::from(
+        "$timescale 1ns $end\n\
+         $scope module dut $end\n\
+         $var wire 8 ! data $end\n\
+         $var wire 1 \" osc_out $end\n\
+         $var wire 1 # sub_data $end\n\
+         $scope module u_sub $end\n\
+         $var wire 1 $ sub_clk $end\n\
+         $upscope $end\n\
+         $upscope $end\n\
+         $enddefinitions $end\n",
+    );
+    for step in 0..14u64 {
+        let t = step * 5;
+        let bit = step & 1;
+        let sub_data = usize::from(step == 7);
+        vcd.push_str(&format!(
+            "#{t}\nb{:08b} !\n{bit}\"\n{sub_data}#\n{bit}$\n",
+            step & 0xFF
+        ));
+    }
+
+    let temp = TempVcd::write("lazy_clock_batch.vcd", &vcd);
+    let ports = vec![PortShape {
+        lucid_name: "data".to_owned(),
+        sv_name: "data".to_owned(),
+        direction: "output".to_owned(),
+        signed: false,
+        bits: 8,
+        layout: Layout::Bits,
+    }];
+    let wf = load_waveform(
+        temp.path(),
+        &WaveformLoadOptions {
+            style: ScopeStyle::Dut,
+            target_module: Some("dut"),
+            ports: &ports,
+            name_map: None,
+            sim_time_ps_hint: 0,
+        },
+    )
+    .expect("load VCD");
+
+    let internal = wf
+        .groups
+        .iter()
+        .find(|g| g.id == "internal")
+        .expect("internal group");
+    let osc_out = internal
+        .signals
+        .iter()
+        .find(|s| s.name == "osc_out")
+        .expect("osc_out signal");
+    let sub_data = internal
+        .signals
+        .iter()
+        .find(|s| s.name == "sub_data")
+        .expect("sub_data signal");
+    let sub_group = wf
+        .groups
+        .iter()
+        .find(|g| g.id == "submodules")
+        .expect("submodules group");
+    let sub_clk = sub_group.subgroups[0]
+        .signals
+        .iter()
+        .find(|s| s.name == "sub_clk")
+        .expect("sub_clk signal");
+
+    // `osc_out` and `sub_data` remain lazy (note: `sub_clk` may have been promoted by
+    // fallback clock promotion since `ports` has no 1-bit clock).
+    assert!(osc_out.transitions.is_lazy());
+    assert!(!osc_out.is_loaded());
+    assert!(!osc_out.is_clock_without_loading());
+    assert_eq!(osc_out.is_static_if_loaded(), None);
+    assert_eq!(osc_out.value_at_if_loaded(0), None);
+    assert_eq!(osc_out.numeric_range_if_loaded(), None);
+    assert!(!sub_data.is_loaded());
+
+    // Claim background loads atomically (second claim returns false while in-flight).
+    assert!(osc_out.transitions.try_claim_background_load());
+    assert!(!osc_out.transitions.try_claim_background_load());
+    assert!(osc_out.transitions.is_loading());
+    assert!(sub_data.transitions.try_claim_background_load());
+
+    let loaded_count = WaveTransitions::preload_many(&[
+        osc_out.transitions.clone(),
+        sub_data.transitions.clone(),
+        sub_clk.transitions.clone(),
+    ]);
+    assert!(loaded_count >= 2);
+    assert!(osc_out.is_loaded());
+    assert!(!osc_out.transitions.is_loading());
+    assert!(osc_out.is_clock());
+    assert!(osc_out.is_clock_without_loading());
+    assert_eq!(osc_out.role(), SignalRole::Clock);
+    assert_eq!(osc_out.role_without_loading(), SignalRole::Clock);
+
+    assert!(sub_data.is_loaded());
+    assert!(!sub_data.is_clock());
+    assert!(!sub_data.is_clock_without_loading());
+    assert_eq!(sub_data.role(), SignalRole::Internal);
+    assert_eq!(sub_data.is_static_if_loaded(), Some(false));
+    assert!(sub_clk.is_clock());
+}
+
+#[test]
+fn transitions_key_and_identity_distinguish_slices_and_load_state() {
+    let parent = WaveTransitions::from_vec(vec![
+        Transition {
+            time_ps: 0,
+            value: SignalValueKind::from_u64(0x1234, 16),
+        },
+        Transition {
+            time_ps: 10,
+            value: SignalValueKind::from_u64(0x5678, 16),
+        },
+    ]);
+    let lo = parent.slice_bits(16, 0, 8);
+    let hi = parent.slice_bits(16, 8, 8);
+    let nested_hi = hi.slice_bits(8, 4, 4);
+
+    // Sibling slices and parent must have distinct cache keys and identity matches.
+    assert_ne!(parent.cache_key(), lo.cache_key());
+    assert_ne!(parent.cache_key(), hi.cache_key());
+    assert_ne!(lo.cache_key(), hi.cache_key());
+    assert_ne!(hi.cache_key(), nested_hi.cache_key());
+
+    let lo_id = lo.identity_id();
+    assert!(lo_id.matches(&lo));
+    assert!(!lo_id.matches(&hi));
+    assert!(!lo_id.matches(&parent));
+    assert!(!lo_id.matches(&nested_hi));
+
+    // Nested slice exceeding inner slice width must clamp to empty (not bleed into parent bits).
+    let oob = lo.slice_bits(16, 4, 8);
+    assert!(oob.is_empty());
+
+    // Lazy unloaded vs loaded keys and identity handles must differ so caches invalidate on load.
+    let vcd = "$timescale 1ns $end\n\
+               $scope module dut $end\n\
+               $var wire 1 ! clk $end\n\
+               $var wire 8 \" internal_bus $end\n\
+               $upscope $end\n\
+               $enddefinitions $end\n\
+               #0\n0!\nb00000001 \"\n\
+               #5\n1!\nb00000010 \"\n\
+               #10\n0!\n#15\n1!\n#20\n0!\n";
+    let temp = TempVcd::write("lazy_key_transition.vcd", vcd);
+    let ports = vec![PortShape {
+        lucid_name: "clk".to_owned(),
+        sv_name: "clk".to_owned(),
+        direction: "input".to_owned(),
+        signed: false,
+        bits: 1,
+        layout: Layout::Bits,
+    }];
+    let wf = load_waveform(
+        temp.path(),
+        &WaveformLoadOptions {
+            style: ScopeStyle::Dut,
+            target_module: Some("dut"),
+            ports: &ports,
+            name_map: None,
+            sim_time_ps_hint: 0,
+        },
+    )
+    .expect("load VCD");
+
+    let lazy_sig = &wf
+        .groups
+        .iter()
+        .find(|g| g.id == "internal")
+        .unwrap()
+        .signals[0];
+    assert!(!lazy_sig.is_loaded());
+    let key_unloaded = lazy_sig.transitions.cache_key();
+    let id_unloaded = lazy_sig.transitions.identity_id();
+    assert!(id_unloaded.matches(&lazy_sig.transitions));
+    assert!(
+        !lazy_sig.is_loaded(),
+        "cache_key/identity_id must not force load"
+    );
+
+    // Materialize via preload_many and confirm unloaded identity no longer matches.
+    assert_eq!(
+        WaveTransitions::preload_many(std::slice::from_ref(&lazy_sig.transitions)),
+        1
+    );
+    assert!(lazy_sig.is_loaded());
+    assert_ne!(lazy_sig.transitions.cache_key(), key_unloaded);
+    assert!(!id_unloaded.matches(&lazy_sig.transitions));
+    let id_loaded = lazy_sig.transitions.identity_id();
+    assert!(id_loaded.matches(&lazy_sig.transitions));
+}
+
+#[test]
+fn bit2_and_bit4_signed_to_f64_matches_signal_value_kind() {
+    let bit2 = WaveTransitions::from_vec(vec![
+        Transition {
+            time_ps: 0,
+            value: SignalValueKind::Bit(BitState::Zero),
+        },
+        Transition {
+            time_ps: 10,
+            value: SignalValueKind::Bit(BitState::One),
+        },
+    ]);
+    assert_eq!(bit2.to_f64_at(0, false), Some(0.0));
+    assert_eq!(bit2.to_f64_at(0, true), Some(0.0));
+    assert_eq!(bit2.to_f64_at(1, false), Some(1.0));
+    assert_eq!(bit2.to_f64_at(1, true), Some(-1.0));
+    assert_eq!(
+        bit2.global_summary().unwrap().numeric_range(true),
+        Some((-1.0, 0.0))
+    );
+
+    let bit4 = WaveTransitions::from_vec(vec![
+        Transition {
+            time_ps: 0,
+            value: SignalValueKind::Bit(BitState::Zero),
+        },
+        Transition {
+            time_ps: 10,
+            value: SignalValueKind::Bit(BitState::One),
+        },
+        Transition {
+            time_ps: 20,
+            value: SignalValueKind::Bit(BitState::X),
+        },
+        Transition {
+            time_ps: 30,
+            value: SignalValueKind::Bit(BitState::Z),
+        },
+    ]);
+    assert_eq!(bit4.to_f64_at(0, true), Some(0.0));
+    assert_eq!(bit4.to_f64_at(1, false), Some(1.0));
+    assert_eq!(bit4.to_f64_at(1, true), Some(-1.0));
+    assert_eq!(bit4.to_f64_at(2, true), None);
+    assert_eq!(bit4.to_f64_at(3, false), None);
+    assert_eq!(
+        bit4.global_summary().unwrap().numeric_range(true),
+        Some((-1.0, 0.0))
+    );
+}
+
+#[test]
+fn packed_bits_zero_alloc_to_f64_wide_parity_and_overflow() {
+    let cases: &[(&str, f64, f64)] = &[
+        // 65-bit: 2^64 + 1 (positive signed and unsigned)
+        (
+            "010000000000000000000000000000000000000000000000000000000000000001",
+            (1u128 << 64) as f64,
+            (1u128 << 64) as f64,
+        ),
+        // 65-bit: -2^64 (MSB=1, all zeros below)
+        (
+            "10000000000000000000000000000000000000000000000000000000000000000",
+            (1u128 << 64) as f64,
+            -((1u128 << 64) as f64),
+        ),
+        // 65-bit: -1
+        (
+            "11111111111111111111111111111111111111111111111111111111111111111",
+            ((1u128 << 65) - 1) as f64,
+            -1.0,
+        ),
+    ];
+    for &(bits, expected_u, expected_s) in cases {
+        let val = SignalValueKind::bits(bits);
+        assert_eq!(val.to_f64(false), Some(expected_u), "unsigned {bits}");
+        assert_eq!(val.to_f64(true), Some(expected_s), "signed {bits}");
+        let series = WaveTransitions::from_vec(vec![Transition {
+            time_ps: 0,
+            value: val,
+        }]);
+        assert_eq!(series.to_f64_at(0, false), Some(expected_u));
+        assert_eq!(series.to_f64_at(0, true), Some(expected_s));
+    }
+
+    // 100-bit exact parity against BigInt/BigUint.
+    let s100_neg_max = format!("1{}", "0".repeat(99)); // -2^99
+    let v_neg_max = SignalValueKind::bits(&s100_neg_max);
+    assert_eq!(v_neg_max.to_f64(true), Some(-2.0_f64.powi(99)));
+    assert_eq!(v_neg_max.to_f64(false), Some(2.0_f64.powi(99)));
+
+    let s100_neg_small = format!("{}0101", "1".repeat(96)); // -11
+    let v_neg_small = SignalValueKind::bits(&s100_neg_small);
+    assert_eq!(v_neg_small.to_f64(true), Some(-11.0));
+
+    // >1024-bit overflow returns INFINITY / NEG_INFINITY without panic.
+    let huge_pos = SignalValueKind::bits(&format!("01{}", "0".repeat(2046))); // 2^2046
+    assert_eq!(huge_pos.to_f64(false), Some(f64::INFINITY));
+    assert_eq!(huge_pos.to_f64(true), Some(f64::INFINITY));
+    let huge_neg = SignalValueKind::bits(&format!("1{}", "0".repeat(2047))); // -2^2047
+    assert_eq!(huge_neg.to_f64(false), Some(f64::INFINITY));
+    assert_eq!(huge_neg.to_f64(true), Some(f64::NEG_INFINITY));
+    let huge_neg_one = SignalValueKind::bits(&"1".repeat(2048)); // -1 in 2048-bit two's complement
+    assert_eq!(huge_neg_one.to_f64(true), Some(-1.0));
+    assert_eq!(huge_neg_one.to_f64(false), Some(f64::INFINITY));
+
+    // Contains X/Z -> None.
+    let huge_x = SignalValueKind::bits(&format!("{}x{}", "0".repeat(100), "1".repeat(20)));
+    assert_eq!(huge_x.to_f64(false), None);
+    assert_eq!(huge_x.to_f64(true), None);
+}
+
+#[test]
+fn streaming_same_timestamp_at_block_boundary_and_overlay_split() {
+    let specs = vec![HardwareSignalSpec {
+        name: "cnt".to_owned(),
+        full_path: "top.cnt".to_owned(),
+        lsb: 0,
+        width: 16,
+        signed: false,
+        default_radix: ValueRadix::UnsignedDec,
+    }];
+    let mut builder = StreamingWaveformBuilder::new(specs.clone(), 10_000, 16_384);
+    let mut raw_samples: Vec<(u64, Vec<u32>)> = Vec::new();
+
+    // Fill exactly TRANSITION_BLOCK_SIZE (1,024) transitions.
+    for c in 0..(TRANSITION_BLOCK_SIZE as u64) {
+        let val = (c + 1) as u32;
+        builder.push_sample(c, &[val]);
+        raw_samples.push((c, vec![val]));
+    }
+    // Same-timestamp settled-delta overwrite at the exact block boundary (index 1,023).
+    let boundary_cycle = (TRANSITION_BLOCK_SIZE - 1) as u64;
+    builder.push_sample(boundary_cycle, &[0xBEEF]);
+    raw_samples.push((boundary_cycle, vec![0xBEEF]));
+    // Then revert that same timestamp back to the preceding transition's value!
+    let prev_val = boundary_cycle as u32; // value at boundary_cycle - 1
+    builder.push_sample(boundary_cycle, &[prev_val]);
+    raw_samples.push((boundary_cycle, vec![prev_val]));
+    // And advance to the next strictly later cycle.
+    builder.push_sample(boundary_cycle + 1, &[0xCAFE]);
+    raw_samples.push((boundary_cycle + 1, vec![0xCAFE]));
+
+    let snap = builder.snapshot(&[], None, Vec::new());
+    let sample_slices: Vec<(u64, &[u32])> = raw_samples
+        .iter()
+        .map(|(c, w)| (*c, w.as_slice()))
+        .collect();
+    let batch = LoadedWaveform::from_hardware_capture(&specs, &sample_slices, 10_000, None, vec![]);
+
+    let snap_tr = &snap.groups[0].signals[0].transitions;
+    let batch_tr = &batch.groups[0].signals[0].transitions;
+    assert_eq!(snap_tr, batch_tr);
+    // Verify strictly increasing timestamps (no duplicate timestamp straddling a block boundary).
+    for i in 1..snap_tr.len() {
+        assert!(
+            snap_tr.time_at(i).unwrap() > snap_tr.time_at(i - 1).unwrap(),
+            "duplicate or non-monotonic timestamp at index {i}"
+        );
+    }
+
+    // Verify pending_tail overlay splitting when combined_tail > TRANSITION_BLOCK_SIZE.
+    let mut pending_storage: Vec<(u64, [u32; 1])> = Vec::new();
+    for k in 0..(TRANSITION_BLOCK_SIZE as u64 + 25) {
+        let cycle = boundary_cycle + 2 + k;
+        pending_storage.push((cycle, [(0x1000 + k) as u32]));
+    }
+    let pending_slices: Vec<(u64, &[u32])> = pending_storage
+        .iter()
+        .map(|(c, w)| (*c, w.as_slice()))
+        .collect();
+    let snap_overlay = builder.snapshot(&pending_slices, None, Vec::new());
+    let overlay_tr = &snap_overlay.groups[0].signals[0].transitions;
+    assert_eq!(overlay_tr.len(), snap_tr.len() + TRANSITION_BLOCK_SIZE + 25);
+    let last_t = overlay_tr.time_at(overlay_tr.len() - 1).unwrap();
+    assert_eq!(overlay_tr.partition_point_time_le(last_t), overlay_tr.len());
+}
+
+#[test]
+fn slice_and_bit_edge_navigation_skips_multi_block_constant_spans() {
+    let n = 70_000usize; // > 2 super-blocks (2 * 32,768)
+    let mut transitions = Vec::with_capacity(n);
+    for i in 0..n {
+        let lo = (i & 0xFF) as u64;
+        let hi = if i < 500 {
+            0x01u64
+        } else if i < 68_000 {
+            0x02u64
+        } else {
+            0x12u64 // bit 12 (bit 4 of hi) flips at index 68_000
+        };
+        transitions.push(Transition {
+            time_ps: (i as u64) * 10,
+            value: SignalValueKind::from_u64((hi << 8) | lo, 16),
+        });
+    }
+    let parent_tr = WaveTransitions::from_vec(transitions);
+    let parent_sig = make_signal("bus", 16, false, false, parent_tr.clone());
+    let hi_sig = make_signal("bus_hi", 8, false, false, parent_tr.slice_bits(16, 8, 8));
+
+    // Real edges of `bus_hi`: t = 0, 5_000, 680_000.
+    assert_eq!(hi_sig.prev_edge(0), None);
+    assert_eq!(hi_sig.prev_edge(1), Some(0));
+    assert_eq!(hi_sig.prev_edge(5_000), Some(0));
+    assert_eq!(hi_sig.prev_edge(5_001), Some(5_000));
+    assert_eq!(hi_sig.prev_edge(400_000), Some(5_000));
+    assert_eq!(hi_sig.prev_edge(680_000), Some(5_000));
+    assert_eq!(hi_sig.prev_edge(680_010), Some(680_000));
+    assert_eq!(hi_sig.prev_edge(999_999), Some(680_000));
+
+    assert_eq!(hi_sig.next_edge(0), Some(5_000));
+    assert_eq!(hi_sig.next_edge(4_990), Some(5_000));
+    assert_eq!(hi_sig.next_edge(5_000), Some(680_000));
+    assert_eq!(hi_sig.next_edge(350_000), Some(680_000));
+    assert_eq!(hi_sig.next_edge(680_000), None);
+
+    // Bit 12 of `parent_sig` (and bit 4 of `hi_sig`): edges only at t = 0 and t = 680_000.
+    assert_eq!(parent_sig.prev_bit_edge(680_000, 12), Some(0));
+    assert_eq!(parent_sig.prev_bit_edge(680_010, 12), Some(680_000));
+    assert_eq!(parent_sig.next_bit_edge(0, 12), Some(680_000));
+    assert_eq!(parent_sig.next_bit_edge(680_000, 12), None);
+    assert_eq!(hi_sig.prev_bit_edge(680_000, 4), Some(0));
+    assert_eq!(hi_sig.next_bit_edge(0, 4), Some(680_000));
+
+    // Constant-block skipping in BitSliceTrack::summarize_range gives exact min/max even across 70k items.
+    let summary = hi_sig.transitions.summarize_index_range(0, n).unwrap();
+    assert_eq!(
+        summary.numeric_range(false),
+        Some((0x01 as f64, 0x12 as f64))
+    );
+}
+
+#[test]
+fn partition_point_time_from_and_unaligned_super_block_summaries() {
+    let n = 40_000usize; // > 1 super-block (32,768)
+    let mut transitions = Vec::with_capacity(n);
+    let mut t = 100u64;
+    for i in 0..n {
+        let gap = ((i as u64 * 17) % 53) + 5;
+        if i > 0 {
+            t += gap;
+        }
+        let val = ((i as u64 * 131) ^ (i as u64 >> 3)) & 0xFFFF;
+        transitions.push(Transition {
+            time_ps: t,
+            value: SignalValueKind::from_u64(val, 16),
+        });
+    }
+    let series = WaveTransitions::from_vec(transitions.clone());
+
+    // Verify partition_point_time_from across block boundaries for both inclusive & exclusive.
+    for start in [0usize, 37, 1023, 1024, 2048, 32_767, 32_768, 39_999] {
+        for probe_idx in [
+            start,
+            (start + 10).min(n - 1),
+            (start + 1500).min(n - 1),
+            n - 1,
+        ] {
+            let probe_t = transitions[probe_idx].time_ps;
+            for inclusive in [false, true] {
+                let got = series.partition_point_time_from(start, probe_t, inclusive);
+                let expected = start
+                    + transitions[start..].partition_point(|tr| {
+                        if inclusive {
+                            tr.time_ps <= probe_t
+                        } else {
+                            tr.time_ps < probe_t
+                        }
+                    });
+                assert_eq!(
+                    got, expected,
+                    "start={start} probe_t={probe_t} inclusive={inclusive}"
+                );
+            }
+        }
+    }
+
+    // Verify unaligned multi-block & super-block range summaries against brute force.
+    for (s, e) in [(17, 38_911), (1_023, 33_793), (63, 2_100), (32_700, 39_999)] {
+        let got = series.summarize_index_range(s, e).unwrap();
+        let mut expected =
+            TransitionRangeSummary::from_parts(transitions[s].time_ps, &transitions[s].value);
+        for tr in &transitions[s + 1..e] {
+            expected.merge_parts(tr.time_ps, &tr.value);
+        }
+        assert_eq!(got.start_time_ps, expected.start_time_ps, "range {s}..{e}");
+        assert_eq!(got.end_time_ps, expected.end_time_ps, "range {s}..{e}");
+        assert_eq!(got.min_unsigned, expected.min_unsigned, "range {s}..{e}");
+        assert_eq!(got.max_unsigned, expected.max_unsigned, "range {s}..{e}");
+        assert_eq!(got.min_signed, expected.min_signed, "range {s}..{e}");
+        assert_eq!(got.max_signed, expected.max_signed, "range {s}..{e}");
+        assert_eq!(got.bits_or, expected.bits_or, "range {s}..{e}");
+        assert_eq!(got.bits_and, expected.bits_and, "range {s}..{e}");
+        assert_eq!(got.max_gap_ps, expected.max_gap_ps, "range {s}..{e}");
+    }
 }

@@ -115,6 +115,16 @@ pub(crate) fn packed_slice_is_all_z(width: u32, bytes: &[u8]) -> bool {
 }
 
 #[inline]
+pub(crate) fn packed_slice_bit_code(bytes: &[u8], bit_pos: usize) -> u8 {
+    (bytes[bit_pos >> 2] >> ((bit_pos & 3) * 2)) & 3
+}
+
+#[inline]
+pub(crate) fn write_packed_bit_code(bytes: &mut [u8], bit_pos: usize, code: u8) {
+    bytes[bit_pos >> 2] |= (code & 3) << ((bit_pos & 3) * 2);
+}
+
+#[inline]
 pub(crate) fn packed_slice_to_u64(width: u32, bytes: &[u8]) -> Option<u64> {
     if width == 0 || !packed_slice_is_two_state(bytes) {
         return None;
@@ -128,6 +138,84 @@ pub(crate) fn packed_slice_to_u64(width: u32, bytes: &[u8]) -> Option<u64> {
         acc |= nibble << (byte_i * 4);
     }
     Some(acc)
+}
+
+/// Converts a two-state 2-bit-packed vector directly to `f64` without heap allocations
+/// or `BigUint` string formatting, supporting arbitrary widths (`> 64` bits) and signed
+/// two's-complement interpretation.
+#[inline]
+pub(crate) fn packed_slice_to_f64(width: u32, bytes: &[u8], signed: bool) -> Option<f64> {
+    if width == 0 || !packed_slice_is_two_state(bytes) {
+        return None;
+    }
+    if width <= 64 {
+        let raw = packed_slice_to_u64(width, bytes)?;
+        return Some(if signed {
+            sign_extend_u64(raw, width as u8) as f64
+        } else {
+            raw as f64
+        });
+    }
+    let w = width as usize;
+    if signed && packed_slice_bit_code(bytes, w - 1) == 1 {
+        // Negative two's-complement value: -((!x) + 1).
+        let msb_zero = (0..w - 1)
+            .rev()
+            .find(|&bit_i| packed_slice_bit_code(bytes, bit_i) == 0);
+        let Some(msb_zero) = msb_zero else {
+            return Some(-1.0);
+        };
+        if msb_zero >= 1024 {
+            return Some(f64::NEG_INFINITY);
+        }
+        let low = msb_zero.saturating_sub(63);
+        let mut mag = 0u64;
+        for bit_i in (low..=msb_zero).rev() {
+            mag = (mag << 1) | u64::from(packed_slice_bit_code(bytes, bit_i) == 0);
+        }
+        let full_bytes = low >> 2;
+        let carry = bytes[..full_bytes].iter().all(|&b| b == 0)
+            && ((full_bytes * 4)..low).all(|i| packed_slice_bit_code(bytes, i) == 0);
+        if carry {
+            if let Some(inc) = mag.checked_add(1) {
+                mag = inc;
+            } else {
+                return Some(-2.0_f64.powi((msb_zero + 1) as i32));
+            }
+        }
+        return Some(-(mag as f64) * 2.0_f64.powi(low as i32));
+    }
+
+    // Unsigned or non-negative signed value: scan from top non-zero packed byte.
+    let mut msb: Option<usize> = None;
+    for (byte_idx, &b) in bytes.iter().enumerate().rev() {
+        if b == 0 {
+            continue;
+        }
+        let base = byte_idx * 4;
+        let hi = (base + 4).min(w);
+        for bit_i in (base..hi).rev() {
+            if packed_slice_bit_code(bytes, bit_i) == 1 {
+                msb = Some(bit_i);
+                break;
+            }
+        }
+        if msb.is_some() {
+            break;
+        }
+    }
+    let Some(msb) = msb else {
+        return Some(0.0);
+    };
+    if msb >= 1024 {
+        return Some(f64::INFINITY);
+    }
+    let low = msb.saturating_sub(63);
+    let mut mag = 0u64;
+    for bit_i in (low..=msb).rev() {
+        mag = (mag << 1) | u64::from(packed_slice_bit_code(bytes, bit_i) == 1);
+    }
+    Some((mag as f64) * 2.0_f64.powi(low as i32))
 }
 
 #[inline]
@@ -393,23 +481,7 @@ impl PackedBits {
 
     #[inline]
     pub fn to_f64(&self, signed: bool) -> Option<f64> {
-        let width = self.width();
-        if width == 0 || !self.is_two_state() {
-            return None;
-        }
-        if width <= 64 {
-            let raw = self.to_u64()?;
-            return Some(if signed {
-                sign_extend_u64(raw, width as u8) as f64
-            } else {
-                raw as f64
-            });
-        }
-        if signed {
-            self.to_signed_bigint()?.to_string().parse::<f64>().ok()
-        } else {
-            self.to_biguint()?.to_string().parse::<f64>().ok()
-        }
+        packed_slice_to_f64(self.width(), self.as_packed_bytes(), signed)
     }
 
     /// Formats this vector as an MSB-first lowercase bit string (`0`, `1`, `x`, `z`).

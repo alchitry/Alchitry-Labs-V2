@@ -91,12 +91,13 @@ struct PinnedDragState {
 
 struct ValueSearchCacheEntry {
     wave: std::sync::Weak<LoadedWaveform>,
-    transitions: alchitry_waveform::WaveTransitionsWeak,
+    transitions: alchitry_waveform::TransitionsId,
     transitions_len: usize,
     selected_signal_id: Option<String>,
-    waveform_index_ptr: usize,
+    waveform_index: std::sync::Weak<analysis::ProjectWaveformIndex>,
+    target_module: Option<String>,
     query_text: String,
-    enum_table_ptr: usize,
+    enum_table: Option<std::sync::Weak<alchitry_waveform::EnumStateTable>>,
     matches: Vec<u64>,
 }
 
@@ -641,7 +642,7 @@ impl SimulationPanel {
                     signal,
                     is_bit_slice,
                     ..
-                } if !signal.is_clock => Some((signal.clone(), *is_bit_slice)),
+                } if !signal.is_clock_without_loading() => Some((signal.clone(), *is_bit_slice)),
                 _ => None,
             })
             .or_else(|| {
@@ -656,6 +657,55 @@ impl SimulationPanel {
             })
     }
 
+    fn schedule_visible_lazy_loads(
+        &self,
+        rows: &[VisibleRow],
+        first_visible: usize,
+        last_visible: usize,
+        selected_signal_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let preload_end = last_visible.saturating_add(16).min(rows.len());
+        let mut batch = Vec::new();
+        for row in &rows[first_visible..preload_end] {
+            if let VisibleRow::Signal { signal, .. } = row
+                && !signal.is_loaded()
+                && signal.transitions.try_claim_background_load()
+            {
+                batch.push(signal.transitions.clone());
+            }
+        }
+        if let Some(selected_id) = selected_signal_id {
+            for row in rows {
+                if let VisibleRow::Signal { signal, .. } = row
+                    && signal.id == selected_id
+                    && !signal.is_loaded()
+                    && signal.transitions.try_claim_background_load()
+                {
+                    batch.push(signal.transitions.clone());
+                    break;
+                }
+            }
+        }
+        if batch.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { alchitry_waveform::WaveTransitions::preload_many(&batch) })
+                .await;
+            if loaded > 0 {
+                let _ = this.update(cx, |panel, cx| {
+                    panel.visible_rows_cache.borrow_mut().invalidate();
+                    *panel.value_search_cache.borrow_mut() = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn value_search_status(&self, cx: &App) -> Option<(usize, Option<usize>)> {
         let sim = self.shared.simulation.borrow();
         let input_text = self.value_search_input.read(cx).value();
@@ -665,17 +715,21 @@ impl SimulationPanel {
         }
         let wave = sim.selected_waveform()?;
         let cursor_ps = sim.viewport.cursor_ps;
-        let waveform_index_ptr = Arc::as_ptr(&sim.viewport.waveform_index) as usize;
 
         // Fast path: reuse cached match timestamps when waveform, explicit selected signal,
-        // waveform index, and query match.
+        // waveform index, target module, and query match.
         if sim.viewport.selected_signal_id.is_some() {
             let cache = self.value_search_cache.borrow();
             if let Some(entry) = cache.as_ref()
                 && entry.query_text == query_text
                 && entry.selected_signal_id == sim.viewport.selected_signal_id
-                && entry.waveform_index_ptr == waveform_index_ptr
+                && entry.target_module == sim.viewport.target_module
+                && entry
+                    .waveform_index
+                    .upgrade()
+                    .is_some_and(|idx| Arc::ptr_eq(&idx, &sim.viewport.waveform_index))
                 && entry.wave.upgrade().is_some_and(|w| Arc::ptr_eq(&w, wave))
+                && entry.transitions.strong_count() > 0
             {
                 let current_1_based = cursor_ps
                     .and_then(|cursor| entry.matches.binary_search(&cursor).ok().map(|i| i + 1));
@@ -684,18 +738,27 @@ impl SimulationPanel {
         }
 
         let (signal, is_bit_slice) = Self::resolve_target_signal(wave, &sim.viewport)?;
+        if !signal.is_loaded() {
+            return None;
+        }
         let enum_table = (!is_bit_slice)
             .then(|| sim.viewport.enum_table_for(&signal))
             .flatten();
-        let enum_table_ptr = enum_table.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize);
 
         {
             let cache = self.value_search_cache.borrow();
             if let Some(entry) = cache.as_ref()
                 && entry.query_text == query_text
-                && entry.enum_table_ptr == enum_table_ptr
+                && entry.target_module == sim.viewport.target_module
+                && match (&entry.enum_table, &enum_table) {
+                    (None, None) => true,
+                    (Some(weak), Some(cur)) => weak
+                        .upgrade()
+                        .is_some_and(|cached| Arc::ptr_eq(&cached, cur)),
+                    _ => false,
+                }
                 && entry.transitions_len == signal.transitions.len()
-                && signal.transitions.matches_weak(&entry.transitions)
+                && entry.transitions.matches(&signal.transitions)
             {
                 let current_1_based = cursor_ps
                     .and_then(|cursor| entry.matches.binary_search(&cursor).ok().map(|i| i + 1));
@@ -710,12 +773,13 @@ impl SimulationPanel {
             cursor_ps.and_then(|cursor| matches.binary_search(&cursor).ok().map(|idx| idx + 1));
         *self.value_search_cache.borrow_mut() = Some(ValueSearchCacheEntry {
             wave: Arc::downgrade(wave),
-            transitions: signal.transitions.downgrade(),
+            transitions: signal.transitions.identity_id(),
             transitions_len: signal.transitions.len(),
             selected_signal_id: sim.viewport.selected_signal_id.clone(),
-            waveform_index_ptr,
+            waveform_index: Arc::downgrade(&sim.viewport.waveform_index),
+            target_module: sim.viewport.target_module.clone(),
             query_text: query_text.to_owned(),
-            enum_table_ptr,
+            enum_table: enum_table.as_ref().map(Arc::downgrade),
             matches,
         });
         Some((total, current_1_based))
@@ -1196,6 +1260,7 @@ impl SimulationPanel {
                                             div()
                                                 .id("sim-value-search-status")
                                                 .test_support()
+                                                .aria_label(label.clone())
                                                 .px_1()
                                                 .font_family(theme.mono_font_family.clone())
                                                 .text_xs()
@@ -1582,6 +1647,13 @@ impl SimulationPanel {
         let first_visible = ((scroll_y / ROW_HEIGHT_PX).floor().max(0.0) as usize).min(rows.len());
         let visible_count = (effective_h / ROW_HEIGHT_PX).ceil() as usize + 4;
         let last_visible = first_visible.saturating_add(visible_count).min(rows.len());
+        self.schedule_visible_lazy_loads(
+            &rows,
+            first_visible,
+            last_visible,
+            selected_signal_id.as_deref(),
+            cx,
+        );
 
         let mut visible_pin_pos = rows[..first_visible]
             .iter()
@@ -1714,42 +1786,50 @@ impl SimulationPanel {
                     } else {
                         transparent_black()
                     };
-                    let (dir_glyph, dir_color) = match signal.role {
+                    let is_loaded = signal.is_loaded();
+                    let is_clock = signal.is_clock_without_loading();
+                    let is_static = is_loaded && signal.is_static();
+                    let (dir_glyph, dir_color) = match signal.role_without_loading() {
                         SignalRole::Clock => ("∿", theme.muted_foreground),
                         SignalRole::Input => ("→", theme.info),
                         SignalRole::Output => ("←", theme.primary),
                         SignalRole::InOut => ("⇄", rgb(0xb87be8).into()),
                         SignalRole::Internal => ("·", theme.success.alpha(0.85)),
                     };
-                    let active_val = signal.value_at(inspect_ps);
-                    let decoded_enum = active_val.as_ref().and_then(|val| {
-                        (*radix == ValueRadix::Enum)
-                            .then(|| enum_table.as_deref().and_then(|t| t.decode_value(val)))
-                            .flatten()
-                    });
-                    let live_value = active_val
-                        .as_ref()
-                        .map(|val| {
-                            val.format_with_enum(*radix, signal.signed, enum_table.as_deref())
-                        })
-                        .unwrap_or_else(|| "—".to_owned());
-                    let value_tooltip = active_val.as_ref().and_then(|val| {
-                        let state_name = decoded_enum?;
-                        let raw_hex = val.format(ValueRadix::Hex, signal.signed);
-                        let raw_dec = val.format(ValueRadix::UnsignedDec, signal.signed);
-                        Some(format!("{state_name} ({raw_hex} · {raw_dec})"))
-                    });
-                    let value_has_x = active_val.is_some_and(|val| val.has_x());
-                    let value_color = if value_has_x {
-                        theme.danger
-                    } else if decoded_enum.is_some() {
-                        theme.primary
-                    } else if signal.is_static() && !signal.is_clock {
-                        theme.muted_foreground
+                    let (live_value, value_tooltip, value_color) = if !is_loaded {
+                        ("Loading…".to_owned(), None, theme.muted_foreground)
                     } else {
-                        theme.foreground
+                        let active_val = signal.value_at(inspect_ps);
+                        let decoded_enum = active_val.as_ref().and_then(|val| {
+                            (*radix == ValueRadix::Enum)
+                                .then(|| enum_table.as_deref().and_then(|t| t.decode_value(val)))
+                                .flatten()
+                        });
+                        let formatted = active_val
+                            .as_ref()
+                            .map(|val| {
+                                val.format_with_enum(*radix, signal.signed, enum_table.as_deref())
+                            })
+                            .unwrap_or_else(|| "—".to_owned());
+                        let tooltip = active_val.as_ref().and_then(|val| {
+                            let state_name = decoded_enum?;
+                            let raw_hex = val.format(ValueRadix::Hex, signal.signed);
+                            let raw_dec = val.format(ValueRadix::UnsignedDec, signal.signed);
+                            Some(format!("{state_name} ({raw_hex} · {raw_dec})"))
+                        });
+                        let value_has_x = active_val.is_some_and(|val| val.has_x());
+                        let color = if value_has_x {
+                            theme.danger
+                        } else if decoded_enum.is_some() {
+                            theme.primary
+                        } else if is_static && !is_clock {
+                            theme.muted_foreground
+                        } else {
+                            theme.foreground
+                        };
+                        (formatted, tooltip, color)
                     };
-                    let name_color = if signal.is_static() && !signal.is_clock {
+                    let name_color = if is_static && !is_clock {
                         theme.muted_foreground
                     } else {
                         theme.foreground

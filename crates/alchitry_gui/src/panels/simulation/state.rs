@@ -344,9 +344,13 @@ impl WaveformViewport {
         self.fit_to_duration();
         self.ref_cursor_ps = None;
         self.hover_ps = None;
-        self.cursor_ps = failure_time_ps
-            .filter(|&t| t > 0)
-            .or(Some(self.start_time_ps));
+        self.cursor_ps = Some(
+            failure_time_ps
+                .filter(|&t| t > 0)
+                .map_or(self.start_time_ps, |t| {
+                    t.clamp(self.start_time_ps, self.duration_ps)
+                }),
+        );
     }
 
     pub(crate) fn sync_for_waveform_with_layout(
@@ -375,9 +379,13 @@ impl WaveformViewport {
         self.fit_to_duration();
         self.ref_cursor_ps = None;
         self.hover_ps = None;
-        self.cursor_ps = failure_time_ps
-            .filter(|&t| t > 0)
-            .or(Some(self.start_time_ps));
+        self.cursor_ps = Some(
+            failure_time_ps
+                .filter(|&t| t > 0)
+                .map_or(self.start_time_ps, |t| {
+                    t.clamp(self.start_time_ps, self.duration_ps)
+                }),
+        );
     }
 
     pub(crate) fn to_saved_layout(&self) -> SavedWaveformLayout {
@@ -862,6 +870,11 @@ impl VisibleRowsCache {
         self.rows = Some(Arc::clone(&rows));
         rows
     }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.key = None;
+        self.rows = None;
+    }
 }
 
 fn parse_bit_child_id(signal_id: &str) -> Option<(&str, u32)> {
@@ -874,10 +887,18 @@ fn parse_bit_child_id(signal_id: &str) -> Option<(&str, u32)> {
 }
 
 fn bit_is_static(parent: &WaveSignal, bit_index: u32) -> bool {
+    if !parent.is_loaded() {
+        return false;
+    }
+    if let Some(summary) = parent.transitions.global_summary()
+        && let Some(bit_summary) = summary.summarize_bit(bit_index)
+    {
+        return bit_summary.is_some();
+    }
     let bit_pos = bit_index as usize;
     let mut first_val: Option<alchitry_waveform::BitState> = None;
-    for transition in &parent.transitions {
-        let Some(val) = transition.value.bit_at(bit_pos) else {
+    for i in 0..parent.transitions.len() {
+        let Some(val) = parent.transitions.bit_at(i, bit_pos) else {
             continue;
         };
         if let Some(prev) = first_val {
@@ -898,7 +919,10 @@ fn bit_child_matches_filter(signal: &WaveSignal, filter: &str, hide_static: bool
     if (!filter.contains('[') && !filter.contains(']')) || !signal.can_expand_bits() {
         return false;
     }
-    if hide_static && signal.is_static() && !signal.is_clock {
+    if hide_static
+        && !signal.is_clock_without_loading()
+        && signal.is_static_if_loaded().unwrap_or(false)
+    {
         return false;
     }
     let name_lower = signal.name.to_ascii_lowercase();
@@ -966,8 +990,26 @@ fn find_signal_with_kind_cached(
     if let Some((parent_id, bit_idx)) = parse_bit_child_id(signal_id)
         && let Some(parent) = search_structural_signal(wave, parent_id)
         && parent.can_expand_bits()
+        && bit_idx < parent.bits
     {
         if let Some((wave_arc, cache)) = bit_cache {
+            if !parent.is_loaded() {
+                // Keep pinned bit slices of unloaded lazy signals non-blocking via a zero-copy
+                // lazy BitSlice so the background preloader decodes the parent off the UI thread.
+                let slice_sig = WaveSignal {
+                    id: format!("{}/[{bit_idx}]", parent.id),
+                    name: format!("{}[{bit_idx}]", parent.name),
+                    full_path: format!("{}[{bit_idx}]", parent.full_path),
+                    bits: 1,
+                    signed: false,
+                    role: parent.role,
+                    is_clock: false,
+                    default_radix: ValueRadix::Binary,
+                    transitions: parent.transitions.slice_bits(parent.bits, bit_idx, 1),
+                    children: Vec::new(),
+                };
+                return Some((Arc::new(slice_sig), true));
+            }
             return cache
                 .bits_for(wave_arc, parent)
                 .get(bit_idx as usize)
@@ -1079,6 +1121,10 @@ fn collect_bit_child_rows(
     bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
+    if bit_cache.is_some() && !parent.is_loaded() {
+        // Wait for background preload of `parent` before expanding its bit rows.
+        return;
+    }
     let owned_bits: Vec<Arc<WaveSignal>>;
     let bit_signals: &[Arc<WaveSignal>] = if let Some((wave_arc, cache)) = bit_cache {
         cache.bits_for(wave_arc, parent)
@@ -1142,7 +1188,7 @@ fn collect_pinned_signal_rows(
         viewport.effective_radix(signal)
     };
     let numeric_range = (radix == ValueRadix::Analog)
-        .then(|| signal.numeric_range())
+        .then(|| signal.numeric_range_if_loaded().flatten())
         .flatten();
     out.push(VisibleRow::Signal {
         signal: Arc::clone(signal),
@@ -1202,7 +1248,7 @@ fn collect_group_rows(
     let expanded = filtering || viewport.expanded_groups.contains(&group.id);
     let expanded_groups = (!filtering).then_some(&viewport.expanded_groups);
     let matching_count =
-        count_matching_signals(group, filter, viewport.hide_static, expanded_groups);
+        count_matching_signals(group, filter, viewport.hide_static, expanded_groups, true);
     if filtering && matching_count == 0 {
         return;
     }
@@ -1275,7 +1321,7 @@ fn collect_signal_rows(
         Arc::new(signal.clone())
     };
     let numeric_range = (radix == ValueRadix::Analog)
-        .then(|| signal_arc.numeric_range())
+        .then(|| signal_arc.numeric_range_if_loaded().flatten())
         .flatten();
     out.push(VisibleRow::Signal {
         signal: signal_arc,
@@ -1323,7 +1369,10 @@ fn signal_matches(signal: &WaveSignal, filter: &str, hide_static: bool) -> bool 
     {
         return false;
     }
-    if hide_static && !signal.is_clock && signal.is_static() {
+    if hide_static
+        && !signal.is_clock_without_loading()
+        && signal.is_static_if_loaded().unwrap_or(false)
+    {
         return false;
     }
     true
@@ -1343,14 +1392,15 @@ fn count_matching_signals(
     filter: &str,
     hide_static: bool,
     expanded_groups: Option<&HashSet<String>>,
+    ancestor_expanded: bool,
 ) -> usize {
-    let check_lazy_static =
-        !filter.is_empty() || expanded_groups.is_none_or(|set| set.contains(&group.id));
+    let self_expanded = ancestor_expanded
+        && (!filter.is_empty() || expanded_groups.is_none_or(|set| set.contains(&group.id)));
     let direct = group
         .signals
         .iter()
         .filter(|sig| {
-            if !check_lazy_static && !sig.transitions.is_loaded() {
+            if !self_expanded && filter.is_empty() && !sig.is_loaded() {
                 true
             } else {
                 subtree_signal_matches(sig, filter, hide_static)
@@ -1360,7 +1410,7 @@ fn count_matching_signals(
     let nested: usize = group
         .subgroups
         .iter()
-        .map(|sub| count_matching_signals(sub, filter, hide_static, expanded_groups))
+        .map(|sub| count_matching_signals(sub, filter, hide_static, expanded_groups, self_expanded))
         .sum();
     direct + nested
 }
@@ -1782,6 +1832,23 @@ def helper():
         is_static: bool,
         children: Vec<WaveSignal>,
     ) -> WaveSignal {
+        let transitions = if is_static {
+            vec![alchitry_waveform::Transition {
+                time_ps: 0,
+                value: alchitry_waveform::SignalValueKind::from_u64(0, 8),
+            }]
+        } else {
+            vec![
+                alchitry_waveform::Transition {
+                    time_ps: 0,
+                    value: alchitry_waveform::SignalValueKind::from_u64(0, 8),
+                },
+                alchitry_waveform::Transition {
+                    time_ps: 10,
+                    value: alchitry_waveform::SignalValueKind::from_u64(1, 8),
+                },
+            ]
+        };
         WaveSignal {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -1790,9 +1857,8 @@ def helper():
             signed: false,
             role: alchitry_waveform::SignalRole::Internal,
             is_clock,
-            is_static,
             default_radix: ValueRadix::Hex,
-            transitions: Default::default(),
+            transitions: transitions.into(),
             children,
         }
     }
@@ -2517,12 +2583,45 @@ b00010001 $
         assert!(!alpha.transitions.is_loaded());
         assert!(!beta.transitions.is_loaded());
 
-        // Expanding `sub_a` decodes only `alpha`, leaving `beta` and `internal_sig` unloaded.
+        // Expanding `sub_a` exposes `alpha` in visible rows WITHOUT synchronously blocking
+        // the UI thread on wellen decode (`alpha` shows a loading placeholder until preloaded).
         vp.expanded_groups
             .insert(subs_group.subgroups[0].id.clone());
-        let _ = flatten_visible_rows(&wave, &vp);
+        let rows_with_sub_a = flatten_visible_rows(&wave, &vp);
+        assert!(rows_with_sub_a.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal { signal, .. } if signal.id == alpha.id
+        )));
+        assert!(!alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+        assert!(!internal_sig.transitions.is_loaded());
+
+        // Background preloading only the visible `alpha` track decodes `alpha` while keeping
+        // collapsed `beta` and `internal_sig` unloaded; `alpha` toggles so it stays visible
+        // under `hide_static = true`.
+        let loaded = alchitry_waveform::WaveTransitions::preload_many(std::slice::from_ref(
+            &alpha.transitions,
+        ));
+        assert_eq!(loaded, 1);
         assert!(alpha.transitions.is_loaded());
         assert!(!beta.transitions.is_loaded());
         assert!(!internal_sig.transitions.is_loaded());
+        let rows_after_alpha_load = flatten_visible_rows(&wave, &vp);
+        assert!(rows_after_alpha_load.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal { signal, .. } if signal.id == alpha.id
+        )));
+
+        // Expanding and preloading constant `internal_sig` then hides it under `hide_static = true`.
+        vp.expanded_groups.insert("internal".to_owned());
+        let _ = alchitry_waveform::WaveTransitions::preload_many(std::slice::from_ref(
+            &internal_sig.transitions,
+        ));
+        assert!(internal_sig.transitions.is_loaded());
+        let rows_after_internal_load = flatten_visible_rows(&wave, &vp);
+        assert!(!rows_after_internal_load.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal { signal, .. } if signal.id == internal_sig.id
+        )));
     }
 }

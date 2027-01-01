@@ -13,6 +13,12 @@ pub(crate) const TRANSITION_SUBCHUNK_SHIFT: usize = 6;
 /// Number of blocks summarized per top-level super-block (`32 * 1024 = 32,768` transitions).
 pub(crate) const SUPER_BLOCK_STRIDE: usize = 32;
 
+const _: () = assert!(TRANSITION_BLOCK_SIZE == (1usize << TRANSITION_BLOCK_SHIFT));
+const _: () = assert!(TRANSITION_BLOCK_MASK == TRANSITION_BLOCK_SIZE - 1);
+const _: () = assert!(TRANSITION_SUBCHUNK_SIZE == (1usize << TRANSITION_SUBCHUNK_SHIFT));
+const _: () = assert!(TRANSITION_BLOCK_SIZE.is_multiple_of(TRANSITION_SUBCHUNK_SIZE));
+const _: () = assert!(SUPER_BLOCK_STRIDE >= 2);
+
 /// Precomputed exact summary over a contiguous range of transitions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransitionRangeSummary {

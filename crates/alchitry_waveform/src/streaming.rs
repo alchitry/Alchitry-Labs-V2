@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use crate::{
-    block::TransitionBlock,
+    block::{TransitionBlock, push_dedup_transition},
     loader::group_is_empty,
     signal::{
         HardwareSignalSpec, LoadedWaveform, OverflowGap, SignalRole, WaveGroup, WaveSignal,
@@ -44,49 +44,29 @@ impl StreamingSignalTrack {
     }
 
     fn push_value(&mut self, time_ps: u64, value: SignalValueKind, max_transitions: usize) {
-        if let Some(last) = self.tail.last_mut() {
-            if last.time_ps == time_ps {
-                if last.value == value {
-                    return;
-                }
-                last.value = value;
-                let prev_same = if self.tail.len() >= 2 {
-                    self.tail[self.tail.len() - 2].value == self.tail[self.tail.len() - 1].value
-                } else {
-                    self.frozen_blocks
-                        .back()
-                        .is_some_and(|b| b.last_value_eq(&self.tail[0].value))
-                };
-                if prev_same {
-                    self.tail.pop();
-                }
-                self.cached_transitions = None;
-                return;
-            }
-            if last.value == value {
-                return;
-            }
-        } else if self
-            .frozen_blocks
-            .back()
-            .is_some_and(|b| b.last_value_eq(&value))
+        // Freeze a full tail block only when a strictly later timestamp arrives so
+        // same-timestamp settled-delta updates never straddle a freeze boundary.
+        if self.tail.len() >= TRANSITION_BLOCK_SIZE
+            && self.tail.last().is_some_and(|last| last.time_ps < time_ps)
         {
-            return;
-        }
-
-        self.tail.push(Transition { time_ps, value });
-        self.cached_transitions = None;
-
-        if self.tail.len() >= TRANSITION_BLOCK_SIZE {
             let chunk = std::mem::replace(&mut self.tail, Vec::with_capacity(64));
             if let Some(block) = TransitionBlock::from_vec(chunk) {
                 self.frozen_blocks.push_back(Arc::new(block));
             }
             let max_blocks = max_transitions.div_ceil(TRANSITION_BLOCK_SIZE).max(1);
+            let mut evicted = false;
             while self.frozen_blocks.len() > max_blocks {
                 self.frozen_blocks.pop_front();
                 self.evicted_any = true;
+                evicted = true;
             }
+            if evicted {
+                self.cached_transitions = None;
+            }
+        }
+        let prev_block = self.frozen_blocks.back().map(Arc::as_ref);
+        if push_dedup_transition(&mut self.tail, time_ps, value, prev_block) {
+            self.cached_transitions = None;
         }
     }
 
@@ -114,36 +94,11 @@ impl StreamingSignalTrack {
         // Overlay transient partial-page samples onto a clone of the small tail block
         // without mutating committed streaming state.
         let mut combined_tail = self.tail.clone();
+        let prev_block = self.frozen_blocks.back().map(Arc::as_ref);
         for &(cycle, words) in pending_tail {
             let time_ps = cycle.saturating_sub(origin_cycle).saturating_mul(period_ps);
             let value = extract_hardware_signal_value(words, self.spec.lsb, self.spec.width);
-            if let Some(last) = combined_tail.last_mut() {
-                if last.time_ps == time_ps {
-                    last.value = value;
-                    let prev_same = if combined_tail.len() >= 2 {
-                        combined_tail[combined_tail.len() - 2].value
-                            == combined_tail[combined_tail.len() - 1].value
-                    } else {
-                        self.frozen_blocks
-                            .back()
-                            .is_some_and(|b| b.last_value_eq(&combined_tail[0].value))
-                    };
-                    if prev_same {
-                        combined_tail.pop();
-                    }
-                    continue;
-                }
-                if last.value == value {
-                    continue;
-                }
-            } else if self
-                .frozen_blocks
-                .back()
-                .is_some_and(|b| b.last_value_eq(&value))
-            {
-                continue;
-            }
-            combined_tail.push(Transition { time_ps, value });
+            push_dedup_transition(&mut combined_tail, time_ps, value, prev_block);
         }
 
         let mut blocks = Vec::with_capacity(self.frozen_blocks.len() + 2);
@@ -278,15 +233,10 @@ impl StreamingWaveformBuilder {
             let transitions = track.snapshot_transitions(origin_cycle, period, pending_tail);
             if track.evicted_any {
                 any_evicted = true;
-                if let Some(first_t) = transitions
-                    .first()
-                    .map(|t| t.time_ps)
-                    .or_else(|| track.first_time_ps())
-                {
+                if let Some(first_t) = transitions.time_at(0).or_else(|| track.first_time_ps()) {
                     start_time_ps = start_time_ps.max(first_t);
                 }
             }
-            let is_static = transitions.len() <= 1;
             wave_signals.push(WaveSignal {
                 id: track.id.clone(),
                 name: track.spec.name.clone(),
@@ -295,7 +245,6 @@ impl StreamingWaveformBuilder {
                 signed: track.spec.signed,
                 role: SignalRole::Internal,
                 is_clock: false,
-                is_static,
                 default_radix: track.spec.default_radix,
                 transitions,
                 children: Vec::new(),

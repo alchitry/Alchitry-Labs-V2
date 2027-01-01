@@ -1,8 +1,15 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    loader::{detect_clock_period_ps, extract_rising_edges, find_primary_clock, group_is_empty},
+    block::push_dedup_transition,
+    loader::{
+        detect_clock_period_ps, extract_rising_edges, find_primary_clock, group_is_empty,
+        looks_like_clock_name,
+    },
     packed_bits::{BitState, PackedBits, packed_byte_len},
+    summary::{
+        SUPER_BLOCK_STRIDE, TRANSITION_BLOCK_MASK, TRANSITION_BLOCK_SIZE, TRANSITION_SUBCHUNK_SIZE,
+    },
     transitions::WaveTransitions,
     value::{SignalValueKind, Transition, ValueRadix, ValueSearchQuery},
 };
@@ -64,20 +71,88 @@ pub struct WaveSignal {
     pub full_path: String,
     pub bits: u32,
     pub signed: bool,
+    /// Declared/eager semantic role. Prefer [`Self::role`] or [`Self::role_without_loading`]
+    /// so lazily decoded clock signals report [`SignalRole::Clock`].
     pub role: SignalRole,
+    /// Eagerly known clock flag. Prefer [`Self::is_clock`] or [`Self::is_clock_without_loading`]
+    /// so lazily decoded signals match eager clock classification.
     pub is_clock: bool,
-    pub is_static: bool,
     pub default_radix: ValueRadix,
     pub transitions: WaveTransitions,
     pub children: Vec<WaveSignal>,
 }
 
 impl WaveSignal {
+    /// Returns `true` if this signal's transitions are already materialized in memory
+    /// (never triggers lazy decoding).
+    #[inline]
+    pub fn is_loaded(&self) -> bool {
+        self.transitions.is_loaded()
+    }
+
+    /// Returns `true` if this signal is a clock, decoding lazily backed signals if needed
+    /// for exact parity with eager waveform loading.
+    #[inline]
+    pub fn is_clock(&self) -> bool {
+        if self.is_clock {
+            return true;
+        }
+        self.transitions.lazy_is_clock().unwrap_or(false)
+    }
+
+    /// Returns `true` if this signal is a clock without forcing lazy decoding.
+    ///
+    /// Once loaded, returns the exact decoded classification; while still unloaded, falls back
+    /// to a zero-cost name heuristic (`clk`, `clock`, `clk_*`, `*_clk`) for 1-bit signals.
+    #[inline]
+    pub fn is_clock_without_loading(&self) -> bool {
+        if self.is_clock {
+            return true;
+        }
+        if let Some(loaded_is_clock) = self.transitions.lazy_is_clock_if_loaded() {
+            return loaded_is_clock;
+        }
+        if self.transitions.is_lazy() && !self.transitions.is_slice() {
+            return self.bits == 1 && looks_like_clock_name(&self.name);
+        }
+        false
+    }
+
+    /// Returns the effective [`SignalRole`] (promoting lazily detected clocks to
+    /// [`SignalRole::Clock`]).
+    #[inline]
+    pub fn role(&self) -> SignalRole {
+        if self.is_clock() {
+            SignalRole::Clock
+        } else {
+            self.role
+        }
+    }
+
+    /// Returns the effective [`SignalRole`] without triggering lazy decoding.
+    #[inline]
+    pub fn role_without_loading(&self) -> SignalRole {
+        if self.is_clock_without_loading() {
+            SignalRole::Clock
+        } else {
+            self.role
+        }
+    }
+
     /// Returns the value active at `time_ps`, if any transition occurred at or before it.
     pub fn value_at(&self, time_ps: u64) -> Option<SignalValueKind> {
         let idx = self.transitions.partition_point_time_le(time_ps);
         idx.checked_sub(1)
             .and_then(|i| self.transitions.value_at_index(i))
+    }
+
+    /// Non-blocking variant of [`Self::value_at`]: returns `None` if this signal is still unloaded.
+    #[inline]
+    pub fn value_at_if_loaded(&self, time_ps: u64) -> Option<Option<SignalValueKind>> {
+        if !self.is_loaded() {
+            return None;
+        }
+        Some(self.value_at(time_ps))
     }
 
     /// Returns the previous transition strictly before `time_ps`.
@@ -89,15 +164,55 @@ impl WaveSignal {
         if idx == 0 {
             return None;
         }
-        for i in (0..idx).rev() {
-            if i == 0 {
-                return self.transitions.time_at(0);
-            }
-            if self.transitions.value_at_index(i) != self.transitions.value_at_index(i - 1) {
-                return self.transitions.time_at(i);
-            }
+        let mut hi = idx - 1;
+        if hi == 0 {
+            return self.transitions.time_at(0);
         }
-        None
+        let cur_val = self.transitions.value_at_index(hi);
+        let expected_u64 = cur_val.as_ref().and_then(SignalValueKind::to_u64);
+        let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
+        let sb_mask = sb_size - 1;
+        let sub_mask = TRANSITION_SUBCHUNK_SIZE - 1;
+
+        // Invariant: every transition in `hi..idx` equals `cur_val`.
+        while hi > 0 {
+            if let Some(exp) = expected_u64 {
+                if (hi & sb_mask) == 0
+                    && hi >= sb_size
+                    && self
+                        .transitions
+                        .range_is_constant_u64(hi - sb_size, hi, exp)
+                {
+                    hi -= sb_size;
+                    continue;
+                }
+                if (hi & TRANSITION_BLOCK_MASK) == 0
+                    && hi >= TRANSITION_BLOCK_SIZE
+                    && self
+                        .transitions
+                        .range_is_constant_u64(hi - TRANSITION_BLOCK_SIZE, hi, exp)
+                {
+                    hi -= TRANSITION_BLOCK_SIZE;
+                    continue;
+                }
+                if (hi & sub_mask) == 0
+                    && hi >= TRANSITION_SUBCHUNK_SIZE
+                    && self.transitions.range_is_constant_u64(
+                        hi - TRANSITION_SUBCHUNK_SIZE,
+                        hi,
+                        exp,
+                    )
+                {
+                    hi -= TRANSITION_SUBCHUNK_SIZE;
+                    continue;
+                }
+            }
+            if self.transitions.value_at_index(hi - 1) != cur_val {
+                return self.transitions.time_at(hi);
+            }
+            hi -= 1;
+        }
+        self.transitions.time_at(0)
     }
 
     /// Returns the next transition strictly after `time_ps`.
@@ -106,16 +221,52 @@ impl WaveSignal {
         if !self.transitions.is_slice() {
             return self.transitions.time_at(idx);
         }
-        let mut prev_val = idx
-            .checked_sub(1)
-            .and_then(|i| self.transitions.value_at_index(i));
         let len = self.transitions.len();
-        for i in idx..len {
-            let cur_val = self.transitions.value_at_index(i);
-            if cur_val != prev_val {
+        if idx >= len {
+            return None;
+        }
+        if idx == 0 {
+            return self.transitions.time_at(0);
+        }
+        let prev_val = self.transitions.value_at_index(idx - 1);
+        let expected_u64 = prev_val.as_ref().and_then(SignalValueKind::to_u64);
+        let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
+        let sb_mask = sb_size - 1;
+        let sub_mask = TRANSITION_SUBCHUNK_SIZE - 1;
+
+        let mut i = idx;
+        while i < len {
+            if let Some(exp) = expected_u64 {
+                if (i & sb_mask) == 0
+                    && i + sb_size <= len
+                    && self.transitions.range_is_constant_u64(i, i + sb_size, exp)
+                {
+                    i += sb_size;
+                    continue;
+                }
+                if (i & TRANSITION_BLOCK_MASK) == 0
+                    && i + TRANSITION_BLOCK_SIZE <= len
+                    && self
+                        .transitions
+                        .range_is_constant_u64(i, i + TRANSITION_BLOCK_SIZE, exp)
+                {
+                    i += TRANSITION_BLOCK_SIZE;
+                    continue;
+                }
+                if (i & sub_mask) == 0
+                    && i + TRANSITION_SUBCHUNK_SIZE <= len
+                    && self
+                        .transitions
+                        .range_is_constant_u64(i, i + TRANSITION_SUBCHUNK_SIZE, exp)
+                {
+                    i += TRANSITION_SUBCHUNK_SIZE;
+                    continue;
+                }
+            }
+            if self.transitions.value_at_index(i) != prev_val {
                 return self.transitions.time_at(i);
             }
-            prev_val = cur_val;
+            i += 1;
         }
         None
     }
@@ -128,18 +279,57 @@ impl WaveSignal {
         if idx == 0 {
             return None;
         }
-        // Scan backward to find a transition where bit `bit_pos` differs from its immediate predecessor.
-        for i in (0..idx).rev() {
-            let cur_bit = self.transitions.bit_at(i, bit_pos)?;
-            if i == 0 {
-                return self.transitions.time_at(0);
-            }
-            let prev_bit = self.transitions.bit_at(i - 1, bit_pos)?;
-            if cur_bit != prev_bit {
-                return self.transitions.time_at(i);
-            }
+        let mut hi = idx - 1;
+        let cur_bit = self.transitions.bit_at(hi, bit_pos)?;
+        if hi == 0 {
+            return self.transitions.time_at(0);
         }
-        None
+        let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
+        let sb_mask = sb_size - 1;
+        let sub_mask = TRANSITION_SUBCHUNK_SIZE - 1;
+
+        // Invariant: bit `bit_pos` equals `cur_bit` across `hi..idx`.
+        while hi > 0 {
+            if (hi & sb_mask) == 0
+                && hi >= sb_size
+                && self
+                    .transitions
+                    .range_bit_is_constant(hi - sb_size, hi, bit_pos, cur_bit)
+            {
+                hi -= sb_size;
+                continue;
+            }
+            if (hi & TRANSITION_BLOCK_MASK) == 0
+                && hi >= TRANSITION_BLOCK_SIZE
+                && self.transitions.range_bit_is_constant(
+                    hi - TRANSITION_BLOCK_SIZE,
+                    hi,
+                    bit_pos,
+                    cur_bit,
+                )
+            {
+                hi -= TRANSITION_BLOCK_SIZE;
+                continue;
+            }
+            if (hi & sub_mask) == 0
+                && hi >= TRANSITION_SUBCHUNK_SIZE
+                && self.transitions.range_bit_is_constant(
+                    hi - TRANSITION_SUBCHUNK_SIZE,
+                    hi,
+                    bit_pos,
+                    cur_bit,
+                )
+            {
+                hi -= TRANSITION_SUBCHUNK_SIZE;
+                continue;
+            }
+            let prev_bit = self.transitions.bit_at(hi - 1, bit_pos)?;
+            if prev_bit != cur_bit {
+                return self.transitions.time_at(hi);
+            }
+            hi -= 1;
+        }
+        self.transitions.time_at(0)
     }
 
     /// Returns the next transition strictly after `time_ps` where bit `bit_index` changed value,
@@ -147,15 +337,59 @@ impl WaveSignal {
     pub fn next_bit_edge(&self, time_ps: u64, bit_index: u32) -> Option<u64> {
         let bit_pos = bit_index as usize;
         let idx = self.transitions.partition_point_time_le(time_ps);
-        let mut prev_bit = idx
+        let len = self.transitions.len();
+        if idx >= len {
+            return None;
+        }
+        let prev_bit = idx
             .checked_sub(1)
             .and_then(|i| self.transitions.bit_at(i, bit_pos));
-        for i in idx..self.transitions.len() {
+        let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
+        let sb_mask = sb_size - 1;
+        let sub_mask = TRANSITION_SUBCHUNK_SIZE - 1;
+
+        let mut i = idx;
+        while i < len {
+            if let Some(exp) = prev_bit {
+                if (i & sb_mask) == 0
+                    && i + sb_size <= len
+                    && self
+                        .transitions
+                        .range_bit_is_constant(i, i + sb_size, bit_pos, exp)
+                {
+                    i += sb_size;
+                    continue;
+                }
+                if (i & TRANSITION_BLOCK_MASK) == 0
+                    && i + TRANSITION_BLOCK_SIZE <= len
+                    && self.transitions.range_bit_is_constant(
+                        i,
+                        i + TRANSITION_BLOCK_SIZE,
+                        bit_pos,
+                        exp,
+                    )
+                {
+                    i += TRANSITION_BLOCK_SIZE;
+                    continue;
+                }
+                if (i & sub_mask) == 0
+                    && i + TRANSITION_SUBCHUNK_SIZE <= len
+                    && self.transitions.range_bit_is_constant(
+                        i,
+                        i + TRANSITION_SUBCHUNK_SIZE,
+                        bit_pos,
+                        exp,
+                    )
+                {
+                    i += TRANSITION_SUBCHUNK_SIZE;
+                    continue;
+                }
+            }
             let cur_bit = self.transitions.bit_at(i, bit_pos)?;
             if prev_bit != Some(cur_bit) {
                 return self.transitions.time_at(i);
             }
-            prev_bit = Some(cur_bit);
+            i += 1;
         }
         None
     }
@@ -197,22 +431,40 @@ impl WaveSignal {
             .and_then(|s| s.numeric_range(signed))
     }
 
+    /// Non-blocking variant of [`Self::numeric_range_signed`]: returns `None` if still unloaded.
+    #[inline]
+    pub fn numeric_range_signed_if_loaded(&self, signed: bool) -> Option<Option<(f64, f64)>> {
+        if !self.is_loaded() {
+            return None;
+        }
+        Some(self.numeric_range_signed(signed))
+    }
+
     /// Returns `(min, max)` numeric range across all resolvable transitions (for Analog view) in O(1).
     #[inline]
     pub fn numeric_range(&self) -> Option<(f64, f64)> {
         self.numeric_range_signed(self.signed)
     }
 
+    /// Non-blocking variant of [`Self::numeric_range`]: returns `None` if still unloaded.
+    #[inline]
+    pub fn numeric_range_if_loaded(&self) -> Option<Option<(f64, f64)>> {
+        self.numeric_range_signed_if_loaded(self.signed)
+    }
+
     /// Returns `true` if this signal never changes value (0 or 1 distinct values).
     ///
-    /// For lazily loaded signals and zero-copy bit slices, computes exact staticness on demand.
+    /// Always reflects the live [`WaveTransitions`] series (O(1) for regular tracks and
+    /// `<= 64`-bit two-state slices, cached once for wide/4-state slices).
     #[inline]
     pub fn is_static(&self) -> bool {
-        if self.transitions.is_lazy() || self.transitions.is_slice() {
-            self.transitions.is_static_series()
-        } else {
-            self.is_static
-        }
+        self.transitions.is_static_series()
+    }
+
+    /// Non-blocking variant of [`Self::is_static`]: returns `None` if still unloaded.
+    #[inline]
+    pub fn is_static_if_loaded(&self) -> Option<bool> {
+        self.transitions.is_static_if_loaded()
     }
 
     /// Returns `true` if this signal is a plain multi-bit vector (no structural
@@ -254,7 +506,6 @@ impl WaveSignal {
                 });
             }
         }
-        let is_static = transitions.len() <= 1;
         Some(WaveSignal {
             id: format!("{}/[{bit_index}]", self.id),
             name: format!("{}[{bit_index}]", self.name),
@@ -263,7 +514,6 @@ impl WaveSignal {
             signed: false,
             role: self.role,
             is_clock: false,
-            is_static,
             default_radix: ValueRadix::Binary,
             transitions: WaveTransitions::from_vec(transitions),
             children: Vec::new(),
@@ -315,21 +565,17 @@ impl WaveSignal {
         per_bit
             .into_iter()
             .enumerate()
-            .map(|(bit_index, transitions)| {
-                let is_static = transitions.len() <= 1;
-                WaveSignal {
-                    id: format!("{}/[{bit_index}]", self.id),
-                    name: format!("{}[{bit_index}]", self.name),
-                    full_path: format!("{}[{bit_index}]", self.full_path),
-                    bits: 1,
-                    signed: false,
-                    role: self.role,
-                    is_clock: false,
-                    is_static,
-                    default_radix: ValueRadix::Binary,
-                    transitions: WaveTransitions::from_vec(transitions),
-                    children: Vec::new(),
-                }
+            .map(|(bit_index, transitions)| WaveSignal {
+                id: format!("{}/[{bit_index}]", self.id),
+                name: format!("{}[{bit_index}]", self.name),
+                full_path: format!("{}[{bit_index}]", self.full_path),
+                bits: 1,
+                signed: false,
+                role: self.role,
+                is_clock: false,
+                default_radix: ValueRadix::Binary,
+                transitions: WaveTransitions::from_vec(transitions),
+                children: Vec::new(),
             })
             .collect()
     }
@@ -358,6 +604,24 @@ pub struct OverflowGap {
     pub start_time_ps: u64,
     pub end_time_ps: u64,
     pub dropped_cycles: u32,
+}
+
+/// Builds the trailing [`OverflowGap`] marker for a hardware capture when cycles were dropped.
+pub fn hardware_overflow_gap(
+    end_time_ps: u64,
+    clock_period_ps: u64,
+    dropped_cycles: u32,
+) -> Vec<OverflowGap> {
+    if dropped_cycles == 0 {
+        return Vec::new();
+    }
+    let period = clock_period_ps.max(1);
+    let end_ps = end_time_ps.max(period);
+    vec![OverflowGap {
+        start_time_ps: end_ps.saturating_sub(period),
+        end_time_ps: end_ps,
+        dropped_cycles,
+    }]
 }
 
 /// Signal metadata used when mapping raw hardware debugger samples into a [`LoadedWaveform`].
@@ -502,21 +766,8 @@ impl LoadedWaveform {
             for &(cycle, words) in ordered {
                 let time_ps = cycle.saturating_sub(first_cycle).saturating_mul(period);
                 let value = extract_hardware_signal_value(words, spec.lsb, spec.width);
-                if let Some(last) = transitions.last_mut()
-                    && last.time_ps == time_ps
-                {
-                    last.value = value;
-                    if transitions.len() >= 2
-                        && transitions[transitions.len() - 2].value
-                            == transitions[transitions.len() - 1].value
-                    {
-                        transitions.pop();
-                    }
-                } else if transitions.last().is_none_or(|prev| prev.value != value) {
-                    transitions.push(Transition { time_ps, value });
-                }
+                push_dedup_transition(&mut transitions, time_ps, value, None);
             }
-            let is_static = transitions.len() <= 1;
             wave_signals.push(WaveSignal {
                 id: format!("hw_{}_{}", spec.lsb, spec.full_path),
                 name: spec.name.clone(),
@@ -525,7 +776,6 @@ impl LoadedWaveform {
                 signed: spec.signed,
                 role: SignalRole::Internal,
                 is_clock: false,
-                is_static,
                 default_radix: spec.default_radix,
                 transitions: WaveTransitions::from_vec(transitions),
                 children: Vec::new(),

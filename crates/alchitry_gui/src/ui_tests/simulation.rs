@@ -2177,3 +2177,231 @@ fn simulation_panel_expands_multibit_signal_into_individual_bits(cx: &mut TestAp
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn waveform_value_search_isolates_sibling_struct_slices_and_async_lazy_loads(
+    cx: &mut TestAppContext,
+) {
+    use alchitry_waveform::{Layout, PortShape};
+
+    let (_directory, project_path) = project();
+    let wave_dir = TestDirectory::new();
+    let vcd = wave_dir.0.join("struct_and_lazy.vcd");
+    // 8-bit struct `pair` = { a[3:0] (lsb 0), b[3:0] (lsb 4) } + collapsed internal `hidden_sig`.
+    // At t=0:  pair = 0x15 (a=0x5, b=0x1), hidden_sig = 0xAA
+    // At t=10: pair = 0x25 (a=0x5, b=0x2), hidden_sig = 0x55
+    // At t=20: pair = 0x27 (a=0x7, b=0x2)
+    // At t=30: pair = 0x57 (a=0x7, b=0x5)
+    // -> `pair.a` equals 0x5 at t=0 only (1 match)
+    // -> `pair.b` equals 0x5 at t=30 only (1 match at a different timestamp)
+    // -> `pair.a` equals 0x7 at t=20 only; `pair.b` NEVER equals 0x7 (0 matches)
+    std::fs::write(
+        &vcd,
+        concat!(
+            "$timescale 1ns $end\n",
+            "$scope module TOP $end\n",
+            "$scope module dut $end\n",
+            "$var wire 1 ! clk $end\n",
+            "$var wire 8 \" pair $end\n",
+            "$var wire 8 # hidden_sig $end\n",
+            "$upscope $end\n",
+            "$upscope $end\n",
+            "$enddefinitions $end\n",
+            "#0\n",
+            "0!\n",
+            "b00010101 \"\n",
+            "b10101010 #\n",
+            "#10\n",
+            "1!\n",
+            "b00100101 \"\n",
+            "b01010101 #\n",
+            "#20\n",
+            "0!\n",
+            "b00100111 \"\n",
+            "#30\n",
+            "1!\n",
+            "b01010111 \"\n",
+        ),
+    )
+    .unwrap();
+
+    let ports = vec![
+        PortShape {
+            lucid_name: "clk".to_owned(),
+            sv_name: "clk".to_owned(),
+            direction: "input".to_owned(),
+            signed: false,
+            bits: 1,
+            layout: Layout::Bits,
+        },
+        PortShape {
+            lucid_name: "pair".to_owned(),
+            sv_name: "pair".to_owned(),
+            direction: "output".to_owned(),
+            signed: false,
+            bits: 8,
+            layout: Layout::Struct {
+                members: vec![
+                    ("a".to_owned(), 0, 4, false, Layout::Bits),
+                    ("b".to_owned(), 4, 4, false, Layout::Bits),
+                ],
+            },
+        },
+    ];
+
+    let (window_handle, shell) = workspace(cx);
+    let (sender, job) = JobHandle::for_test();
+    let py_file = project_path.parent().unwrap().join("tests/test_struct.py");
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            shell
+                .shared
+                .simulation
+                .borrow_mut()
+                .begin_run(SimulationJobConfig::all());
+            shell.open_simulation_panel(window, cx);
+            shell.active_job_is_simulation = true;
+            shell.launch_job(job, "Running simulations", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    sender
+        .send_blocking(JobEvent::TestReport(TestReport {
+            file: py_file,
+            name: "struct_and_lazy".to_owned(),
+            kind: TestKind::Python,
+            status: TestStatus::Passed,
+            message: None,
+            traceback: None,
+            location: None,
+            sim_time_ps: 30_000,
+            wall_ms: 5,
+            waveform: Some(vcd),
+            output: "passed\n".to_owned(),
+            target_module: Some("dut".to_owned()),
+            ports,
+            name_map: None,
+        }))
+        .unwrap();
+    sender
+        .send_blocking(JobEvent::Finished {
+            message: "1 passed".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    // 1. B2: Switching between sibling struct slices (`pair.a` vs `pair.b`) must NOT reuse cached
+    // value-search matches from the sibling slice even though they share the same parent transitions.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = shell.read(cx).simulation_panels[0].clone();
+        let search_input = panel.read(cx).value_search_input.clone();
+
+        // Select `pair.a`, search `0x7` -> matches at 20_000 ps.
+        shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .selected_signal_id = Some("ports/pair.a".to_owned());
+        search_input.update(cx, |input, cx| {
+            input.set_value("0x7", window, cx);
+        });
+        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(20_000)
+        );
+        assert_eq!(window.find("sim-value-search-status").label(), Some("1/1"));
+
+        // Switch selection to sibling `pair.b` with the same query `0x7`:
+        // `pair.b` never reaches 0x7, so status MUST update to "Not found" (not stale "1/1" from `pair.a`).
+        shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .selected_signal_id = Some("ports/pair.b".to_owned());
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("sim-value-search-status").label(),
+            Some("Not found")
+        );
+
+        // Also verify `0x5`, which occurs on `pair.a` at 0 ps and on `pair.b` at 30_000 ps.
+        shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .selected_signal_id = Some("ports/pair.a".to_owned());
+        search_input.update(cx, |input, cx| {
+            input.set_value("0x5", window, cx);
+        });
+        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(0)
+        );
+        shell
+            .read(cx)
+            .shared
+            .simulation
+            .borrow_mut()
+            .viewport
+            .selected_signal_id = Some("ports/pair.b".to_owned());
+        window.render_frame(cx);
+        fast_click(window, "sim-value-search-next", cx);
+        assert_eq!(
+            shell.read(cx).shared.simulation.borrow().viewport.cursor_ps,
+            Some(30_000)
+        );
+
+        // 2. Async background lazy loading: `internal/hidden_sig` starts unloaded, expanding the
+        // Internal scope schedules a background decode without blocking render_frame.
+        {
+            let sim = shell.read(cx).shared.simulation.borrow();
+            let wave = sim.selected_waveform().unwrap();
+            let hidden =
+                crate::panels::simulation::find_signal_by_id(wave, "internal/hidden_sig").unwrap();
+            assert!(
+                !hidden.is_loaded(),
+                "collapsed internal signal must remain unloaded before expansion"
+            );
+        }
+
+        fast_click(window, "sim-scope-internal", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Let background executor finish the scheduled preload_many task.
+    cx.run_until_parked();
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let sim = shell.read(cx).shared.simulation.borrow();
+        let wave = sim.selected_waveform().unwrap();
+        let hidden =
+            crate::panels::simulation::find_signal_by_id(wave, "internal/hidden_sig").unwrap();
+        assert!(
+            hidden.is_loaded(),
+            "expanding Internal scope must decode visible lazy signals on the background thread"
+        );
+        assert_eq!(
+            hidden.value_at_if_loaded(10_000),
+            Some(Some(alchitry_waveform::SignalValueKind::from_u64(0x55, 8)))
+        );
+    })
+    .unwrap();
+}

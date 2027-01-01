@@ -1,11 +1,61 @@
 use crate::{
     packed_bits::{
-        BitState, PackedBits, packed_byte_len, packed_slice_is_two_state, packed_slice_to_u64,
-        write_u64_to_packed_slice,
+        BitState, PackedBits, packed_byte_len, packed_slice_bit_code, packed_slice_to_f64,
+        packed_slice_to_u64, write_packed_bit_code, write_u64_to_packed_slice,
     },
     summary::{TRANSITION_SUBCHUNK_SHIFT, TRANSITION_SUBCHUNK_SIZE, TransitionRangeSummary},
     value::{SignalValueKind, Transition, sign_extend_u64},
 };
+
+/// Shared same-timestamp deduplication helper used by FST/VCD loading and hardware
+/// streaming builders.
+///
+/// Updates in-place when `time_ps` matches the last entry (popping if the settled
+/// delta value returns to the preceding transition's value) and drops consecutive
+/// duplicate values.
+pub(crate) fn push_dedup_transition(
+    transitions: &mut Vec<Transition>,
+    time_ps: u64,
+    value: SignalValueKind,
+    prev_block: Option<&TransitionBlock>,
+) -> bool {
+    if let Some(last) = transitions.last_mut() {
+        debug_assert!(
+            time_ps >= last.time_ps,
+            "transition timestamps must be monotonic ({time_ps} < {})",
+            last.time_ps
+        );
+        if last.time_ps == time_ps {
+            if last.value == value {
+                return false;
+            }
+            last.value = value;
+            let prev_same = if transitions.len() >= 2 {
+                transitions[transitions.len() - 2].value == transitions[transitions.len() - 1].value
+            } else {
+                prev_block.is_some_and(|b| b.last_value_eq(&transitions[0].value))
+            };
+            if prev_same {
+                transitions.pop();
+            }
+            return true;
+        }
+        if last.value == value {
+            return false;
+        }
+    } else if let Some(prev) = prev_block {
+        debug_assert!(
+            prev.last_time_ps().is_none_or(|t| time_ps >= t),
+            "transition timestamps must be monotonic across blocks"
+        );
+        if prev.last_value_eq(&value) {
+            return false;
+        }
+    }
+
+    transitions.push(Transition { time_ps, value });
+    true
+}
 
 /// Compact timestamp storage for a [`TransitionBlock`].
 ///
@@ -171,6 +221,16 @@ enum BlockValues {
     Generic(Vec<SignalValueKind>),
 }
 
+fn collect_u64_column<T>(transitions: &[Transition], map: impl Fn(u64) -> T) -> Vec<T> {
+    let mut data = Vec::with_capacity(transitions.len());
+    for t in transitions {
+        if let Some(value) = t.value.to_u64() {
+            data.push(map(value));
+        }
+    }
+    data
+}
+
 impl BlockValues {
     fn from_transitions(transitions: Vec<Transition>) -> Self {
         let len = transitions.len();
@@ -207,7 +267,7 @@ impl BlockValues {
                             SignalValueKind::Bit(b) => b.code(),
                             _ => BitState::X.code(),
                         };
-                        data[i >> 2] |= code << ((i & 3) * 2);
+                        write_packed_bit_code(&mut data, i, code);
                     }
                     return Self::Bit4 { data, len };
                 }
@@ -238,40 +298,28 @@ impl BlockValues {
                         }
                     }
                     if all_same_width && all_two_state_u64 {
-                        let w = target_width as u8;
-                        if w <= 8 {
-                            let mut data = Vec::with_capacity(len);
-                            for t in &transitions {
-                                if let Some(value) = t.value.to_u64() {
-                                    data.push(value as u8);
-                                }
+                        let width = target_width as u8;
+                        return if width <= 8 {
+                            Self::U8 {
+                                width,
+                                data: collect_u64_column(&transitions, |v| v as u8),
                             }
-                            return Self::U8 { width: w, data };
-                        } else if w <= 16 {
-                            let mut data = Vec::with_capacity(len);
-                            for t in &transitions {
-                                if let Some(value) = t.value.to_u64() {
-                                    data.push(value as u16);
-                                }
+                        } else if width <= 16 {
+                            Self::U16 {
+                                width,
+                                data: collect_u64_column(&transitions, |v| v as u16),
                             }
-                            return Self::U16 { width: w, data };
-                        } else if w <= 32 {
-                            let mut data = Vec::with_capacity(len);
-                            for t in &transitions {
-                                if let Some(value) = t.value.to_u64() {
-                                    data.push(value as u32);
-                                }
+                        } else if width <= 32 {
+                            Self::U32 {
+                                width,
+                                data: collect_u64_column(&transitions, |v| v as u32),
                             }
-                            return Self::U32 { width: w, data };
                         } else {
-                            let mut data = Vec::with_capacity(len);
-                            for t in &transitions {
-                                if let Some(value) = t.value.to_u64() {
-                                    data.push(value);
-                                }
+                            Self::U64 {
+                                width,
+                                data: collect_u64_column(&transitions, |v| v),
                             }
-                            return Self::U64 { width: w, data };
-                        }
+                        };
                     }
                     if all_same_width {
                         let bytes_per_val = packed_byte_len(target_width);
@@ -338,59 +386,73 @@ impl BlockValues {
     }
 
     #[inline]
-    fn get(&self, idx: usize) -> Option<SignalValueKind> {
-        if idx >= self.len() {
-            return None;
+    fn single_bit(&self, idx: usize) -> Option<BitState> {
+        match self {
+            Self::Bit2 { data, .. } => Some(if ((data[idx >> 3] >> (idx & 7)) & 1) != 0 {
+                BitState::One
+            } else {
+                BitState::Zero
+            }),
+            Self::Bit4 { data, .. } => Some(BitState::from_code(packed_slice_bit_code(data, idx))),
+            _ => None,
         }
-        Some(match self {
-            Self::Bit2 { data, .. } => {
-                let is_one = ((data[idx >> 3] >> (idx & 7)) & 1) != 0;
-                SignalValueKind::Bit(if is_one {
-                    BitState::One
-                } else {
-                    BitState::Zero
-                })
-            }
-            Self::Bit4 { data, .. } => {
-                let code = (data[idx >> 2] >> ((idx & 3) * 2)) & 3;
-                SignalValueKind::Bit(BitState::from_code(code))
-            }
-            Self::U8 { width, data } => SignalValueKind::U64 {
-                value: u64::from(data[idx]),
-                width: *width,
-            },
-            Self::U16 { width, data } => SignalValueKind::U64 {
-                value: u64::from(data[idx]),
-                width: *width,
-            },
-            Self::U32 { width, data } => SignalValueKind::U64 {
-                value: u64::from(data[idx]),
-                width: *width,
-            },
-            Self::U64 { width, data } => SignalValueKind::U64 {
-                value: data[idx],
-                width: *width,
-            },
+    }
+
+    #[inline]
+    fn raw_u64(&self, idx: usize) -> Option<(u64, u8)> {
+        match self {
+            Self::U8 { width, data } => Some((u64::from(data[idx]), *width)),
+            Self::U16 { width, data } => Some((u64::from(data[idx]), *width)),
+            Self::U32 { width, data } => Some((u64::from(data[idx]), *width)),
+            Self::U64 { width, data } => Some((data[idx], *width)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn packed_slot(&self, idx: usize) -> Option<(u32, &[u8])> {
+        match self {
             Self::Packed4State {
                 width,
                 bytes_per_val,
                 data,
             } => {
                 let base = idx * bytes_per_val;
-                let slice = &data[base..base + bytes_per_val];
-                if *width <= 64
-                    && let Some(val) = packed_slice_to_u64(*width, slice)
+                Some((*width, &data[base..base + bytes_per_val]))
+            }
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn get(&self, idx: usize) -> Option<SignalValueKind> {
+        if idx >= self.len() {
+            return None;
+        }
+        if let Some(bit) = self.single_bit(idx) {
+            return Some(SignalValueKind::Bit(bit));
+        }
+        if let Some((value, width)) = self.raw_u64(idx) {
+            return Some(SignalValueKind::U64 { value, width });
+        }
+        if let Some((width, slice)) = self.packed_slot(idx) {
+            return Some(
+                if width <= 64
+                    && let Some(val) = packed_slice_to_u64(width, slice)
                 {
                     SignalValueKind::U64 {
                         value: val,
-                        width: *width as u8,
+                        width: width as u8,
                     }
                 } else {
-                    SignalValueKind::Bits(PackedBits::from_packed_slice(*width, slice))
-                }
-            }
+                    SignalValueKind::Bits(PackedBits::from_packed_slice(width, slice))
+                },
+            );
+        }
+        Some(match self {
             Self::Real(data) => SignalValueKind::Real(data[idx]),
             Self::Generic(data) => data[idx].clone(),
+            _ => unreachable!(),
         })
     }
 
@@ -399,28 +461,22 @@ impl BlockValues {
         if idx >= self.len() {
             return false;
         }
-        match self {
-            Self::Packed4State {
-                width,
-                bytes_per_val,
-                data,
-            } => {
-                let base = idx * bytes_per_val;
-                let slice = &data[base..base + bytes_per_val];
-                match other {
-                    SignalValueKind::U64 {
-                        value,
-                        width: other_width,
-                    } => {
-                        u32::from(*other_width) == *width
-                            && packed_slice_to_u64(*width, slice) == Some(*value)
-                    }
-                    SignalValueKind::Bits(bits) => {
-                        bits.width() == *width && bits.as_packed_bytes() == slice
-                    }
-                    _ => false,
+        if let Some((width, slice)) = self.packed_slot(idx) {
+            return match other {
+                SignalValueKind::U64 {
+                    value,
+                    width: other_width,
+                } => {
+                    u32::from(*other_width) == width
+                        && packed_slice_to_u64(width, slice) == Some(*value)
                 }
-            }
+                SignalValueKind::Bits(bits) => {
+                    bits.width() == width && bits.as_packed_bytes() == slice
+                }
+                _ => false,
+            };
+        }
+        match self {
             Self::Generic(data) => &data[idx] == other,
             _ => self.get(idx).is_some_and(|v| &v == other),
         }
@@ -431,60 +487,30 @@ impl BlockValues {
         if idx >= self.len() {
             return None;
         }
+        if let Some(bit) = self.single_bit(idx) {
+            return (bit_pos == 0).then_some(bit);
+        }
+        if let Some((value, width)) = self.raw_u64(idx) {
+            if bit_pos >= usize::from(width) {
+                return Some(BitState::Zero);
+            }
+            return Some(if ((value >> bit_pos) & 1) != 0 {
+                BitState::One
+            } else {
+                BitState::Zero
+            });
+        }
+        if let Some((width, slice)) = self.packed_slot(idx) {
+            return if bit_pos < width as usize {
+                Some(BitState::from_code(packed_slice_bit_code(slice, bit_pos)))
+            } else {
+                Some(BitState::Zero)
+            };
+        }
         match self {
-            Self::Bit2 { data, .. } => (bit_pos == 0).then(|| {
-                if ((data[idx >> 3] >> (idx & 7)) & 1) != 0 {
-                    BitState::One
-                } else {
-                    BitState::Zero
-                }
-            }),
-            Self::Bit4 { data, .. } => {
-                (bit_pos == 0).then(|| BitState::from_code((data[idx >> 2] >> ((idx & 3) * 2)) & 3))
-            }
-            Self::U8 { width, data } => {
-                if bit_pos >= usize::from(*width) {
-                    return Some(BitState::Zero);
-                }
-                let bit = ((u64::from(data[idx]) >> bit_pos) & 1) != 0;
-                Some(if bit { BitState::One } else { BitState::Zero })
-            }
-            Self::U16 { width, data } => {
-                if bit_pos >= usize::from(*width) {
-                    return Some(BitState::Zero);
-                }
-                let bit = ((u64::from(data[idx]) >> bit_pos) & 1) != 0;
-                Some(if bit { BitState::One } else { BitState::Zero })
-            }
-            Self::U32 { width, data } => {
-                if bit_pos >= usize::from(*width) {
-                    return Some(BitState::Zero);
-                }
-                let bit = ((u64::from(data[idx]) >> bit_pos) & 1) != 0;
-                Some(if bit { BitState::One } else { BitState::Zero })
-            }
-            Self::U64 { width, data } => {
-                if bit_pos >= usize::from(*width) {
-                    return Some(BitState::Zero);
-                }
-                let bit = ((data[idx] >> bit_pos) & 1) != 0;
-                Some(if bit { BitState::One } else { BitState::Zero })
-            }
-            Self::Packed4State {
-                width,
-                bytes_per_val,
-                data,
-            } => {
-                if bit_pos < *width as usize {
-                    let base = idx * bytes_per_val;
-                    let code = (data[base + (bit_pos >> 2)] >> ((bit_pos & 3) * 2)) & 3;
-                    Some(BitState::from_code(code))
-                } else {
-                    Some(BitState::Zero)
-                }
-            }
             Self::Real(_) => None,
             Self::Generic(data) => data[idx].bit_at(bit_pos),
+            _ => unreachable!(),
         }
     }
 
@@ -493,67 +519,27 @@ impl BlockValues {
         if idx >= self.len() {
             return None;
         }
+        if let Some(bit) = self.single_bit(idx) {
+            return match bit {
+                BitState::Zero => Some(0.0),
+                BitState::One => Some(if signed { -1.0 } else { 1.0 }),
+                BitState::X | BitState::Z => None,
+            };
+        }
+        if let Some((value, width)) = self.raw_u64(idx) {
+            return Some(if signed {
+                sign_extend_u64(value, width) as f64
+            } else {
+                value as f64
+            });
+        }
+        if let Some((width, slice)) = self.packed_slot(idx) {
+            return packed_slice_to_f64(width, slice, signed);
+        }
         match self {
-            Self::Bit2 { data, .. } => Some(f64::from((data[idx >> 3] >> (idx & 7)) & 1)),
-            Self::Bit4 { data, .. } => match (data[idx >> 2] >> ((idx & 3) * 2)) & 3 {
-                0 => Some(0.0),
-                1 => Some(1.0),
-                _ => None,
-            },
-            Self::U8 { width, data } => {
-                let v = u64::from(data[idx]);
-                Some(if signed {
-                    sign_extend_u64(v, *width) as f64
-                } else {
-                    v as f64
-                })
-            }
-            Self::U16 { width, data } => {
-                let v = u64::from(data[idx]);
-                Some(if signed {
-                    sign_extend_u64(v, *width) as f64
-                } else {
-                    v as f64
-                })
-            }
-            Self::U32 { width, data } => {
-                let v = u64::from(data[idx]);
-                Some(if signed {
-                    sign_extend_u64(v, *width) as f64
-                } else {
-                    v as f64
-                })
-            }
-            Self::U64 { width, data } => {
-                let v = data[idx];
-                Some(if signed {
-                    sign_extend_u64(v, *width) as f64
-                } else {
-                    v as f64
-                })
-            }
-            Self::Packed4State {
-                width,
-                bytes_per_val,
-                data,
-            } => {
-                let base = idx * bytes_per_val;
-                let slice = &data[base..base + bytes_per_val];
-                if !packed_slice_is_two_state(slice) {
-                    return None;
-                }
-                if *width <= 64 {
-                    let raw = packed_slice_to_u64(*width, slice)?;
-                    return Some(if signed {
-                        sign_extend_u64(raw, *width as u8) as f64
-                    } else {
-                        raw as f64
-                    });
-                }
-                PackedBits::from_packed_slice(*width, slice).to_f64(signed)
-            }
             Self::Real(data) => Some(data[idx]),
             Self::Generic(data) => data[idx].to_f64(signed),
+            _ => unreachable!(),
         }
     }
 
@@ -609,7 +595,7 @@ impl BlockValues {
 /// Immutable columnar block of up to [`TRANSITION_BLOCK_SIZE`] (1,024) transitions
 /// with delta-compressed timestamps, typed value columns, and precomputed block/subchunk summaries.
 #[derive(Clone, Debug)]
-pub struct TransitionBlock {
+pub(crate) struct TransitionBlock {
     times: BlockTimes,
     values: BlockValues,
     pub(crate) summary: TransitionRangeSummary,
@@ -648,6 +634,11 @@ impl TransitionBlock {
     #[inline]
     pub(crate) fn time_at(&self, idx: usize) -> Option<u64> {
         self.times.get(idx)
+    }
+
+    #[inline]
+    pub(crate) fn last_time_ps(&self) -> Option<u64> {
+        self.len().checked_sub(1).and_then(|i| self.times.get(i))
     }
 
     #[inline]

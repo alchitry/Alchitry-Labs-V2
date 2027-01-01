@@ -140,7 +140,6 @@ fn synthetic_waveform(signal_count: usize, transitions_per_signal: usize) -> Arc
         signed: false,
         role: SignalRole::Clock,
         is_clock: true,
-        is_static: false,
         default_radix: ValueRadix::Binary,
         transitions: clk_transitions.into(),
         children: Vec::new(),
@@ -193,7 +192,6 @@ fn synthetic_waveform(signal_count: usize, transitions_per_signal: usize) -> Arc
             signed: false,
             role,
             is_clock: false,
-            is_static: false,
             default_radix: if is_bus {
                 ValueRadix::Hex
             } else {

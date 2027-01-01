@@ -1,10 +1,16 @@
-use std::sync::{Arc, Mutex, OnceLock};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use wellen::SignalRef;
 
 use crate::{
     block::TransitionBlock,
-    loader::decode_wellen_signal_data,
+    loader::{decode_wellen_signal_data, is_clock_signal},
     packed_bits::BitState,
     summary::{
         SUPER_BLOCK_STRIDE, TRANSITION_BLOCK_MASK, TRANSITION_BLOCK_SHIFT, TRANSITION_BLOCK_SIZE,
@@ -13,15 +19,35 @@ use crate::{
     value::{SignalValueKind, Transition, mask_u64_width, sign_extend_u64},
 };
 
+/// Maximum changing transitions scanned exactly by [`BitSliceTrack::summarize_range`]
+/// before falling back to bounded strided sampling to keep 144 FPS rendering O(1).
+const SLICE_EXACT_SCAN_LIMIT: usize = 4_096;
+/// Target sample budget when strided sampling a huge `BitSliceTrack` range.
+const SLICE_SAMPLE_BUCKETS: usize = 256;
+
 /// Shared compressed `wellen` backend kept alive only while lazy signals remain unloaded.
 pub(crate) struct LazyWaveSource {
-    pub(crate) wave: Mutex<wellen::simple::Waveform>,
-    pub(crate) time_table_ps: Arc<[u64]>,
+    wave: Mutex<Option<wellen::simple::Waveform>>,
+    time_table_ps: Arc<[u64]>,
 }
 
 impl LazyWaveSource {
+    pub(crate) fn new_pending(time_table_ps: Arc<[u64]>) -> Self {
+        Self {
+            wave: Mutex::new(None),
+            time_table_ps,
+        }
+    }
+
+    pub(crate) fn attach_wave(&self, wave: wellen::simple::Waveform) {
+        *self.wave.lock().unwrap_or_else(|e| e.into_inner()) = Some(wave);
+    }
+
     fn decode_one(&self, signal_ref: SignalRef, bits: u32) -> WaveTransitionsData {
-        let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(wave) = guard.as_mut() else {
+            return WaveTransitionsData::default();
+        };
         wave.load_signals(&[signal_ref]);
         let decoded = wave
             .get_signal(signal_ref)
@@ -31,6 +57,68 @@ impl LazyWaveSource {
         wave.unload_signals(&[signal_ref]);
         decoded
     }
+
+    fn decode_batch(&self, tracks: &[Arc<LazySignalTrack>]) -> usize {
+        struct ClearLoadingGuard<'a>(&'a [Arc<LazySignalTrack>]);
+        impl Drop for ClearLoadingGuard<'_> {
+            fn drop(&mut self) {
+                for track in self.0 {
+                    track.loading.store(false, Ordering::Release);
+                }
+            }
+        }
+        let _clear_guard = ClearLoadingGuard(tracks);
+
+        if tracks.is_empty() {
+            return 0;
+        }
+        let mut refs: Vec<SignalRef> = tracks
+            .iter()
+            .filter(|t| !t.is_loaded())
+            .map(|t| t.signal_ref)
+            .collect();
+        if refs.is_empty() {
+            return 0;
+        }
+        refs.sort_unstable();
+        refs.dedup();
+
+        let decoded_list: Vec<(Arc<LazySignalTrack>, WaveTransitionsData)> = {
+            let mut guard = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(wave) = guard.as_mut() else {
+                return 0;
+            };
+            wave.load_signals_multi_threaded(&refs);
+            let mut out = Vec::with_capacity(tracks.len());
+            for track in tracks {
+                if track.is_loaded() {
+                    continue;
+                }
+                let data = wave
+                    .get_signal(track.signal_ref)
+                    .map(|signal| {
+                        decode_wellen_signal_data(signal, track.bits, &self.time_table_ps)
+                    })
+                    .unwrap_or_default();
+                out.push((Arc::clone(track), data));
+            }
+            wave.unload_signals(&refs);
+            out
+        };
+
+        let mut newly_loaded = 0usize;
+        for (track, data) in decoded_list {
+            if track.install_decoded(data) {
+                newly_loaded += 1;
+            }
+        }
+        newly_loaded
+    }
+}
+
+struct LazyLoadedTrack {
+    data: WaveTransitionsData,
+    is_clock: bool,
 }
 
 struct LazySignalTrack {
@@ -38,7 +126,9 @@ struct LazySignalTrack {
     signal_ref: SignalRef,
     bits: u32,
     is_bit_vector: bool,
-    loaded: OnceLock<WaveTransitionsData>,
+    name: Box<str>,
+    loading: AtomicBool,
+    loaded: OnceLock<LazyLoadedTrack>,
 }
 
 impl LazySignalTrack {
@@ -47,12 +137,15 @@ impl LazySignalTrack {
         signal_ref: SignalRef,
         bits: u32,
         is_bit_vector: bool,
+        name: String,
     ) -> Self {
         Self {
             source: Mutex::new(Some(source)),
             signal_ref,
             bits,
             is_bit_vector,
+            name: name.into_boxed_str(),
+            loading: AtomicBool::new(false),
             loaded: OnceLock::new(),
         }
     }
@@ -63,7 +156,38 @@ impl LazySignalTrack {
     }
 
     #[inline]
-    fn data(&self) -> &WaveTransitionsData {
+    fn is_loading(&self) -> bool {
+        !self.is_loaded() && self.loading.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn try_claim_background_load(&self) -> bool {
+        if self.is_loaded() {
+            return false;
+        }
+        !self.loading.swap(true, Ordering::AcqRel)
+    }
+
+    fn build_loaded(&self, data: WaveTransitionsData) -> LazyLoadedTrack {
+        let is_clock = if self.bits == 1 {
+            let tmp = WaveTransitions::from_data(data.clone());
+            is_clock_signal(&self.name, &tmp)
+        } else {
+            false
+        };
+        LazyLoadedTrack { data, is_clock }
+    }
+
+    fn install_decoded(&self, data: WaveTransitionsData) -> bool {
+        let built = self.build_loaded(data);
+        let inserted = self.loaded.set(built).is_ok();
+        self.loading.store(false, Ordering::Release);
+        *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        inserted
+    }
+
+    #[inline]
+    fn loaded_entry(&self) -> &LazyLoadedTrack {
         self.loaded.get_or_init(|| {
             // OnceLock guarantees this initializer runs at most once on success;
             // clearing the Arc after decoding releases the shared wellen backend
@@ -76,9 +200,16 @@ impl LazySignalTrack {
             let decoded = source
                 .map(|src| src.decode_one(self.signal_ref, self.bits))
                 .unwrap_or_default();
+            let built = self.build_loaded(decoded);
+            self.loading.store(false, Ordering::Release);
             *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            decoded
+            built
         })
+    }
+
+    #[inline]
+    fn data(&self) -> &WaveTransitionsData {
+        &self.loaded_entry().data
     }
 }
 
@@ -189,6 +320,7 @@ struct BitSliceTrack {
     lsb: u32,
     width: u32,
     cached_summary: OnceLock<Option<TransitionRangeSummary>>,
+    cached_is_static: OnceLock<bool>,
 }
 
 impl std::fmt::Debug for BitSliceTrack {
@@ -247,7 +379,6 @@ impl BitSliceTrack {
         end_idx: usize,
         exact_all: bool,
     ) -> Option<TransitionRangeSummary> {
-        const EXACT_SCAN_LIMIT: usize = 4_096;
         let parent_len = self.parent.len();
         let start = start_idx.min(parent_len);
         let end = end_idx.min(parent_len);
@@ -265,7 +396,7 @@ impl BitSliceTrack {
             let slice_or = (parent_summary.bits_or >> self.lsb) & mask;
             let slice_and = (parent_summary.bits_and >> self.lsb) & mask;
             if slice_or == slice_and {
-                // Every transition in `[start..end)` has the exact same constant slice value!
+                // Every transition in `[start..end)` has the exact same constant slice value.
                 let u = slice_or as f64;
                 let s = sign_extend_u64(slice_or, self.width as u8) as f64;
                 return Some(TransitionRangeSummary {
@@ -285,10 +416,10 @@ impl BitSliceTrack {
                     has_invalid_numeric: false,
                 });
             }
-            // Bits inside this slice toggled; bits_or/bits_and/has_x/has_z are exact from
-            // `parent_summary`. Compute exact numeric bounds (skipping constant 1,024-entry
-            // blocks in O(1)) for exact/moderate ranges, falling back to strided sampling
-            // for numeric min/max only on huge zoomed-out ranges.
+            // Bits inside this slice toggled; `bits_or`, `bits_and`, `has_x`, and `has_z` are
+            // exact from `parent_summary`. Compute exact numeric min/max while skipping constant
+            // blocks in O(1), falling back to bounded sampling only if more than
+            // `SLICE_EXACT_SCAN_LIMIT` non-constant transitions remain and `!exact_all`.
             let (mut min_u, mut max_u) = (f64::INFINITY, f64::NEG_INFINITY);
             let (mut min_s, mut max_s) = (f64::INFINITY, f64::NEG_INFINITY);
             let mut observe_raw = |raw: u64| {
@@ -299,49 +430,51 @@ impl BitSliceTrack {
                 min_s = min_s.min(s);
                 max_s = max_s.max(s);
             };
-            let count = end - start;
-            if exact_all || count <= EXACT_SCAN_LIMIT {
-                let mut cursor = start;
-                while cursor < end {
-                    let block_end = ((cursor / TRANSITION_BLOCK_SIZE) + 1) * TRANSITION_BLOCK_SIZE;
-                    let chunk_end = block_end.min(end);
-                    if chunk_end - cursor >= 64
-                        && let Some(cs) = self.parent.summarize_index_range(cursor, chunk_end)
-                        && cs.has_exact_u64_bits
-                    {
-                        let c_or = (cs.bits_or >> self.lsb) & mask;
-                        let c_and = (cs.bits_and >> self.lsb) & mask;
-                        if c_or == c_and {
-                            observe_raw(c_or);
-                            cursor = chunk_end;
-                            continue;
-                        }
+            let mut scanned = 0usize;
+            let mut cursor = start;
+            while cursor < end {
+                let block_end = ((cursor >> TRANSITION_BLOCK_SHIFT) + 1) << TRANSITION_BLOCK_SHIFT;
+                let chunk_end = block_end.min(end);
+                if chunk_end - cursor >= TRANSITION_SUBCHUNK_SIZE
+                    && let Some(cs) = self.parent.summarize_index_range(cursor, chunk_end)
+                    && cs.has_exact_u64_bits
+                {
+                    let c_or = (cs.bits_or >> self.lsb) & mask;
+                    let c_and = (cs.bits_and >> self.lsb) & mask;
+                    if c_or == c_and {
+                        observe_raw(c_or);
+                        cursor = chunk_end;
+                        continue;
                     }
-                    for i in cursor..chunk_end {
+                }
+                let remaining = end - cursor;
+                if !exact_all && scanned + (chunk_end - cursor) > SLICE_EXACT_SCAN_LIMIT {
+                    let step = (remaining / SLICE_SAMPLE_BUCKETS).max(1);
+                    let mut i = cursor;
+                    while i < end {
                         if let Some(val) = self.extract_value(i)
                             && let Some(raw) = val.to_u64()
                         {
                             observe_raw(raw);
                         }
+                        i += step;
                     }
-                    cursor = chunk_end;
+                    if let Some(val) = self.extract_value(end - 1)
+                        && let Some(raw) = val.to_u64()
+                    {
+                        observe_raw(raw);
+                    }
+                    break;
                 }
-            } else {
-                let step = (count / 256).max(1);
-                let mut i = start;
-                while i < end {
+                for i in cursor..chunk_end {
                     if let Some(val) = self.extract_value(i)
                         && let Some(raw) = val.to_u64()
                     {
                         observe_raw(raw);
                     }
-                    i += step;
                 }
-                if let Some(val) = self.extract_value(end - 1)
-                    && let Some(raw) = val.to_u64()
-                {
-                    observe_raw(raw);
-                }
+                scanned += chunk_end - cursor;
+                cursor = chunk_end;
             }
             return Some(TransitionRangeSummary {
                 start_time_ps: parent_summary.start_time_ps,
@@ -366,7 +499,7 @@ impl BitSliceTrack {
         let first_time = self.parent.time_at(start)?;
         let mut acc = TransitionRangeSummary::from_parts(first_time, &first_val);
         let count = end - start;
-        if exact_all || count <= EXACT_SCAN_LIMIT {
+        if exact_all || count <= SLICE_EXACT_SCAN_LIMIT {
             for i in (start + 1)..end {
                 if let (Some(t), Some(v)) = (self.parent.time_at(i), self.extract_value(i)) {
                     acc.merge_parts(t, &v);
@@ -375,7 +508,7 @@ impl BitSliceTrack {
         } else {
             // Bounded sampling for huge ranges: never claim exact bit summaries or
             // absence of X/Z/invalid states from strided samples.
-            let step = (count / 256).max(1);
+            let step = (count / SLICE_SAMPLE_BUCKETS).max(1);
             let mut i = start + step;
             while i < end {
                 if let (Some(t), Some(v)) = (self.parent.time_at(i), self.extract_value(i)) {
@@ -407,30 +540,32 @@ impl BitSliceTrack {
     }
 
     fn is_static(&self) -> bool {
-        let len = self.parent.len();
-        if len <= 1 {
-            return true;
-        }
-        // O(1) exact check when parent is <=64-bit two-state covering this slice.
-        if let Some(parent_summary) = self.parent.global_summary()
-            && parent_summary.has_exact_u64_bits
-            && self.width <= 64
-            && self.lsb.saturating_add(self.width) <= 64
-        {
-            let mask = mask_u64_width(self.width as u8);
-            let slice_or = (parent_summary.bits_or >> self.lsb) & mask;
-            let slice_and = (parent_summary.bits_and >> self.lsb) & mask;
-            return slice_or == slice_and;
-        }
-        let Some(first) = self.extract_value(0) else {
-            return true;
-        };
-        for i in 1..len {
-            if self.extract_value(i).as_ref() != Some(&first) {
-                return false;
+        *self.cached_is_static.get_or_init(|| {
+            let len = self.parent.len();
+            if len <= 1 {
+                return true;
             }
-        }
-        true
+            // O(1) exact check when parent is <=64-bit two-state covering this slice.
+            if let Some(parent_summary) = self.parent.global_summary()
+                && parent_summary.has_exact_u64_bits
+                && self.width <= 64
+                && self.lsb.saturating_add(self.width) <= 64
+            {
+                let mask = mask_u64_width(self.width as u8);
+                let slice_or = (parent_summary.bits_or >> self.lsb) & mask;
+                let slice_and = (parent_summary.bits_and >> self.lsb) & mask;
+                return slice_or == slice_and;
+            }
+            let Some(first) = self.extract_value(0) else {
+                return true;
+            };
+            for i in 1..len {
+                if self.extract_value(i).as_ref() != Some(&first) {
+                    return false;
+                }
+            }
+            true
+        })
     }
 }
 
@@ -467,16 +602,75 @@ impl Default for WaveTransitionsStorage {
     }
 }
 
-/// Weak identity handle to a [`WaveTransitions`] block list for ABA-safe render caches.
-pub type WaveTransitionsWeak = std::sync::Weak<[Arc<TransitionBlock>]>;
+#[derive(Clone, Debug)]
+enum TransitionsIdRoot {
+    Blocks(std::sync::Weak<[Arc<TransitionBlock>]>),
+    Lazy(std::sync::Weak<LazySignalTrack>),
+}
+
+/// Slice- and lazy-aware weak identity handle to a [`WaveTransitions`] series for
+/// ABA-safe render and value-search caches.
+#[derive(Clone, Debug)]
+pub struct TransitionsId {
+    root: TransitionsIdRoot,
+    slice: Option<(u32, u32)>,
+}
+
+impl TransitionsId {
+    /// Returns the number of live strong references owning the underlying transition storage.
+    #[inline]
+    pub fn strong_count(&self) -> usize {
+        match &self.root {
+            TransitionsIdRoot::Blocks(weak) => weak.strong_count(),
+            TransitionsIdRoot::Lazy(weak) => weak.strong_count(),
+        }
+    }
+
+    /// Returns `true` if `transitions` refers to the exact same underlying storage, load state,
+    /// and bit-slice range `(lsb, width)` as this identity handle.
+    #[inline]
+    pub fn matches(&self, transitions: &WaveTransitions) -> bool {
+        let slice = transitions.slice_range();
+        if self.slice != slice {
+            return false;
+        }
+        match (&self.root, transitions.root_storage()) {
+            (TransitionsIdRoot::Blocks(weak), WaveTransitionsStorage::Loaded(data)) => weak
+                .upgrade()
+                .is_some_and(|cached| Arc::ptr_eq(&cached, &data.blocks)),
+            (TransitionsIdRoot::Blocks(weak), WaveTransitionsStorage::Lazy(track)) => {
+                track.loaded.get().is_some_and(|loaded| {
+                    weak.upgrade()
+                        .is_some_and(|cached| Arc::ptr_eq(&cached, &loaded.data.blocks))
+                })
+            }
+            (TransitionsIdRoot::Lazy(weak), WaveTransitionsStorage::Lazy(track)) => {
+                !track.is_loaded()
+                    && weak
+                        .upgrade()
+                        .is_some_and(|cached| Arc::ptr_eq(&cached, track))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Collision-free hash key identifying a [`WaveTransitions`] series (including its bit-slice
+/// range and load state) without triggering lazy decoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TransitionsKey {
+    root_ptr: usize,
+    is_loaded: bool,
+    slice: Option<(u32, u32)>,
+}
 
 /// O(1)-clonable, columnar block-chunked transition series with hierarchical LOD summaries,
 /// optional lazy on-demand decoding from `wellen` FST/VCD files, and zero-copy bit-range slices.
 ///
 /// Stores timestamps and values in separate typed columns (`DeltaU32`/`AbsoluteU64` ×
-/// `Bit2`/`Bit4`/`U8`/`U16`/`U32`/`U64`/`Real`/`Generic`), providing 4×–10× lower RAM usage
-/// alongside O(1) random access, L1-cache-hot O(log N) timestamp lookup, O(1) global
-/// signed/unsigned numeric range, and O(1) structural sharing during live streaming.
+/// `Bit2`/`Bit4`/`U8`/`U16`/`U32`/`U64`/`Packed4State`/`Real`/`Generic`), providing 4×–10×
+/// lower RAM usage alongside O(1) random access, L1-cache-hot O(log N) timestamp lookup, O(1)
+/// global signed/unsigned numeric range, and O(1) structural sharing during live streaming.
 #[derive(Clone, Debug, Default)]
 pub struct WaveTransitions {
     storage: WaveTransitionsStorage,
@@ -498,6 +692,7 @@ impl WaveTransitions {
         signal_ref: SignalRef,
         bits: u32,
         is_bit_vector: bool,
+        name: String,
     ) -> Self {
         Self {
             storage: WaveTransitionsStorage::Lazy(Arc::new(LazySignalTrack::new(
@@ -505,6 +700,7 @@ impl WaveTransitions {
                 signal_ref,
                 bits,
                 is_bit_vector,
+                name,
             ))),
         }
     }
@@ -517,11 +713,16 @@ impl WaveTransitions {
         }
         // Flatten nested struct/array slices directly onto the root parent for O(1) indirection.
         let (root_parent, root_total_bits, root_lsb) = match &self.storage {
-            WaveTransitionsStorage::BitSlice(slice) => (
-                slice.parent.clone(),
-                slice.total_bits,
-                slice.lsb.saturating_add(lsb),
-            ),
+            WaveTransitionsStorage::BitSlice(slice) => {
+                if lsb.checked_add(width).is_none_or(|end| end > slice.width) {
+                    return Self::default();
+                }
+                (
+                    slice.parent.clone(),
+                    slice.total_bits,
+                    slice.lsb.saturating_add(lsb),
+                )
+            }
             _ => (self.clone(), total_bits, lsb),
         };
         if root_lsb
@@ -537,7 +738,32 @@ impl WaveTransitions {
                 lsb: root_lsb,
                 width,
                 cached_summary: OnceLock::new(),
+                cached_is_static: OnceLock::new(),
             })),
+        }
+    }
+
+    #[inline]
+    fn root_storage(&self) -> &WaveTransitionsStorage {
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => slice.parent.root_storage(),
+            other => other,
+        }
+    }
+
+    #[inline]
+    fn slice_range(&self) -> Option<(u32, u32)> {
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => Some((slice.lsb, slice.width)),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn lazy_track(&self) -> Option<&Arc<LazySignalTrack>> {
+        match self.root_storage() {
+            WaveTransitionsStorage::Lazy(track) => Some(track),
+            _ => None,
         }
     }
 
@@ -568,34 +794,104 @@ impl WaveTransitions {
     /// it has been materialized yet).
     #[inline]
     pub fn is_lazy(&self) -> bool {
-        match &self.storage {
-            WaveTransitionsStorage::Lazy(_) => true,
-            WaveTransitionsStorage::BitSlice(slice) => slice.parent.is_lazy(),
-            WaveTransitionsStorage::Loaded(_) => false,
-        }
+        self.lazy_track().is_some()
     }
 
     /// Returns `true` if transitions are currently materialized in memory (does not trigger loading).
     #[inline]
     pub fn is_loaded(&self) -> bool {
-        match &self.storage {
+        match self.root_storage() {
             WaveTransitionsStorage::Loaded(_) => true,
             WaveTransitionsStorage::Lazy(track) => track.is_loaded(),
-            WaveTransitionsStorage::BitSlice(slice) => slice.parent.is_loaded(),
+            WaveTransitionsStorage::BitSlice(_) => unreachable!(),
         }
+    }
+
+    /// Returns `true` if a background preload has been claimed for this unloaded lazy series.
+    #[inline]
+    pub fn is_loading(&self) -> bool {
+        self.lazy_track().is_some_and(|track| track.is_loading())
+    }
+
+    /// Atomically claims background preload responsibility for an unloaded lazy series.
+    ///
+    /// Returns `true` at most once while unloaded so the UI can dispatch a single background
+    /// decode batch without spawning duplicate jobs across consecutive frames.
+    #[inline]
+    pub fn try_claim_background_load(&self) -> bool {
+        self.lazy_track()
+            .is_some_and(|track| track.try_claim_background_load())
+    }
+
+    /// Decodes a batch of lazy [`WaveTransitions`] on the calling thread (intended for
+    /// background worker threads), grouping signals by their shared `wellen` backend so
+    /// FST/VCD decompression runs multi-threaded in a single pass and immediately unloads.
+    pub fn preload_many(series: &[WaveTransitions]) -> usize {
+        let mut by_source: HashMap<usize, (Arc<LazyWaveSource>, Vec<Arc<LazySignalTrack>>)> =
+            HashMap::new();
+        for item in series {
+            let Some(track) = item.lazy_track() else {
+                continue;
+            };
+            if track.is_loaded() {
+                continue;
+            }
+            let source = track
+                .source
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(src) = source {
+                let key = Arc::as_ptr(&src) as usize;
+                by_source
+                    .entry(key)
+                    .or_insert_with(|| (src, Vec::new()))
+                    .1
+                    .push(Arc::clone(track));
+            } else {
+                track.loading.store(false, Ordering::Release);
+            }
+        }
+        let mut loaded = 0usize;
+        for (_, (source, tracks)) in by_source {
+            loaded += source.decode_batch(&tracks);
+        }
+        loaded
+    }
+
+    /// Returns the decoded clock classification for a lazy track, decoding it on demand if needed.
+    #[inline]
+    pub(crate) fn lazy_is_clock(&self) -> Option<bool> {
+        match &self.storage {
+            WaveTransitionsStorage::Lazy(track) => Some(track.loaded_entry().is_clock),
+            _ => None,
+        }
+    }
+
+    /// Returns the decoded clock classification for a loaded lazy track without triggering decode.
+    #[inline]
+    pub(crate) fn lazy_is_clock_if_loaded(&self) -> Option<bool> {
+        match &self.storage {
+            WaveTransitionsStorage::Lazy(track) => track.loaded.get().map(|entry| entry.is_clock),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this series is static without triggering lazy decoding.
+    #[inline]
+    pub fn is_static_if_loaded(&self) -> Option<bool> {
+        if !self.is_loaded() {
+            return None;
+        }
+        Some(self.is_static_series())
     }
 
     /// If backed by an unloaded lazy track, returns whether its variable type is known to be
     /// a non-bit-vector (`Real`/`String`) without triggering signal decoding.
     #[inline]
     pub(crate) fn is_non_bit_vector_without_loading(&self) -> Option<bool> {
-        match &self.storage {
-            WaveTransitionsStorage::Lazy(track) if !track.is_loaded() => Some(!track.is_bit_vector),
-            WaveTransitionsStorage::BitSlice(slice) => {
-                slice.parent.is_non_bit_vector_without_loading()
-            }
-            _ => None,
-        }
+        let track = self.lazy_track()?;
+        (!track.is_loaded()).then_some(!track.is_bit_vector)
     }
 
     #[inline]
@@ -616,34 +912,53 @@ impl WaveTransitions {
             WaveTransitionsStorage::Lazy(track) => track
                 .loaded
                 .get()
-                .map_or(0, WaveTransitionsData::memory_bytes),
+                .map_or(0, |entry| entry.data.memory_bytes()),
             WaveTransitionsStorage::BitSlice(_) => 0,
         }
     }
 
-    /// Stable pointer identity of the underlying immutable block list for render caches.
+    /// Collision-free identity key for render and search caches (does not trigger lazy loading).
     #[inline]
-    pub fn identity_ptr(&self) -> usize {
-        let base = Arc::as_ptr(&self.root_data().blocks) as *const () as usize;
-        match &self.storage {
-            WaveTransitionsStorage::BitSlice(slice) => {
-                let tag = ((slice.lsb as usize) << 16) ^ (slice.width as usize);
-                base.rotate_left(7) ^ tag.wrapping_mul(0x9E37_79B9)
-            }
-            _ => base,
+    pub fn cache_key(&self) -> TransitionsKey {
+        let slice = self.slice_range();
+        match self.root_storage() {
+            WaveTransitionsStorage::Loaded(data) => TransitionsKey {
+                root_ptr: Arc::as_ptr(&data.blocks) as *const () as usize,
+                is_loaded: true,
+                slice,
+            },
+            WaveTransitionsStorage::Lazy(track) => match track.loaded.get() {
+                Some(entry) => TransitionsKey {
+                    root_ptr: Arc::as_ptr(&entry.data.blocks) as *const () as usize,
+                    is_loaded: true,
+                    slice,
+                },
+                None => TransitionsKey {
+                    root_ptr: Arc::as_ptr(track) as usize,
+                    is_loaded: false,
+                    slice,
+                },
+            },
+            WaveTransitionsStorage::BitSlice(_) => unreachable!(),
         }
     }
 
-    /// Weak handle to the underlying block list for ABA-safe cache validation.
+    /// Slice- and lazy-aware weak identity handle for ABA-safe cache validation (does not
+    /// trigger lazy loading).
     #[inline]
-    pub fn downgrade(&self) -> std::sync::Weak<[Arc<TransitionBlock>]> {
-        Arc::downgrade(&self.root_data().blocks)
-    }
-
-    #[inline]
-    pub fn matches_weak(&self, weak: &std::sync::Weak<[Arc<TransitionBlock>]>) -> bool {
-        weak.upgrade()
-            .is_some_and(|cached| Arc::ptr_eq(&cached, &self.root_data().blocks))
+    pub fn identity_id(&self) -> TransitionsId {
+        let slice = self.slice_range();
+        let root = match self.root_storage() {
+            WaveTransitionsStorage::Loaded(data) => {
+                TransitionsIdRoot::Blocks(Arc::downgrade(&data.blocks))
+            }
+            WaveTransitionsStorage::Lazy(track) => match track.loaded.get() {
+                Some(entry) => TransitionsIdRoot::Blocks(Arc::downgrade(&entry.data.blocks)),
+                None => TransitionsIdRoot::Lazy(Arc::downgrade(track)),
+            },
+            WaveTransitionsStorage::BitSlice(_) => unreachable!(),
+        };
+        TransitionsId { root, slice }
     }
 
     #[inline]
@@ -872,8 +1187,14 @@ impl WaveTransitions {
         idx
     }
 
-    /// Computes an exact [`TransitionRangeSummary`] for `[start_idx..end_idx)` in
+    /// Computes a [`TransitionRangeSummary`] for `[start_idx..end_idx)` in
     /// bounded O(1)/O(log N) time using precomputed subchunk, block, and super-block summaries.
+    ///
+    /// For regular (non-slice) tracks and for [`Self::global_summary`], all fields are exact.
+    /// For zero-copy bit slices whose selected bits change across more than 4,096 transitions
+    /// within the queried range, numeric `min`/`max` uses bounded strided sampling (while
+    /// `<= 64`-bit two-state `bits_or`/`bits_and` and `has_x`/`has_z` remain exact or
+    /// conservative).
     pub fn summarize_index_range(
         &self,
         start_idx: usize,
@@ -939,6 +1260,81 @@ impl WaveTransitions {
         let last_local_end = end - (last_block << TRANSITION_BLOCK_SHIFT);
         merge_opt(data.blocks[last_block].summarize_local_range(0, last_local_end));
         acc
+    }
+
+    /// Returns `true` if every transition in `[start_idx..end_idx)` is provably equal to
+    /// `expected_u64` via O(1) hierarchical bitmask summaries (never scans transitions).
+    #[inline]
+    pub(crate) fn range_is_constant_u64(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        expected_u64: u64,
+    ) -> bool {
+        match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => {
+                if slice.width == 0
+                    || slice.width > 64
+                    || slice.lsb.saturating_add(slice.width) > 64
+                {
+                    return false;
+                }
+                let Some(s) = slice.parent.summarize_index_range(start_idx, end_idx) else {
+                    return false;
+                };
+                if !s.has_exact_u64_bits {
+                    return false;
+                }
+                let mask = mask_u64_width(slice.width as u8);
+                let c_or = (s.bits_or >> slice.lsb) & mask;
+                let c_and = (s.bits_and >> slice.lsb) & mask;
+                c_or == expected_u64 && c_and == expected_u64
+            }
+            _ => self
+                .summarize_index_range(start_idx, end_idx)
+                .is_some_and(|s| {
+                    s.has_exact_u64_bits && s.bits_or == expected_u64 && s.bits_and == expected_u64
+                }),
+        }
+    }
+
+    /// Returns `true` if bit `bit_pos` (LSB = 0) across `[start_idx..end_idx)` is provably
+    /// constant and equal to `expected_bit` via O(1) hierarchical bitmask summaries.
+    #[inline]
+    pub(crate) fn range_bit_is_constant(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+        bit_pos: usize,
+        expected_bit: BitState,
+    ) -> bool {
+        if !matches!(expected_bit, BitState::Zero | BitState::One) {
+            return false;
+        }
+        let (root_series, root_bit_pos) = match &self.storage {
+            WaveTransitionsStorage::BitSlice(slice) => {
+                if bit_pos >= slice.width as usize {
+                    return false;
+                }
+                (&slice.parent, slice.lsb as usize + bit_pos)
+            }
+            _ => (self, bit_pos),
+        };
+        if root_bit_pos >= 64 {
+            return false;
+        }
+        let Some(s) = root_series.summarize_index_range(start_idx, end_idx) else {
+            return false;
+        };
+        if !s.has_exact_u64_bits {
+            return false;
+        }
+        let bit_mask = 1u64 << root_bit_pos;
+        match expected_bit {
+            BitState::Zero => (s.bits_or & bit_mask) == 0,
+            BitState::One => (s.bits_and & bit_mask) != 0,
+            BitState::X | BitState::Z => false,
+        }
     }
 
     /// Returns `true` if this series has 0 or 1 distinct values (handling zero-copy slices in O(1)).
