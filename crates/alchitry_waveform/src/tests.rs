@@ -371,10 +371,10 @@ fn wave_signal_queries_value_at_edges_and_numeric_range() {
         ],
     );
     assert_eq!(sig.value_at(9), None);
-    assert_eq!(sig.value_at(10), sig.transitions.value_at_index(0));
-    assert_eq!(sig.value_at(15), sig.transitions.value_at_index(0));
-    assert_eq!(sig.value_at(20), sig.transitions.value_at_index(1));
-    assert_eq!(sig.value_at(100), sig.transitions.value_at_index(2));
+    assert_eq!(sig.value_at(10), sig.transitions.raw_view().value_at(0));
+    assert_eq!(sig.value_at(15), sig.transitions.raw_view().value_at(0));
+    assert_eq!(sig.value_at(20), sig.transitions.raw_view().value_at(1));
+    assert_eq!(sig.value_at(100), sig.transitions.raw_view().value_at(2));
 
     assert_eq!(sig.prev_edge(10), None);
     assert_eq!(sig.prev_edge(11), Some(10));
@@ -512,13 +512,13 @@ fn layout_struct_and_array_expansion_and_bit_slicing_cover_edge_cases() {
     );
     assert_eq!(children.len(), 3);
     assert_eq!(children[0].name, "flag");
-    assert_eq!(children[0].transitions.len(), 2);
+    assert_eq!(children[0].transitions.transition_count(), 2);
     assert_eq!(
-        children[0].transitions.value_at_index(0),
+        children[0].transitions.raw_view().value_at(0),
         Some(SignalValueKind::Bit(BitState::One))
     );
     assert_eq!(
-        children[0].transitions.value_at_index(1),
+        children[0].transitions.raw_view().value_at(1),
         Some(SignalValueKind::Bit(BitState::Zero))
     );
 
@@ -529,20 +529,21 @@ fn layout_struct_and_array_expansion_and_bit_slicing_cover_edge_cases() {
     assert!(children[1].is_static());
     assert!(children[1].transitions.is_slice());
     assert_eq!(children[1].transitions.memory_bytes(), 0);
+    assert_eq!(children[1].transitions.transition_count(), 1);
     assert_eq!(children[1].transitions.iter().count(), 1);
     assert_eq!(
-        children[1].transitions.value_at_index(0),
+        children[1].transitions.raw_view().value_at(0),
         Some(SignalValueKind::bits("1110"))
     );
 
     assert_eq!(children[2].name, "pair");
     assert_eq!(children[2].children.len(), 2);
     assert_eq!(
-        children[2].children[0].transitions.value_at_index(0),
+        children[2].children[0].transitions.raw_view().value_at(0),
         Some(SignalValueKind::bits("01"))
     );
     assert_eq!(
-        children[2].children[1].transitions.value_at_index(0),
+        children[2].children[1].transitions.raw_view().value_at(0),
         Some(SignalValueKind::bits("10"))
     );
 
@@ -604,11 +605,11 @@ fn layout_struct_and_array_expansion_and_bit_slicing_cover_edge_cases() {
     assert_eq!(bit_children.len(), 2);
     assert!(bit_children[0].signed);
     assert_eq!(
-        bit_children[0].transitions.value_at_index(0),
+        bit_children[0].transitions.raw_view().value_at(0),
         Some(SignalValueKind::Bit(BitState::Zero))
     );
     assert_eq!(
-        bit_children[1].transitions.value_at_index(0),
+        bit_children[1].transitions.raw_view().value_at(0),
         Some(SignalValueKind::Bit(BitState::One))
     );
 
@@ -998,35 +999,26 @@ b0011 !
     let val = &signals[0];
     assert_eq!(val.name, "val");
     // Delta at #0 collapses to b0010, consecutive duplicate at #10 is filtered, leaving #0 and #20.
-    assert_eq!(val.transitions.len(), 2);
-    assert_eq!(val.transitions.time_at(0), Some(0));
-    assert_eq!(
-        val.transitions.value_at_index(0),
-        Some(SignalValueKind::bits("0010"))
-    );
-    assert_eq!(val.transitions.time_at(1), Some(20_000));
-    assert_eq!(
-        val.transitions.value_at_index(1),
-        Some(SignalValueKind::bits("0011"))
-    );
+    let val_raw = val.transitions.raw_view();
+    assert_eq!(val.transitions.transition_count(), 2);
+    assert_eq!(val_raw.time_at(0), Some(0));
+    assert_eq!(val_raw.value_at(0), Some(SignalValueKind::bits("0010")));
+    assert_eq!(val_raw.time_at(1), Some(20_000));
+    assert_eq!(val_raw.value_at(1), Some(SignalValueKind::bits("0011")));
 
     let temp = &signals[1];
-    assert_eq!(
-        temp.transitions.value_at_index(0),
-        Some(SignalValueKind::Real(1.5))
-    );
-    assert_eq!(
-        temp.transitions.value_at_index(1),
-        Some(SignalValueKind::Real(2.25))
-    );
+    let temp_raw = temp.transitions.raw_view();
+    assert_eq!(temp_raw.value_at(0), Some(SignalValueKind::Real(1.5)));
+    assert_eq!(temp_raw.value_at(1), Some(SignalValueKind::Real(2.25)));
 
     let state = &signals[2];
+    let state_raw = state.transitions.raw_view();
     assert_eq!(
-        state.transitions.value_at_index(0),
+        state_raw.value_at(0),
         Some(SignalValueKind::Text("IDLE".into()))
     );
     assert_eq!(
-        state.transitions.value_at_index(1),
+        state_raw.value_at(1),
         Some(SignalValueKind::Text("RUN".into()))
     );
 }
@@ -1402,17 +1394,16 @@ fn loaded_waveform_from_hardware_capture_builds_transitions_trigger_and_overflow
 
     let sigs = &wf.groups[0].signals;
     assert_eq!(sigs.len(), 2);
-    assert_eq!(sigs[0].transitions.len(), 2); // 0 at t=0, 1 at t=20_000
-    assert_eq!(sigs[0].transitions.time_at(1), Some(20_000));
+    let sig0_raw = sigs[0].transitions.raw_view();
+    assert_eq!(sigs[0].transitions.transition_count(), 2); // 0 at t=0, 1 at t=20_000
+    assert_eq!(sig0_raw.time_at(1), Some(20_000));
     assert_eq!(
-        sigs[0].transitions.value_at_index(1),
+        sig0_raw.value_at(1),
         Some(SignalValueKind::Bit(BitState::One))
     );
-    assert_eq!(sigs[1].transitions.len(), 3); // 0001, 0010, 1111
-    assert_eq!(
-        sigs[1].transitions.value_at_index(2),
-        Some(SignalValueKind::bits("1111"))
-    );
+    let sig1_raw = sigs[1].transitions.raw_view();
+    assert_eq!(sigs[1].transitions.transition_count(), 3); // 0001, 0010, 1111
+    assert_eq!(sig1_raw.value_at(2), Some(SignalValueKind::bits("1111")));
 }
 
 #[test]
@@ -1452,8 +1443,9 @@ fn from_hardware_capture_handles_u64_max_span_out_of_window_trigger_and_unsorted
     let unsorted: Vec<(u64, &[u32])> = vec![(20, &s1), (10, &s0), (10, &s1)];
     let sorted_wf = LoadedWaveform::from_hardware_capture(&specs, &unsorted, 10_000, None, vec![]);
     let tr = &sorted_wf.groups[0].signals[0].transitions;
+    let tr_raw = tr.raw_view();
     assert!(
-        (1..tr.len()).all(|i| tr.time_at(i - 1) < tr.time_at(i)),
+        (1..tr_raw.len()).all(|i| tr_raw.time_at(i - 1) < tr_raw.time_at(i)),
         "transitions must have strictly increasing time_ps: {tr:?}"
     );
 }
@@ -1531,13 +1523,13 @@ fn expands_multibit_signal_into_individual_bit_traces_with_dedup_and_4state() {
     );
 
     // Bit 2: 1 @ 0 (dedup at 10), 0 @ 20
-    assert_eq!(bits[2].transitions.len(), 2);
+    assert_eq!(bits[2].transitions.transition_count(), 2);
     assert_eq!(
-        bits[2].transitions.value_at_index(0),
+        bits[2].transitions.raw_view().value_at(0),
         Some(SignalValueKind::Bit(BitState::One))
     );
     assert_eq!(
-        bits[2].transitions.value_at_index(1),
+        bits[2].transitions.raw_view().value_at(1),
         Some(SignalValueKind::Bit(BitState::Zero))
     );
 
@@ -1591,7 +1583,9 @@ fn expands_multibit_signal_into_individual_bit_traces_with_dedup_and_4state() {
 #[test]
 fn compact_u64_values_match_bits_formatting_numeric_and_bit_ops() {
     let u = SignalValueKind::from_u64(0xFB, 8);
-    let b = SignalValueKind::bits("11111011");
+    let b = SignalValueKind::Bits(PackedBits::from_bit_str("11111011"));
+    assert!(matches!(u, SignalValueKind::U64 { .. }));
+    assert!(matches!(b, SignalValueKind::Bits(_)));
     assert_eq!(u, b);
     assert_eq!(b, u);
     assert_eq!(u.to_u64(), Some(0xFB));
@@ -1630,26 +1624,27 @@ fn wave_transitions_hierarchical_summaries_are_exact_across_super_blocks() {
         });
     }
     let series = WaveTransitions::from_vec(raw);
-    assert_eq!(series.len(), n);
-    assert_eq!(series.partition_point_time_le(17_777 * 10), 17_778);
-    assert_eq!(series.partition_point_time_lt(17_777 * 10), 17_777);
+    let view = series.raw_view();
+    assert_eq!(view.len(), n);
+    assert_eq!(view.partition_point_time_le(17_777 * 10), 17_778);
+    assert_eq!(view.partition_point_time_lt(17_777 * 10), 17_777);
 
     let global = series.global_summary().unwrap();
     assert_eq!(global.numeric_range(false), Some((0.0, 250.0)));
     assert_eq!(global.numeric_range(true), Some((-128.0, 99.0)));
-    assert!(global.has_x);
-    assert!(global.has_invalid_numeric);
+    assert!(global.has_x());
+    assert!(global.has_invalid_numeric());
 
     // Range covering the single X glitch in the middle of multiple blocks must detect it exactly.
-    let glitch_range = series.summarize_index_range(500, 39_000).unwrap();
-    assert!(glitch_range.has_x);
+    let glitch_range = view.summarize_index_range(500, 39_000).unwrap();
+    assert!(glitch_range.has_x());
     assert_eq!(glitch_range.numeric_range(false), Some((0.0, 250.0)));
     assert_eq!(glitch_range.numeric_range(true), Some((-128.0, 99.0)));
 
     // Range before the glitch must report no X.
-    let clean_range = series.summarize_index_range(100, 12_000).unwrap();
-    assert!(!clean_range.has_x);
-    assert!(!clean_range.has_invalid_numeric);
+    let clean_range = view.summarize_index_range(100, 12_000).unwrap();
+    assert!(!clean_range.has_x());
+    assert!(!clean_range.has_invalid_numeric());
     assert_eq!(clean_range.numeric_range(false), Some((0.0, 99.0)));
 }
 
@@ -1753,7 +1748,7 @@ fn transition_range_summary_summarize_bit_handles_constant_toggling_and_non_2sta
     assert_eq!(summary.summarize_bit(64), None);
 
     // Subrange [0..2] has bit 3 constant 1, bit 2 toggling.
-    let head = series.summarize_index_range(0, 2).unwrap();
+    let head = series.raw_view().summarize_index_range(0, 2).unwrap();
     assert_eq!(head.summarize_bit(3), Some(Some(BitState::One)));
     assert_eq!(head.summarize_bit(2), Some(None));
 
@@ -1787,19 +1782,20 @@ fn wave_transitions_advance_dense_index_leaps_super_blocks_and_stops_at_wide_gap
         t += if i == gap_idx { 500 } else { 10 };
     }
     let series = WaveTransitions::from_vec(raw);
+    let view = series.raw_view();
 
     // max_gap_ps = 100 ps should leap straight across the first super-block, then stop
     // cleanly at `gap_idx` without skipping over the 500 ps gap.
-    assert_eq!(series.advance_dense_index(0, n, 100), gap_idx);
+    assert_eq!(view.advance_dense_index(0, n, 100), gap_idx);
 
     // Starting right after the wide gap should advance all the way to the end of the dense run.
-    assert_eq!(series.advance_dense_index(gap_idx + 1, n, 100), n - 1);
+    assert_eq!(view.advance_dense_index(gap_idx + 1, n, 100), n - 1);
 
     // With a threshold larger than 500 ps, the entire series is skipped in O(log N).
-    assert_eq!(series.advance_dense_index(0, n, 1_000), n - 1);
+    assert_eq!(view.advance_dense_index(0, n, 1_000), n - 1);
 
     // Respects end_idx bound even when transitions after end_idx are dense.
-    assert_eq!(series.advance_dense_index(5, 33_000, 100), 32_999);
+    assert_eq!(view.advance_dense_index(5, 33_000, 100), 32_999);
 }
 
 #[test]
@@ -1872,10 +1868,11 @@ fn columnar_transition_block_round_trips_all_types_and_slashes_memory() {
         "1-bit 2-state columnar storage should be < 7 B/transition (got {} B for {n})",
         bit2.memory_bytes()
     );
-    assert_eq!(bit2.partition_point_time_le(25_000), 6);
-    assert_eq!(bit2.partition_point_time_lt(25_000), 5);
-    assert_eq!(bit2.bit_at(5, 0), Some(BitState::One));
-    assert_eq!(bit2.bit_at(6, 0), Some(BitState::Zero));
+    let bit2_view = bit2.raw_view();
+    assert_eq!(bit2_view.partition_point_time_le(25_000), 6);
+    assert_eq!(bit2_view.partition_point_time_lt(25_000), 5);
+    assert_eq!(bit2_view.bit_at(5, 0), Some(BitState::One));
+    assert_eq!(bit2_view.bit_at(6, 0), Some(BitState::Zero));
 
     // 2. 1-bit four-state signal (0/1/X/Z packed 2 bits/transition).
     let bit4_raw: Vec<Transition> = (0..256)
@@ -1891,8 +1888,9 @@ fn columnar_transition_block_round_trips_all_types_and_slashes_memory() {
         .collect();
     let bit4 = WaveTransitions::from_vec(bit4_raw.clone());
     assert_eq!(bit4, bit4_raw);
-    assert_eq!(bit4.bit_at(2, 0), Some(BitState::X));
-    assert_eq!(bit4.bit_at(3, 0), Some(BitState::Z));
+    let bit4_view = bit4.raw_view();
+    assert_eq!(bit4_view.bit_at(2, 0), Some(BitState::X));
+    assert_eq!(bit4_view.bit_at(3, 0), Some(BitState::Z));
 
     // 3. 8-bit, 16-bit, 32-bit, 64-bit, Real, and wide-span (> u32::MAX ps) AbsoluteU64 blocks.
     let u8_raw: Vec<Transition> = (0..n)
@@ -1908,10 +1906,11 @@ fn columnar_transition_block_round_trips_all_types_and_slashes_memory() {
         "8-bit columnar storage should be < 8 B/transition (got {} B for {n})",
         u8_series.memory_bytes()
     );
-    assert_eq!(u8_series.to_f64_at(255, false), Some(255.0));
-    assert_eq!(u8_series.to_f64_at(255, true), Some(-1.0));
-    assert_eq!(u8_series.bit_at(0b1010_0100, 2), Some(BitState::One));
-    assert_eq!(u8_series.bit_at(0b1010_0100, 0), Some(BitState::Zero));
+    let u8_view = u8_series.raw_view();
+    assert_eq!(u8_view.to_f64_at(255, false), Some(255.0));
+    assert_eq!(u8_view.to_f64_at(255, true), Some(-1.0));
+    assert_eq!(u8_view.bit_at(0b1010_0100, 2), Some(BitState::One));
+    assert_eq!(u8_view.bit_at(0b1010_0100, 0), Some(BitState::Zero));
 
     let u16_raw: Vec<Transition> = (0..32)
         .map(|i| Transition {
@@ -1946,12 +1945,13 @@ fn columnar_transition_block_round_trips_all_types_and_slashes_memory() {
     ];
     let wide_time = WaveTransitions::from_vec(wide_time_raw.clone());
     assert_eq!(wide_time, wide_time_raw);
+    let wide_time_view = wide_time.raw_view();
     assert_eq!(
-        wide_time.partition_point_time_le(u64::from(u32::MAX) + 50_000),
+        wide_time_view.partition_point_time_le(u64::from(u32::MAX) + 50_000),
         2
     );
     assert_eq!(
-        wide_time.partition_point_time_lt(u64::from(u32::MAX) + 50_000),
+        wide_time_view.partition_point_time_lt(u64::from(u32::MAX) + 50_000),
         1
     );
 
@@ -1968,7 +1968,7 @@ fn columnar_transition_block_round_trips_all_types_and_slashes_memory() {
     ];
     let real_series = WaveTransitions::from_vec(real_raw.clone());
     assert_eq!(real_series, real_raw);
-    assert_eq!(real_series.to_f64_at(1, false), Some(3.5));
+    assert_eq!(real_series.raw_view().to_f64_at(1, false), Some(3.5));
 }
 
 #[test]
@@ -2180,10 +2180,11 @@ fn zero_copy_struct_and_array_slices_share_parent_without_duplicating_memory() {
     // Hierarchical summaries on constant slice ranges are exact in O(1).
     let slow_mid = slow
         .transitions
+        .raw_view()
         .summarize_index_range(1_000, 2_000)
         .unwrap();
-    assert_eq!(slow_mid.bits_or, 1);
-    assert_eq!(slow_mid.bits_and, 1);
+    assert_eq!(slow_mid.bits_or(), 1);
+    assert_eq!(slow_mid.bits_and(), 1);
     assert_eq!(slow_mid.numeric_range(false), Some((1.0, 1.0)));
 }
 
@@ -2263,36 +2264,39 @@ fn packed_two_bit_wide_and_four_state_storage_slashes_memory_and_round_trips() {
         wide_bpt < 40.0,
         "128-bit 4-state bus should be < 40 B/transition (was {wide_bpt:.2})"
     );
+    let wide_view = wide_series.raw_view();
     assert_eq!(
-        wide_series
-            .value_at_index(0)
+        wide_view
+            .value_at(0)
             .unwrap()
             .format(ValueRadix::Hex, false),
         "0xA0000000000000000000000000000003"
     );
-    assert!(wide_series.value_at_index(1).unwrap().has_x());
-    assert!(wide_series.value_at_index(1).unwrap().has_z());
-    assert!(wide_series.value_at_index(3).unwrap().is_all_z());
-    assert_eq!(wide_series.bit_at(1, 0), Some(BitState::Z));
-    assert_eq!(wide_series.bit_at(1, 127), Some(BitState::X));
+    assert!(wide_view.value_at(1).unwrap().has_x());
+    assert!(wide_view.value_at(1).unwrap().has_z());
+    assert!(wide_view.value_at(3).unwrap().is_all_z());
+    assert_eq!(wide_view.bit_at(1, 0), Some(BitState::Z));
+    assert_eq!(wide_view.bit_at(1, 127), Some(BitState::X));
 
     // Zero-copy slice of a 128-bit Packed4State series extracts exact lower and upper halves.
     let low_slice = wide_series.slice_bits(128, 0, 8);
     let high_slice = wide_series.slice_bits(128, 120, 8);
     assert_eq!(low_slice.memory_bytes(), 0);
+    let low_view = low_slice.raw_view();
+    let high_view = high_slice.raw_view();
     assert_eq!(
-        low_slice.value_at_index(0),
+        low_view.value_at(0),
         Some(SignalValueKind::from_u64(0x03, 8))
     );
     assert_eq!(
-        high_slice.value_at_index(0),
+        high_view.value_at(0),
         Some(SignalValueKind::from_u64(0xA0, 8))
     );
     assert_eq!(
-        high_slice.value_at_index(1),
+        high_view.value_at(1),
         Some(SignalValueKind::bits("xxxx1010"))
     );
-    assert!(low_slice.value_at_index(3).unwrap().is_all_z());
+    assert!(low_view.value_at(3).unwrap().is_all_z());
 
     // 8-bit mixed 2-state + 4-state block packs into Packed4State at 2 B/transition
     // (< 9 B/transition total vs 48 B/transition before) and decodes 2-state entries as U64.
@@ -2314,17 +2318,18 @@ fn packed_two_bit_wide_and_four_state_storage_slashes_memory_and_round_trips() {
         mixed_bpt < 9.0,
         "8-bit mixed 4-state bus should be < 9 B/transition (was {mixed_bpt:.2})"
     );
+    let mixed_view = mixed_series.raw_view();
     assert_eq!(
-        mixed_series.value_at_index(0),
+        mixed_view.value_at(0),
         Some(SignalValueKind::bits("0000xxxx"))
     );
     assert_eq!(
-        mixed_series.value_at_index(5),
+        mixed_view.value_at(5),
         Some(SignalValueKind::U64 { value: 5, width: 8 })
     );
-    assert_eq!(mixed_series.to_f64_at(0, false), None);
-    assert_eq!(mixed_series.to_f64_at(255, true), Some(-1.0));
-    assert_eq!(mixed_series.to_f64_at(255, false), Some(255.0));
+    assert_eq!(mixed_view.to_f64_at(0, false), None);
+    assert_eq!(mixed_view.to_f64_at(255, true), Some(-1.0));
+    assert_eq!(mixed_view.to_f64_at(255, false), Some(255.0));
 
     // Direct VCD decoding of wide (>64-bit) 2-state and 4-state signals via wellen.
     let vcd = r#"$timescale 1ns $end
@@ -2418,14 +2423,14 @@ fn bit_slice_wide_and_four_state_summaries_never_miss_pulses_or_xz() {
 
     // Must never falsely mark toggling/X slice as static.
     assert!(!hi_slice.is_static_series());
-    let range = hi_slice.summarize_index_range(0, 1_000).unwrap();
-    assert!(range.has_x);
-    assert!(range.has_invalid_numeric);
-    assert!(!range.has_exact_u64_bits);
+    let range = hi_slice.raw_view().summarize_index_range(0, 1_000).unwrap();
+    assert!(range.has_x());
+    assert!(range.has_invalid_numeric());
+    assert!(!range.has_exact_u64_bits());
     assert_eq!(range.numeric_range(false), Some((1.0, 255.0)));
 
     let global = hi_slice.global_summary().unwrap();
-    assert!(global.has_x);
+    assert!(global.has_x());
     assert_eq!(global.numeric_range(false), Some((1.0, 255.0)));
 
     // >4,096 transitions on a 4-state parent with a single pulse at index 1:
@@ -2449,11 +2454,14 @@ fn bit_slice_wide_and_four_state_summaries_never_miss_pulses_or_xz() {
     assert!(!upper_nibble.is_static_series());
     let big_global = upper_nibble.global_summary().unwrap();
     assert_eq!(big_global.numeric_range(false), Some((0.0, 5.0)));
-    assert!(!big_global.has_x);
-    let big_range = upper_nibble.summarize_index_range(0, big_n).unwrap();
-    assert!(!big_range.has_exact_u64_bits);
-    assert!(big_range.has_x);
-    assert!(big_range.has_invalid_numeric);
+    assert!(!big_global.has_x());
+    let big_range = upper_nibble
+        .raw_view()
+        .summarize_index_range(0, big_n)
+        .unwrap();
+    assert!(!big_range.has_exact_u64_bits());
+    assert!(big_range.has_x());
+    assert!(big_range.has_invalid_numeric());
 }
 
 #[test]
@@ -2487,13 +2495,16 @@ fn bit_at_out_of_bounds_parity_and_non_nibble_wide_packed_bits() {
     let slice_4 = u8_series.slice_bits(8, 0, 4);
     let slice_1 = u8_series.slice_bits(8, 0, 1);
 
-    assert_eq!(u8_series.bit_at(0, 10), Some(BitState::Zero));
-    assert_eq!(packed_series.bit_at(0, 10), Some(BitState::Zero));
-    assert_eq!(generic_series.bit_at(0, 10), Some(BitState::Zero));
-    assert_eq!(slice_4.bit_at(0, 10), Some(BitState::Zero));
+    assert_eq!(u8_series.raw_view().bit_at(0, 10), Some(BitState::Zero));
+    assert_eq!(packed_series.raw_view().bit_at(0, 10), Some(BitState::Zero));
+    assert_eq!(
+        generic_series.raw_view().bit_at(0, 10),
+        Some(BitState::Zero)
+    );
+    assert_eq!(slice_4.raw_view().bit_at(0, 10), Some(BitState::Zero));
     // 1-bit slices match SignalValueKind::Bit::bit_at (None for bit_pos > 0).
-    assert_eq!(slice_1.bit_at(0, 0), Some(BitState::One));
-    assert_eq!(slice_1.bit_at(0, 1), None);
+    assert_eq!(slice_1.raw_view().bit_at(0, 0), Some(BitState::One));
+    assert_eq!(slice_1.raw_view().bit_at(0, 1), None);
     // slice_signal_value on 1-bit value with lsb > 0 yields Zero.
     assert_eq!(
         slice_signal_value(&SignalValueKind::Bit(BitState::One), 4, 1, 1),
@@ -2735,10 +2746,11 @@ fn bit2_and_bit4_signed_to_f64_matches_signal_value_kind() {
             value: SignalValueKind::Bit(BitState::One),
         },
     ]);
-    assert_eq!(bit2.to_f64_at(0, false), Some(0.0));
-    assert_eq!(bit2.to_f64_at(0, true), Some(0.0));
-    assert_eq!(bit2.to_f64_at(1, false), Some(1.0));
-    assert_eq!(bit2.to_f64_at(1, true), Some(-1.0));
+    let bit2_view = bit2.raw_view();
+    assert_eq!(bit2_view.to_f64_at(0, false), Some(0.0));
+    assert_eq!(bit2_view.to_f64_at(0, true), Some(0.0));
+    assert_eq!(bit2_view.to_f64_at(1, false), Some(1.0));
+    assert_eq!(bit2_view.to_f64_at(1, true), Some(-1.0));
     assert_eq!(
         bit2.global_summary().unwrap().numeric_range(true),
         Some((-1.0, 0.0))
@@ -2762,11 +2774,12 @@ fn bit2_and_bit4_signed_to_f64_matches_signal_value_kind() {
             value: SignalValueKind::Bit(BitState::Z),
         },
     ]);
-    assert_eq!(bit4.to_f64_at(0, true), Some(0.0));
-    assert_eq!(bit4.to_f64_at(1, false), Some(1.0));
-    assert_eq!(bit4.to_f64_at(1, true), Some(-1.0));
-    assert_eq!(bit4.to_f64_at(2, true), None);
-    assert_eq!(bit4.to_f64_at(3, false), None);
+    let bit4_view = bit4.raw_view();
+    assert_eq!(bit4_view.to_f64_at(0, true), Some(0.0));
+    assert_eq!(bit4_view.to_f64_at(1, false), Some(1.0));
+    assert_eq!(bit4_view.to_f64_at(1, true), Some(-1.0));
+    assert_eq!(bit4_view.to_f64_at(2, true), None);
+    assert_eq!(bit4_view.to_f64_at(3, false), None);
     assert_eq!(
         bit4.global_summary().unwrap().numeric_range(true),
         Some((-1.0, 0.0))
@@ -2803,8 +2816,9 @@ fn packed_bits_zero_alloc_to_f64_wide_parity_and_overflow() {
             time_ps: 0,
             value: val,
         }]);
-        assert_eq!(series.to_f64_at(0, false), Some(expected_u));
-        assert_eq!(series.to_f64_at(0, true), Some(expected_s));
+        let view = series.raw_view();
+        assert_eq!(view.to_f64_at(0, false), Some(expected_u));
+        assert_eq!(view.to_f64_at(0, true), Some(expected_s));
     }
 
     // 100-bit exact parity against BigInt/BigUint.
@@ -2875,10 +2889,11 @@ fn streaming_same_timestamp_at_block_boundary_and_overlay_split() {
     let snap_tr = &snap.groups[0].signals[0].transitions;
     let batch_tr = &batch.groups[0].signals[0].transitions;
     assert_eq!(snap_tr, batch_tr);
+    let snap_view = snap_tr.raw_view();
     // Verify strictly increasing timestamps (no duplicate timestamp straddling a block boundary).
-    for i in 1..snap_tr.len() {
+    for i in 1..snap_view.len() {
         assert!(
-            snap_tr.time_at(i).unwrap() > snap_tr.time_at(i - 1).unwrap(),
+            snap_view.time_at(i).unwrap() > snap_view.time_at(i - 1).unwrap(),
             "duplicate or non-monotonic timestamp at index {i}"
         );
     }
@@ -2895,9 +2910,16 @@ fn streaming_same_timestamp_at_block_boundary_and_overlay_split() {
         .collect();
     let snap_overlay = builder.snapshot(&pending_slices, None, Vec::new());
     let overlay_tr = &snap_overlay.groups[0].signals[0].transitions;
-    assert_eq!(overlay_tr.len(), snap_tr.len() + TRANSITION_BLOCK_SIZE + 25);
-    let last_t = overlay_tr.time_at(overlay_tr.len() - 1).unwrap();
-    assert_eq!(overlay_tr.partition_point_time_le(last_t), overlay_tr.len());
+    let overlay_view = overlay_tr.raw_view();
+    assert_eq!(
+        overlay_view.len(),
+        snap_view.len() + TRANSITION_BLOCK_SIZE + 25
+    );
+    let last_t = overlay_view.time_at(overlay_view.len() - 1).unwrap();
+    assert_eq!(
+        overlay_view.partition_point_time_le(last_t),
+        overlay_view.len()
+    );
 }
 
 #[test]
@@ -2947,7 +2969,11 @@ fn slice_and_bit_edge_navigation_skips_multi_block_constant_spans() {
     assert_eq!(hi_sig.next_bit_edge(0, 4), Some(680_000));
 
     // Constant-block skipping in BitSliceTrack::summarize_range gives exact min/max even across 70k items.
-    let summary = hi_sig.transitions.summarize_index_range(0, n).unwrap();
+    let summary = hi_sig
+        .transitions
+        .raw_view()
+        .summarize_index_range(0, n)
+        .unwrap();
     assert_eq!(
         summary.numeric_range(false),
         Some((0x01 as f64, 0x12 as f64))
@@ -2971,6 +2997,7 @@ fn partition_point_time_from_and_unaligned_super_block_summaries() {
         });
     }
     let series = WaveTransitions::from_vec(transitions.clone());
+    let view = series.raw_view();
 
     // Verify partition_point_time_from across block boundaries for both inclusive & exclusive.
     for start in [0usize, 37, 1023, 1024, 2048, 32_767, 32_768, 39_999] {
@@ -2982,7 +3009,7 @@ fn partition_point_time_from_and_unaligned_super_block_summaries() {
         ] {
             let probe_t = transitions[probe_idx].time_ps;
             for inclusive in [false, true] {
-                let got = series.partition_point_time_from(start, probe_t, inclusive);
+                let got = view.partition_point_time_from(start, probe_t, inclusive);
                 let expected = start
                     + transitions[start..].partition_point(|tr| {
                         if inclusive {
@@ -3001,21 +3028,31 @@ fn partition_point_time_from_and_unaligned_super_block_summaries() {
 
     // Verify unaligned multi-block & super-block range summaries against brute force.
     for (s, e) in [(17, 38_911), (1_023, 33_793), (63, 2_100), (32_700, 39_999)] {
-        let got = series.summarize_index_range(s, e).unwrap();
+        let got = view.summarize_index_range(s, e).unwrap();
         let mut expected =
             TransitionRangeSummary::from_parts(transitions[s].time_ps, &transitions[s].value);
         for tr in &transitions[s + 1..e] {
             expected.merge_parts(tr.time_ps, &tr.value);
         }
-        assert_eq!(got.start_time_ps, expected.start_time_ps, "range {s}..{e}");
-        assert_eq!(got.end_time_ps, expected.end_time_ps, "range {s}..{e}");
-        assert_eq!(got.min_unsigned, expected.min_unsigned, "range {s}..{e}");
-        assert_eq!(got.max_unsigned, expected.max_unsigned, "range {s}..{e}");
-        assert_eq!(got.min_signed, expected.min_signed, "range {s}..{e}");
-        assert_eq!(got.max_signed, expected.max_signed, "range {s}..{e}");
-        assert_eq!(got.bits_or, expected.bits_or, "range {s}..{e}");
-        assert_eq!(got.bits_and, expected.bits_and, "range {s}..{e}");
-        assert_eq!(got.max_gap_ps, expected.max_gap_ps, "range {s}..{e}");
+        assert_eq!(
+            got.start_time_ps(),
+            expected.start_time_ps(),
+            "range {s}..{e}"
+        );
+        assert_eq!(got.end_time_ps(), expected.end_time_ps(), "range {s}..{e}");
+        assert_eq!(
+            got.numeric_range(false),
+            expected.numeric_range(false),
+            "range {s}..{e}"
+        );
+        assert_eq!(
+            got.numeric_range(true),
+            expected.numeric_range(true),
+            "range {s}..{e}"
+        );
+        assert_eq!(got.bits_or(), expected.bits_or(), "range {s}..{e}");
+        assert_eq!(got.bits_and(), expected.bits_and(), "range {s}..{e}");
+        assert_eq!(got.max_gap_ps(), expected.max_gap_ps(), "range {s}..{e}");
     }
 }
 
@@ -3044,7 +3081,7 @@ fn bit_slice_slow_cached_is_static_large_summary_and_deduped_preload_many() {
         });
     }
     let parent = WaveTransitions::from_vec(transitions);
-    assert!(!parent.global_summary().unwrap().has_exact_u64_bits);
+    assert!(!parent.global_summary().unwrap().has_exact_u64_bits());
 
     let static_slice = parent.slice_bits(12, 0, 4);
     let toggling_slice = parent.slice_bits(12, 4, 4);
@@ -3054,15 +3091,18 @@ fn bit_slice_slow_cached_is_static_large_summary_and_deduped_preload_many() {
     assert!(!toggling_slice.is_static_series()); // cached hit
 
     // 2. B9: Large slice summary (>4096 transitions) with mixed constant and changing blocks.
-    let summary = toggling_slice.summarize_index_range(0, 5_000).unwrap();
-    assert_eq!(summary.start_time_ps, 0);
-    assert_eq!(summary.end_time_ps, 49_990);
-    assert!(summary.has_numeric);
-    assert_eq!(summary.min_unsigned, 0.0);
+    let summary = toggling_slice
+        .raw_view()
+        .summarize_index_range(0, 5_000)
+        .unwrap();
+    assert_eq!(summary.start_time_ps(), 0);
+    assert_eq!(summary.end_time_ps(), 49_990);
+    assert!(summary.has_numeric());
+    let (min_u, max_u) = summary.numeric_range(false).unwrap();
+    assert_eq!(min_u, 0.0);
     assert!(
-        (1.0..=15.0).contains(&summary.max_unsigned),
-        "mixed constant/changing slice summary must observe non-zero peak (got {})",
-        summary.max_unsigned
+        (1.0..=15.0).contains(&max_u),
+        "mixed constant/changing slice summary must observe non-zero peak (got {max_u})"
     );
 
     // 3. Duplicate parent + sibling slice handles passed to `preload_many` load once cleanly.
@@ -3114,11 +3154,195 @@ fn bit_slice_slow_cached_is_static_large_summary_and_deduped_preload_many() {
     assert!(lo.is_loaded());
     assert!(hi.is_loaded());
     assert_eq!(
-        lo.value_at_index(1),
+        lo.raw_view().value_at(1),
         Some(SignalValueKind::from_u64(0x4, 4))
     );
     assert_eq!(
-        hi.value_at_index(1),
+        hi.raw_view().value_at(1),
         Some(SignalValueKind::from_u64(0x3, 4))
     );
+}
+
+#[test]
+fn raw_view_vs_logical_transition_count_and_last_on_bit_slices() {
+    // Parent changes 4 times:
+    // t=0:   hi=0x1, lo=0x0
+    // t=10:  hi=0x1, lo=0x1 (only lo changes)
+    // t=20:  hi=0x2, lo=0x1 (only hi changes)
+    // t=30:  hi=0x2, lo=0x2 (trailing sibling-only change for hi)
+    let parent = WaveTransitions::from_vec(vec![
+        Transition {
+            time_ps: 0,
+            value: SignalValueKind::from_u64(0x10, 8),
+        },
+        Transition {
+            time_ps: 10,
+            value: SignalValueKind::from_u64(0x11, 8),
+        },
+        Transition {
+            time_ps: 20,
+            value: SignalValueKind::from_u64(0x21, 8),
+        },
+        Transition {
+            time_ps: 30,
+            value: SignalValueKind::from_u64(0x22, 8),
+        },
+    ]);
+
+    let hi = parent.slice_bits(8, 4, 4);
+    let const_bit = parent.slice_bits(8, 7, 1); // always 0
+
+    // Raw view exposes parent-indexed samples (4 entries, last parent sample at t=30).
+    let hi_raw = hi.raw_view();
+    assert!(hi_raw.is_slice());
+    assert_eq!(hi_raw.len(), 4);
+    assert_eq!(hi_raw.last().map(|tr| tr.time_ps), Some(30));
+
+    // Logical WaveTransitions API deduplicates sibling-only changes:
+    // hi changed at t=0 (0x1) and t=20 (0x2); trailing parent event at t=30 is skipped.
+    assert_eq!(hi.transition_count(), 2);
+    assert_eq!(
+        hi.first(),
+        Some(Transition {
+            time_ps: 0,
+            value: SignalValueKind::from_u64(0x1, 4),
+        })
+    );
+    assert_eq!(
+        hi.last(),
+        Some(Transition {
+            time_ps: 20,
+            value: SignalValueKind::from_u64(0x2, 4),
+        })
+    );
+
+    // Static slice has raw len == 4, logical transition_count == 1, and last() == first().
+    assert_eq!(const_bit.raw_view().len(), 4);
+    assert_eq!(const_bit.transition_count(), 1);
+    assert_eq!(const_bit.first(), const_bit.last());
+    assert_eq!(
+        const_bit.last(),
+        Some(Transition {
+            time_ps: 0,
+            value: SignalValueKind::Bit(BitState::Zero),
+        })
+    );
+}
+
+#[test]
+fn signal_value_kind_smart_constructors_canonicalize_u64_vs_bits() {
+    // 1-bit constructors produce Bit.
+    assert_eq!(
+        SignalValueKind::bits("1"),
+        SignalValueKind::Bit(BitState::One)
+    );
+    assert!(matches!(
+        SignalValueKind::bits("x"),
+        SignalValueKind::Bit(BitState::X)
+    ));
+    assert!(matches!(
+        SignalValueKind::from_bit_str("0", 1),
+        SignalValueKind::Bit(BitState::Zero)
+    ));
+    assert!(matches!(
+        SignalValueKind::from_packed_bits(PackedBits::from_bit_str("z")),
+        SignalValueKind::Bit(BitState::Z)
+    ));
+
+    // 2..=64-bit 2-state values canonicalize to U64.
+    assert!(matches!(
+        SignalValueKind::bits("1010"),
+        SignalValueKind::U64 {
+            value: 0b1010,
+            width: 4
+        }
+    ));
+    assert!(matches!(
+        SignalValueKind::from_bit_str("101", 8),
+        SignalValueKind::U64 {
+            value: 0b101,
+            width: 8
+        }
+    ));
+    assert!(matches!(
+        SignalValueKind::from_packed_bits(PackedBits::from_bit_str("11110000")),
+        SignalValueKind::U64 {
+            value: 0xF0,
+            width: 8
+        }
+    ));
+    assert!(matches!(
+        SignalValueKind::from_u64(1, 1),
+        SignalValueKind::Bit(BitState::One)
+    ));
+
+    // 4-state, >64-bit, and empty bit strings stay Bits.
+    assert!(matches!(
+        SignalValueKind::bits("10x0"),
+        SignalValueKind::Bits(_)
+    ));
+    assert!(matches!(
+        SignalValueKind::from_packed_bits(PackedBits::from_bit_str("10z0")),
+        SignalValueKind::Bits(_)
+    ));
+    let wide65 = format!("1{}", "0".repeat(64));
+    assert!(matches!(
+        SignalValueKind::bits(&wide65),
+        SignalValueKind::Bits(_)
+    ));
+    assert!(matches!(
+        SignalValueKind::bits(""),
+        SignalValueKind::Bits(_)
+    ));
+}
+
+#[test]
+fn transition_range_summary_accessors_report_exact_bounds_and_flags() {
+    let constant = WaveTransitions::from_vec(vec![
+        Transition {
+            time_ps: 100,
+            value: SignalValueKind::from_u64(0x5A, 8),
+        },
+        Transition {
+            time_ps: 250,
+            value: SignalValueKind::from_u64(0x5A, 8),
+        },
+    ]);
+    let const_sum = constant.global_summary().unwrap();
+    assert_eq!(const_sum.start_time_ps(), 100);
+    assert_eq!(const_sum.end_time_ps(), 250);
+    assert_eq!(const_sum.max_gap_ps(), 150);
+    assert_eq!(const_sum.bits_or(), 0x5A);
+    assert_eq!(const_sum.bits_and(), 0x5A);
+    assert!(const_sum.has_exact_u64_bits());
+    assert!(const_sum.is_constant_u64());
+    assert!(const_sum.has_numeric());
+    assert!(!const_sum.has_x());
+    assert!(!const_sum.has_z());
+    assert!(!const_sum.has_invalid_numeric());
+
+    let mixed = WaveTransitions::from_vec(vec![
+        Transition {
+            time_ps: 0,
+            value: SignalValueKind::from_u64(0x0F, 8),
+        },
+        Transition {
+            time_ps: 50,
+            value: SignalValueKind::bits("0000zzzz"),
+        },
+        Transition {
+            time_ps: 200,
+            value: SignalValueKind::bits("xxxx0000"),
+        },
+    ]);
+    let mixed_sum = mixed.global_summary().unwrap();
+    assert_eq!(mixed_sum.start_time_ps(), 0);
+    assert_eq!(mixed_sum.end_time_ps(), 200);
+    assert_eq!(mixed_sum.max_gap_ps(), 150);
+    assert!(!mixed_sum.has_exact_u64_bits());
+    assert!(!mixed_sum.is_constant_u64());
+    assert!(mixed_sum.has_numeric());
+    assert!(mixed_sum.has_x());
+    assert!(mixed_sum.has_z());
+    assert!(mixed_sum.has_invalid_numeric());
 }

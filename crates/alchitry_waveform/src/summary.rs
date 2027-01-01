@@ -22,22 +22,22 @@ const _: () = assert!(SUPER_BLOCK_STRIDE >= 2);
 /// Precomputed exact summary over a contiguous range of transitions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransitionRangeSummary {
-    pub start_time_ps: u64,
-    pub end_time_ps: u64,
-    pub min_unsigned: f64,
-    pub max_unsigned: f64,
-    pub min_signed: f64,
-    pub max_signed: f64,
+    pub(crate) start_time_ps: u64,
+    pub(crate) end_time_ps: u64,
+    pub(crate) min_unsigned: f64,
+    pub(crate) max_unsigned: f64,
+    pub(crate) min_signed: f64,
+    pub(crate) max_signed: f64,
     /// Maximum time gap (`t[i+1].time_ps - t[i].time_ps`) between consecutive
     /// transitions inside this summarized range.
-    pub max_gap_ps: u64,
-    pub bits_or: u64,
-    pub bits_and: u64,
-    pub has_exact_u64_bits: bool,
-    pub has_numeric: bool,
-    pub has_x: bool,
-    pub has_z: bool,
-    pub has_invalid_numeric: bool,
+    pub(crate) max_gap_ps: u64,
+    pub(crate) bits_or: u64,
+    pub(crate) bits_and: u64,
+    pub(crate) has_exact_u64_bits: bool,
+    pub(crate) has_numeric: bool,
+    pub(crate) has_x: bool,
+    pub(crate) has_z: bool,
+    pub(crate) has_invalid_numeric: bool,
 }
 
 impl TransitionRangeSummary {
@@ -137,6 +137,63 @@ impl TransitionRangeSummary {
         self.has_x |= other.has_x;
         self.has_z |= other.has_z;
         self.has_invalid_numeric |= other.has_invalid_numeric;
+    }
+
+    #[inline]
+    pub fn start_time_ps(&self) -> u64 {
+        self.start_time_ps
+    }
+
+    #[inline]
+    pub fn end_time_ps(&self) -> u64 {
+        self.end_time_ps
+    }
+
+    #[inline]
+    pub fn max_gap_ps(&self) -> u64 {
+        self.max_gap_ps
+    }
+
+    #[inline]
+    pub fn bits_or(&self) -> u64 {
+        self.bits_or
+    }
+
+    #[inline]
+    pub fn bits_and(&self) -> u64 {
+        self.bits_and
+    }
+
+    #[inline]
+    pub fn has_exact_u64_bits(&self) -> bool {
+        self.has_exact_u64_bits
+    }
+
+    /// Returns `true` when every transition in the summarized range is provably
+    /// an exact `<= 64`-bit two-state value that never changes across the range.
+    #[inline]
+    pub fn is_constant_u64(&self) -> bool {
+        self.has_exact_u64_bits && self.bits_or == self.bits_and
+    }
+
+    #[inline]
+    pub fn has_numeric(&self) -> bool {
+        self.has_numeric
+    }
+
+    #[inline]
+    pub fn has_x(&self) -> bool {
+        self.has_x
+    }
+
+    #[inline]
+    pub fn has_z(&self) -> bool {
+        self.has_z
+    }
+
+    #[inline]
+    pub fn has_invalid_numeric(&self) -> bool {
+        self.has_invalid_numeric
     }
 
     #[inline]

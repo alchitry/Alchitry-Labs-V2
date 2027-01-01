@@ -640,7 +640,7 @@ fn visit_signal(
                 "isClock": signal.is_clock(),
                 "isStatic": signal.is_static(),
                 "defaultRadix": signal.default_radix.label(),
-                "transitionCount": signal.transitions.len(),
+                "transitionCount": signal.transitions.transition_count(),
                 "childCount": signal.children.len(),
             }));
         }

@@ -205,10 +205,16 @@ pub fn parse_value_query(
 }
 
 /// Decoded value of a signal at a point in time.
+///
+/// Smart constructors ([`Self::from_u64`], [`Self::from_bit_str`], [`Self::bits`],
+/// [`Self::from_packed_bits`]) enforce a canonical representation invariant:
+/// - 1-bit vectors use [`Self::Bit`].
+/// - `2..=64`-bit two-state (`0`/`1` only) vectors use [`Self::U64`] with upper bits masked to zero.
+/// - `> 64`-bit or 4-state (`X`/`Z`) vectors (and empty 0-bit placeholders) use [`Self::Bits`].
 #[derive(Clone, Debug)]
 pub enum SignalValueKind {
     Bit(BitState),
-    /// Compact inline two-state bit-vector (`width` in `1..=64`, upper bits zeroed).
+    /// Compact inline two-state bit-vector (`width` in `2..=64`, upper bits zeroed).
     /// Eliminates per-transition heap allocations for `<= 64`-bit 2-state buses.
     U64 {
         value: u64,
@@ -288,9 +294,35 @@ impl PartialEq for SignalValueKind {
 }
 
 impl SignalValueKind {
-    /// Creates a [`SignalValueKind::Bits`] packed from an MSB-first bit string (`0`, `1`, `x`, `z`).
+    /// Creates the canonical [`SignalValueKind`] representation from an MSB-first bit string
+    /// (`0`, `1`, `x`, `z`), preserving its exact bit width (including empty `""`).
     pub fn bits(raw: &str) -> Self {
-        Self::Bits(PackedBits::from_bit_str(raw))
+        if raw.is_empty() {
+            return Self::Bits(PackedBits::from_bit_str(raw));
+        }
+        Self::from_bit_str(raw, raw.len() as u32)
+    }
+
+    /// Creates the canonical [`SignalValueKind`] from a [`PackedBits`] buffer, promoting
+    /// 1-bit values to [`Self::Bit`] and `2..=64`-bit two-state values to [`Self::U64`].
+    #[inline]
+    pub fn from_packed_bits(bits: PackedBits) -> Self {
+        let width = bits.width();
+        if width == 0 {
+            return Self::Bits(bits);
+        }
+        if width == 1 {
+            return Self::Bit(bits.bit_at(0));
+        }
+        if width <= 64
+            && let Some(value) = bits.to_u64()
+        {
+            return Self::U64 {
+                value,
+                width: width as u8,
+            };
+        }
+        Self::Bits(bits)
     }
 
     /// Creates the most compact representation for a two-state value of `width` bits.

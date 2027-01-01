@@ -8,8 +8,8 @@ use std::{
 };
 
 use alchitry_waveform::{
-    BitState, EnumStateTable, LoadedWaveform, SignalRole, TransitionsId, TransitionsKey,
-    ValueRadix, WaveSignal, WaveTransitions, format_time_ps,
+    BitState, EnumStateTable, LoadedWaveform, RawTransitionView, SignalRole, TransitionsId,
+    TransitionsKey, ValueRadix, WaveSignal, WaveTransitions, format_time_ps,
 };
 use gpui_kit::{component::ActiveTheme, *};
 
@@ -836,7 +836,8 @@ pub(crate) fn paint_signal_row_with_palette(
         paint_loading_row_placeholder(row_bounds, mono_font, theme, window, cx);
         return;
     }
-    let len = transitions.len();
+    let raw = transitions.raw_view();
+    let len = raw.len();
     if len == 0 {
         return;
     }
@@ -875,8 +876,8 @@ pub(crate) fn paint_signal_row_with_palette(
     };
     let viewport_sig = RowCacheViewportSig {
         transitions_len: len,
-        transitions_first_ps: transitions.time_at(0).unwrap_or(0),
-        transitions_last_ps: transitions.time_at(len - 1).unwrap_or(0),
+        transitions_first_ps: raw.time_at(0).unwrap_or(0),
+        transitions_last_ps: raw.time_at(len - 1).unwrap_or(0),
         analog_range_bits,
         view_start_bits: viewport.view_start_ps.to_bits(),
         view_end_bits: viewport.view_end_ps.to_bits(),
@@ -907,9 +908,9 @@ pub(crate) fn paint_signal_row_with_palette(
         .clamp(0.0, viewport.end_time_ps as f64) as u64;
 
     // Find the first transition active at or before `view_start_ps`.
-    let first_after_start = transitions.partition_point_time_le(start_ps);
+    let first_after_start = raw.partition_point_time_le(start_ps);
     let start_idx = first_after_start.saturating_sub(1);
-    let end_idx = transitions
+    let end_idx = raw
         .partition_point_time_le(end_ps)
         .min(len)
         .max((start_idx + 1).min(len));
@@ -923,15 +924,7 @@ pub(crate) fn paint_signal_row_with_palette(
         bit_index.is_none() && effective_radix == ValueRadix::Enum && effective_enum.is_some();
     if bit_index.is_some() || (signal.bits <= 1 && !render_as_enum_bus) {
         build_single_bit_trace(
-            row_bounds,
-            transitions,
-            start_idx,
-            end_idx,
-            bit_index,
-            is_clock,
-            viewport,
-            color,
-            theme,
+            row_bounds, raw, start_idx, end_idx, bit_index, is_clock, viewport, color, theme,
             &mut built,
         );
     } else if effective_radix == ValueRadix::Analog {
@@ -950,7 +943,7 @@ pub(crate) fn paint_signal_row_with_palette(
     } else {
         build_bus_trace(
             row_bounds,
-            transitions,
+            raw,
             start_idx,
             end_idx,
             effective_radix,
@@ -981,7 +974,7 @@ pub(crate) fn paint_signal_row_with_palette(
 
 #[inline]
 fn segment_x_span(
-    transitions: &WaveTransitions,
+    transitions: RawTransitionView<'_>,
     idx: usize,
     end_idx: usize,
     viewport: WaveformTimeWindow,
@@ -1003,7 +996,7 @@ fn segment_x_span(
 /// to jump across pixel buckets in O(log N) when thousands of transitions fall
 /// within the visible window.
 fn advance_dense_burst(
-    transitions: &WaveTransitions,
+    transitions: RawTransitionView<'_>,
     start_j: usize,
     end_idx: usize,
     initial_end_x: f32,
@@ -1212,7 +1205,7 @@ fn push_activity_band(
 #[allow(clippy::too_many_arguments)]
 fn build_single_bit_trace(
     row_bounds: Bounds<Pixels>,
-    transitions: &WaveTransitions,
+    transitions: RawTransitionView<'_>,
     start_idx: usize,
     end_idx: usize,
     bit_index: Option<u32>,
@@ -1305,7 +1298,7 @@ fn build_single_bit_trace(
 /// spans while toggling LSBs render as coalesced activity bands in O(width_px).
 #[allow(clippy::too_many_arguments)]
 fn build_single_bit_dense(
-    transitions: &WaveTransitions,
+    transitions: RawTransitionView<'_>,
     start_idx: usize,
     end_idx: usize,
     bit_pos: u32,
@@ -1434,7 +1427,7 @@ fn build_single_bit_dense(
 /// a single activity band.
 #[allow(clippy::too_many_arguments)]
 fn build_single_bit_sparse_bit(
-    transitions: &WaveTransitions,
+    transitions: RawTransitionView<'_>,
     start_idx: usize,
     end_idx: usize,
     bit_pos: u32,
@@ -1521,7 +1514,7 @@ fn build_single_bit_sparse_bit(
 
 #[allow(clippy::too_many_arguments)]
 fn build_single_bit_plain(
-    transitions: &WaveTransitions,
+    transitions: RawTransitionView<'_>,
     start_idx: usize,
     end_idx: usize,
     origin_x: f32,
@@ -1624,7 +1617,7 @@ fn push_hex_capsule(
 #[allow(clippy::too_many_arguments)]
 fn build_bus_trace(
     row_bounds: Bounds<Pixels>,
-    transitions: &WaveTransitions,
+    transitions: RawTransitionView<'_>,
     start_idx: usize,
     end_idx: usize,
     radix: ValueRadix,
@@ -1682,15 +1675,13 @@ fn build_bus_trace(
             let burst_summary = transitions.summarize_index_range(i, j);
             // If a zero-copy struct/array slice stayed completely constant across a dense burst
             // of sibling field changes, draw a solid bus capsule instead of fake hatching.
-            if is_slice
-                && burst_summary.is_some_and(|s| s.has_exact_u64_bits && s.bits_or == s.bits_and)
-            {
+            if is_slice && burst_summary.is_some_and(|s| s.is_constant_u64()) {
                 x1 = band_end;
                 seg_w = x1 - x0;
                 next_i = j;
             } else {
                 // Exact O(1) hierarchical X-value detection across the entire burst.
-                let any_x = burst_summary.is_some_and(|s| s.has_x);
+                let any_x = burst_summary.is_some_and(|s| s.has_x());
                 let band_color = if any_x { theme.danger } else { color };
                 push_activity_band(
                     band_start,
@@ -1708,7 +1699,7 @@ fn build_bus_trace(
                 continue;
             }
         }
-        let Some(value_owned) = transitions.value_at_index(i) else {
+        let Some(value_owned) = transitions.value_at(i) else {
             break;
         };
         if is_slice {
@@ -1727,15 +1718,15 @@ fn build_bus_trace(
                     );
                     if transitions
                         .summarize_index_range(next_i, j)
-                        .is_some_and(|s| s.has_exact_u64_bits && s.bits_or == s.bits_and)
-                        && transitions.value_at_index(next_i).as_ref() == Some(&value_owned)
+                        .is_some_and(|s| s.is_constant_u64())
+                        && transitions.value_at(next_i).as_ref() == Some(&value_owned)
                     {
                         next_i = j;
                         continue;
                     }
                     break;
                 }
-                if transitions.value_at_index(next_i).as_ref() == Some(&value_owned) {
+                if transitions.value_at(next_i).as_ref() == Some(&value_owned) {
                     next_i += 1;
                 } else {
                     break;
@@ -1898,7 +1889,7 @@ fn build_analog_trace(
     theme: WaveformPalette,
     out: &mut CachedWaveformRow,
 ) {
-    let transitions = &signal.transitions;
+    let transitions = signal.transitions.raw_view();
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
     let width_px = f32::from(row_bounds.size.width);
@@ -2089,7 +2080,7 @@ fn build_analog_trace(
 }
 
 fn summarize_analog_column(
-    transitions: &WaveTransitions,
+    transitions: RawTransitionView<'_>,
     start_idx: usize,
     end_idx: usize,
     signed: bool,
@@ -2098,7 +2089,7 @@ fn summarize_analog_column(
         return (None, None, None, None, false);
     };
     let Some((min_v, max_v)) = summary.numeric_range(signed) else {
-        return (None, None, None, None, summary.has_invalid_numeric);
+        return (None, None, None, None, summary.has_invalid_numeric());
     };
     let first_v = transitions.to_f64_at(start_idx, signed).or(Some(min_v));
     let last_v = transitions
@@ -2109,7 +2100,7 @@ fn summarize_analog_column(
         Some(max_v),
         first_v,
         last_v,
-        summary.has_invalid_numeric,
+        summary.has_invalid_numeric(),
     )
 }
 
@@ -2177,7 +2168,8 @@ mod tests {
             });
         }
         let transitions = WaveTransitions::from_vec(slice);
-        let end_idx = transitions.len();
+        let raw = transitions.raw_view();
+        let end_idx = raw.len();
         let vp = WaveformTimeWindow {
             start_time_ps: 0,
             end_time_ps: 10_000,
@@ -2189,11 +2181,11 @@ mod tests {
         };
         let width_px = 100.0;
 
-        let (_, initial_end_x) = segment_x_span(&transitions, 0, end_idx, vp, width_px);
+        let (_, initial_end_x) = segment_x_span(raw, 0, end_idx, vp, width_px);
         let (next_idx, band_end) =
-            advance_dense_burst(&transitions, 1, end_idx, initial_end_x, 5.0, vp, width_px);
+            advance_dense_burst(raw, 1, end_idx, initial_end_x, 5.0, vp, width_px);
         assert_eq!(next_idx, 10, "should stop at the wide segment index");
-        let (wide_x0, _) = segment_x_span(&transitions, 10, end_idx, vp, width_px);
+        let (wide_x0, _) = segment_x_span(raw, 10, end_idx, vp, width_px);
         assert!(
             band_end <= wide_x0 + 1e-4,
             "dense band end ({band_end}) must not overlap wide segment start ({wide_x0})"
@@ -2216,8 +2208,9 @@ mod tests {
                 value: SignalValueKind::bits("00000000"),
             },
         ]);
+        let raw = transitions.raw_view();
         let (min_v, max_v, first_v, last_v, any_invalid) =
-            summarize_analog_column(&transitions, 0, transitions.len(), false);
+            summarize_analog_column(raw, 0, raw.len(), false);
         assert_eq!(min_v, Some(0.0));
         assert_eq!(max_v, Some(255.0));
         assert_eq!(first_v, Some(0.0));
@@ -2234,7 +2227,8 @@ mod tests {
                 value: SignalValueKind::bits("0000xxxx"),
             },
         ]);
-        let (_, _, _, _, any_invalid_x) = summarize_analog_column(&with_x, 0, with_x.len(), false);
+        let raw_x = with_x.raw_view();
+        let (_, _, _, _, any_invalid_x) = summarize_analog_column(raw_x, 0, raw_x.len(), false);
         assert!(any_invalid_x);
     }
 

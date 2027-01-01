@@ -19,7 +19,9 @@ pub use signal::{
 };
 pub use streaming::StreamingWaveformBuilder;
 pub use summary::{TRANSITION_BLOCK_SIZE, TRANSITION_SUBCHUNK_SIZE, TransitionRangeSummary};
-pub use transitions::{TransitionsId, TransitionsKey, WaveTransitions, WaveTransitionsIter};
+pub use transitions::{
+    RawTransitionView, TransitionsId, TransitionsKey, WaveTransitions, WaveTransitionsIter,
+};
 pub use value::{
     EnumStateTable, SignalValueKind, Transition, ValueRadix, ValueSearchQuery, parse_value_query,
 };

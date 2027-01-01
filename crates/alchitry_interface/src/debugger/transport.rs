@@ -189,8 +189,6 @@ impl DebugTransport for JtagDebugTransport {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamBurst {
     pub words: Vec<u32>,
-    pub frames_requested: usize,
-    pub frames_received: usize,
     pub valid_slots: usize,
     pub total_slots: usize,
     pub last_flags: u8,
@@ -485,8 +483,6 @@ impl<T: DebugTransport> DebugClient<T> {
         let total_slots = frame_count.max(frames_received) * super::protocol::SLOTS_PER_FRAME;
         Ok(StreamBurst {
             words,
-            frames_requested: frame_count,
-            frames_received,
             valid_slots,
             total_slots,
             last_flags,

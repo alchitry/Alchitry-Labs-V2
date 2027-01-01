@@ -939,9 +939,10 @@ fn bit_is_static(parent: &WaveSignal, bit_index: u32) -> bool {
         return bit_summary.is_some();
     }
     let bit_pos = bit_index as usize;
+    let raw = parent.transitions.raw_view();
     let mut first_val: Option<alchitry_waveform::BitState> = None;
-    for i in 0..parent.transitions.len() {
-        let Some(val) = parent.transitions.bit_at(i, bit_pos) else {
+    for i in 0..raw.len() {
+        let Some(val) = raw.bit_at(i, bit_pos) else {
             continue;
         };
         if let Some(prev) = first_val {

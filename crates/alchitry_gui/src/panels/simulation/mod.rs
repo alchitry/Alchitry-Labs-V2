@@ -762,7 +762,7 @@ impl SimulationPanel {
                         .is_some_and(|cached| Arc::ptr_eq(&cached, cur)),
                     _ => false,
                 }
-                && entry.transitions_len == signal.transitions.len()
+                && entry.transitions_len == signal.transitions.raw_view().len()
                 && entry.transitions.matches(&signal.transitions)
             {
                 let current_1_based = cursor_ps
@@ -779,7 +779,7 @@ impl SimulationPanel {
         *self.value_search_cache.borrow_mut() = Some(ValueSearchCacheEntry {
             wave: Arc::downgrade(wave),
             transitions: signal.transitions.identity_id(),
-            transitions_len: signal.transitions.len(),
+            transitions_len: signal.transitions.raw_view().len(),
             selected_signal_id: sim.viewport.selected_signal_id.clone(),
             waveform_index: Arc::downgrade(&sim.viewport.waveform_index),
             target_module: sim.viewport.target_module.clone(),

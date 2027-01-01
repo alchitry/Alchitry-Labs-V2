@@ -1521,8 +1521,6 @@ mod tests {
             now += burst_dt;
             let burst = StreamBurst {
                 words: Vec::new(),
-                frames_requested: 63,
-                frames_received: 63,
                 valid_slots: 472,
                 total_slots: 945,
                 last_flags: 0x04,
@@ -1551,8 +1549,6 @@ mod tests {
         now += burst_dt;
         let gap_burst = StreamBurst {
             words: Vec::new(),
-            frames_requested: 63,
-            frames_received: 63,
             valid_slots: 200,
             total_slots: 945,
             last_flags: 0x04,
@@ -1573,8 +1569,6 @@ mod tests {
             now += burst_dt;
             let burst = StreamBurst {
                 words: Vec::new(),
-                frames_requested: 63,
-                frames_received: 63,
                 valid_slots: 945,
                 total_slots: 945,
                 last_flags: 0x0C,
@@ -1602,8 +1596,6 @@ mod tests {
             now += burst_dt;
             let burst = StreamBurst {
                 words: Vec::new(),
-                frames_requested: 63,
-                frames_received: 63,
                 valid_slots: 945,
                 total_slots: 945,
                 last_flags: 0x0C,

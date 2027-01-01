@@ -141,9 +141,9 @@ impl WaveSignal {
 
     /// Returns the value active at `time_ps`, if any transition occurred at or before it.
     pub fn value_at(&self, time_ps: u64) -> Option<SignalValueKind> {
-        let idx = self.transitions.partition_point_time_le(time_ps);
-        idx.checked_sub(1)
-            .and_then(|i| self.transitions.value_at_index(i))
+        let raw = self.transitions.raw_view();
+        let idx = raw.partition_point_time_le(time_ps);
+        idx.checked_sub(1).and_then(|i| raw.value_at(i))
     }
 
     /// Non-blocking variant of [`Self::value_at`]: returns `None` if this signal is still unloaded.
@@ -157,18 +157,19 @@ impl WaveSignal {
 
     /// Returns the previous transition strictly before `time_ps`.
     pub fn prev_edge(&self, time_ps: u64) -> Option<u64> {
-        let idx = self.transitions.partition_point_time_lt(time_ps);
+        let raw = self.transitions.raw_view();
+        let idx = raw.partition_point_time_lt(time_ps);
         if !self.transitions.is_slice() {
-            return idx.checked_sub(1).and_then(|i| self.transitions.time_at(i));
+            return idx.checked_sub(1).and_then(|i| raw.time_at(i));
         }
         if idx == 0 {
             return None;
         }
         let mut hi = idx - 1;
         if hi == 0 {
-            return self.transitions.time_at(0);
+            return raw.time_at(0);
         }
-        let cur_val = self.transitions.value_at_index(hi);
+        let cur_val = raw.value_at(hi);
         let expected_u64 = cur_val.as_ref().and_then(SignalValueKind::to_u64);
         let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
         let sb_mask = sb_size - 1;
@@ -207,28 +208,29 @@ impl WaveSignal {
                     continue;
                 }
             }
-            if self.transitions.value_at_index(hi - 1) != cur_val {
-                return self.transitions.time_at(hi);
+            if raw.value_at(hi - 1) != cur_val {
+                return raw.time_at(hi);
             }
             hi -= 1;
         }
-        self.transitions.time_at(0)
+        raw.time_at(0)
     }
 
     /// Returns the next transition strictly after `time_ps`.
     pub fn next_edge(&self, time_ps: u64) -> Option<u64> {
-        let idx = self.transitions.partition_point_time_le(time_ps);
+        let raw = self.transitions.raw_view();
+        let idx = raw.partition_point_time_le(time_ps);
         if !self.transitions.is_slice() {
-            return self.transitions.time_at(idx);
+            return raw.time_at(idx);
         }
-        let len = self.transitions.len();
+        let len = raw.len();
         if idx >= len {
             return None;
         }
         if idx == 0 {
-            return self.transitions.time_at(0);
+            return raw.time_at(0);
         }
-        let prev_val = self.transitions.value_at_index(idx - 1);
+        let prev_val = raw.value_at(idx - 1);
         let expected_u64 = prev_val.as_ref().and_then(SignalValueKind::to_u64);
         let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
         let sb_mask = sb_size - 1;
@@ -263,8 +265,8 @@ impl WaveSignal {
                     continue;
                 }
             }
-            if self.transitions.value_at_index(i) != prev_val {
-                return self.transitions.time_at(i);
+            if raw.value_at(i) != prev_val {
+                return raw.time_at(i);
             }
             i += 1;
         }
@@ -275,14 +277,15 @@ impl WaveSignal {
     /// without materializing an expanded 1-bit signal.
     pub fn prev_bit_edge(&self, time_ps: u64, bit_index: u32) -> Option<u64> {
         let bit_pos = bit_index as usize;
-        let idx = self.transitions.partition_point_time_lt(time_ps);
+        let raw = self.transitions.raw_view();
+        let idx = raw.partition_point_time_lt(time_ps);
         if idx == 0 {
             return None;
         }
         let mut hi = idx - 1;
-        let cur_bit = self.transitions.bit_at(hi, bit_pos)?;
+        let cur_bit = raw.bit_at(hi, bit_pos)?;
         if hi == 0 {
-            return self.transitions.time_at(0);
+            return raw.time_at(0);
         }
         let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
         let sb_mask = sb_size - 1;
@@ -323,27 +326,26 @@ impl WaveSignal {
                 hi -= TRANSITION_SUBCHUNK_SIZE;
                 continue;
             }
-            let prev_bit = self.transitions.bit_at(hi - 1, bit_pos)?;
+            let prev_bit = raw.bit_at(hi - 1, bit_pos)?;
             if prev_bit != cur_bit {
-                return self.transitions.time_at(hi);
+                return raw.time_at(hi);
             }
             hi -= 1;
         }
-        self.transitions.time_at(0)
+        raw.time_at(0)
     }
 
     /// Returns the next transition strictly after `time_ps` where bit `bit_index` changed value,
     /// without materializing an expanded 1-bit signal.
     pub fn next_bit_edge(&self, time_ps: u64, bit_index: u32) -> Option<u64> {
         let bit_pos = bit_index as usize;
-        let idx = self.transitions.partition_point_time_le(time_ps);
-        let len = self.transitions.len();
+        let raw = self.transitions.raw_view();
+        let idx = raw.partition_point_time_le(time_ps);
+        let len = raw.len();
         if idx >= len {
             return None;
         }
-        let prev_bit = idx
-            .checked_sub(1)
-            .and_then(|i| self.transitions.bit_at(i, bit_pos));
+        let prev_bit = idx.checked_sub(1).and_then(|i| raw.bit_at(i, bit_pos));
         let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
         let sb_mask = sb_size - 1;
         let sub_mask = TRANSITION_SUBCHUNK_SIZE - 1;
@@ -385,9 +387,9 @@ impl WaveSignal {
                     continue;
                 }
             }
-            let cur_bit = self.transitions.bit_at(i, bit_pos)?;
+            let cur_bit = raw.bit_at(i, bit_pos)?;
             if prev_bit != Some(cur_bit) {
-                return self.transitions.time_at(i);
+                return raw.time_at(i);
             }
             i += 1;
         }
@@ -405,9 +407,9 @@ impl WaveSignal {
 
     /// Returns the previous transition strictly before `time_ps` matching `query`.
     pub fn prev_value_match(&self, time_ps: u64, query: &ValueSearchQuery) -> Option<u64> {
-        let idx = self.transitions.partition_point_time_lt(time_ps);
-        self.transitions
-            .iter_range(0..idx)
+        let raw = self.transitions.raw_view();
+        let idx = raw.partition_point_time_lt(time_ps);
+        raw.iter_range(0..idx)
             .rev()
             .find(|transition| transition.value.matches_query(query, self.signed))
             .map(|transition| transition.time_ps)
@@ -415,9 +417,9 @@ impl WaveSignal {
 
     /// Returns the next transition strictly after `time_ps` matching `query`.
     pub fn next_value_match(&self, time_ps: u64, query: &ValueSearchQuery) -> Option<u64> {
-        let idx = self.transitions.partition_point_time_le(time_ps);
-        self.transitions
-            .iter_range(idx..self.transitions.len())
+        let raw = self.transitions.raw_view();
+        let idx = raw.partition_point_time_le(time_ps);
+        raw.iter_range(idx..raw.len())
             .find(|transition| transition.value.matches_query(query, self.signed))
             .map(|transition| transition.time_ps)
     }
@@ -477,7 +479,8 @@ impl WaveSignal {
             return !non_bv;
         }
         self.transitions
-            .value_at_index(0)
+            .raw_view()
+            .value_at(0)
             .is_none_or(|v| !matches!(v, SignalValueKind::Real(_) | SignalValueKind::Text(_)))
     }
 
@@ -487,9 +490,10 @@ impl WaveSignal {
             return None;
         }
         let bit_pos = bit_index as usize;
+        let raw = self.transitions.raw_view();
         let mut transitions = Vec::new();
-        for i in 0..self.transitions.len() {
-            let Some(bit) = self.transitions.bit_at(i, bit_pos) else {
+        for i in 0..raw.len() {
+            let Some(bit) = raw.bit_at(i, bit_pos) else {
                 continue;
             };
             let val = SignalValueKind::Bit(bit);
@@ -499,7 +503,7 @@ impl WaveSignal {
             {
                 continue;
             }
-            if let Some(time_ps) = self.transitions.time_at(i) {
+            if let Some(time_ps) = raw.time_at(i) {
                 transitions.push(Transition {
                     time_ps,
                     value: val,

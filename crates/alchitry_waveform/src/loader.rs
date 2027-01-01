@@ -1197,7 +1197,7 @@ pub(crate) fn default_radix_for(bits: u32, signed: bool) -> ValueRadix {
 }
 
 pub(crate) fn is_clock_signal(name: &str, transitions: &WaveTransitions) -> bool {
-    if transitions.len() < 4 {
+    if transitions.raw_view().len() < 4 {
         return false;
     }
     let looks_like_clk_name = looks_like_clock_name(name);

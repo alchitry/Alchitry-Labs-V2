@@ -233,7 +233,11 @@ impl StreamingWaveformBuilder {
             let transitions = track.snapshot_transitions(origin_cycle, period, pending_tail);
             if track.evicted_any {
                 any_evicted = true;
-                if let Some(first_t) = transitions.time_at(0).or_else(|| track.first_time_ps()) {
+                if let Some(first_t) = transitions
+                    .raw_view()
+                    .time_at(0)
+                    .or_else(|| track.first_time_ps())
+                {
                     start_time_ps = start_time_ps.max(first_t);
                 }
             }
