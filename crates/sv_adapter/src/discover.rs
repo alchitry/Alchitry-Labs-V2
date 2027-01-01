@@ -5,7 +5,6 @@ use std::{
     sync::Arc,
 };
 
-use alchitry_diagnostics::FileId;
 use astli::{
     parse::parse_expanded,
     preproc::{Build, Session},
@@ -172,15 +171,15 @@ fn discover_inner(
     let mut all_sources = sources.to_vec();
     all_sources.extend(extra_sources.iter().cloned());
     all_sources.push(SvSource {
-        file: FileId(u32::MAX - 2),
-        path: PathBuf::from("__alchitry_lucid_stubs.sv"),
+        file: alchitry_diagnostics::synthetic_files::SV_ADAPTER_LUCID_STUBS,
+        path: PathBuf::from(alchitry_diagnostics::synthetic_files::SV_LUCID_STUBS_PATH),
         text: stub_text,
     });
     let probe_file_index = if !probe_text.is_empty() {
         let idx = all_sources.len();
         all_sources.push(SvSource {
-            file: FileId(u32::MAX - 1),
-            path: PathBuf::from("__alchitry_sv_probes.sv"),
+            file: alchitry_diagnostics::synthetic_files::SV_PROBES,
+            path: PathBuf::from(alchitry_diagnostics::synthetic_files::SV_PROBES_PATH),
             text: probe_text,
         });
         Some(idx)
@@ -340,6 +339,8 @@ fn discover_inner(
 
 #[cfg(test)]
 mod tests {
+    use alchitry_diagnostics::FileId;
+
     use super::*;
 
     fn bits_to_u64(bits: &SvBits) -> u64 {

@@ -1,12 +1,11 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitStatus},
     sync::atomic::AtomicBool,
 };
 
 use alchitry_boards::Board;
-use alchitry_project::SOURCE_DIR;
 use alchitry_toolchain::{Profile, Tool, Toolchain, process, require};
 
 use crate::{BuildError, PreparedBuild, board_bitstream_path, freshness::build_meta_path};
@@ -31,8 +30,8 @@ pub(crate) fn build(
         detail: format!("{error}. Install the Ice40 profile in Settings > External Tools."),
     })?;
 
-    let inputs = source_files(&prepared.source_directory)?;
-    if inputs.is_empty() {
+    let compile_spec = crate::compile_spec::HdlCompileSpec::from_prepared(prepared)?;
+    if compile_spec.hdl_sources.is_empty() {
         return Err(BuildError::MissingTool {
             tool: "SystemVerilog sources".to_owned(),
             detail: format!(
@@ -67,13 +66,7 @@ pub(crate) fn build(
     let script_path = prepared.directory.join("yosys.ys");
     fs::write(
         &script_path,
-        yosys_script(
-            &prepared.sv_top,
-            &inputs,
-            &prepared.directory,
-            &prepared.include_dirs,
-            &prepared.defines,
-        ),
+        compile_spec.yosys_ice40_script(&prepared.directory),
     )?;
 
     output("Starting Yosys (slang)...");
@@ -199,95 +192,6 @@ fn remove_stale_icecube_reports(directory: &Path) -> Result<(), std::io::Error> 
     Ok(())
 }
 
-fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("v") || extension.eq_ignore_ascii_case("sv")
-            })
-        {
-            files.push(path);
-        }
-    }
-    Ok(sv_adapter::order_sv_source_paths(&files))
-}
-
-fn yosys_script(
-    top: &str,
-    inputs: &[PathBuf],
-    build_directory: &Path,
-    include_dirs: &[PathBuf],
-    defines: &[(String, String)],
-) -> String {
-    let mut script = format!("read_slang -top {top} -I {SOURCE_DIR}");
-    let mut seen_includes = vec![SOURCE_DIR.to_owned()];
-    for dir in include_dirs {
-        let rel = dir.strip_prefix(build_directory).unwrap_or(dir);
-        let formatted = rel.to_string_lossy().replace('\\', "/");
-        if !formatted.is_empty() && !seen_includes.iter().any(|existing| existing == &formatted) {
-            seen_includes.push(formatted.clone());
-            script.push_str(" -I ");
-            script.push_str(&yosys_arg(&formatted));
-        }
-    }
-    for (key, value) in defines {
-        let key = key.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let value = value.trim();
-        script.push_str(" -D ");
-        if value.is_empty() {
-            script.push_str(&yosys_arg(key));
-        } else {
-            script.push_str(&yosys_arg(&format!("{key}={value}")));
-        }
-    }
-    for input in inputs {
-        let rel = format!(
-            "{SOURCE_DIR}/{}",
-            input.file_name().unwrap_or_default().to_string_lossy()
-        );
-        script.push(' ');
-        script.push_str(&yosys_arg(&rel));
-    }
-    script.push_str("\nsynth_ice40 -top ");
-    script.push_str(top);
-    script.push_str(" -json alchitry.json\n");
-    script
-}
-
-fn yosys_arg(value: &str) -> String {
-    let sanitized: String = value
-        .chars()
-        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
-        .collect();
-    let needs_quotes = sanitized.is_empty()
-        || sanitized
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | ';' | '#' | '\\'));
-    if !needs_quotes {
-        return sanitized;
-    }
-    let mut out = String::with_capacity(sanitized.len() + 2);
-    out.push('"');
-    for ch in sanitized.chars() {
-        match ch {
-            '\\' | '"' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
-}
-
 fn nextpnr_args(
     board: Board,
     json: &Path,
@@ -380,10 +284,7 @@ mod tests {
 
     use alchitry_boards::Board;
 
-    use super::{
-        merged_pcf, nextpnr_args, parse_clock_constraints, remove_stale_icecube_reports,
-        source_files, yosys_arg, yosys_script,
-    };
+    use super::{merged_pcf, nextpnr_args, parse_clock_constraints, remove_stale_icecube_reports};
     use crate::BuildError;
 
     struct TempDir(PathBuf);
@@ -463,14 +364,17 @@ create_clock -period 10 [get_ports unclosed
 
     #[test]
     fn generates_slang_script_escaping_spaces_and_backslashes() {
-        assert_eq!(yosys_arg(r"a\b c.sv"), r#""a\\b c.sv""#);
-        let script = yosys_script(
+        assert_eq!(
+            crate::compile_spec::yosys_arg(r"a\b c.sv"),
+            r#""a\\b c.sv""#
+        );
+        let spec = crate::compile_spec::HdlCompileSpec::from_ordered(
             "alchitry_top",
-            &[
+            PathBuf::from("build/source"),
+            vec![
                 PathBuf::from("build/source/a.sv"),
                 PathBuf::from(r"build/source/my mod.sv"),
             ],
-            Path::new("build"),
             &[
                 PathBuf::from("build/source"),
                 PathBuf::from("build/source/inc"),
@@ -482,6 +386,7 @@ create_clock -period 10 [get_ports unclosed
                 ("MSG".to_owned(), "a;b".to_owned()),
             ],
         );
+        let script = spec.yosys_ice40_script(Path::new("build"));
         assert!(
             script.contains(
                 "read_slang -top alchitry_top -I source -I source/inc -I \"source/my inc\" -D USE_FAST=1 -D \"INIT_VAL=8'h5A\" -D \"MSG=a;b\""
@@ -526,7 +431,7 @@ create_clock -period 10 [get_ports unclosed
         for name in ["z.sv", "a.v", "B.SV", "ignored.luc", "notes.txt"] {
             fs::write(temp.path().join(name), "").unwrap();
         }
-        let files: Vec<_> = source_files(temp.path())
+        let files: Vec<_> = crate::compile_spec::discover_hdl_sources(temp.path())
             .unwrap()
             .into_iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())

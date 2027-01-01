@@ -8,14 +8,12 @@ use lucid_analysis::{
     value::{Constness, ExprInfo, StructType, Value, Width},
 };
 use lucid_syntax::ast;
-use sv_adapter::{
-    SvBits, SvElaboratedChild, SvElaborationSession, SvProbeSite, SvSignalInfo, SvSource,
-};
+use sv_adapter::{SvBits, SvElaboratedChild, SvElaborationSession, SvProbeSite, SvSignalInfo};
 use text_size::TextRange;
 
 use crate::{
     FileRole, Language, Workspace,
-    workspace::{lucid_value_to_sv_literal, sv_bits_to_lucid_param},
+    sv_state::{lucid_value_to_sv_literal, sv_bits_to_lucid_param},
 };
 
 const MAX_HIERARCHY_DEPTH: usize = 64;
@@ -296,7 +294,8 @@ impl Workspace {
         }
 
         let primitive_names: HashSet<&str> = self
-            .cached_sv_analysis
+            .sv
+            .analysis
             .modules
             .iter()
             .filter(|module| primitive_files.contains(&module.file))
@@ -409,7 +408,7 @@ impl Workspace {
             .filter(|f| f.role == FileRole::Test)
             .map(|f| f.id)
             .collect();
-        for site in &self.cached_sv_analysis.probe_sites {
+        for site in &self.sv.analysis.probe_sites {
             if !test_files.contains(&site.file) {
                 hierarchy
                     .sv_probe_sites
@@ -424,29 +423,8 @@ impl Workspace {
         };
 
         // Build reusable `astli` elaboration session over non-test SV sources + headers + Lucid stubs.
-        let sv_sources: Vec<SvSource> = self
-            .files
-            .values()
-            .filter(|f| {
-                f.language == Language::SystemVerilog
-                    && !matches!(f.role, FileRole::Test | FileRole::Primitive)
-            })
-            .map(|f| SvSource {
-                file: f.id,
-                path: f.path.clone(),
-                text: f.text.clone(),
-            })
-            .collect();
-        let sv_headers: Vec<SvSource> = self
-            .files
-            .values()
-            .filter(|f| f.language == Language::SystemVerilogHeader && f.role != FileRole::Test)
-            .map(|f| SvSource {
-                file: f.id,
-                path: f.path.clone(),
-                text: f.text.clone(),
-            })
-            .collect();
+        let (sv_sources, sv_headers) = self
+            .collect_sv_sources_and_headers(crate::sv_state::SvSourceScope::NonTestNonPrimitive);
         let lucid_stubs = self.lucid_stub_specs();
         let extra_globals = self.synthetic_lucid_globals_source();
         let include_dirs = self.resolved_sv_include_dirs();
@@ -454,7 +432,7 @@ impl Workspace {
             &sv_sources,
             &sv_headers,
             &lucid_stubs,
-            &self.sv_defines,
+            &self.sv.defines,
             &include_dirs,
             extra_globals.as_slice(),
         );
@@ -469,7 +447,8 @@ impl Workspace {
             .collect::<HashSet<_>>()
             .into_iter()
             .flat_map(|pid| {
-                self.cached_sv_analysis
+                self.sv
+                    .analysis
                     .modules
                     .iter()
                     .filter(move |m| m.file == pid)

@@ -238,38 +238,49 @@ impl Workspace {
         offset: TextSize,
     ) -> Vec<WorkspaceCompletion> {
         self.refresh_sv_analysis();
-        let rev_key = (self.sv_input_revision, self.lucid_input_revision);
+        let rev_key = (self.sv.input_revision, self.lucid_input_revision);
         let (sources, headers) = self.sv_context_sources_and_headers();
         let extra_sources = self.synthetic_lucid_globals_source();
-        if self.cached_sv_completion_revision != Some(rev_key) {
-            self.cached_sv_completion_index
+        if self.sv.completion_revision != Some(rev_key) {
+            self.sv
+                .completion_index
                 .sync(&sources, &headers, &extra_sources);
-            self.cached_sv_completion_revision = Some(rev_key);
+            self.sv.completion_revision = Some(rev_key);
         }
         let primitive_modules = self.primitive_module_names();
         let external_modules = self.lucid_modules_for_sv_completion();
 
+        let offset_usize = u32::from(offset) as usize;
+        if sv_adapter::sv_completion_uses_semantic_session(text, offset_usize) {
+            self.ensure_cached_sv_elab_session();
+        }
+        let session = self.sv.cached_elab_session();
+
         let ctx = sv_adapter::SvCompletionContext {
             file,
             text,
-            offset: u32::from(offset) as usize,
+            offset: offset_usize,
             sources: &sources,
             headers: &headers,
             extra_sources: &extra_sources,
-            defines: &self.sv_defines,
-            modules: &self.cached_sv_analysis.modules,
+            defines: &self.sv.defines,
+            modules: &self.sv.analysis.modules,
             external_modules: &external_modules,
             primitive_modules: &primitive_modules,
         };
-        sv_adapter::sv_completions_with_index(&ctx, Some(&self.cached_sv_completion_index))
-            .into_iter()
-            .map(|item| WorkspaceCompletion {
-                label: item.label,
-                kind: map_sv_completion_kind(item.kind),
-                detail: item.detail,
-                insert_text: item.insert_text,
-            })
-            .collect()
+        sv_adapter::sv_completions_with_index_and_session(
+            &ctx,
+            Some(&self.sv.completion_index),
+            session,
+        )
+        .into_iter()
+        .map(|item| WorkspaceCompletion {
+            label: item.label,
+            kind: map_sv_completion_kind(item.kind),
+            detail: item.detail,
+            insert_text: item.insert_text,
+        })
+        .collect()
     }
 
     fn lucid_modules_for_sv_completion(&self) -> Vec<sv_adapter::SvExternalModuleCompletion> {

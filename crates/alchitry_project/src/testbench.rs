@@ -1,6 +1,5 @@
 use std::path::Path;
 
-use alchitry_diagnostics::FileId;
 use lucid_syntax::{ast, parse};
 use sv_adapter::{SvDirection, SvModule, SvOptions, SvSource, analyze};
 
@@ -228,7 +227,7 @@ pub fn module_declarations_with_sv_context(
             })
             .collect(),
         Language::SystemVerilog => {
-            let target_id = FileId(u32::MAX);
+            let target_id = alchitry_diagnostics::synthetic_files::TESTBENCH_TARGET;
             let mut sources = Vec::with_capacity(extra_sv_sources.len() + 1);
             sources.push(SvSource {
                 file: target_id,

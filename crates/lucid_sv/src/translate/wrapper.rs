@@ -534,8 +534,15 @@ fn emit_dispatch_body(
     output.push_str("    generate\n");
     for (idx, (spec, cond)) in specs.iter().zip(&conditions).enumerate() {
         let keyword = if idx == 0 { "if" } else { "end else if" };
-        output.push_str(&format!("        {keyword} ({cond}) begin : gen_m{idx}\n"));
-        output.push_str(&format!("            {} u_mono (\n", spec.sv_name));
+        output.push_str(&format!(
+            "        {keyword} ({cond}) begin : {}{idx}\n",
+            alchitry_diagnostics::synthetic_files::LUCID_MONO_GEN_PREFIX
+        ));
+        output.push_str(&format!(
+            "            {} {} (\n",
+            spec.sv_name,
+            alchitry_diagnostics::synthetic_files::LUCID_MONO_INSTANCE_NAME
+        ));
         for (pidx, port) in port_sv_names.iter().enumerate() {
             output.push_str(&format!(
                 "                .{port}({port}){}\n",

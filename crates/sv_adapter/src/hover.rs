@@ -12,7 +12,7 @@ use text_size::{TextRange, TextSize};
 
 use crate::{
     SvBits, SvDirection, SvElaborationSession, SvLocalKind, SvModule, SvPort, SvSignalKind,
-    SvSource, SvSymbolKey, SvType,
+    SvSource, SvSymbolKey, SvType, syntax_util::first_ident as first_ident_text,
 };
 
 /// Formatted declaration and optional resolved/elaborated detail for SV hover.
@@ -237,110 +237,80 @@ pub fn sv_attribute_at_offset(text: &str, offset: usize) -> Option<(String, Text
         let tok = raw[i];
         if tok.kind == SyntaxKind::L_PAREN
             && prev_sig != Some(SyntaxKind::AT)
-            && i + 1 < raw.len()
-            && raw[i + 1].kind == SyntaxKind::STAR
-            && tok.end == raw[i + 1].start
+            && let Some(close_idx) = crate::syntax_util::find_attribute_close(&raw, i)
         {
-            // Find matching closing `*)`, bounded to the current statement/unit.
-            let mut close = None;
-            let mut j = i + 2;
-            while j + 1 < raw.len() {
-                if matches!(
-                    raw[j].kind,
-                    SyntaxKind::SEMICOLON
-                        | SyntaxKind::ENDMODULE_KW
-                        | SyntaxKind::ENDINTERFACE_KW
-                        | SyntaxKind::ENDPACKAGE_KW
-                        | SyntaxKind::ENDCLASS_KW
-                ) {
-                    break;
-                }
-                if raw[j].kind == SyntaxKind::STAR
-                    && raw[j + 1].kind == SyntaxKind::R_PAREN
-                    && raw[j].end == raw[j + 1].start
-                {
-                    close = Some(j);
-                    break;
-                }
-                j += 1;
-            }
-            if let Some(close_idx) = close {
-                let block_start = tok.start as usize;
-                let block_end = raw[close_idx + 1].end as usize;
-                if (block_start..=block_end).contains(&cursor) {
-                    let mut paren_depth = 0usize;
-                    let mut bracket_depth = 0usize;
-                    let mut brace_depth = 0usize;
-                    let mut current_name: Option<(String, TextRange)> = None;
-                    let mut saw_eq = false;
+            let block_start = tok.start as usize;
+            let block_end = raw[close_idx + 1].end as usize;
+            if (block_start..=block_end).contains(&cursor) {
+                let mut paren_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                let mut brace_depth = 0usize;
+                let mut current_name: Option<(String, TextRange)> = None;
+                let mut saw_eq = false;
 
-                    for inner in &raw[(i + 2)..close_idx] {
-                        if inner.kind.is_trivia() || inner.start >= inner.end {
+                for inner in &raw[(i + 2)..close_idx] {
+                    if inner.kind.is_trivia() || inner.start >= inner.end {
+                        continue;
+                    }
+                    match inner.kind {
+                        SyntaxKind::L_PAREN => paren_depth += 1,
+                        SyntaxKind::R_PAREN => paren_depth = paren_depth.saturating_sub(1),
+                        SyntaxKind::L_BRACK => bracket_depth += 1,
+                        SyntaxKind::R_BRACK => {
+                            bracket_depth = bracket_depth.saturating_sub(1);
+                        }
+                        SyntaxKind::L_BRACE => brace_depth += 1,
+                        SyntaxKind::R_BRACE => brace_depth = brace_depth.saturating_sub(1),
+                        SyntaxKind::COMMA
+                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 =>
+                        {
+                            current_name = None;
+                            saw_eq = false;
                             continue;
                         }
-                        match inner.kind {
-                            SyntaxKind::L_PAREN => paren_depth += 1,
-                            SyntaxKind::R_PAREN => paren_depth = paren_depth.saturating_sub(1),
-                            SyntaxKind::L_BRACK => bracket_depth += 1,
-                            SyntaxKind::R_BRACK => {
-                                bracket_depth = bracket_depth.saturating_sub(1);
-                            }
-                            SyntaxKind::L_BRACE => brace_depth += 1,
-                            SyntaxKind::R_BRACE => brace_depth = brace_depth.saturating_sub(1),
-                            SyntaxKind::COMMA
-                                if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 =>
-                            {
-                                current_name = None;
-                                saw_eq = false;
-                                continue;
-                            }
-                            SyntaxKind::EQ
-                                if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 =>
-                            {
-                                saw_eq = true;
-                            }
-                            _ => {}
-                        }
-
-                        if current_name.is_none()
-                            && matches!(inner.kind, SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
+                        SyntaxKind::EQ
+                            if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 =>
                         {
-                            let s = inner.start as usize;
-                            let e = inner.end as usize;
-                            if let Some(name_str) = text.get(s..e) {
-                                let trimmed = name_str.trim();
-                                let range = TextRange::new(
-                                    TextSize::from(inner.start),
-                                    TextSize::from(inner.end),
-                                );
-                                current_name = Some((trimmed.to_owned(), range));
-                            }
+                            saw_eq = true;
                         }
+                        _ => {}
+                    }
 
+                    if current_name.is_none()
+                        && matches!(inner.kind, SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
+                    {
                         let s = inner.start as usize;
                         let e = inner.end as usize;
-                        if (s..=e).contains(&cursor)
-                            && let Some((ref name, range)) = current_name
-                        {
-                            // If hovering an identifier inside an expression value (e.g. a localparam),
-                            // let normal symbol hover handle it instead of the attribute hover.
-                            if saw_eq
-                                && matches!(
-                                    inner.kind,
-                                    SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT
-                                )
-                            {
-                                return None;
-                            }
-                            return Some((name.clone(), range));
+                        if let Some(name_str) = text.get(s..e) {
+                            let trimmed = name_str.trim();
+                            let range = TextRange::new(
+                                TextSize::from(inner.start),
+                                TextSize::from(inner.end),
+                            );
+                            current_name = Some((trimmed.to_owned(), range));
                         }
                     }
-                    return None;
+
+                    let s = inner.start as usize;
+                    let e = inner.end as usize;
+                    if (s..=e).contains(&cursor)
+                        && let Some((ref name, range)) = current_name
+                    {
+                        // If hovering an identifier inside an expression value (e.g. a localparam),
+                        // let normal symbol hover handle it instead of the attribute hover.
+                        if saw_eq
+                            && matches!(inner.kind, SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
+                        {
+                            return None;
+                        }
+                        return Some((name.clone(), range));
+                    }
                 }
-                prev_sig = Some(SyntaxKind::R_PAREN);
-                i = close_idx + 2;
-                continue;
+                return None;
             }
+            prev_sig = Some(SyntaxKind::R_PAREN);
+            i = close_idx + 2;
+            continue;
         }
         if !tok.kind.is_trivia() && tok.kind != SyntaxKind::EOF {
             prev_sig = Some(tok.kind);
@@ -569,8 +539,9 @@ fn format_module_header(module_node: &SyntaxNode) -> Option<String> {
                 .map(|p| {
                     let cleaned = clean_sv_node(&p);
                     if !has_direction_prefix(&cleaned)
-                        && let Some((_, resolved)) =
-                            non_ansi_decls.iter().find(|(id, _)| id == cleaned.trim())
+                        && let Some((_, resolved)) = non_ansi_decls
+                            .iter()
+                            .find(|(id, _)| id == &crate::syntax_util::clean_text(cleaned.trim()))
                     {
                         return resolved.clone();
                     }
@@ -1220,16 +1191,6 @@ fn find_enclosing_typedef_name(tok: &astli::syntax::SyntaxToken) -> Option<Strin
             }
             last_ident
         })
-}
-
-fn first_ident_text(node: &SyntaxNode) -> Option<String> {
-    node.children_with_tokens().find_map(|el| {
-        let SyntaxElement::Token(tok) = el else {
-            return None;
-        };
-        matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
-            .then(|| tok.text().trim().to_owned())
-    })
 }
 
 fn clean_prefix_before_first_declarator(node: &SyntaxNode) -> String {

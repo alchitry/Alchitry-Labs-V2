@@ -12,7 +12,13 @@ use astli::{
     },
 };
 
-use crate::signals::is_syntactically_signed_type;
+use crate::{
+    signals::is_syntactically_signed_type,
+    syntax_util::{
+        clean_ident, clean_text, first_ident_descendant as first_ident_text,
+        last_direct_ident_token as last_ident_token,
+    },
+};
 
 /// AST-extracted declarations, symbol references, and `` `include `` directives for a
 /// Verilog/SystemVerilog component file (`.sv`, `.v`, `.svh`, `.vh`).
@@ -949,32 +955,6 @@ fn normalize_sv_text(raw: &str) -> String {
         i += ch.len_utf8();
     }
     out.trim().to_owned()
-}
-
-fn first_ident_text(node: &SyntaxNode) -> Option<String> {
-    node.descendants_with_tokens()
-        .filter_map(|el| el.into_token())
-        .find(|tok| matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT))
-        .map(|tok| clean_ident(&tok))
-        .filter(|name| !name.is_empty())
-}
-
-fn last_ident_token(node: &SyntaxNode) -> Option<SyntaxToken> {
-    node.children_with_tokens()
-        .filter_map(|el| el.into_token())
-        .filter(|tok| matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT))
-        .last()
-}
-
-fn clean_ident(tok: &SyntaxToken) -> String {
-    clean_text(tok.text())
-}
-
-fn clean_text(raw: &str) -> String {
-    raw.trim()
-        .strip_prefix('\\')
-        .unwrap_or(raw.trim())
-        .to_owned()
 }
 
 fn extract_quoted_path(text: &str) -> Option<String> {

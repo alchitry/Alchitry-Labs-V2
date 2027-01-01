@@ -76,7 +76,7 @@ pub(super) fn collect(workspace: &mut Workspace) -> Vec<SymbolOccurrence> {
         });
     }
 
-    for occurrence in &workspace.cached_sv_analysis.occurrences {
+    for occurrence in &workspace.sv.analysis.occurrences {
         let Some(file) = workspace.file(occurrence.file) else {
             continue;
         };

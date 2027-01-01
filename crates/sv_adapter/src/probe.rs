@@ -15,7 +15,10 @@ use astli::{
 };
 use text_size::{TextRange, TextSize};
 
-use crate::{enclosing_definition_name, occurrence_location, unresolved_formal_side};
+use crate::{
+    enclosing_definition_name, occurrence_location, syntax_util::clean_ident,
+    unresolved_formal_side,
+};
 
 /// Local probe target resolved inside a SystemVerilog module.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -264,11 +267,6 @@ fn sv_ident_token_at_offset(syntax: &SyntaxNode, text: &str, offset: usize) -> O
         }
     }
     found
-}
-
-fn clean_ident(token: &SyntaxToken) -> String {
-    let text = token.text().trim();
-    text.strip_prefix('\\').unwrap_or(text).to_owned()
 }
 
 enum MemberChain {

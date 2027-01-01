@@ -6,6 +6,8 @@ use astli::{
 };
 use text_size::{TextRange, TextSize};
 
+use crate::syntax_util::{first_ident, first_ident_descendant, first_ident_with_range, last_ident};
+
 /// Extracted AST anchors for a single SystemVerilog module instantiation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SvInstanceEditInfo {
@@ -574,48 +576,6 @@ fn trimmed_node_range(node: &SyntaxNode) -> TextRange {
         (Some(s), Some(e)) if s <= e => TextRange::new(s, e),
         _ => node.text_range(),
     }
-}
-
-fn first_ident(node: &SyntaxNode) -> Option<String> {
-    node.children_with_tokens().find_map(|el| {
-        let SyntaxElement::Token(tok) = el else {
-            return None;
-        };
-        matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
-            .then(|| tok.text().trim().to_owned())
-    })
-}
-
-fn first_ident_descendant(node: &SyntaxNode) -> Option<String> {
-    node.descendants_with_tokens().find_map(|el| {
-        let SyntaxElement::Token(tok) = el else {
-            return None;
-        };
-        matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
-            .then(|| tok.text().trim().to_owned())
-    })
-}
-
-fn last_ident(node: &SyntaxNode) -> Option<String> {
-    let mut found = None;
-    for el in node.children_with_tokens() {
-        if let SyntaxElement::Token(tok) = el
-            && matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
-        {
-            found = Some(tok.text().trim().to_owned());
-        }
-    }
-    found
-}
-
-fn first_ident_with_range(node: &SyntaxNode) -> Option<(String, TextRange)> {
-    node.children_with_tokens().find_map(|el| {
-        let SyntaxElement::Token(tok) = el else {
-            return None;
-        };
-        matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
-            .then(|| (tok.text().trim().to_owned(), tok.text_range()))
-    })
 }
 
 #[cfg(test)]

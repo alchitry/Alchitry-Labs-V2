@@ -422,7 +422,8 @@ impl Workspace {
 
     fn sv_target_port_names(&self, module_name: &str) -> Vec<String> {
         if let Some(sv_mod) = self
-            .cached_sv_analysis
+            .sv
+            .analysis
             .modules
             .iter()
             .find(|m| m.name == module_name)
@@ -453,7 +454,8 @@ impl Workspace {
 
     fn sv_target_param_names(&self, module_name: &str) -> Vec<String> {
         if let Some(sv_mod) = self
-            .cached_sv_analysis
+            .sv
+            .analysis
             .modules
             .iter()
             .find(|m| m.name == module_name)
@@ -486,7 +488,8 @@ impl Workspace {
 
     fn all_sv_and_lucid_module_names(&self) -> Vec<String> {
         let mut names: Vec<String> = self
-            .cached_sv_analysis
+            .sv
+            .analysis
             .modules
             .iter()
             .map(|m| m.name.clone())

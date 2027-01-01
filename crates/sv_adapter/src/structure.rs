@@ -8,14 +8,17 @@ use std::{
 use astli::{
     parse::SyntaxTree,
     syntax::{
-        SyntaxElement, SyntaxKind, SyntaxNode, SyntaxToken,
+        SyntaxElement, SyntaxKind, SyntaxNode,
         ast::{self, AstNode},
         tokenize,
     },
 };
 use text_size::{TextRange, TextSize};
 
-use crate::{SvElaborationSession, SvSource};
+use crate::{
+    SvElaborationSession, SvSource,
+    syntax_util::{block_label, clean_ident, last_direct_ident_token as last_ident_token},
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SvModuleSummary {
@@ -987,37 +990,6 @@ fn var_decl_signal_kind(node: &SyntaxNode) -> &'static str {
     "Logic"
 }
 
-fn block_label(block: &SyntaxNode) -> Option<String> {
-    let mut saw_begin = false;
-    let mut saw_colon = false;
-    for el in block.children_with_tokens() {
-        let SyntaxElement::Token(tok) = el else {
-            continue;
-        };
-        if tok.kind().is_trivia() {
-            continue;
-        }
-        if !saw_begin {
-            if tok.kind() == SyntaxKind::BEGIN_KW {
-                saw_begin = true;
-            }
-            continue;
-        }
-        if !saw_colon {
-            if tok.kind() == SyntaxKind::COLON {
-                saw_colon = true;
-                continue;
-            }
-            return None;
-        }
-        if matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT) {
-            return Some(clean_ident(&tok));
-        }
-        return None;
-    }
-    None
-}
-
 fn collect_node_cdc_attrs(
     node: &SyntaxNode,
     target: AttrTarget,
@@ -1416,13 +1388,6 @@ fn resolve_cdc_constraints(
     out
 }
 
-fn last_ident_token(node: &SyntaxNode) -> Option<SyntaxToken> {
-    node.children_with_tokens()
-        .filter_map(|el| el.into_token())
-        .filter(|tok| matches!(tok.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT))
-        .last()
-}
-
 fn convert_range(range: TextRange) -> TextRange {
     TextRange::new(
         TextSize::from(u32::from(range.start())),
@@ -1430,18 +1395,8 @@ fn convert_range(range: TextRange) -> TextRange {
     )
 }
 
-fn clean_ident(token: &SyntaxToken) -> String {
-    let text = token.text().trim();
-    text.strip_prefix('\\').unwrap_or(text).to_owned()
-}
-
 fn type_ref_name(type_ref: &ast::TypeRef) -> Option<String> {
-    let token = type_ref
-        .syntax()
-        .descendants_with_tokens()
-        .filter_map(|element| element.into_token())
-        .find(|token| matches!(token.kind(), SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT))?;
-    Some(clean_ident(&token))
+    crate::syntax_util::first_ident_descendant(type_ref.syntax())
 }
 
 fn dimension_strings(dims: impl Iterator<Item = ast::Dimension>) -> Vec<String> {

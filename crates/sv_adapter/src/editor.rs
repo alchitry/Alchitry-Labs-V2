@@ -1,6 +1,8 @@
 use std::ops::Range as ByteRange;
 
-use astli::syntax::{SyntaxKind, Token, tokenize};
+use astli::syntax::{SyntaxKind, tokenize};
+
+use crate::syntax_util::{SvScopeEvent, SvScopeKind, SvTokenScanner, find_attribute_close};
 
 /// A single highlighted SystemVerilog token span and theme capture name.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,48 +111,6 @@ pub fn sv_highlight_tokens(text: &str) -> Vec<SvHighlightToken> {
     }
 
     out
-}
-
-fn find_attribute_close(tokens: &[Token], open_paren_idx: usize) -> Option<usize> {
-    let open_paren = tokens.get(open_paren_idx)?;
-    let open_star = tokens.get(open_paren_idx + 1)?;
-    if open_paren.kind != SyntaxKind::L_PAREN
-        || open_star.kind != SyntaxKind::STAR
-        || open_paren.end != open_star.start
-    {
-        return None;
-    }
-    // Reject `(*)` immediately (wildcards like `@(*)` or bare `(*)`).
-    if let Some(next) = tokens.get(open_paren_idx + 2)
-        && next.kind == SyntaxKind::R_PAREN
-        && open_star.end == next.start
-    {
-        return None;
-    }
-    let mut j = open_paren_idx + 2;
-    while j + 1 < tokens.len() {
-        let cur = tokens[j];
-        let next = tokens[j + 1];
-        if cur.kind == SyntaxKind::STAR && next.kind == SyntaxKind::R_PAREN && cur.end == next.start
-        {
-            return Some(j);
-        }
-        // Stop searching if we hit a statement terminator or design-unit end so
-        // an unclosed `(*` while editing does not consume the rest of the file.
-        if matches!(
-            cur.kind,
-            SyntaxKind::SEMICOLON
-                | SyntaxKind::ENDMODULE_KW
-                | SyntaxKind::ENDINTERFACE_KW
-                | SyntaxKind::ENDPACKAGE_KW
-                | SyntaxKind::ENDCLASS_KW
-                | SyntaxKind::EOF
-        ) {
-            return None;
-        }
-        j += 1;
-    }
-    None
 }
 
 fn sv_token_capture(kind: SyntaxKind) -> Option<&'static str> {
@@ -293,32 +253,9 @@ fn sv_token_capture(kind: SyntaxKind) -> Option<&'static str> {
 /// `virtual interface`, `disable/wait fork`, and `default clocking` references so they
 /// never corrupt fold nesting.
 pub fn sv_fold_ranges(text: &str) -> Vec<(usize, usize)> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum SvFoldKind {
-        Brace,
-        Paren,
-        Begin,
-        Module,
-        Interface,
-        Package,
-        Class,
-        Program,
-        Clocking,
-        Property,
-        Sequence,
-        Specify,
-        Covergroup,
-        Function,
-        Task,
-        Generate,
-        Case,
-        Fork,
-        Ifdef,
-    }
-
     let starts = line_starts(text);
     let raw = tokenize(text);
-    let mut stack: Vec<(SvFoldKind, usize)> = Vec::new();
+    let mut stack: Vec<(SvScopeKind, usize)> = Vec::new();
     let mut folds: Vec<(usize, usize)> = Vec::new();
 
     // Collect significant token indices so lookbehind/lookahead skips trivia cleanly.
@@ -341,226 +278,30 @@ pub fn sv_fold_ranges(text: &str) -> Vec<(usize, usize)> {
         }
     }
 
-    let mut in_prototype = false;
-    let mut prototype_paren_depth = 0usize;
-
-    let close_fold = |stack: &mut Vec<(SvFoldKind, usize)>,
-                      target: SvFoldKind,
-                      end_line: usize,
-                      folds: &mut Vec<(usize, usize)>| {
-        if let Some(pos) = stack.iter().rposition(|(kind, _)| *kind == target) {
-            let (_, start_line) = stack.remove(pos);
-            if end_line.saturating_sub(start_line) >= 2 {
-                folds.push((start_line, end_line));
-            }
-        }
-    };
-
+    let mut scanner = SvTokenScanner::new();
     for (sig_pos, &raw_idx) in sig_indices.iter().enumerate() {
         let tok = raw[raw_idx];
         let line = line_for_offset(&starts, tok.start as usize);
         let prev_kind = sig_pos.checked_sub(1).map(|p| raw[sig_indices[p]].kind);
         let next_kind = sig_indices.get(sig_pos + 1).map(|&idx| raw[idx].kind);
         let next2_kind = sig_indices.get(sig_pos + 2).map(|&idx| raw[idx].kind);
+        let tok_text = if tok.kind == SyntaxKind::TICK_IDENT {
+            tok.text(text)
+        } else {
+            ""
+        };
 
-        // Track statement-scoped prototype modifiers: `extern`, `pure`, `typedef`,
-        // and DPI `import "DPI-C" ...` / `export "DPI-C" ...`.
-        if in_prototype {
-            match tok.kind {
-                SyntaxKind::L_PAREN => {
-                    prototype_paren_depth += 1;
-                    stack.push((SvFoldKind::Paren, line));
-                    continue;
-                }
-                SyntaxKind::R_PAREN => {
-                    prototype_paren_depth = prototype_paren_depth.saturating_sub(1);
-                    close_fold(&mut stack, SvFoldKind::Paren, line, &mut folds);
-                    continue;
-                }
-                SyntaxKind::L_BRACE | SyntaxKind::APOSTROPHE_L_BRACE => {
-                    stack.push((SvFoldKind::Brace, line));
-                    continue;
-                }
-                SyntaxKind::R_BRACE => {
-                    close_fold(&mut stack, SvFoldKind::Brace, line, &mut folds);
-                    continue;
-                }
-                SyntaxKind::SEMICOLON if prototype_paren_depth == 0 => {
-                    in_prototype = false;
-                    continue;
-                }
-                _ => continue,
-            }
-        }
-
-        match tok.kind {
-            SyntaxKind::EXTERN_KW | SyntaxKind::PURE_KW | SyntaxKind::TYPEDEF_KW => {
-                in_prototype = true;
-                prototype_paren_depth = 0;
-            }
-            SyntaxKind::IMPORT_KW | SyntaxKind::EXPORT_KW
-                if next_kind == Some(SyntaxKind::STRING_LITERAL) =>
-            {
-                // DPI-C / DPI import/export function or task prototype.
-                in_prototype = true;
-                prototype_paren_depth = 0;
-            }
-            SyntaxKind::L_BRACE | SyntaxKind::APOSTROPHE_L_BRACE => {
-                stack.push((SvFoldKind::Brace, line));
-            }
-            SyntaxKind::R_BRACE => {
-                close_fold(&mut stack, SvFoldKind::Brace, line, &mut folds);
-            }
-            SyntaxKind::L_PAREN => {
-                stack.push((SvFoldKind::Paren, line));
-            }
-            SyntaxKind::R_PAREN => {
-                close_fold(&mut stack, SvFoldKind::Paren, line, &mut folds);
-            }
-            SyntaxKind::BEGIN_KW => stack.push((SvFoldKind::Begin, line)),
-            SyntaxKind::END_KW => close_fold(&mut stack, SvFoldKind::Begin, line, &mut folds),
-            SyntaxKind::MODULE_KW | SyntaxKind::MACROMODULE_KW => {
-                stack.push((SvFoldKind::Module, line));
-            }
-            SyntaxKind::ENDMODULE_KW => {
-                close_fold(&mut stack, SvFoldKind::Module, line, &mut folds);
-            }
-            SyntaxKind::INTERFACE_KW => {
-                // Skip `interface class` (closed by `endclass`), `virtual interface` variables,
-                // and generic interface ports (`interface bus`, `interface.mp bus`).
-                let in_paren = stack.iter().any(|(kind, _)| *kind == SvFoldKind::Paren);
-                if !in_paren
-                    && next_kind != Some(SyntaxKind::CLASS_KW)
-                    && next_kind != Some(SyntaxKind::DOT)
-                    && prev_kind != Some(SyntaxKind::VIRTUAL_KW)
-                {
-                    stack.push((SvFoldKind::Interface, line));
+        match scanner.step(prev_kind, tok.kind, tok_text, next_kind, next2_kind) {
+            Some(SvScopeEvent::Open(kind)) => stack.push((kind, line)),
+            Some(SvScopeEvent::Close(target)) => {
+                if let Some(pos) = stack.iter().rposition(|(kind, _)| *kind == target) {
+                    let (_, start_line) = stack.remove(pos);
+                    if line.saturating_sub(start_line) >= 2 {
+                        folds.push((start_line, line));
+                    }
                 }
             }
-            SyntaxKind::ENDINTERFACE_KW => {
-                close_fold(&mut stack, SvFoldKind::Interface, line, &mut folds);
-            }
-            SyntaxKind::PACKAGE_KW => stack.push((SvFoldKind::Package, line)),
-            SyntaxKind::ENDPACKAGE_KW => {
-                close_fold(&mut stack, SvFoldKind::Package, line, &mut folds);
-            }
-            SyntaxKind::CLASS_KW => stack.push((SvFoldKind::Class, line)),
-            SyntaxKind::ENDCLASS_KW => {
-                close_fold(&mut stack, SvFoldKind::Class, line, &mut folds);
-            }
-            SyntaxKind::PROGRAM_KW => stack.push((SvFoldKind::Program, line)),
-            SyntaxKind::ENDPROGRAM_KW => {
-                close_fold(&mut stack, SvFoldKind::Program, line, &mut folds);
-            }
-            SyntaxKind::CLOCKING_KW => {
-                // Skip `default clocking cb;`, `default clocking \cb ;`, and `default clocking;`.
-                let is_default_ref = prev_kind == Some(SyntaxKind::DEFAULT_KW)
-                    && (next_kind == Some(SyntaxKind::SEMICOLON)
-                        || (matches!(
-                            next_kind,
-                            Some(SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT)
-                        ) && next2_kind == Some(SyntaxKind::SEMICOLON)));
-                if !is_default_ref {
-                    stack.push((SvFoldKind::Clocking, line));
-                }
-            }
-            SyntaxKind::ENDCLOCKING_KW => {
-                close_fold(&mut stack, SvFoldKind::Clocking, line, &mut folds);
-            }
-            SyntaxKind::PROPERTY_KW => {
-                if !matches!(
-                    prev_kind,
-                    Some(
-                        SyntaxKind::ASSERT_KW
-                            | SyntaxKind::ASSUME_KW
-                            | SyntaxKind::COVER_KW
-                            | SyntaxKind::RESTRICT_KW
-                            | SyntaxKind::EXPECT_KW
-                    )
-                ) {
-                    stack.push((SvFoldKind::Property, line));
-                }
-            }
-            SyntaxKind::ENDPROPERTY_KW => {
-                close_fold(&mut stack, SvFoldKind::Property, line, &mut folds);
-            }
-            SyntaxKind::SEQUENCE_KW => {
-                if !matches!(
-                    prev_kind,
-                    Some(
-                        SyntaxKind::ASSERT_KW
-                            | SyntaxKind::ASSUME_KW
-                            | SyntaxKind::COVER_KW
-                            | SyntaxKind::RESTRICT_KW
-                            | SyntaxKind::EXPECT_KW
-                    )
-                ) {
-                    stack.push((SvFoldKind::Sequence, line));
-                }
-            }
-            SyntaxKind::ENDSEQUENCE_KW => {
-                close_fold(&mut stack, SvFoldKind::Sequence, line, &mut folds);
-            }
-            SyntaxKind::SPECIFY_KW => stack.push((SvFoldKind::Specify, line)),
-            SyntaxKind::ENDSPECIFY_KW => {
-                close_fold(&mut stack, SvFoldKind::Specify, line, &mut folds);
-            }
-            SyntaxKind::COVERGROUP_KW => stack.push((SvFoldKind::Covergroup, line)),
-            SyntaxKind::ENDGROUP_KW => {
-                close_fold(&mut stack, SvFoldKind::Covergroup, line, &mut folds);
-            }
-            SyntaxKind::FUNCTION_KW => {
-                if !matches!(
-                    prev_kind,
-                    Some(SyntaxKind::IMPORT_KW | SyntaxKind::EXPORT_KW)
-                ) {
-                    stack.push((SvFoldKind::Function, line));
-                }
-            }
-            SyntaxKind::ENDFUNCTION_KW => {
-                close_fold(&mut stack, SvFoldKind::Function, line, &mut folds);
-            }
-            SyntaxKind::TASK_KW => {
-                if !matches!(
-                    prev_kind,
-                    Some(SyntaxKind::IMPORT_KW | SyntaxKind::EXPORT_KW)
-                ) {
-                    stack.push((SvFoldKind::Task, line));
-                }
-            }
-            SyntaxKind::ENDTASK_KW => {
-                close_fold(&mut stack, SvFoldKind::Task, line, &mut folds);
-            }
-            SyntaxKind::GENERATE_KW => stack.push((SvFoldKind::Generate, line)),
-            SyntaxKind::ENDGENERATE_KW => {
-                close_fold(&mut stack, SvFoldKind::Generate, line, &mut folds);
-            }
-            SyntaxKind::CASE_KW
-            | SyntaxKind::CASEZ_KW
-            | SyntaxKind::CASEX_KW
-            | SyntaxKind::RANDCASE_KW => {
-                stack.push((SvFoldKind::Case, line));
-            }
-            SyntaxKind::ENDCASE_KW => {
-                close_fold(&mut stack, SvFoldKind::Case, line, &mut folds);
-            }
-            SyntaxKind::FORK_KW => {
-                if !matches!(
-                    prev_kind,
-                    Some(SyntaxKind::DISABLE_KW | SyntaxKind::WAIT_KW)
-                ) {
-                    stack.push((SvFoldKind::Fork, line));
-                }
-            }
-            SyntaxKind::JOIN_KW | SyntaxKind::JOIN_ANY_KW | SyntaxKind::JOIN_NONE_KW => {
-                close_fold(&mut stack, SvFoldKind::Fork, line, &mut folds);
-            }
-            SyntaxKind::TICK_IDENT => match tok.text(text) {
-                "`ifdef" | "`ifndef" => stack.push((SvFoldKind::Ifdef, line)),
-                "`endif" => close_fold(&mut stack, SvFoldKind::Ifdef, line, &mut folds),
-                _ => {}
-            },
-            _ => {}
+            None => {}
         }
     }
 

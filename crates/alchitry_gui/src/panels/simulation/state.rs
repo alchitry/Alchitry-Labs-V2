@@ -2082,7 +2082,8 @@ def helper():
     #[test]
     fn testbench_promoted_dut_group_visible_under_default_ports_filter() {
         let wave = LoadedWaveform {
-            duration_ps: 100,
+            start_time_ps: 0,
+            end_time_ps: 100,
             clock_period_ps: None,
             clock_rising_edges_ps: Vec::new(),
             groups: vec![

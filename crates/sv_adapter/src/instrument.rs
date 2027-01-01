@@ -29,7 +29,7 @@ use astli::{
 };
 use text_size::TextRange;
 
-use crate::{OverlayReader, SvSource};
+use crate::{OverlayReader, SvSource, syntax_util::clean_ident};
 
 /// One staged `.sv`/`.v` file participating in build-time instrumentation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -390,7 +390,7 @@ impl ElabContext {
         else {
             return None;
         };
-        if !block_name.starts_with("gen_m") || children.len() != 1 {
+        if !block_name.starts_with(crate::LUCID_MONO_GEN_PREFIX) || children.len() != 1 {
             return None;
         }
         let ChildEntry {
@@ -405,7 +405,7 @@ impl ElabContext {
         else {
             return None;
         };
-        if inst_name.as_ref() != "u_mono" {
+        if inst_name.as_ref() != crate::LUCID_MONO_INSTANCE_NAME {
             return None;
         }
         Some((definition.to_string(), *inner_body))
@@ -2073,11 +2073,6 @@ fn split_positional_arg_slots(text: &str, arg_list: &ast::ArgList) -> Vec<String
     }
     slots.push(text[cur_start..end].trim().to_owned());
     slots
-}
-
-fn clean_ident(token: &SyntaxToken) -> String {
-    let text = token.text().trim();
-    text.strip_prefix('\\').unwrap_or(text).to_owned()
 }
 
 #[cfg(test)]

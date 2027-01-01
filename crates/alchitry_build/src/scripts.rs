@@ -50,6 +50,7 @@ pub(super) fn vivado_script(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn vivado_script_with_options(
     board: Board,
@@ -62,6 +63,25 @@ pub(super) fn vivado_script_with_options(
     xci_files: &[std::path::PathBuf],
     options: VivadoScriptOptions,
 ) -> String {
+    let spec = crate::compile_spec::HdlCompileSpec::new(
+        top,
+        source_directory,
+        source_files,
+        include_dirs,
+        defines,
+    );
+    vivado_script_for_spec(board, &spec, constraint_directory, xci_files, options)
+}
+
+pub(super) fn vivado_script_for_spec(
+    board: Board,
+    spec: &crate::compile_spec::HdlCompileSpec,
+    constraint_directory: &Path,
+    xci_files: &[std::path::PathBuf],
+    options: VivadoScriptOptions,
+) -> String {
+    let top = spec.top.as_str();
+    let source_directory = spec.source_directory.as_path();
     let project_directory = source_directory.parent().unwrap_or(source_directory);
     // Non-project (in-memory) flow: IP cores must be generated and synthesized
     // out-of-context with `synth_ip` before `synth_design` can link them.
@@ -74,14 +94,8 @@ pub(super) fn vivado_script_with_options(
         board.fpga_part()
     ));
 
-    let hdl_sources: Vec<std::path::PathBuf> = source_files
-        .iter()
-        .filter(|path| is_hdl_source(path))
-        .cloned()
-        .collect();
-    let ordered_sources = sv_adapter::order_sv_source_paths(&hdl_sources);
-    for source in &ordered_sources {
-        let use_sv = should_read_as_systemverilog(source, source_directory, include_dirs);
+    for source in &spec.hdl_sources {
+        let use_sv = should_read_as_systemverilog(source, source_directory, &spec.include_dirs);
         if use_sv {
             script.push_str(&format!("read_verilog -sv {}\n", tcl_list(source)));
         } else {
@@ -149,29 +163,16 @@ pub(super) fn vivado_script_with_options(
     let dcp_file = tcl(&project_directory.join("routed.dcp"));
     let bit_file = tcl(&project_directory.join("alchitry.bit"));
 
-    let mut unique_include_dirs = Vec::new();
-    push_unique_path(&mut unique_include_dirs, source_directory);
-    for dir in include_dirs {
-        push_unique_path(&mut unique_include_dirs, dir);
-    }
-    let include_dirs_tcl = unique_include_dirs
+    let include_dirs_tcl = spec
+        .include_dirs
         .iter()
         .map(|dir| tcl(dir))
         .collect::<Vec<_>>()
         .join(" ");
 
     let mut define_args = String::new();
-    for (key, value) in defines {
-        let key = key.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let value = value.trim();
-        let entry = if value.is_empty() {
-            key.to_owned()
-        } else {
-            format!("{key}={value}")
-        };
+    for (key, value) in &spec.defines {
+        let entry = crate::compile_spec::format_define(key, value);
         define_args.push_str(" -verilog_define ");
         define_args.push_str(&tcl_text(&entry));
     }
@@ -253,6 +254,7 @@ pub(super) fn vivado_script_with_options(
     script
 }
 
+#[cfg(test)]
 pub(super) fn icecube_project(
     board: Board,
     top: &str,
@@ -264,18 +266,33 @@ pub(super) fn icecube_project(
     let build_directory = constraint_directory
         .parent()
         .unwrap_or(constraint_directory);
+    let default_source_dir = build_directory.join(alchitry_project::SOURCE_DIR);
+    let spec = crate::compile_spec::HdlCompileSpec::new(
+        top,
+        default_source_dir,
+        source_files,
+        include_dirs,
+        defines,
+    );
+    icecube_project_for_spec(board, &spec, constraint_directory)
+}
+
+pub(super) fn icecube_project_for_spec(
+    board: Board,
+    spec: &crate::compile_spec::HdlCompileSpec,
+    constraint_directory: &Path,
+) -> String {
+    let top = spec.top.as_str();
+    let build_directory = constraint_directory
+        .parent()
+        .unwrap_or(constraint_directory);
     let mut project = String::from("#project files\n");
     // Compile `lucid_globals.sv` first, followed by user SV packages in dependency order,
     // followed by the remaining Verilog/SystemVerilog modules.
-    let hdl_sources: Vec<std::path::PathBuf> = source_files
-        .iter()
-        .filter(|path| is_hdl_source(path))
-        .cloned()
-        .collect();
-    for source in sv_adapter::order_sv_source_paths(&hdl_sources) {
+    for source in &spec.hdl_sources {
         project.push_str(&format!(
             "add_file -verilog -lib work {}\n",
-            synplify_quote(&relative_or_full(&source, build_directory))
+            synplify_quote(&relative_or_full(source, build_directory))
         ));
     }
     let constraint_files = constraint_files(constraint_directory, &["sdc"]);
@@ -295,36 +312,23 @@ pub(super) fn icecube_project(
         }
     }
 
-    let mut synplify_include_dirs = Vec::new();
-    let default_source_dir = build_directory.join(alchitry_project::SOURCE_DIR);
-    push_unique_path(&mut synplify_include_dirs, &default_source_dir);
-    for dir in include_dirs {
-        push_unique_path(&mut synplify_include_dirs, dir);
-    }
-    let include_path_value = synplify_include_dirs
+    let include_path_value = spec
+        .include_dirs
         .iter()
         .map(|dir| sanitize_path(&relative_or_full(dir, build_directory)))
         .collect::<Vec<_>>()
         .join(";");
 
     let hdl_define_line = {
-        let entries: Vec<String> = defines
+        let entries: Vec<String> = spec
+            .defines
             .iter()
-            .filter_map(|(key, value)| {
-                let key = key.trim();
-                if key.is_empty() {
-                    return None;
-                }
-                let value = value.trim();
-                let entry = if value.is_empty() {
-                    key.to_owned()
-                } else {
-                    format!("{key}={value}")
-                };
+            .map(|(key, value)| {
+                let entry = crate::compile_spec::format_define(key, value);
                 if entry.chars().any(char::is_whitespace) {
-                    Some(format!("{{{entry}}}"))
+                    format!("{{{entry}}}")
                 } else {
-                    Some(entry)
+                    entry
                 }
             })
             .collect();
@@ -378,14 +382,6 @@ pub(super) fn icecube_project(
         board.ice_package().unwrap_or("CB132"),
     ));
     project
-}
-
-fn is_hdl_source(path: &Path) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("v") || extension.eq_ignore_ascii_case("sv")
-        })
 }
 
 fn should_read_as_systemverilog(
@@ -497,16 +493,6 @@ fn extract_verilog_include_paths(text: &str) -> Vec<String> {
         }
     }
     includes
-}
-
-fn push_unique_path(list: &mut Vec<std::path::PathBuf>, candidate: &Path) {
-    let candidate_key = sanitize_path(candidate);
-    if !list
-        .iter()
-        .any(|existing| sanitize_path(existing) == candidate_key)
-    {
-        list.push(candidate.to_path_buf());
-    }
 }
 
 pub(super) fn icecube_pcf_list(directory: &Path, constraint_directory: &Path) -> Option<String> {

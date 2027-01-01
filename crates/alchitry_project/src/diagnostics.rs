@@ -44,7 +44,8 @@ impl Workspace {
         let lucid_diagnostics = project_diagnostics(&self.db, self.project);
         let mut diagnostics = lucid_diagnostics;
         diagnostics.extend(
-            self.cached_sv_analysis
+            self.sv
+                .analysis
                 .diagnostics
                 .iter()
                 .filter(|diagnostic| {
@@ -170,7 +171,7 @@ impl Workspace {
             .iter()
             .map(|(name, file, range)| (name.clone(), (*file, *range)))
             .collect::<HashMap<_, _>>();
-        for occurrence in &self.cached_sv_analysis.occurrences {
+        for occurrence in &self.sv.analysis.occurrences {
             if !occurrence.decl {
                 continue;
             }
@@ -195,7 +196,8 @@ impl Workspace {
             index.module(&interface.interface.name),
             Some(ModuleRef::External(_))
         ) && let Some(sv_module) = self
-            .cached_sv_analysis
+            .sv
+            .analysis
             .modules
             .iter()
             .find(|module| module.name == interface.interface.name)

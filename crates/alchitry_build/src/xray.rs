@@ -6,7 +6,6 @@ use std::{
 };
 
 use alchitry_boards::Board;
-use alchitry_project::SOURCE_DIR;
 use alchitry_toolchain::{
     Platform, Profile, Tool, Toolchain, process, require, supported_profiles,
 };
@@ -52,8 +51,8 @@ pub(crate) fn build(
         detail: format!("{error}. Install the Artix7 profile in Settings > External Tools."),
     })?;
 
-    let inputs = source_files(&prepared.source_directory)?;
-    if inputs.is_empty() {
+    let compile_spec = crate::compile_spec::HdlCompileSpec::from_prepared(prepared)?;
+    if compile_spec.hdl_sources.is_empty() {
         return Err(BuildError::MissingTool {
             tool: "SystemVerilog sources".to_owned(),
             detail: format!(
@@ -98,13 +97,7 @@ pub(crate) fn build(
     let script_path = prepared.directory.join("yosys.ys");
     fs::write(
         &script_path,
-        yosys_script(
-            &prepared.sv_top,
-            &inputs,
-            &prepared.directory,
-            &prepared.include_dirs,
-            &prepared.defines,
-        ),
+        compile_spec.yosys_xilinx_script(&prepared.directory),
     )?;
 
     output("Starting Yosys (slang, Xilinx 7-series)...");
@@ -293,101 +286,6 @@ fn remove_stale_vivado_reports(directory: &Path) -> Result<(), std::io::Error> {
         }
     }
     Ok(())
-}
-
-fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("v") || extension.eq_ignore_ascii_case("sv")
-            })
-        {
-            files.push(path);
-        }
-    }
-    Ok(sv_adapter::order_sv_source_paths(&files))
-}
-
-fn yosys_script(
-    top: &str,
-    inputs: &[PathBuf],
-    build_directory: &Path,
-    include_dirs: &[PathBuf],
-    defines: &[(String, String)],
-) -> String {
-    // Pass `--target xilinx` so `read_slang` loads Yosys's Xilinx 7-series
-    // primitive libraries (`+/xilinx/cells_sim.v` and `+/xilinx/cells_xtra.v`)
-    // directly into Slang's blackbox library with their parameter declarations
-    // intact (e.g. `BSCANE2`'s `JTAG_CHAIN`). Pre-loading them via
-    // `read_verilog -lib` imports parameterless RTLIL blackboxes into Slang
-    // and rejects parameterized primitive instantiations.
-    let mut script = format!("read_slang --target xilinx -top {top} -I {SOURCE_DIR}");
-    let mut seen_includes = vec![SOURCE_DIR.to_owned()];
-    for dir in include_dirs {
-        let rel = dir.strip_prefix(build_directory).unwrap_or(dir);
-        let formatted = rel.to_string_lossy().replace('\\', "/");
-        if !formatted.is_empty() && !seen_includes.iter().any(|existing| existing == &formatted) {
-            seen_includes.push(formatted.clone());
-            script.push_str(" -I ");
-            script.push_str(&yosys_arg(&formatted));
-        }
-    }
-    for (key, value) in defines {
-        let key = key.trim();
-        if key.is_empty() {
-            continue;
-        }
-        let value = value.trim();
-        script.push_str(" -D ");
-        if value.is_empty() {
-            script.push_str(&yosys_arg(key));
-        } else {
-            script.push_str(&yosys_arg(&format!("{key}={value}")));
-        }
-    }
-    for input in inputs {
-        let rel = format!(
-            "{SOURCE_DIR}/{}",
-            input.file_name().unwrap_or_default().to_string_lossy()
-        );
-        script.push(' ');
-        script.push_str(&yosys_arg(&rel));
-    }
-    script.push_str("\nsynth_xilinx -top ");
-    script.push_str(top);
-    script.push_str(" -flatten -arch xc7\nwrite_json alchitry.json\n");
-    script
-}
-
-fn yosys_arg(value: &str) -> String {
-    let sanitized: String = value
-        .chars()
-        .map(|ch| if matches!(ch, '\r' | '\n') { ' ' } else { ch })
-        .collect();
-    let needs_quotes = sanitized.is_empty()
-        || sanitized
-            .chars()
-            .any(|ch| ch.is_whitespace() || matches!(ch, '\'' | '"' | ';' | '#' | '\\'));
-    if !needs_quotes {
-        return sanitized;
-    }
-    let mut out = String::with_capacity(sanitized.len() + 2);
-    out.push('"');
-    for ch in sanitized.chars() {
-        match ch {
-            '\\' | '"' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('"');
-    out
 }
 
 fn merged_xdc(directory: &Path) -> Result<String, std::io::Error> {
@@ -585,7 +483,7 @@ mod tests {
 
     use super::{
         chipdb_path, merged_xdc, nextpnr_args, remove_stale_vivado_reports, sanitize_xdc,
-        source_files, unbrace_single_tokens, yosys_script,
+        unbrace_single_tokens,
     };
 
     struct TempDir(PathBuf);
@@ -628,13 +526,13 @@ mod tests {
 
     #[test]
     fn yosys_script_synthesizes_xilinx_and_writes_json() {
-        let script = yosys_script(
+        let spec = crate::compile_spec::HdlCompileSpec::from_ordered(
             "hello_top",
-            &[
+            PathBuf::from("/build/source"),
+            vec![
                 PathBuf::from("top.sv"),
                 PathBuf::from("module with space.sv"),
             ],
-            Path::new("/build"),
             &[
                 PathBuf::from("/build/source"),
                 PathBuf::from("/build/source/inc"),
@@ -644,6 +542,7 @@ mod tests {
                 ("INIT_VAL".to_owned(), "8'h5A".to_owned()),
             ],
         );
+        let script = spec.yosys_xilinx_script(Path::new("/build"));
         assert!(script.starts_with(
             "read_slang --target xilinx -top hello_top -I source -I source/inc -D TARGET_XC7=1 -D \"INIT_VAL=8'h5A\" source/top.sv"
         ));
@@ -742,7 +641,7 @@ mod tests {
         for name in ["z.sv", "a.v", "B.SV", "ignored.luc", "readme.md"] {
             fs::write(temp.path().join(name), "").unwrap();
         }
-        let names: Vec<_> = source_files(temp.path())
+        let names: Vec<_> = crate::compile_spec::discover_hdl_sources(temp.path())
             .unwrap()
             .into_iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())

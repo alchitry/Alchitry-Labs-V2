@@ -193,19 +193,13 @@ impl Workspace {
                         if needs_elab {
                             self.ensure_cached_sv_elab_session();
                         }
-                        let session = needs_elab
-                            .then(|| {
-                                self.cached_sv_elab_session
-                                    .as_ref()
-                                    .and_then(|(_, _, sess)| sess.as_ref())
-                            })
-                            .flatten();
+                        let session = needs_elab.then(|| self.sv.cached_elab_session()).flatten();
                         if let Some(sv_decl) = sv_adapter::format_sv_declaration_hover_with_session(
                             &decl_path,
                             &decl_text,
                             decl.range,
                             &sv_key,
-                            &self.cached_sv_analysis.modules,
+                            &self.sv.analysis.modules,
                             session,
                         ) {
                             return Some(HoverDeclaration {
@@ -472,313 +466,22 @@ const LUCID_FUNCTIONS: &[FunctionInfo] = &[
     },
 ];
 
-const SYSTEMVERILOG_FUNCTIONS: &[FunctionInfo] = &[
-    FunctionInfo {
-        name: "$clog2",
-        signature: "$clog2(expr)",
-        description: "Returns the ceiling of the base-2 logarithm of expr.",
-        arguments: "expr — an integer expression.",
-    },
-    FunctionInfo {
-        name: "$bits",
-        signature: "$bits(expr)",
-        description: "Returns the number of bits required to store expr.",
-        arguments: "expr — a type or expression.",
-    },
-    FunctionInfo {
-        name: "$size",
-        signature: "$size(array, dimension)",
-        description: "Returns the number of elements in an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$signed",
-        signature: "$signed(expr)",
-        description: "Returns expr interpreted as a signed value.",
-        arguments: "expr — a packed value.",
-    },
-    FunctionInfo {
-        name: "$unsigned",
-        signature: "$unsigned(expr)",
-        description: "Returns expr interpreted as an unsigned value.",
-        arguments: "expr — a packed value.",
-    },
-    FunctionInfo {
-        name: "$isunknown",
-        signature: "$isunknown(expr)",
-        description: "Returns true if any bit of expr is X or Z.",
-        arguments: "expr — a packed expression.",
-    },
-    FunctionInfo {
-        name: "$countones",
-        signature: "$countones(expr)",
-        description: "Returns the number of bits set to 1 in expr.",
-        arguments: "expr — a packed expression.",
-    },
-    FunctionInfo {
-        name: "$onehot",
-        signature: "$onehot(expr)",
-        description: "Returns true if exactly one bit of expr is set to 1.",
-        arguments: "expr — a packed expression.",
-    },
-    FunctionInfo {
-        name: "$onehot0",
-        signature: "$onehot0(expr)",
-        description: "Returns true if at most one bit of expr is set to 1.",
-        arguments: "expr — a packed expression.",
-    },
-    FunctionInfo {
-        name: "$left",
-        signature: "$left(array, dimension)",
-        description: "Returns the left bound of an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$right",
-        signature: "$right(array, dimension)",
-        description: "Returns the right bound of an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$high",
-        signature: "$high(array, dimension)",
-        description: "Returns the highest index of an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$low",
-        signature: "$low(array, dimension)",
-        description: "Returns the lowest index of an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$dimensions",
-        signature: "$dimensions(array)",
-        description: "Returns the number of dimensions in an array.",
-        arguments: "array — an array.",
-    },
-    FunctionInfo {
-        name: "$unpacked_dimensions",
-        signature: "$unpacked_dimensions(array)",
-        description: "Returns the number of unpacked dimensions in an array.",
-        arguments: "array — an array.",
-    },
-    FunctionInfo {
-        name: "$typename",
-        signature: "$typename(expr)",
-        description: "Returns a string describing the type of expr.",
-        arguments: "expr — a type or expression.",
-    },
-    FunctionInfo {
-        name: "$display",
-        signature: "$display(format, args...)",
-        description: "Writes formatted text to the simulator output and appends a newline.",
-        arguments: "format — a format string; args — values substituted into the format.",
-    },
-    FunctionInfo {
-        name: "$write",
-        signature: "$write(format, args...)",
-        description: "Writes formatted text to the simulator output without a newline.",
-        arguments: "format — a format string; args — values substituted into the format.",
-    },
-    FunctionInfo {
-        name: "$strobe",
-        signature: "$strobe(format, args...)",
-        description: "Schedules formatted output for the end of the current time step.",
-        arguments: "format — a format string; args — values substituted into the format.",
-    },
-    FunctionInfo {
-        name: "$monitor",
-        signature: "$monitor(format, args...)",
-        description: "Prints formatted output whenever one of its arguments changes.",
-        arguments: "format — a format string; args — values to monitor.",
-    },
-    FunctionInfo {
-        name: "$finish",
-        signature: "$finish([level])",
-        description: "Terminates the simulation.",
-        arguments: "level — optional amount of simulator information to print.",
-    },
-    FunctionInfo {
-        name: "$stop",
-        signature: "$stop([level])",
-        description: "Suspends the simulation and enters the interactive mode.",
-        arguments: "level — optional amount of simulator information to print.",
-    },
-    FunctionInfo {
-        name: "$time",
-        signature: "$time",
-        description: "Returns the current simulation time as an integer.",
-        arguments: "none.",
-    },
-    FunctionInfo {
-        name: "$realtime",
-        signature: "$realtime",
-        description: "Returns the current simulation time as a real value.",
-        arguments: "none.",
-    },
-    FunctionInfo {
-        name: "$cast",
-        signature: "$cast(dest_var, source_exp)",
-        description: "Performs a dynamic type cast from source_exp to dest_var; returns 1 on success when called as a function.",
-        arguments: "dest_var — target variable; source_exp — expression to convert.",
-    },
-    FunctionInfo {
-        name: "$error",
-        signature: "$error([format, args...])",
-        description: "Reports a run-time error severity message during simulation.",
-        arguments: "format — optional format string; args — optional values to format.",
-    },
-    FunctionInfo {
-        name: "$warning",
-        signature: "$warning([format, args...])",
-        description: "Reports a run-time warning severity message during simulation.",
-        arguments: "format — optional format string; args — optional values to format.",
-    },
-    FunctionInfo {
-        name: "$fatal",
-        signature: "$fatal([finish_number [, format, args...]])",
-        description: "Reports a fatal error and terminates simulation.",
-        arguments: "finish_number — optional exit verbosity (0, 1, or 2); format/args — optional message.",
-    },
-    FunctionInfo {
-        name: "$info",
-        signature: "$info([format, args...])",
-        description: "Reports an informational severity message during simulation.",
-        arguments: "format — optional format string; args — optional values to format.",
-    },
-    FunctionInfo {
-        name: "$readmemh",
-        signature: "$readmemh(filename, memory [, start_addr [, finish_addr]])",
-        description: "Initializes a memory array from a hexadecimal text file.",
-        arguments: "filename — path to hex data file; memory — unpacked array; start_addr/finish_addr — optional address bounds.",
-    },
-    FunctionInfo {
-        name: "$readmemb",
-        signature: "$readmemb(filename, memory [, start_addr [, finish_addr]])",
-        description: "Initializes a memory array from a binary text file.",
-        arguments: "filename — path to binary data file; memory — unpacked array; start_addr/finish_addr — optional address bounds.",
-    },
-    FunctionInfo {
-        name: "$fopen",
-        signature: "$fopen(filename [, mode])",
-        description: "Opens a file for simulation I/O and returns a file descriptor.",
-        arguments: "filename — path to open; mode — optional access mode string (e.g. \"r\", \"w\", \"a\").",
-    },
-    FunctionInfo {
-        name: "$fclose",
-        signature: "$fclose(fd)",
-        description: "Closes a file previously opened with $fopen.",
-        arguments: "fd — file descriptor returned by $fopen.",
-    },
-    FunctionInfo {
-        name: "$dumpfile",
-        signature: "$dumpfile(filename)",
-        description: "Specifies the VCD waveform output file name for simulation value dumps.",
-        arguments: "filename — output VCD file path.",
-    },
-    FunctionInfo {
-        name: "$dumpvars",
-        signature: "$dumpvars([levels [, list_of_modules_or_variables]])",
-        description: "Selects the hierarchy depth and signals recorded to the VCD dump file.",
-        arguments: "levels — hierarchy depth (0 dumps all levels); list_of_modules_or_variables — optional scopes/signals.",
-    },
-    FunctionInfo {
-        name: "$random",
-        signature: "$random([seed])",
-        description: "Returns a 32-bit signed pseudo-random integer.",
-        arguments: "seed — optional integer variable updated on each call.",
-    },
-    FunctionInfo {
-        name: "$urandom",
-        signature: "$urandom([seed])",
-        description: "Returns a 32-bit unsigned pseudo-random integer using the thread RNG.",
-        arguments: "seed — optional integer seed.",
-    },
-    FunctionInfo {
-        name: "$urandom_range",
-        signature: "$urandom_range(maxval [, minval])",
-        description: "Returns an unsigned pseudo-random integer uniformly distributed between minval and maxval inclusive.",
-        arguments: "maxval — upper bound; minval — optional lower bound (defaults to 0).",
-    },
-    FunctionInfo {
-        name: "$past",
-        signature: "$past(expr [, ticks [, expr2 [, clocking_event]]])",
-        description: "Returns the sampled value of expr from a previous clock cycle in assertions.",
-        arguments: "expr — sampled expression; ticks — number of cycles back (default 1); expr2 — optional enable; clocking_event — optional clock.",
-    },
-    FunctionInfo {
-        name: "$rose",
-        signature: "$rose(expr [, clocking_event])",
-        description: "Returns true when the LSB of expr transitions to 1 between the previous and current sample.",
-        arguments: "expr — expression to monitor; clocking_event — optional clocking event.",
-    },
-    FunctionInfo {
-        name: "$fell",
-        signature: "$fell(expr [, clocking_event])",
-        description: "Returns true when the LSB of expr transitions to 0 between the previous and current sample.",
-        arguments: "expr — expression to monitor; clocking_event — optional clocking event.",
-    },
-    FunctionInfo {
-        name: "$stable",
-        signature: "$stable(expr [, clocking_event])",
-        description: "Returns true when the sampled value of expr did not change since the previous clock cycle.",
-        arguments: "expr — expression to monitor; clocking_event — optional clocking event.",
-    },
-    FunctionInfo {
-        name: "$ceil",
-        signature: "$ceil(x)",
-        description: "Returns the smallest integer value (as a real) greater than or equal to x.",
-        arguments: "x — real expression.",
-    },
-    FunctionInfo {
-        name: "$floor",
-        signature: "$floor(x)",
-        description: "Returns the largest integer value (as a real) less than or equal to x.",
-        arguments: "x — real expression.",
-    },
-    FunctionInfo {
-        name: "$itor",
-        signature: "$itor(int_val)",
-        description: "Converts an integer value to a real value.",
-        arguments: "int_val — integer expression.",
-    },
-    FunctionInfo {
-        name: "$rtoi",
-        signature: "$rtoi(real_val)",
-        description: "Converts a real value to an integer by truncating toward zero.",
-        arguments: "real_val — real expression.",
-    },
-    FunctionInfo {
-        name: "$sformatf",
-        signature: "$sformatf(format, args...)",
-        description: "Formats arguments according to a format string and returns the resulting string.",
-        arguments: "format — format specification string; args — values substituted into the format.",
-    },
-    FunctionInfo {
-        name: "$value$plusargs",
-        signature: "$value$plusargs(user_string, variable)",
-        description: "Searches simulator command-line plusargs matching user_string and assigns the parsed value to variable.",
-        arguments: "user_string — plusarg prefix with format specifier (e.g. \"SEED=%d\"); variable — destination variable.",
-    },
-    FunctionInfo {
-        name: "$test$plusargs",
-        signature: "$test$plusargs(string)",
-        description: "Returns non-zero if a simulator command-line plusarg starting with string was supplied.",
-        arguments: "string — plusarg prefix to test.",
-    },
-];
-
 fn function_info(language: Language, name: &str) -> Option<FunctionInfo> {
-    let functions = match language {
-        Language::Lucid => LUCID_FUNCTIONS,
-        Language::SystemVerilog | Language::SystemVerilogHeader => SYSTEMVERILOG_FUNCTIONS,
-        _ => return None,
-    };
-    functions
-        .iter()
-        .find(|function| function.name == name)
-        .copied()
+    match language {
+        Language::Lucid => LUCID_FUNCTIONS
+            .iter()
+            .find(|function| function.name == name)
+            .copied(),
+        Language::SystemVerilog | Language::SystemVerilogHeader => {
+            sv_adapter::sv_system_function_doc(name).map(|doc| FunctionInfo {
+                name: doc.name,
+                signature: doc.signature,
+                description: doc.description,
+                arguments: doc.arguments,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn function_token(text: &str, language: Language, offset: TextSize) -> Option<(String, TextRange)> {
@@ -864,118 +567,14 @@ fn attribute_info(name: &str) -> Option<AttributeInfo> {
         .copied()
 }
 
-const SYSTEMVERILOG_ATTRIBUTES: &[AttributeInfo] = &[
-    AttributeInfo {
-        name: "ASYNC_REG",
-        signature: "(* ASYNC_REG = \"TRUE\" *)",
-        description: "Marks synchronizer flip-flops that receive asynchronous data so place-and-route keeps stages tightly packed and prevents shift-register inference.",
-        values: "\"TRUE\" or \"FALSE\" (or 1 / 0).",
-        applies_to: "register (`logic` / `reg`) declarations and synchronizer module instances.",
-    },
-    AttributeInfo {
-        name: "alchitry_cdc_max_delay",
-        signature: "(* alchitry_cdc_max_delay = \"src -> dst, 5ns\" *)",
-        description: "Emits a scoped Vivado `-ref` XDC `set_max_delay -datapath_only` and Synplify SDC `set_max_delay` constraint between two endpoints in the module (omitting the delay defaults to the destination/source clock period).",
-        values: "\"src -> dst\" or \"src -> dst, 5ns\" (or \"from=src, to=dst, max=5ns\"; separate multiple entries with `;`).",
-        applies_to: "SystemVerilog module declarations.",
-    },
-    AttributeInfo {
-        name: "alchitry_false_path",
-        signature: "(* alchitry_false_path = \"src -> dst\" *)",
-        description: "Emits a scoped Vivado `-ref` XDC and Synplify SDC `set_false_path` constraint between two endpoints, or a single-endpoint false path when placed bare (`(* alchitry_false_path *)`): paths through/from/to a port, or destination (`-to`) paths arriving at a register or instance.",
-        values: "none (flag on port/register/instance) or \"src -> dst\" (on module).",
-        applies_to: "SystemVerilog modules, ports, registers, and instances.",
-    },
-    AttributeInfo {
-        name: "keep",
-        signature: "(* keep = \"true\" *)",
-        description: "Prevents synthesis from optimizing away or merging the annotated net or signal.",
-        values: "\"true\" or \"false\".",
-        applies_to: "wire, logic, or reg signal declarations.",
-    },
-    AttributeInfo {
-        name: "mark_debug",
-        signature: "(* mark_debug = \"true\" *)",
-        description: "Preserves a net for Vivado ILA hardware debugging and exposes it for debug core insertion.",
-        values: "\"true\" or \"false\".",
-        applies_to: "wire, logic, or reg signal declarations.",
-    },
-    AttributeInfo {
-        name: "ram_style",
-        signature: "(* ram_style = \"block\" *)",
-        description: "Guides synthesis on which FPGA memory primitive to infer for an array.",
-        values: "\"block\", \"distributed\", \"registers\", \"ultra\", or \"auto\".",
-        applies_to: "memory array declarations.",
-    },
-    AttributeInfo {
-        name: "rom_style",
-        signature: "(* rom_style = \"block\" *)",
-        description: "Guides synthesis on how to implement a read-only lookup table or ROM.",
-        values: "\"block\", \"distributed\", or \"auto\".",
-        applies_to: "ROM array declarations or lookup modules.",
-    },
-    AttributeInfo {
-        name: "fsm_encoding",
-        signature: "(* fsm_encoding = \"one_hot\" *)",
-        description: "Controls the state encoding strategy used by synthesis for a finite state machine.",
-        values: "\"one_hot\", \"sequential\", \"johnson\", \"gray\", \"auto\", or \"none\".",
-        applies_to: "FSM state register declarations.",
-    },
-    AttributeInfo {
-        name: "full_case",
-        signature: "(* full_case *)",
-        description: "Indicates to legacy synthesis tools that all reachable case branches are covered (prefer `unique case` or an explicit `default` branch in SystemVerilog).",
-        values: "none (flag attribute).",
-        applies_to: "`case`, `casez`, and `casex` statements.",
-    },
-    AttributeInfo {
-        name: "parallel_case",
-        signature: "(* parallel_case *)",
-        description: "Indicates to legacy synthesis tools that case items are mutually exclusive (prefer `unique case` in SystemVerilog).",
-        values: "none (flag attribute).",
-        applies_to: "`case`, `casez`, and `casex` statements.",
-    },
-    AttributeInfo {
-        name: "DONT_TOUCH",
-        signature: "(* DONT_TOUCH = \"TRUE\" *)",
-        description: "Prevents synthesis and implementation from optimizing, replicating, or removing a signal, instance, or module.",
-        values: "\"TRUE\" or \"FALSE\".",
-        applies_to: "signals, module instances, or module declarations.",
-    },
-    AttributeInfo {
-        name: "SHREG_EXTRACT",
-        signature: "(* SHREG_EXTRACT = \"NO\" *)",
-        description: "Controls whether synthesis packs register chains into SRL shift-register primitives.",
-        values: "\"YES\" or \"NO\".",
-        applies_to: "register declarations or modules.",
-    },
-    AttributeInfo {
-        name: "astli_allow",
-        signature: "(* astli_allow = \"<rule>\" *)",
-        description: "Suppresses the named `astli` SystemVerilog lint rule on the annotated declaration, statement, or module.",
-        values: "a lint rule code string (e.g. `\"unused-signal\"`, `\"inferred-latch\"`, `\"width-trunc\"`).",
-        applies_to: "SystemVerilog modules, declarations, and statements.",
-    },
-    AttributeInfo {
-        name: "astli_fmt_skip",
-        signature: "(* astli_fmt_skip *)",
-        description: "Instructs the `astli` SystemVerilog formatter to preserve the existing formatting of the annotated construct.",
-        values: "none (flag attribute).",
-        applies_to: "SystemVerilog modules, declarations, and statements.",
-    },
-];
-
 fn sv_attribute_info(name: &str) -> Option<AttributeInfo> {
-    SYSTEMVERILOG_ATTRIBUTES
-        .iter()
-        .find(|attr| {
-            if attr.name.starts_with("astli_") {
-                attr.name == name
-            } else {
-                attr.name.eq_ignore_ascii_case(name)
-            }
-        })
-        .copied()
+    sv_adapter::sv_attribute_doc(name).map(|doc| AttributeInfo {
+        name: doc.name,
+        signature: doc.signature,
+        description: doc.description,
+        values: doc.values,
+        applies_to: doc.applies_to,
+    })
 }
 
 fn attribute_token(

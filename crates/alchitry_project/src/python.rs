@@ -571,8 +571,9 @@ fn python_module_info(
                         for sig in
                             sv_adapter::extract_sv_module_signals(&file.path, &file.text, name)
                         {
-                            if !info.ports.contains(&sig.name) {
-                                info.internal_signals.insert(sig.name);
+                            let root_name = sig.name.split('.').next().unwrap_or(&sig.name);
+                            if !info.ports.contains(root_name) {
+                                info.internal_signals.insert(root_name.to_owned());
                             }
                         }
                         for summary in sv_adapter::extract_module_summaries(&file.path, &file.text)

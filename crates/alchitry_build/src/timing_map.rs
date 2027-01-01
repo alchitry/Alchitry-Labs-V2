@@ -448,8 +448,11 @@ fn find_instance<'a>(module: &'a ModuleName, name: &str) -> Option<&'a InstanceN
 
 fn is_transparent_dispatch_wrapper(module: &ModuleName, inst: &InstanceName) -> bool {
     module.signals.is_empty()
-        && inst.sv_name.starts_with("gen_m")
-        && inst.sv_name.ends_with(".u_mono")
+        && inst.sv_name.starts_with(sv_adapter::LUCID_MONO_GEN_PREFIX)
+        && inst
+            .sv_name
+            .strip_suffix(sv_adapter::LUCID_MONO_INSTANCE_NAME)
+            .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
 /// Matches an instance in `module` starting at `segments[idx]`, supporting both plain

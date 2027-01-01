@@ -36,7 +36,7 @@ pub(crate) fn prepare_with_config(
 ) -> Result<PreparedBuild, BuildError> {
     let started_at = SystemTime::now();
     let directory = std::path::absolute(directory.as_ref())?;
-    let staged = stage_sources(workspace, &directory)?;
+    let staged = stage_sources_inner(workspace, &directory, false)?;
     let inputs = workspace.build_inputs();
     let board = inputs.board.ok_or(BuildError::MissingBoard)?;
     let bitstream_xdc = workspace
@@ -234,7 +234,13 @@ pub(crate) fn prepare_with_config(
             )?;
         }
     }
-    source_list = sv_adapter::order_sv_source_paths(&source_list);
+    let compile_spec = crate::compile_spec::HdlCompileSpec::new(
+        &sv_top,
+        &source_directory,
+        &source_list,
+        &staged.include_dirs,
+        &staged.defines,
+    );
     xci_files.sort();
     let vivado_options = match config {
         Some(cfg) => scripts::VivadoScriptOptions {
@@ -248,13 +254,9 @@ pub(crate) fn prepare_with_config(
         let script = directory.join("project.tcl");
         fs::write(
             &script,
-            scripts::vivado_script_with_options(
+            scripts::vivado_script_for_spec(
                 board,
-                &sv_top,
-                &source_directory,
-                &source_list,
-                &staged.include_dirs,
-                &staged.defines,
+                &compile_spec,
                 &constraint_directory,
                 &xci_files,
                 vivado_options,
@@ -265,14 +267,7 @@ pub(crate) fn prepare_with_config(
         let project = directory.join("alchitry_syn.prj");
         fs::write(
             &project,
-            scripts::icecube_project(
-                board,
-                &sv_top,
-                &source_list,
-                &staged.include_dirs,
-                &staged.defines,
-                &constraint_directory,
-            ),
+            scripts::icecube_project_for_spec(board, &compile_spec, &constraint_directory),
         )?;
         project
     };
@@ -280,7 +275,7 @@ pub(crate) fn prepare_with_config(
         directory,
         source_directory,
         constraint_directory,
-        sources: source_list,
+        sources: compile_spec.hdl_sources,
         include_dirs: staged.include_dirs,
         defines: staged.defines,
         board,
@@ -296,6 +291,14 @@ pub(crate) fn prepare_with_config(
 pub fn stage_sources(
     workspace: &mut Workspace,
     directory: impl AsRef<Path>,
+) -> Result<StagedSources, BuildError> {
+    stage_sources_inner(workspace, directory, true)
+}
+
+fn stage_sources_inner(
+    workspace: &mut Workspace,
+    directory: impl AsRef<Path>,
+    order_sources: bool,
 ) -> Result<StagedSources, BuildError> {
     let diagnostics = workspace.diagnostics();
     let errors = diagnostics
@@ -386,7 +389,9 @@ pub fn stage_sources(
         fs::write(&destination, &generated.text)?;
         sources.push(destination);
     }
-    sources = sv_adapter::order_sv_source_paths(&sources);
+    if order_sources {
+        sources = sv_adapter::order_sv_source_paths(&sources);
+    }
     let name_map = translation
         .name_map_json()
         .map_err(|error| BuildError::Io(std::io::Error::other(error.to_string())))?;

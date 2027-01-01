@@ -345,8 +345,12 @@ fn extracts_multidim_packed_arrays_bounds_and_packed_structs() {
 fn param_dependent_respects_identifier_word_boundaries() {
     let modules = modules(
         "`define WIDTH 8\n\
+         package pkg;\n\
+         localparam int W = 12;\n\
+         endpackage\n\
          module boundary #(parameter W = 4) (\n\
          input logic [`WIDTH-1:0] macro_wide,\n\
+         input logic [pkg::W-1:0] pkg_wide,\n\
          input logic [W-1:0] param_wide\n\
          );\n\
          endmodule\n",
@@ -357,6 +361,7 @@ fn param_dependent_respects_identifier_word_boundaries() {
         .unwrap();
 
     assert!(!port(module, "macro_wide").param_dependent);
+    assert!(!port(module, "pkg_wide").param_dependent);
     assert!(port(module, "param_wide").param_dependent);
 }
 

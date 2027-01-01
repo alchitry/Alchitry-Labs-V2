@@ -10,7 +10,9 @@ mod value;
 #[cfg(test)]
 mod tests;
 
-pub use loader::{WaveformLoadOptions, load_waveform};
+pub use loader::{
+    SV_DUMP_WRAPPER_INSTANCE, SV_DUMP_WRAPPER_MODULE, WaveformLoadOptions, load_waveform,
+};
 pub use packed_bits::{BitState, PackedBits};
 pub use signal::{
     HardwareSignalSpec, Layout, LoadedWaveform, MAX_EXPANDABLE_BIT_CHILDREN, OverflowGap,

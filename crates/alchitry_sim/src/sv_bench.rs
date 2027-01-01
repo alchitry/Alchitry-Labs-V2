@@ -199,13 +199,16 @@ fn verilator_wrapper_source(
     extra_toplevels: &[String],
     wave_path: Option<&Path>,
 ) -> String {
-    let mut content = format!("module alchitry_sv_dump;\n    {top} tb();\n");
+    use alchitry_waveform::{SV_DUMP_WRAPPER_INSTANCE, SV_DUMP_WRAPPER_MODULE};
+
+    let mut content =
+        format!("module {SV_DUMP_WRAPPER_MODULE};\n    {top} {SV_DUMP_WRAPPER_INSTANCE}();\n");
     for extra in extra_toplevels {
         content.push_str(&format!("    {extra} {extra}();\n"));
     }
     if let Some(wave) = wave_path {
         content.push_str(&format!(
-            "    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, tb);\n    end\n",
+            "    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, {SV_DUMP_WRAPPER_INSTANCE});\n    end\n",
             escape_sv_string(&posix_path(wave))
         ));
     }
@@ -374,9 +377,10 @@ pub fn run_sv_bench_with_ports_and_cancel(
             all_sources.push(bench.to_path_buf());
             let mut extra_toplevels = Vec::new();
             if let Some(wave) = &injected_wave_path {
-                let dump_sv = build_dir.join("alchitry_sv_dump.sv");
+                let dump_mod = alchitry_waveform::SV_DUMP_WRAPPER_MODULE;
+                let dump_sv = build_dir.join(format!("{dump_mod}.sv"));
                 let content = format!(
-                    "module alchitry_sv_dump;\n    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, {top});\n    end\nendmodule\n",
+                    "module {dump_mod};\n    initial begin\n        $dumpfile(\"{}\");\n        $dumpvars(0, {top});\n    end\nendmodule\n",
                     escape_sv_string(&posix_path(wave))
                 );
                 if let Err(error) = fs::write(&dump_sv, content) {
@@ -387,7 +391,7 @@ pub fn run_sv_bench_with_ports_and_cancel(
                         String::new(),
                     );
                 }
-                extra_toplevels.push("alchitry_sv_dump".to_owned());
+                extra_toplevels.push(dump_mod.to_owned());
                 all_sources.push(dump_sv);
             }
             extra_toplevels.extend(staged.extra_toplevels.iter().cloned());
@@ -420,7 +424,8 @@ pub fn run_sv_bench_with_ports_and_cancel(
             all_sources.push(bench.to_path_buf());
             let needs_wrapper = injected_wave_path.is_some() || !staged.extra_toplevels.is_empty();
             let run_top = if needs_wrapper {
-                let dump_sv = build_dir.join("alchitry_sv_dump.sv");
+                let dump_mod = alchitry_waveform::SV_DUMP_WRAPPER_MODULE;
+                let dump_sv = build_dir.join(format!("{dump_mod}.sv"));
                 let content = verilator_wrapper_source(
                     &top,
                     &staged.extra_toplevels,
@@ -435,7 +440,7 @@ pub fn run_sv_bench_with_ports_and_cancel(
                     );
                 }
                 all_sources.push(dump_sv);
-                "alchitry_sv_dump".to_owned()
+                dump_mod.to_owned()
             } else {
                 top.clone()
             };

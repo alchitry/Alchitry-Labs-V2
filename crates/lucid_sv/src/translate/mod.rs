@@ -602,14 +602,21 @@ fn translate_with_plan(
             let wrapper_instances = specs
                 .iter()
                 .enumerate()
-                .map(|(idx, spec)| crate::InstanceName {
-                    lucid_name: format!("gen_m{idx}.u_mono"),
-                    sv_name: format!("gen_m{idx}.u_mono"),
-                    lucid_module: spec.lucid_name.clone(),
-                    sv_module: spec.sv_name.clone(),
-                    array_dims: 0,
-                    start: 0,
-                    end: 0,
+                .map(|(idx, spec)| {
+                    let wrapper_inst = format!(
+                        "{}{idx}.{}",
+                        alchitry_diagnostics::synthetic_files::LUCID_MONO_GEN_PREFIX,
+                        alchitry_diagnostics::synthetic_files::LUCID_MONO_INSTANCE_NAME
+                    );
+                    crate::InstanceName {
+                        lucid_name: wrapper_inst.clone(),
+                        sv_name: wrapper_inst,
+                        lucid_module: spec.lucid_name.clone(),
+                        sv_module: spec.sv_name.clone(),
+                        array_dims: 0,
+                        start: 0,
+                        end: 0,
+                    }
                 })
                 .collect();
             result.name_map.sv_modules.push(ModuleName {

@@ -1,5 +1,6 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, hash_map::DefaultHasher},
+    hash::{Hash, Hasher},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -7,18 +8,15 @@ use std::{
 
 use alchitry_diagnostics::FileId;
 use astli::{
-    parse::{SyntaxTree, parse_expanded},
+    parse::parse_expanded,
     preproc::{Build, Session},
     sema::{
-        BodyId, ChildEntry, Design, Elaboration, EntryKind, Hierarchy, Member, Packed,
+        Arg, BodyId, ChildEntry, Design, Elaboration, EntryKind, Hierarchy, Member, Packed,
         ParameterValue, ScopeKind, Shape, SymbolKind, SymbolRef, TopSetting, Ty, Type, TypeKind,
         Value,
     },
-    syntax::{
-        SyntaxKind, SyntaxToken,
-        ast::{self, AstNode},
-    },
-    text::{Origins, clean},
+    syntax::{SyntaxElement, SyntaxKind, SyntaxNode},
+    text::{Origins, Span, clean},
 };
 use text_size::{TextRange, TextSize};
 
@@ -102,6 +100,7 @@ pub struct SvElaborationSession {
     design: Arc<Design>,
     elaboration: Elaboration,
     source_by_path: HashMap<PathBuf, FileId>,
+    source_fingerprints: HashMap<FileId, (usize, u64)>,
     adapter_file_ids: Vec<FileId>,
     stub_file_index: Option<usize>,
     stub_by_sv: HashMap<String, LucidStubSpec>,
@@ -181,8 +180,8 @@ impl SvElaborationSession {
             }
             let idx = all_sources.len();
             all_sources.push(SvSource {
-                file: FileId(u32::MAX - 2),
-                path: PathBuf::from("__alchitry_lucid_stubs.sv"),
+                file: alchitry_diagnostics::synthetic_files::SV_ADAPTER_LUCID_STUBS,
+                path: PathBuf::from(alchitry_diagnostics::synthetic_files::SV_LUCID_STUBS_PATH),
                 text: stub_text,
             });
             Some(idx)
@@ -192,6 +191,11 @@ impl SvElaborationSession {
             .iter()
             .chain(headers)
             .map(|s| (clean(&s.path), s.file))
+            .collect();
+        let source_fingerprints: HashMap<FileId, (usize, u64)> = sources
+            .iter()
+            .chain(headers)
+            .map(|s| (s.file, (s.text.len(), hash_source_text(&s.text))))
             .collect();
         let adapter_file_ids: Vec<FileId> = all_sources.iter().map(|s| s.file).collect();
 
@@ -250,11 +254,19 @@ impl SvElaborationSession {
             design,
             elaboration,
             source_by_path,
+            source_fingerprints,
             adapter_file_ids,
             stub_file_index,
             stub_by_sv,
             default_module_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Returns `true` if this session was built from the exact `text` for `file`.
+    pub fn matches_source(&self, file: FileId, text: &str) -> bool {
+        self.source_fingerprints
+            .get(&file)
+            .is_some_and(|&(len, hash)| len == text.len() && hash == hash_source_text(text))
     }
 
     /// Elaborates `module_name` with optional concrete SV literal parameter overrides and returns
@@ -498,7 +510,7 @@ impl SvElaborationSession {
             .map(|def| self.span_to_location(def.at.0.index(), def.at.1))
             .unwrap_or((None, TextRange::empty(TextSize::from(0))));
 
-        let signals = self.extract_body_signals(body_entry.body, used_fallback);
+        let signals = self.extract_body_signals(body_entry.body, used_fallback, false);
         let children = self.collect_children(&hierarchy, &body_entry.children, 0);
 
         Some(SvElaboratedModule {
@@ -508,6 +520,21 @@ impl SvElaborationSession {
             signals,
             children,
         })
+    }
+
+    /// Elaborates `module_name`'s probeable signals for single-file fallback queries,
+    /// retaining unresolved named types (e.g. external package typedefs) as `[?]` when
+    /// they have no unpacked dimensions and are not interface ports.
+    fn elaborate_single_file_signals(&self, module_name: &str) -> Option<Vec<SvSignalInfo>> {
+        if self.stub_by_sv.contains_key(module_name) {
+            return None;
+        }
+        let def_ref = self.design.definition(module_name)?;
+        if Some(def_ref.file.index()) == self.stub_file_index {
+            return None;
+        }
+        let body = self.elaboration.body(def_ref)?;
+        Some(self.extract_body_signals(body, false, true))
     }
 
     /// Returns elaborated packed/unpacked bit shapes and outer-to-inner dimensions for
@@ -584,26 +611,71 @@ impl SvElaborationSession {
     }
 
     /// Extracts CTFE-elaborated enum tables, signed signals, and scalar `parameter`/`localparam`
-    /// values for `module_name` (including package-qualified enums and package constants).
-    pub(crate) fn waveform_module_metadata(
+    /// values for `module_name` (including active generate blocks, `$unit`, and package constants),
+    /// preferring a definition in `active_file` when multiple files define identically named modules.
+    pub(crate) fn waveform_module_metadata_in_file(
         &self,
+        active_file: FileId,
         module_name: &str,
     ) -> Option<SvElaboratedWaveformMeta> {
         catch_unwind(AssertUnwindSafe(|| {
-            self.waveform_module_metadata_inner(module_name)
+            self.waveform_module_metadata_inner(Some(active_file), module_name)
         }))
         .ok()
         .flatten()
     }
 
+    fn find_definition_in_file(
+        &self,
+        active_file: Option<FileId>,
+        name: &str,
+        allow_package: bool,
+    ) -> Option<SymbolRef> {
+        if let Some(target_file) = active_file {
+            for (ast_file, hir) in self.design.files() {
+                if Some(ast_file.index()) == self.stub_file_index {
+                    continue;
+                }
+                if self.adapter_file_ids.get(ast_file.index()) != Some(&target_file) {
+                    continue;
+                }
+                for member in &hir[hir.root()].members {
+                    let &Member::Declare(sym_id) = member else {
+                        continue;
+                    };
+                    let sym = &hir[sym_id];
+                    if sym.name.text.as_ref() != name {
+                        continue;
+                    }
+                    if let SymbolKind::Definition {
+                        keyword,
+                        prototype: false,
+                        ..
+                    } = sym.kind
+                        && (allow_package || keyword != SyntaxKind::PACKAGE_KW)
+                    {
+                        return Some(SymbolRef {
+                            file: ast_file,
+                            symbol: sym_id,
+                        });
+                    }
+                }
+            }
+        }
+        self.design
+            .definition(name)
+            .or_else(|| allow_package.then(|| self.design.package(name)).flatten())
+    }
+
     fn waveform_module_metadata_inner(
         &self,
+        active_file: Option<FileId>,
         module_name: &str,
     ) -> Option<SvElaboratedWaveformMeta> {
         if self.stub_by_sv.contains_key(module_name) {
             return None;
         }
-        let def_ref = self.design.definition(module_name)?;
+        let def_ref = self.find_definition_in_file(active_file, module_name, false)?;
         if Some(def_ref.file.index()) == self.stub_file_index {
             return None;
         }
@@ -619,78 +691,63 @@ impl SvElaborationSession {
 
         let mut meta = SvElaboratedWaveformMeta::default();
 
-        // 1. Collect module-level signals, enum types, signedness, and scalar params/localparams.
-        for member in &hir[scope].members {
-            let &Member::Declare(symbol_id) = member else {
-                continue;
-            };
-            let sym = &hir[symbol_id];
-            let name = sym.name.text.to_string();
-            if name.is_empty() {
-                continue;
-            }
-            match sym.kind {
-                SymbolKind::Port(_) | SymbolKind::Net(_) | SymbolKind::Variable(_) => {
-                    let ty = self.elaboration.type_of(body, symbol_id);
-                    if let Ty::Packed(packed) = &ty {
-                        if packed.signed {
-                            meta.signed_signals.insert(name.clone());
-                        }
-                        if let Shape::Enum(enum_ty) = &packed.shape
-                            && let Some(table) = self.extract_enum_table(enum_ty)
-                        {
-                            meta.enum_signals.insert(name, table);
-                        }
-                    }
-                }
-                SymbolKind::Parameter(_) => {
-                    let val = self.elaboration.value(body, symbol_id);
-                    if let Some(v) = value_to_u64(&val) {
-                        meta.param_values.insert(name, v);
-                    }
-                }
-                _ => {}
-            }
-        }
+        // 1. Collect module-level and active generate-block signals, enums, signedness, and params.
+        let mut gen_prefix = Vec::new();
+        self.collect_waveform_body_metadata(body, &mut gen_prefix, &mut meta, 0);
 
-        // 2. Collect package-level scalar parameters/localparams for `pkg::CONST` and imports.
+        // 2. Collect `$unit` scalar parameters from the module's own compilation unit and
+        //    package-level scalar parameters/localparams from all workspace files.
         for (pkg_file, pkg_hir) in self.design.files() {
             if Some(pkg_file.index()) == self.stub_file_index {
                 continue;
             }
+            let unit_body =
+                (pkg_file == file).then(|| self.elaboration.body_at(pkg_file, pkg_hir.root()));
             for member in &pkg_hir[pkg_hir.root()].members {
                 let &Member::Declare(sym_id) = member else {
                     continue;
                 };
                 let sym = &pkg_hir[sym_id];
-                let SymbolKind::Definition {
-                    keyword: SyntaxKind::PACKAGE_KW,
-                    scope: pkg_scope,
-                    ..
-                } = sym.kind
-                else {
-                    continue;
-                };
-                let pkg_name = sym.name.text.to_string();
-                let pkg_ref = SymbolRef {
-                    file: pkg_file,
-                    symbol: sym_id,
-                };
-                let Some(pkg_body) = self.elaboration.body(pkg_ref) else {
-                    continue;
-                };
-                for pkg_member in &pkg_hir[pkg_scope].members {
-                    let &Member::Declare(param_id) = pkg_member else {
-                        continue;
-                    };
-                    if matches!(pkg_hir[param_id].kind, SymbolKind::Parameter(_)) {
-                        let pname = pkg_hir[param_id].name.text.to_string();
-                        let val = self.elaboration.value(pkg_body, param_id);
-                        if let Some(v) = value_to_u64(&val) {
-                            meta.package_param_values
-                                .insert((pkg_name.clone(), pname), v);
+                match sym.kind {
+                    SymbolKind::Parameter(_) => {
+                        if let Some(unit_body) = unit_body {
+                            let pname = sym.name.text.to_string();
+                            if !pname.is_empty() {
+                                let val = self.elaboration.value(unit_body, sym_id);
+                                if let Some(v) = value_to_u64(&val) {
+                                    meta.unit_param_values.insert(pname, v);
+                                }
+                            }
                         }
                     }
+                    SymbolKind::Definition {
+                        keyword: SyntaxKind::PACKAGE_KW,
+                        scope: pkg_scope,
+                        ..
+                    } => {
+                        let pkg_name = sym.name.text.to_string();
+                        let pkg_ref = SymbolRef {
+                            file: pkg_file,
+                            symbol: sym_id,
+                        };
+                        let Some(pkg_body) = self.elaboration.body(pkg_ref) else {
+                            continue;
+                        };
+                        for pkg_member in &pkg_hir[pkg_scope].members {
+                            let &Member::Declare(param_id) = pkg_member else {
+                                continue;
+                            };
+                            if matches!(pkg_hir[param_id].kind, SymbolKind::Parameter(_)) {
+                                let pname = pkg_hir[param_id].name.text.to_string();
+                                let val = self.elaboration.value(pkg_body, param_id);
+                                if let Some(v) = value_to_u64(&val) {
+                                    meta.package_param_values
+                                        .insert((pkg_name.clone(), pname), v);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
         }
@@ -698,22 +755,95 @@ impl SvElaborationSession {
         Some(meta)
     }
 
-    fn extract_enum_table(&self, enum_ty: &astli::sema::EnumTy) -> Option<crate::SvWaveformEnum> {
+    fn collect_waveform_body_metadata(
+        &self,
+        body: BodyId,
+        gen_prefix: &mut Vec<String>,
+        meta: &mut SvElaboratedWaveformMeta,
+        depth: usize,
+    ) {
+        if depth > 32 {
+            return;
+        }
+        let (file, scope) = self.elaboration.scope(body);
+        if Some(file.index()) == self.stub_file_index {
+            return;
+        }
+        let hir = &self.design[file];
+        for member in &hir[scope].members {
+            let &Member::Declare(symbol_id) = member else {
+                continue;
+            };
+            let sym = &hir[symbol_id];
+            let bare = sym.name.text.to_string();
+            if bare.is_empty() {
+                continue;
+            }
+            match sym.kind {
+                SymbolKind::Port(_) | SymbolKind::Net(_) | SymbolKind::Variable(_) => {
+                    let key = if gen_prefix.is_empty() {
+                        bare
+                    } else {
+                        format!("{}.{bare}", gen_prefix.join("."))
+                    };
+                    let ty = self.elaboration.type_of(body, symbol_id);
+                    if let Ty::Packed(packed) = &ty {
+                        if packed.signed {
+                            meta.signed_signals.insert(key.clone());
+                        }
+                        if let Shape::Enum(enum_ty) = &packed.shape
+                            && let Some(table) = self.extract_enum_table(enum_ty, Some(body))
+                        {
+                            meta.enum_signals.insert(key, table);
+                        }
+                    }
+                }
+                SymbolKind::Parameter(_) if gen_prefix.is_empty() => {
+                    let val = self.elaboration.value(body, symbol_id);
+                    if let Some(v) = value_to_u64(&val) {
+                        meta.param_values.insert(bare, v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for &block_body in self.elaboration.blocks(body).iter() {
+            let (bfile, bscope) = self.elaboration.scope(block_body);
+            let label = self.design[bfile][bscope]
+                .owner
+                .map(|sym| self.design[bfile][sym].name.text.as_ref())
+                .filter(|name| !name.is_empty());
+            if let Some(label) = label {
+                gen_prefix.push(label.to_owned());
+                self.collect_waveform_body_metadata(block_body, gen_prefix, meta, depth + 1);
+                gen_prefix.pop();
+            } else {
+                self.collect_waveform_body_metadata(block_body, gen_prefix, meta, depth + 1);
+            }
+        }
+    }
+
+    fn extract_enum_table(
+        &self,
+        enum_ty: &astli::sema::EnumTy,
+        context_body: Option<BodyId>,
+    ) -> Option<crate::SvWaveformEnum> {
         let mut states = Vec::new();
         for &member_ref in &enum_ty.members {
             let member_hir = &self.design[member_ref.file];
             let member_sym = &member_hir[member_ref.symbol];
             let member_name = member_sym.name.text.to_string();
-            let owner_scope = member_hir.enclosing(member_sym.scope, ScopeKind::Definition)?;
-            let owner_sym = member_hir[owner_scope].owner?;
-            let owner_ref = SymbolRef {
-                file: member_ref.file,
-                symbol: owner_sym,
+            let eval_body = if let Some(ctx_body) = context_body
+                && self.elaboration.scope(ctx_body) == (member_ref.file, member_sym.scope)
+            {
+                ctx_body
+            } else {
+                self.elaboration.body_at(member_ref.file, member_sym.scope)
             };
-            let owner_body = self.elaboration.body(owner_ref)?;
-            let val = self.elaboration.value(owner_body, member_ref.symbol);
-            let num = value_to_u64(&val)?;
-            states.push((num, member_name));
+            let val = self.elaboration.value(eval_body, member_ref.symbol);
+            if let Some(num) = value_to_u64(&val) {
+                states.push((num, member_name));
+            }
         }
         if states.is_empty() {
             return None;
@@ -742,6 +872,624 @@ impl SvElaborationSession {
             name: table_name,
             states,
         })
+    }
+
+    /// Evaluates constant integer parameter overrides on an instantiation `instance_name`
+    /// inside `top_module` using `astli`'s IEEE-1800 CTFE engine (preserving exact signedness
+    /// and bit widths even when the instantiated DUT definition is not part of this session).
+    pub(crate) fn instance_param_overrides(
+        &self,
+        top_module: &str,
+        instance_name: &str,
+    ) -> Option<Vec<crate::SvParamOverride>> {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.instance_param_overrides_inner(top_module, instance_name)
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn instance_param_overrides_inner(
+        &self,
+        top_module: &str,
+        instance_name: &str,
+    ) -> Option<Vec<crate::SvParamOverride>> {
+        let def_ref = self.design.definition(top_module)?;
+        let root_body = self.elaboration.body(def_ref)?;
+        let (containing_body, inst_sym) = self.find_instance_symbol(root_body, instance_name, 0)?;
+        let (file, _) = self.elaboration.scope(containing_body);
+        let SymbolKind::Instance(inst) = &self.design[file][inst_sym].kind else {
+            return None;
+        };
+        let mut overrides = Vec::new();
+        let mut positional_slot = 0usize;
+        for arg in &inst.parameters {
+            match arg {
+                Arg::Named { name, value } => {
+                    let formal = name.text.to_string();
+                    if formal.is_empty() {
+                        continue;
+                    }
+                    if let Some(expr_id) = value {
+                        let val = self.elaboration.eval(containing_body, *expr_id);
+                        if let Some(num) = value_to_i128(&val) {
+                            overrides.push(crate::SvParamOverride::Named(formal, num));
+                        }
+                    }
+                }
+                Arg::Implicit { name, value } => {
+                    let formal = name.text.to_string();
+                    if formal.is_empty() {
+                        continue;
+                    }
+                    let val = self.elaboration.eval(containing_body, *value);
+                    if let Some(num) = value_to_i128(&val) {
+                        overrides.push(crate::SvParamOverride::Named(formal, num));
+                    }
+                }
+                Arg::Positional(expr_opt) => {
+                    let slot = positional_slot;
+                    positional_slot += 1;
+                    if let Some(expr_id) = expr_opt {
+                        let val = self.elaboration.eval(containing_body, *expr_id);
+                        if let Some(num) = value_to_i128(&val) {
+                            overrides.push(crate::SvParamOverride::Positional(slot, num));
+                        }
+                    }
+                }
+                Arg::Wildcard(_) => {}
+            }
+        }
+        Some(overrides)
+    }
+
+    fn find_instance_symbol(
+        &self,
+        body: BodyId,
+        instance_name: &str,
+        depth: usize,
+    ) -> Option<(BodyId, astli::sema::SymbolId)> {
+        if depth > 32 {
+            return None;
+        }
+        let (file, scope) = self.elaboration.scope(body);
+        let hir = &self.design[file];
+        for member in &hir[scope].members {
+            if let &Member::Declare(sym_id) = member
+                && matches!(hir[sym_id].kind, SymbolKind::Instance(_))
+                && hir[sym_id].name.text.as_ref() == instance_name
+            {
+                return Some((body, sym_id));
+            }
+        }
+        for &block_body in self.elaboration.blocks(body).iter() {
+            if let Some(found) = self.find_instance_symbol(block_body, instance_name, depth + 1) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Returns completion entries for all declarations inside package `package_name` from `astli`'s
+    /// `Design`/HIR, or `None` if the package is not present in this session.
+    pub(crate) fn completion_package_members(
+        &self,
+        package_name: &str,
+    ) -> Option<Vec<SvSemanticMember>> {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.completion_package_members_inner(package_name)
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn completion_package_members_inner(
+        &self,
+        package_name: &str,
+    ) -> Option<Vec<SvSemanticMember>> {
+        let pkg_ref = self.design.package(package_name)?;
+        if Some(pkg_ref.file.index()) == self.stub_file_index {
+            return None;
+        }
+        let hir = &self.design[pkg_ref.file];
+        let SymbolKind::Definition { scope, .. } = &hir[pkg_ref.symbol].kind else {
+            return None;
+        };
+        let body = self.elaboration.body(pkg_ref)?;
+        let mut out = Vec::new();
+        for member in &hir[*scope].members {
+            let &Member::Declare(sym_id) = member else {
+                continue;
+            };
+            let sym = &hir[sym_id];
+            let name = sym.name.text.to_string();
+            if name.is_empty() {
+                continue;
+            }
+            match &sym.kind {
+                SymbolKind::Typedef(ty_decl) => {
+                    let (kind, detail) = match ty_decl.kind {
+                        TypeKind::Struct {
+                            keyword: SyntaxKind::UNION_KW,
+                            ..
+                        } => (crate::SvCompletionKind::Struct, "Union typedef".to_owned()),
+                        TypeKind::Struct { .. } => {
+                            (crate::SvCompletionKind::Struct, "Struct typedef".to_owned())
+                        }
+                        TypeKind::Enum(_) => {
+                            (crate::SvCompletionKind::Enum, "Enum typedef".to_owned())
+                        }
+                        _ => (crate::SvCompletionKind::Typedef, "Typedef".to_owned()),
+                    };
+                    out.push(SvSemanticMember {
+                        name,
+                        kind,
+                        detail: Some(detail),
+                    });
+                }
+                SymbolKind::EnumMember { .. } => {
+                    let ty = self.elaboration.type_of(body, sym_id);
+                    let detail = match &ty {
+                        Ty::Packed(Packed {
+                            shape: Shape::Enum(en),
+                            ..
+                        }) => en
+                            .name
+                            .as_deref()
+                            .map(|n| format!("enum {n}"))
+                            .unwrap_or_else(|| "Enum variant".to_owned()),
+                        _ => "Enum variant".to_owned(),
+                    };
+                    out.push(SvSemanticMember {
+                        name,
+                        kind: crate::SvCompletionKind::EnumMember,
+                        detail: Some(detail),
+                    });
+                }
+                SymbolKind::Parameter(param) => {
+                    let (kind, detail) = if param.is_local() {
+                        (crate::SvCompletionKind::Constant, "Localparam".to_owned())
+                    } else {
+                        (crate::SvCompletionKind::Param, "Parameter".to_owned())
+                    };
+                    out.push(SvSemanticMember {
+                        name,
+                        kind,
+                        detail: Some(detail),
+                    });
+                }
+                SymbolKind::Variable(_) | SymbolKind::Net(_) => {
+                    let ty = self.elaboration.type_of(body, sym_id);
+                    out.push(SvSemanticMember {
+                        name,
+                        kind: crate::SvCompletionKind::Signal,
+                        detail: format_ty_detail(&ty),
+                    });
+                }
+                SymbolKind::Subroutine { keyword, .. } => {
+                    let detail = if *keyword == SyntaxKind::TASK_KW {
+                        "Task".to_owned()
+                    } else {
+                        "Function".to_owned()
+                    };
+                    out.push(SvSemanticMember {
+                        name,
+                        kind: crate::SvCompletionKind::Function,
+                        detail: Some(detail),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// Returns completion entries for all modports of `interface` `iface_name`.
+    pub(crate) fn completion_interface_modports(
+        &self,
+        iface_name: &str,
+    ) -> Option<Vec<SvSemanticMember>> {
+        let def_ref = self.design.definition(iface_name)?;
+        if Some(def_ref.file.index()) == self.stub_file_index {
+            return None;
+        }
+        let hir = &self.design[def_ref.file];
+        let SymbolKind::Definition {
+            keyword: SyntaxKind::INTERFACE_KW,
+            scope,
+            ..
+        } = &hir[def_ref.symbol].kind
+        else {
+            return None;
+        };
+        let mut out = Vec::new();
+        for member in &hir[*scope].members {
+            if let &Member::Declare(sym_id) = member
+                && matches!(hir[sym_id].kind, SymbolKind::Modport(_))
+            {
+                let mp = hir[sym_id].name.text.to_string();
+                if !mp.is_empty() {
+                    out.push(SvSemanticMember {
+                        name: mp,
+                        kind: crate::SvCompletionKind::Port,
+                        detail: Some(format!("modport of {iface_name}")),
+                    });
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// Returns completion entries for signals/methods/modports of interface `iface_name`,
+    /// filtered by `modport` when supplied.
+    pub(crate) fn completion_interface_members(
+        &self,
+        iface_name: &str,
+        modport: Option<&str>,
+    ) -> Option<Vec<SvSemanticMember>> {
+        let def_ref = self.design.definition(iface_name)?;
+        if Some(def_ref.file.index()) == self.stub_file_index {
+            return None;
+        }
+        let hir = &self.design[def_ref.file];
+        let SymbolKind::Definition {
+            keyword: SyntaxKind::INTERFACE_KW,
+            scope,
+            ..
+        } = &hir[def_ref.symbol].kind
+        else {
+            return None;
+        };
+        let body = self.elaboration.body(def_ref)?;
+        let allowed = modport.and_then(|mp_name| interface_modport_members(hir, *scope, mp_name));
+
+        let mut out = Vec::new();
+        for member in &hir[*scope].members {
+            let &Member::Declare(sym_id) = member else {
+                continue;
+            };
+            let sym = &hir[sym_id];
+            let name = sym.name.text.to_string();
+            if name.is_empty() {
+                continue;
+            }
+            if matches!(sym.kind, SymbolKind::Modport(_)) {
+                if modport.is_none() {
+                    out.push(SvSemanticMember {
+                        name,
+                        kind: crate::SvCompletionKind::Port,
+                        detail: Some("modport".to_owned()),
+                    });
+                }
+                continue;
+            }
+            if let Some(allowed) = &allowed
+                && !allowed.contains(name.as_str())
+            {
+                continue;
+            }
+            match &sym.kind {
+                SymbolKind::Port(_) => {
+                    let ty = self.elaboration.type_of(body, sym_id);
+                    out.push(SvSemanticMember {
+                        name,
+                        kind: crate::SvCompletionKind::Port,
+                        detail: format_ty_detail(&ty),
+                    });
+                }
+                SymbolKind::Variable(_) | SymbolKind::Net(_) => {
+                    let ty = self.elaboration.type_of(body, sym_id);
+                    out.push(SvSemanticMember {
+                        name,
+                        kind: crate::SvCompletionKind::Signal,
+                        detail: format_ty_detail(&ty),
+                    });
+                }
+                SymbolKind::Parameter(param) => {
+                    out.push(SvSemanticMember {
+                        name,
+                        kind: if param.is_local() {
+                            crate::SvCompletionKind::Constant
+                        } else {
+                            crate::SvCompletionKind::Param
+                        },
+                        detail: Some(if param.is_local() {
+                            "Localparam".to_owned()
+                        } else {
+                            "Parameter".to_owned()
+                        }),
+                    });
+                }
+                SymbolKind::Subroutine { .. } => {
+                    out.push(SvSemanticMember {
+                        name,
+                        kind: crate::SvCompletionKind::Function,
+                        detail: Some("Interface method".to_owned()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some(out)
+    }
+
+    /// Resolves a `<expr>.` member chain (`[("pkt", 0), ("hdr", 0)]`) inside `enclosing_unit`
+    /// using `astli`'s `Design` and `Elaboration` type solver (handling typedef aliases,
+    /// cross-package structs, parameterized widths, array indexing rank checks, and interface
+    /// ports/modports). Returns `None` when the root symbol is unknown or a module instance
+    /// (allowing the caller to fall back to module/CST lookup).
+    pub(crate) fn completion_member_chain(
+        &self,
+        active_file: FileId,
+        enclosing_unit: Option<&str>,
+        enclosing_unit_cst: Option<&SyntaxNode>,
+        chain: &[(String, usize)],
+        cursor: usize,
+    ) -> Option<Vec<SvSemanticMember>> {
+        catch_unwind(AssertUnwindSafe(|| {
+            self.completion_member_chain_inner(
+                active_file,
+                enclosing_unit,
+                enclosing_unit_cst,
+                chain,
+                cursor,
+            )
+        }))
+        .ok()
+        .flatten()
+    }
+
+    fn completion_member_chain_inner(
+        &self,
+        active_file: FileId,
+        enclosing_unit: Option<&str>,
+        enclosing_unit_cst: Option<&SyntaxNode>,
+        chain: &[(String, usize)],
+        cursor: usize,
+    ) -> Option<Vec<SvSemanticMember>> {
+        let ((first, first_indices), rest) = chain.split_first()?;
+
+        // 1. Direct interface type name (`bus_if.` -> modports).
+        if rest.is_empty()
+            && *first_indices == 0
+            && let Some(modports) = self.completion_interface_modports(first)
+        {
+            return Some(modports);
+        }
+
+        let unit_name = enclosing_unit?;
+        let def_ref = self.find_definition_in_file(Some(active_file), unit_name, true)?;
+        if Some(def_ref.file.index()) == self.stub_file_index {
+            return None;
+        }
+        let body = self.elaboration.body(def_ref)?;
+        let (file, root_scope) = self.elaboration.scope(body);
+        let hir = &self.design[file];
+
+        // Find the best lexical declaration of `first` in `unit_name` (restricting nested
+        // candidates to scopes that genuinely enclose `cursor` in `active_file`).
+        let sym_id = self.find_symbol_in_unit_near_cursor(
+            file,
+            active_file,
+            root_scope,
+            enclosing_unit_cst,
+            first,
+            cursor,
+        )?;
+        let sym_ref = SymbolRef {
+            file,
+            symbol: sym_id,
+        };
+        let sym = &hir[sym_id];
+
+        // 2a. Interface port (`bus_if.master bus` or `bus_if bus`).
+        if let SymbolKind::Port(port) = &sym.kind
+            && let Some(iface_opt) = self.elaboration.interface_port(sym_ref)
+        {
+            if *first_indices < port.ty.dims.len() {
+                return Some(Vec::new());
+            }
+            let (iface_name, modport) =
+                crate::extract_interface_port_type(hir, &port.ty, &self.origins).or_else(|| {
+                    let iface_ref = iface_opt?;
+                    Some((self.design.symbol(iface_ref).name.text.to_string(), None))
+                })?;
+            return self.resolve_interface_member_chain(&iface_name, modport.as_deref(), rest);
+        }
+
+        // 2b. Interface instance (`bus_if u_bus()`). Module instances return `None` so caller
+        //     uses `module_member_completions` (which also covers external Lucid modules).
+        if let SymbolKind::Instance(inst) = &sym.kind {
+            if *first_indices < inst.dims.len() {
+                return Some(Vec::new());
+            }
+            let target = inst.definition.text.as_ref();
+            if let Some(target_ref) = self.design.definition(target)
+                && matches!(
+                    self.design.symbol(target_ref).kind,
+                    SymbolKind::Definition {
+                        keyword: SyntaxKind::INTERFACE_KW,
+                        ..
+                    }
+                )
+            {
+                return self.resolve_interface_member_chain(target, None, rest);
+            }
+            return None;
+        }
+
+        // 2c. Data signal / port / variable / parameter typed as struct/union (or array thereof).
+        let sym_body = self.body_for_scope(body, file, sym.scope);
+        let ty = self.elaboration.type_of(sym_body, sym_id);
+        if matches!(ty, Ty::Unknown) {
+            return None;
+        }
+        resolve_ty_member_chain(ty, *first_indices, rest)
+    }
+
+    fn resolve_interface_member_chain(
+        &self,
+        iface_name: &str,
+        modport: Option<&str>,
+        rest: &[(String, usize)],
+    ) -> Option<Vec<SvSemanticMember>> {
+        if rest.is_empty() {
+            return self.completion_interface_members(iface_name, modport);
+        }
+        let def_ref = self.design.definition(iface_name)?;
+        let body = self.elaboration.body(def_ref)?;
+        let hir = &self.design[def_ref.file];
+        let SymbolKind::Definition { scope, .. } = &hir[def_ref.symbol].kind else {
+            return None;
+        };
+        let (sig_name, sig_indices) = &rest[0];
+        if let Some(mp_name) = modport
+            && let Some(allowed) = interface_modport_members(hir, *scope, mp_name)
+            && !allowed.contains(sig_name.as_str())
+        {
+            return Some(Vec::new());
+        }
+        let sig_sym = hir[*scope].members.iter().find_map(|member| {
+            let &Member::Declare(sym_id) = member else {
+                return None;
+            };
+            (hir[sym_id].name.text.as_ref() == sig_name.as_str()).then_some(sym_id)
+        })?;
+        let ty = self.elaboration.type_of(body, sig_sym);
+        if matches!(ty, Ty::Unknown) {
+            return None;
+        }
+        resolve_ty_member_chain(ty, *sig_indices, &rest[1..])
+    }
+
+    fn body_for_scope(
+        &self,
+        root_body: BodyId,
+        file: astli::sema::FileId,
+        target_scope: astli::sema::ScopeId,
+    ) -> BodyId {
+        let (_, root_scope) = self.elaboration.scope(root_body);
+        if target_scope == root_scope {
+            return root_body;
+        }
+        let hir = &self.design[file];
+        let mut ancestors = HashSet::new();
+        let mut cur = Some(target_scope);
+        while let Some(scope_id) = cur {
+            if scope_id == root_scope {
+                break;
+            }
+            ancestors.insert(scope_id);
+            cur = hir[scope_id].parent;
+        }
+        if ancestors.is_empty() {
+            return root_body;
+        }
+        self.find_deepest_generate_body(root_body, file, &ancestors, 0)
+            .unwrap_or(root_body)
+    }
+
+    fn find_deepest_generate_body(
+        &self,
+        body: BodyId,
+        file: astli::sema::FileId,
+        ancestors: &HashSet<astli::sema::ScopeId>,
+        depth: usize,
+    ) -> Option<BodyId> {
+        if depth > 16 {
+            return None;
+        }
+        for block_body in self.elaboration.blocks(body).iter().copied() {
+            let (b_file, b_scope) = self.elaboration.scope(block_body);
+            if b_file == file && ancestors.contains(&b_scope) {
+                return Some(
+                    self.find_deepest_generate_body(block_body, file, ancestors, depth + 1)
+                        .unwrap_or(block_body),
+                );
+            }
+            if let Some(found) =
+                self.find_deepest_generate_body(block_body, file, ancestors, depth + 1)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn span_offset_in_file(&self, span: Span, active_file: FileId) -> Option<u32> {
+        let mut cur = self.origins.reported_at(span);
+        for _ in 0..32 {
+            if let Some(path) = self.origins.path(cur.src_id)
+                && self.source_by_path.get(&clean(path)) == Some(&active_file)
+            {
+                return Some(cur.start);
+            }
+            let parent = self.origins.included_from(cur.src_id)?;
+            cur = self.origins.reported_at(parent);
+        }
+        None
+    }
+
+    fn find_symbol_in_unit_near_cursor(
+        &self,
+        file: astli::sema::FileId,
+        active_file: FileId,
+        root_scope: astli::sema::ScopeId,
+        enclosing_unit_cst: Option<&SyntaxNode>,
+        name: &str,
+        cursor: usize,
+    ) -> Option<astli::sema::SymbolId> {
+        let hir = &self.design[file];
+        let mut best_local: Option<(usize, u32, astli::sema::SymbolId)> = None;
+        let mut root_match: Option<astli::sema::SymbolId> = None;
+
+        for (sym_id, sym) in hir.symbols() {
+            if sym.name.text.as_ref() != name {
+                continue;
+            }
+            if !matches!(
+                sym.kind,
+                SymbolKind::Port(_)
+                    | SymbolKind::Variable(_)
+                    | SymbolKind::Net(_)
+                    | SymbolKind::Instance(_)
+                    | SymbolKind::Parameter(_)
+            ) {
+                continue;
+            }
+            // Must be within `root_scope` (not inside a different design definition).
+            if sym.scope == root_scope {
+                root_match = Some(sym_id);
+                continue;
+            }
+            let enclosing_def = hir.enclosing(sym.scope, ScopeKind::Definition);
+            if enclosing_def != Some(root_scope) {
+                continue;
+            }
+            let Some(unit_node) = enclosing_unit_cst else {
+                continue;
+            };
+            let Some(decl_offset) = self.span_offset_in_file(sym.name.span, active_file) else {
+                continue;
+            };
+            // Procedural/subroutine locals must be declared at or before `cursor`;
+            // generate-block declarations are order-independent within their enclosing arm.
+            if hir[sym.scope].kind != ScopeKind::Generate && (decl_offset as usize) > cursor {
+                continue;
+            }
+            let Some(depth) = lexical_scope_depth(unit_node, decl_offset, cursor) else {
+                continue;
+            };
+            if depth == 0 {
+                continue;
+            }
+            if best_local.is_none_or(|(prev_depth, prev_start, _)| {
+                (depth, decl_offset) >= (prev_depth, prev_start)
+            }) {
+                best_local = Some((depth, decl_offset, sym_id));
+            }
+        }
+        best_local.map(|(_, _, id)| id).or(root_match)
     }
 
     fn collect_children(
@@ -807,7 +1555,7 @@ impl SvElaborationSession {
                                     .as_ref()
                                     .map(|def| self.span_to_location(def.at.0.index(), def.at.1))
                                     .unwrap_or((None, TextRange::empty(0.into())));
-                                let sigs = self.extract_body_signals(body_entry.body, false);
+                                let sigs = self.extract_body_signals(body_entry.body, false, false);
                                 let kids = self.collect_children(
                                     hierarchy,
                                     &body_entry.children,
@@ -878,6 +1626,7 @@ impl SvElaborationSession {
         &self,
         body: BodyId,
         mark_unknown_on_fallback: bool,
+        include_unresolved_named: bool,
     ) -> Vec<SvSignalInfo> {
         let (file, scope) = self.elaboration.scope(body);
         if Some(file.index()) == self.stub_file_index {
@@ -961,13 +1710,33 @@ impl SvElaborationSession {
                         );
                     }
                 }
-                Ty::Unknown if is_syntactically_packed_integral(decl_ty) => {
+                Ty::Unknown
+                    if is_syntactically_packed_integral(decl_ty)
+                        || (include_unresolved_named
+                            && matches!(decl_ty.kind, TypeKind::Named(_))
+                            && decl_ty.dims.len() == decl_ty.packed
+                            && self
+                                .elaboration
+                                .interface_port(SymbolRef {
+                                    file,
+                                    symbol: symbol_id,
+                                })
+                                .is_none()) =>
+                {
                     signals.push(SvSignalInfo {
                         name,
                         kind,
                         width_bits: None,
                         width_label: Some("[?]".to_owned()),
-                        signed: false,
+                        signed: matches!(
+                            decl_ty.kind,
+                            TypeKind::Implicit {
+                                signing: Some(SyntaxKind::SIGNED_KW)
+                            } | TypeKind::Builtin {
+                                signing: Some(SyntaxKind::SIGNED_KW),
+                                ..
+                            }
+                        ),
                     });
                 }
                 // Unpacked arrays, real, string, class, dynamic/queue, interface, etc. are not directly probeable.
@@ -997,11 +1766,257 @@ impl SvElaborationSession {
     }
 }
 
+/// Completion item resolved semantically from `astli`'s `Design` and `Elaboration`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SvSemanticMember {
+    pub(crate) name: String,
+    pub(crate) kind: crate::SvCompletionKind,
+    pub(crate) detail: Option<String>,
+}
+
+fn hash_source_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn peel_array_indices(mut ty: Ty, mut indices: usize) -> Option<Ty> {
+    while indices > 0 {
+        match ty {
+            Ty::Array(arr) => {
+                ty = arr.element.clone();
+                indices -= 1;
+            }
+            Ty::Dynamic(dyn_ty) => {
+                ty = dyn_ty.element.clone();
+                indices -= 1;
+            }
+            Ty::Packed(packed) => match packed.shape {
+                Shape::Array { element, .. } => {
+                    ty = Ty::Packed((*element).clone());
+                    indices -= 1;
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    Some(ty)
+}
+
+fn resolve_ty_member_chain(
+    root_ty: Ty,
+    root_indices: usize,
+    rest: &[(String, usize)],
+) -> Option<Vec<SvSemanticMember>> {
+    let mut cur = match peel_array_indices(root_ty, root_indices) {
+        Some(ty) => ty,
+        None => return Some(Vec::new()),
+    };
+    for (seg_name, seg_indices) in rest {
+        let st = match &cur {
+            Ty::Struct(st) => st,
+            Ty::Packed(Packed {
+                shape: Shape::Struct(st),
+                ..
+            }) => st,
+            Ty::Array(_)
+            | Ty::Dynamic(_)
+            | Ty::Packed(Packed {
+                shape: Shape::Array { .. },
+                ..
+            }) => return Some(Vec::new()),
+            _ => return Some(Vec::new()),
+        };
+        let member = st
+            .members
+            .iter()
+            .find(|m| m.name.as_ref() == seg_name.as_str())?;
+        cur = match peel_array_indices(member.ty.clone(), *seg_indices) {
+            Some(ty) => ty,
+            None => return Some(Vec::new()),
+        };
+    }
+    match &cur {
+        Ty::Struct(st)
+        | Ty::Packed(Packed {
+            shape: Shape::Struct(st),
+            ..
+        }) => Some(
+            st.members
+                .iter()
+                .map(|m| SvSemanticMember {
+                    name: m.name.to_string(),
+                    kind: crate::SvCompletionKind::Field,
+                    detail: format_ty_detail(&m.ty),
+                })
+                .collect(),
+        ),
+        Ty::Array(_)
+        | Ty::Dynamic(_)
+        | Ty::Packed(Packed {
+            shape: Shape::Array { .. },
+            ..
+        }) => Some(Vec::new()),
+        _ => Some(Vec::new()),
+    }
+}
+
+fn interface_modport_members<'a>(
+    hir: &'a astli::sema::Hir,
+    scope: astli::sema::ScopeId,
+    mp_name: &str,
+) -> Option<HashSet<&'a str>> {
+    hir[scope].members.iter().find_map(|member| {
+        let &Member::Declare(sym_id) = member else {
+            return None;
+        };
+        if hir[sym_id].name.text.as_ref() != mp_name {
+            return None;
+        }
+        let SymbolKind::Modport(items) = &hir[sym_id].kind else {
+            return None;
+        };
+        Some(items.iter().map(|item| item.name.text.as_ref()).collect())
+    })
+}
+
+fn is_nested_lexical_scope_kind(kind: SyntaxKind) -> bool {
+    matches!(
+        kind,
+        SyntaxKind::PROCEDURAL_BLOCK
+            | SyntaxKind::BLOCK
+            | SyntaxKind::FUNCTION_DECL
+            | SyntaxKind::TASK_DECL
+            | SyntaxKind::FOR_STMT
+            | SyntaxKind::FOREACH_STMT
+            | SyntaxKind::IF_STMT
+            | SyntaxKind::CASE_STMT
+            | SyntaxKind::CASE_ITEM
+            | SyntaxKind::CLASS_DECL
+            | SyntaxKind::CLOCKING_DECL
+            | SyntaxKind::COVERGROUP_DECL
+            | SyntaxKind::PROPERTY_DECL
+            | SyntaxKind::SEQUENCE_DECL
+            | SyntaxKind::MODULE_DECL
+            | SyntaxKind::INTERFACE_DECL
+            | SyntaxKind::PACKAGE_DECL
+            | SyntaxKind::PROGRAM_DECL
+            | SyntaxKind::CHECKER_DECL
+    )
+}
+
+/// Returns the lexical scope nesting depth of a declaration at `decl_offset` inside `unit_node`
+/// if and only if every scope-introducing CST ancestor of `decl_offset` beneath `unit_node`
+/// also encloses `cursor` (preventing declarations in closed sibling blocks/functions/generate
+/// arms from leaking into later blocks or outer scopes).
+fn lexical_scope_depth(unit_node: &SyntaxNode, decl_offset: u32, cursor: usize) -> Option<usize> {
+    let decl_pos = TextSize::from(decl_offset);
+    let cursor_pos = TextSize::from(cursor.min(u32::MAX as usize) as u32);
+    if !unit_node.text_range().contains(decl_pos) {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut current = unit_node.clone();
+    loop {
+        let next = current
+            .children()
+            .find(|child| child.text_range().contains(decl_pos));
+        let Some(child) = next else {
+            break;
+        };
+        if is_nested_lexical_scope_kind(child.kind()) {
+            if !child.text_range().contains_inclusive(cursor_pos) {
+                return None;
+            }
+            if child.kind() == SyntaxKind::IF_STMT {
+                // Separate `then` and `else` arms when either arm is written without `begin..end`.
+                let else_between = child.children_with_tokens().any(|el| {
+                    let SyntaxElement::Token(tok) = el else {
+                        return false;
+                    };
+                    if tok.kind() != SyntaxKind::ELSE_KW {
+                        return false;
+                    }
+                    let else_start = tok.text_range().start();
+                    let else_end = tok.text_range().end();
+                    (decl_pos < else_start && cursor_pos >= else_end)
+                        || (cursor_pos < else_start && decl_pos >= else_end)
+                });
+                if else_between {
+                    return None;
+                }
+            }
+            depth += 1;
+        }
+        current = child;
+    }
+    Some(depth)
+}
+
+fn format_ty_detail(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Packed(packed) => {
+            let signed = if packed.signed { " signed" } else { "" };
+            match &packed.shape {
+                Shape::Scalar => Some(if packed.four_state {
+                    format!("logic{signed}")
+                } else {
+                    format!("bit{signed}")
+                }),
+                Shape::Vector { left, right } => Some(format!(
+                    "{}{signed} [{left}:{right}]",
+                    if packed.four_state { "logic" } else { "bit" }
+                )),
+                Shape::Struct(st) => Some(
+                    st.name
+                        .as_deref()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("struct packed [{}]", packed.width)),
+                ),
+                Shape::Enum(en) => Some(
+                    en.name
+                        .as_deref()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| format!("enum [{}]", packed.width)),
+                ),
+                Shape::Array { .. } => {
+                    let dims = format_packed_width_label(packed).unwrap_or_default();
+                    Some(format!(
+                        "{}{signed} {dims}",
+                        if packed.four_state { "logic" } else { "bit" }
+                    ))
+                }
+            }
+        }
+        Ty::Struct(st) => Some(
+            st.name
+                .as_deref()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "struct".to_owned()),
+        ),
+        Ty::Array(arr) => {
+            let elem = format_ty_detail(&arr.element).unwrap_or_else(|| "array".to_owned());
+            Some(format!("{elem} [{}:{}]", arr.left, arr.right))
+        }
+        Ty::Dynamic(dyn_ty) => {
+            let elem = format_ty_detail(&dyn_ty.element).unwrap_or_else(|| "array".to_owned());
+            Some(format!("{elem} []"))
+        }
+        Ty::Real { short: true } => Some("shortreal".to_owned()),
+        Ty::Real { short: false } => Some("real".to_owned()),
+        Ty::String => Some("string".to_owned()),
+        Ty::Class(cls) => Some(cls.name.to_string()),
+        Ty::Null | Ty::Unknown => None,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SvElaboratedWaveformMeta {
     pub(crate) signed_signals: HashSet<String>,
     pub(crate) enum_signals: HashMap<String, crate::SvWaveformEnum>,
     pub(crate) param_values: HashMap<String, u64>,
+    pub(crate) unit_param_values: HashMap<String, u64>,
     pub(crate) package_param_values: HashMap<(String, String), u64>,
 }
 
@@ -1017,6 +2032,24 @@ fn value_to_u64(value: &Value) -> Option<u64> {
         }
     }
     Some(out)
+}
+
+fn value_to_i128(value: &Value) -> Option<i128> {
+    let bits = sv_bits(value)?;
+    let width = bits.bits.len();
+    if width == 0 || width > 128 || (!bits.signed && width == 128 && bits.bits[127]) {
+        return None;
+    }
+    let mut raw = 0u128;
+    for (idx, &bit) in bits.bits.iter().enumerate() {
+        if bit {
+            raw |= 1u128 << idx;
+        }
+    }
+    if bits.signed && bits.bits[width - 1] && width < 128 {
+        raw |= !((1u128 << width) - 1);
+    }
+    Some(raw as i128)
 }
 
 const MAX_STRUCT_FIELD_EXPAND_DEPTH: usize = 4;
@@ -1257,190 +2290,17 @@ fn is_syntactically_packed_integral(ty: &Type) -> bool {
     }
 }
 
-/// Fast single-file syntactic signal extractor used as a fallback before full
-/// background semantic elaboration completes.
+/// Single-file signal extractor backed by `astli`'s single-file elaboration session.
+/// Used as a fallback before full workspace-wide semantic elaboration completes.
 pub fn extract_sv_module_signals(path: &Path, text: &str, module_name: &str) -> Vec<SvSignalInfo> {
-    let tree = SyntaxTree::parse(path.to_owned(), text.to_owned());
-    let Some(file) = ast::SourceFile::cast(tree.root().clone()) else {
-        return Vec::new();
+    let source = SvSource {
+        file: FileId(0),
+        path: path.to_path_buf(),
+        text: text.to_owned(),
     };
-    let mut typedefs: HashMap<String, (Option<u32>, Option<String>, bool)> = HashMap::new();
-    let mut target: Option<ast::ModuleDecl> = None;
-    for item in file.items() {
-        match item {
-            ast::Item::Typedef(td) => collect_typedef_width(&td, &mut typedefs),
-            ast::Item::PackageDecl(pkg) => {
-                for pkg_item in pkg.items() {
-                    if let ast::Item::Typedef(td) = pkg_item {
-                        collect_typedef_width(&td, &mut typedefs);
-                    }
-                }
-            }
-            ast::Item::ModuleDecl(module)
-                if target.is_none()
-                    && module
-                        .name()
-                        .is_some_and(|name_tok| clean_ident(&name_tok) == module_name) =>
-            {
-                target = Some(module);
-            }
-            _ => {}
-        }
-    }
-    let Some(module) = target else {
-        return Vec::new();
-    };
-    for item in module.items() {
-        if let ast::Item::Typedef(td) = item {
-            collect_typedef_width(&td, &mut typedefs);
-        }
-    }
-
-    let mut signals = Vec::new();
-    let mut by_name: HashMap<String, usize> = HashMap::new();
-
-    // 1. Header ports (ANSI or non-ANSI)
-    if let Some(port_list) = module.port_list() {
-        for port in port_list.ports() {
-            let Some(decl) = port.declarator() else {
-                continue;
-            };
-            // Skip unpacked port arrays
-            if decl.dimensions().next().is_some() {
-                continue;
-            }
-            let Some(name_tok) = decl.name() else {
-                continue;
-            };
-            let name = clean_ident(&name_tok);
-            if name.is_empty() {
-                continue;
-            }
-            let kind = port_direction_kind(port.syntax()).unwrap_or(SvSignalKind::Wire);
-            let raw_ty = port.data_type().map(|d| d.syntax().text().to_string());
-            if raw_ty.as_deref().is_some_and(is_non_packed_type_text) {
-                continue;
-            }
-            let (width_bits, width_label, signed) =
-                resolve_syntactic_type(raw_ty.as_deref(), &typedefs);
-            if !by_name.contains_key(&name) {
-                by_name.insert(name.clone(), signals.len());
-                signals.push(SvSignalInfo {
-                    name,
-                    kind,
-                    width_bits,
-                    width_label,
-                    signed,
-                });
-            }
-        }
-    }
-
-    // 2. Body PortDecls (non-ANSI) and module-level VarDecls (logic/reg/wire/bit/etc.)
-    for item in module.items() {
-        match item {
-            ast::Item::PortDecl(port_decl) => {
-                let kind = match port_decl.direction().map(|t| t.kind()) {
-                    Some(SyntaxKind::INPUT_KW) => SvSignalKind::Input,
-                    Some(SyntaxKind::OUTPUT_KW) => SvSignalKind::Output,
-                    Some(SyntaxKind::INOUT_KW) => SvSignalKind::InOut,
-                    _ => SvSignalKind::Wire,
-                };
-                let raw_ty = port_decl.data_type().map(|d| d.syntax().text().to_string());
-                if raw_ty.as_deref().is_some_and(is_non_packed_type_text) {
-                    continue;
-                }
-                let (width_bits, width_label, signed) =
-                    resolve_syntactic_type(raw_ty.as_deref(), &typedefs);
-                for decl in port_decl.declarators() {
-                    if decl.dimensions().next().is_some() {
-                        continue;
-                    }
-                    let Some(name_tok) = decl.name() else {
-                        continue;
-                    };
-                    let name = clean_ident(&name_tok);
-                    if name.is_empty() {
-                        continue;
-                    }
-                    if let Some(&idx) = by_name.get(&name) {
-                        signals[idx].kind = kind;
-                        signals[idx].width_bits = width_bits;
-                        signals[idx].width_label = width_label.clone();
-                        signals[idx].signed = signed;
-                    } else {
-                        by_name.insert(name.clone(), signals.len());
-                        signals.push(SvSignalInfo {
-                            name,
-                            kind,
-                            width_bits,
-                            width_label: width_label.clone(),
-                            signed,
-                        });
-                    }
-                }
-            }
-            ast::Item::VarDecl(var_decl) => {
-                let raw_ty = var_decl.data_type().map(|d| d.syntax().text().to_string());
-                let decl_text = var_decl.syntax().text().to_string();
-                let ty_text = raw_ty.as_deref().unwrap_or(decl_text.as_str());
-                if is_non_packed_type_text(ty_text) {
-                    continue;
-                }
-                let kind = var_decl_kind(var_decl.syntax());
-                let (width_bits, width_label, signed) =
-                    resolve_syntactic_type(Some(ty_text), &typedefs);
-                for decl in var_decl.declarators() {
-                    // Skip unpacked arrays (`logic [7:0] mem [0:255]`)
-                    if decl.dimensions().next().is_some() {
-                        continue;
-                    }
-                    let Some(name_tok) = decl.name() else {
-                        continue;
-                    };
-                    let name = clean_ident(&name_tok);
-                    if name.is_empty() || by_name.contains_key(&name) {
-                        continue;
-                    }
-                    by_name.insert(name.clone(), signals.len());
-                    signals.push(SvSignalInfo {
-                        name,
-                        kind,
-                        width_bits,
-                        width_label: width_label.clone(),
-                        signed,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    signals
-}
-
-fn collect_typedef_width(
-    td: &ast::Typedef,
-    typedefs: &mut HashMap<String, (Option<u32>, Option<String>, bool)>,
-) {
-    let Some(name_tok) = td.declarator().and_then(|d| d.name()) else {
-        return;
-    };
-    let name = clean_ident(&name_tok);
-    if name.is_empty() {
-        return;
-    }
-    let Some(data_ty) = td.data_type() else {
-        return;
-    };
-    let raw_ty = data_ty.syntax().text().to_string();
-    if is_non_packed_type_text(&raw_ty) {
-        return;
-    }
-    let (width_bits, width_label, signed) = resolve_syntactic_type(Some(&raw_ty), typedefs);
-    if width_bits.is_some() {
-        typedefs.insert(name, (width_bits, width_label, signed));
-    }
+    SvElaborationSession::new(&[source], &[], &[])
+        .and_then(|session| session.elaborate_single_file_signals(module_name))
+        .unwrap_or_default()
 }
 
 pub(crate) fn type_header_prefix(ty: &str) -> &str {
@@ -1461,71 +2321,6 @@ pub(crate) fn is_syntactically_signed_type(ty: &str) -> bool {
         || has_keyword(header, "longint")
 }
 
-fn resolve_syntactic_type(
-    raw_ty: Option<&str>,
-    typedefs: &HashMap<String, (Option<u32>, Option<String>, bool)>,
-) -> (Option<u32>, Option<String>, bool) {
-    let Some(ty) = raw_ty else {
-        return (Some(1), None, false);
-    };
-    let (width_bits, width_label) = parse_syntactic_packed_dims(Some(ty));
-    let mut signed = is_syntactically_signed_type(ty);
-    if width_bits.is_some() {
-        return (width_bits, width_label, signed);
-    }
-    // Check if the base type references a known same-file typedef (`clk_t` or `pkg::clk_t`).
-    let header = type_header_prefix(ty).trim();
-    let base_ident = header
-        .rsplit("::")
-        .next()
-        .unwrap_or("")
-        .split_whitespace()
-        .last()
-        .unwrap_or("");
-    if let Some(&(td_bits, ref td_label, td_signed)) = typedefs.get(base_ident) {
-        if !has_keyword(header, "unsigned") && !has_keyword(header, "signed") {
-            signed = td_signed;
-        }
-        return (td_bits, td_label.clone(), signed);
-    }
-    (width_bits, width_label, signed)
-}
-
-fn clean_ident(token: &SyntaxToken) -> String {
-    let text = token.text().trim();
-    text.strip_prefix('\\').unwrap_or(text).to_owned()
-}
-
-fn port_direction_kind(node: &astli::syntax::SyntaxNode) -> Option<SvSignalKind> {
-    for tok in node.children_with_tokens().filter_map(|e| e.into_token()) {
-        match tok.kind() {
-            SyntaxKind::INPUT_KW => return Some(SvSignalKind::Input),
-            SyntaxKind::OUTPUT_KW => return Some(SvSignalKind::Output),
-            SyntaxKind::INOUT_KW => return Some(SvSignalKind::InOut),
-            _ => {}
-        }
-    }
-    None
-}
-
-fn var_decl_kind(node: &astli::syntax::SyntaxNode) -> SvSignalKind {
-    for tok in node
-        .descendants_with_tokens()
-        .filter_map(|e| e.into_token())
-    {
-        match tok.kind() {
-            SyntaxKind::WIRE_KW
-            | SyntaxKind::TRI_KW
-            | SyntaxKind::SUPPLY0_KW
-            | SyntaxKind::SUPPLY1_KW => return SvSignalKind::Wire,
-            SyntaxKind::REG_KW => return SvSignalKind::Reg,
-            SyntaxKind::LOGIC_KW | SyntaxKind::BIT_KW => return SvSignalKind::Logic,
-            _ => {}
-        }
-    }
-    SvSignalKind::Logic
-}
-
 fn has_keyword(text: &str, keyword: &str) -> bool {
     text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|tok| tok == keyword)
@@ -1540,74 +2335,6 @@ pub(crate) fn is_non_packed_type_text(text: &str) -> bool {
         || has_keyword(text, "chandle")
         || has_keyword(text, "genvar")
         || (has_keyword(text, "struct") && !has_keyword(text, "packed"))
-}
-
-fn parse_syntactic_packed_dims(raw_ty: Option<&str>) -> (Option<u32>, Option<String>) {
-    let Some(ty) = raw_ty else {
-        return (Some(1), None);
-    };
-    let mut dims = Vec::new();
-    let mut rest = ty;
-    let mut has_symbolic = false;
-    while let Some(open) = rest.find('[') {
-        let after = &rest[open + 1..];
-        let Some(close) = after.find(']') else {
-            break;
-        };
-        let inner = after[..close].trim();
-        if let Some((msb_s, lsb_s)) = inner.split_once(':') {
-            if let (Ok(msb), Ok(lsb)) = (
-                msb_s.trim().replace('_', "").parse::<i64>(),
-                lsb_s.trim().replace('_', "").parse::<i64>(),
-            ) {
-                let w = msb.abs_diff(lsb).saturating_add(1) as u32;
-                dims.push(w);
-            } else {
-                has_symbolic = true;
-            }
-        } else if let Ok(w) = inner.replace('_', "").parse::<u32>() {
-            dims.push(w);
-        } else {
-            has_symbolic = true;
-        }
-        rest = &after[close + 1..];
-    }
-
-    if has_symbolic {
-        return (None, Some("[?]".to_owned()));
-    }
-    if dims.is_empty() {
-        if has_keyword(ty, "byte") {
-            return (Some(8), Some("[8]".to_owned()));
-        }
-        if has_keyword(ty, "shortint") {
-            return (Some(16), Some("[16]".to_owned()));
-        }
-        if has_keyword(ty, "int") || has_keyword(ty, "integer") {
-            return (Some(32), Some("[32]".to_owned()));
-        }
-        if has_keyword(ty, "longint") || has_keyword(ty, "time") {
-            return (Some(64), Some("[64]".to_owned()));
-        }
-        let trimmed = ty.trim();
-        if trimmed.is_empty()
-            || has_keyword(ty, "logic")
-            || has_keyword(ty, "reg")
-            || has_keyword(ty, "wire")
-            || has_keyword(ty, "bit")
-            || has_keyword(ty, "tri")
-            || has_keyword(ty, "supply0")
-            || has_keyword(ty, "supply1")
-        {
-            return (Some(1), None);
-        }
-        // User-defined typedef / enum / packed struct without explicit bit dims:
-        // width cannot be determined syntactically; do not assume 1-bit scalar.
-        return (None, Some("[?]".to_owned()));
-    }
-    let total = dims.iter().copied().fold(1u32, u32::saturating_mul);
-    let label = dims.iter().map(|d| format!("[{d}]")).collect::<String>();
-    (Some(total), Some(label))
 }
 
 #[cfg(test)]

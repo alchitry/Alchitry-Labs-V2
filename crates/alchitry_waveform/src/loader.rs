@@ -143,6 +143,13 @@ fn select_root_scope(hierarchy: &Hierarchy, target_module: Option<&str>) -> Opti
     Some(unwrap_synthetic_scope(hierarchy, chosen, target_module))
 }
 
+/// Synthetic top-level module name emitted by `alchitry_sim` when wrapping SystemVerilog
+/// testbenches for waveform dumping or extra top-levels (e.g., Xilinx `glbl`).
+pub const SV_DUMP_WRAPPER_MODULE: &str = "alchitry_sv_dump";
+
+/// Instance name of the user's SystemVerilog testbench inside [`SV_DUMP_WRAPPER_MODULE`].
+pub const SV_DUMP_WRAPPER_INSTANCE: &str = "tb";
+
 fn unwrap_synthetic_scope(
     hierarchy: &Hierarchy,
     mut scope_ref: ScopeRef,
@@ -174,11 +181,11 @@ fn unwrap_synthetic_scope(
                 continue;
             }
         }
-        if name == "alchitry_sv_dump"
+        if name == SV_DUMP_WRAPPER_MODULE
             && let Some(tb) = children
                 .iter()
                 .copied()
-                .find(|&child| hierarchy[child].name(hierarchy) == "tb")
+                .find(|&child| hierarchy[child].name(hierarchy) == SV_DUMP_WRAPPER_INSTANCE)
                 .or_else(|| children.first().copied())
         {
             scope_ref = tb;

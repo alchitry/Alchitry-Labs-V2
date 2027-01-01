@@ -1,4 +1,5 @@
 mod cdc_constraints;
+mod compile_spec;
 mod debug_build;
 mod freshness;
 mod icecube;

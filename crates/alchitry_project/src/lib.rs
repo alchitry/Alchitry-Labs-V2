@@ -12,6 +12,7 @@ mod hls_schedule;
 mod hover;
 mod project_ops;
 mod python;
+mod sv_state;
 mod symbols;
 mod testbench;
 mod version;
@@ -53,6 +54,7 @@ pub use sv_adapter::{
     extract_sv_component_signature, extract_sv_module_signals, extract_sv_waveform_index,
     resolve_sv_probe_at_offset, sv_bracket_tokens, sv_fold_ranges, sv_highlight_tokens,
 };
+pub use sv_state::warm_primitive_sv_cache;
 pub use symbols::{SymbolKey, SymbolOccurrence};
 pub use testbench::{
     ModuleDeclaration, ModuleParameter, ModulePort, PortDirection, find_sv_module_declaration,
@@ -62,5 +64,4 @@ pub use testbench::{
 pub use version::{ProjectVersion, ProjectVersionError, check_project_version};
 pub use workspace::{
     BuildInputs, FileRole, Language, RenameTarget, SimInterface, Workspace, WorkspaceFile,
-    warm_primitive_sv_cache,
 };

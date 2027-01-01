@@ -90,9 +90,7 @@ impl Workspace {
         self.top_override = None;
         self.board = None;
         self.bitstream_xdc = None;
-        self.sv_defines.clear();
-        self.sv_include_dirs.clear();
-        self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+        self.sv.clear_config();
         self.project_root = path.parent().map(Path::to_path_buf);
         self.project_info = None;
         if self.project.top(&self.db).is_some() {
@@ -410,9 +408,9 @@ impl Workspace {
 
         let sv_defines = parse_alp_defines(project.get("defines"));
         let sv_include_dirs = parse_alp_include_dirs(project.get("includeDirs"), base);
-        self.sv_defines = sv_defines.clone();
-        self.sv_include_dirs = sv_include_dirs.clone();
-        self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+        self.sv.defines = sv_defines.clone();
+        self.sv.include_dirs = sv_include_dirs.clone();
+        self.sv.bump_revision();
 
         let keep = files
             .iter()
@@ -682,7 +680,8 @@ impl Workspace {
                     })
             }
             Language::SystemVerilog | Language::SystemVerilogHeader => self
-                .cached_sv_analysis
+                .sv
+                .analysis
                 .modules
                 .iter()
                 .filter(|module| module.file == file)
@@ -718,7 +717,8 @@ impl Workspace {
                         })
                 }
                 Language::SystemVerilog | Language::SystemVerilogHeader => self
-                    .cached_sv_analysis
+                    .sv
+                    .analysis
                     .modules
                     .iter()
                     .find(|module| module.file == file.id && module.name == name)
