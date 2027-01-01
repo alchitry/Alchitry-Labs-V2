@@ -53,11 +53,19 @@ enum SvFileTemplate {
 
 impl SvFileTemplate {
     fn render(self, file_name: &str) -> String {
-        let stem = Path::new(file_name)
+        let path = Path::new(file_name);
+        let stem = path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .unwrap_or("new_module");
+        let is_verilog = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("v"));
         match self {
+            Self::Module if is_verilog => format!(
+                "module {stem} (\n    input wire clk,\n    input wire rst\n);\n\nendmodule\n"
+            ),
             Self::Module => format!(
                 "module {stem} (\n    input  logic clk,\n    input  logic rst\n);\n\nendmodule\n"
             ),

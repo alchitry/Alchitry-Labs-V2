@@ -449,12 +449,13 @@ impl Workspace {
             .collect();
         let lucid_stubs = self.lucid_stub_specs();
         let extra_globals = self.synthetic_lucid_globals_source();
+        let include_dirs = self.resolved_sv_include_dirs();
         let sv_session = SvElaborationSession::new_with_config(
             &sv_sources,
             &sv_headers,
             &lucid_stubs,
             &self.sv_defines,
-            &self.sv_include_dirs,
+            &include_dirs,
             extra_globals.as_slice(),
         );
 

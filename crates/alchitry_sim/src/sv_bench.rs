@@ -6,7 +6,7 @@ use std::{
 };
 
 use alchitry_diagnostics::FileId;
-use alchitry_toolchain::{Toolchain, process::ProcessError};
+use alchitry_toolchain::{Tool, Toolchain, process::ProcessError};
 use sha2::{Digest, Sha256};
 use sv_adapter::{SvOptions, SvSource, analyze};
 
@@ -52,8 +52,17 @@ pub fn detect_sv_bench_top_with_headers(
     {
         return Ok(exact.clone());
     }
-    if let Some(last) = portless.last() {
-        return Ok(last.clone());
+    if portless.len() > 1 {
+        let instantiated: HashSet<String> = sv_adapter::extract_module_summaries(bench, text)
+            .into_iter()
+            .flat_map(|m| m.instances.into_iter().map(|i| i.module_name))
+            .collect();
+        if let Some(root) = portless.iter().find(|name| !instantiated.contains(*name)) {
+            return Ok(root.clone());
+        }
+    }
+    if let Some(first) = portless.first() {
+        return Ok(first.clone());
     }
     if analysis
         .modules
@@ -82,6 +91,17 @@ pub fn infer_sv_bench_dut(
     top: &str,
     known_modules: &HashSet<String>,
 ) -> Option<String> {
+    infer_sv_bench_dut_instance(bench, text, top, known_modules).map(|(module, _)| module)
+}
+
+/// Infers `(module_name, instance_name)` for the primary project DUT instantiated inside an
+/// SV testbench's top module.
+pub(crate) fn infer_sv_bench_dut_instance(
+    bench: &Path,
+    text: &str,
+    top: &str,
+    known_modules: &HashSet<String>,
+) -> Option<(String, String)> {
     if known_modules.is_empty() {
         return None;
     }
@@ -103,9 +123,15 @@ pub fn infer_sv_bench_dut(
         let lower = inst.instance_name.to_ascii_lowercase();
         matches!(lower.as_str(), "dut" | "uut" | "u_dut" | "u_uut")
     }) {
-        return Some(preferred.module_name.clone());
+        return Some((
+            preferred.module_name.clone(),
+            preferred.instance_name.clone(),
+        ));
     }
-    Some(matching[0].module_name.clone())
+    Some((
+        matching[0].module_name.clone(),
+        matching[0].instance_name.clone(),
+    ))
 }
 
 fn scan_portless_module_name(text: &str) -> Option<String> {
@@ -137,7 +163,7 @@ fn scan_portless_module_name(text: &str) -> Option<String> {
     None
 }
 
-fn collect_staged_headers(includes: &[PathBuf]) -> Vec<SvSource> {
+pub(crate) fn collect_staged_headers(includes: &[PathBuf]) -> Vec<SvSource> {
     let mut headers = Vec::new();
     let mut next_id = 1u32;
     let mut stack: Vec<PathBuf> = includes.to_vec();
@@ -256,16 +282,43 @@ pub fn run_sv_bench_with_ports_and_cancel(
         );
     }
 
-    let bench_has_dump = sv_adapter::has_dump_calls(&text);
+    let bench_has_dump = sv_adapter::has_dump_calls_with_config(
+        bench,
+        &text,
+        &staged_headers,
+        &staged.defines,
+        &staged.includes,
+    );
+    let custom_dump_raw = bench_has_dump
+        .then(|| {
+            sv_adapter::extract_dumpfile_path_with_config(
+                bench,
+                &text,
+                &staged_headers,
+                &staged.defines,
+                &staged.includes,
+            )
+        })
+        .flatten();
+    let (effective_verilator_trace, effective_icarus_fst) =
+        effective_dump_trace(options.trace, bench_has_dump, custom_dump_raw.as_deref());
+    let verilator_assert = true;
+    let verilator_optimize = false;
+    let tool_fingerprint = simulator_tool_fingerprint(simulator, toolchain);
     let hash = bench_hash(
         &staged.sources,
         &staged.includes,
+        &staged.defines,
         &staged.extra_toplevels,
         bench,
         &text,
         simulator,
-        options.trace,
+        effective_verilator_trace,
+        effective_icarus_fst,
+        verilator_assert,
+        verilator_optimize,
         bench_has_dump,
+        &tool_fingerprint,
         &options.out_dir,
     );
     let slug = sanitize_slug(&format!("{top}_{}", &hash[..12]));
@@ -305,13 +358,6 @@ pub fn run_sv_bench_with_ports_and_cancel(
         );
     }
 
-    let custom_dump_raw = bench_has_dump
-        .then(|| sv_adapter::extract_dumpfile_path(&text))
-        .flatten();
-    let custom_dump_is_vcd = custom_dump_raw
-        .as_deref()
-        .is_some_and(|raw| raw.to_ascii_lowercase().ends_with(".vcd"));
-
     let (build_dir, run_top, all_sources, backend) = match simulator {
         Simulator::Icarus => {
             let build_dir = options.out_dir.join("sv_bench").join("icarus").join(&slug);
@@ -349,7 +395,7 @@ pub fn run_sv_bench_with_ports_and_cancel(
             let backend = SimBackend::Icarus {
                 extra_toplevels,
                 vvp_output: build_dir.join(format!("{top}.vvp")),
-                vvp_fst: options.trace == Trace::Fst && !custom_dump_is_vcd,
+                vvp_fst: effective_icarus_fst,
                 filter_harmless: true,
             };
             (build_dir, top.clone(), all_sources, backend)
@@ -394,17 +440,12 @@ pub fn run_sv_bench_with_ports_and_cancel(
                 top.clone()
             };
 
-            let verilator_trace = if options.trace == Trace::Fst && custom_dump_is_vcd {
-                Trace::Vcd
-            } else {
-                options.trace
-            };
             let backend = SimBackend::Verilator {
                 build_dir: build_dir.clone(),
-                trace: verilator_trace,
+                trace: effective_verilator_trace,
                 jobs: options.jobs,
-                assert: true,
-                optimize: false,
+                assert: verilator_assert,
+                optimize: verilator_optimize,
             };
             (build_dir, run_top, all_sources, backend)
         }
@@ -427,6 +468,7 @@ pub fn run_sv_bench_with_ports_and_cancel(
             top_module: &run_top,
             sources: &all_sources,
             includes: &staged.includes,
+            defines: &staged.defines,
             backend,
         };
         match compile_sim(&config, cancelled) {
@@ -703,13 +745,34 @@ fn find_failure_line(output: &str) -> Option<String> {
 }
 
 fn is_failure_diagnostic_line(trimmed: &str) -> bool {
-    trimmed.starts_with("ERROR:")
-        || trimmed.starts_with("FATAL:")
-        || trimmed.contains("%Error")
-        || trimmed.contains("%Fatal")
-        || trimmed.contains("Assertion failed")
+    let after_ts = if trimmed.starts_with('[')
+        && let Some((_, rest)) = trimmed.split_once(']')
+    {
+        rest.trim_start()
+    } else {
+        trimmed
+    };
+    after_ts.starts_with("ERROR:")
+        || after_ts.starts_with("FATAL:")
+        || after_ts.starts_with("%Error")
+        || after_ts.starts_with("%Fatal")
+        || is_simulator_assertion_line(after_ts)
         || trimmed.contains(": error:")
         || trimmed.contains(": syntax error")
+}
+
+fn is_simulator_assertion_line(line: &str) -> bool {
+    if line.starts_with("Assertion failed") || line.starts_with("ASSERTION FAILED") {
+        return true;
+    }
+    if let Some((prefix, _)) = line.split_once(": Assertion failed")
+        && let Some((_, line_num)) = prefix.rsplit_once(':')
+        && !line_num.is_empty()
+        && line_num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    false
 }
 
 /// Parses Icarus and Verilator error / assertion output into `(location, traceback)` so the
@@ -994,20 +1057,91 @@ fn verilator_safe_dir(preferred: &Path, hash: &str) -> PathBuf {
     preferred.to_path_buf()
 }
 
+fn effective_dump_trace(
+    requested: Trace,
+    bench_has_dump: bool,
+    custom_dump_raw: Option<&str>,
+) -> (Trace, bool) {
+    let custom_lower = custom_dump_raw.map(str::to_ascii_lowercase);
+    let custom_is_vcd = custom_lower
+        .as_deref()
+        .is_some_and(|raw| raw.ends_with(".vcd"));
+    let custom_is_fst = custom_lower
+        .as_deref()
+        .is_some_and(|raw| raw.ends_with(".fst"));
+
+    let verilator_trace = if bench_has_dump {
+        if custom_is_fst {
+            Trace::Fst
+        } else if custom_is_vcd {
+            Trace::Vcd
+        } else if requested == Trace::None {
+            // Verilator ignores `$dumpfile`/`$dumpvars` unless built with `--trace`/`--trace-fst`.
+            Trace::Vcd
+        } else {
+            requested
+        }
+    } else {
+        requested
+    };
+
+    let icarus_fst = if bench_has_dump {
+        if custom_is_fst {
+            true
+        } else if custom_is_vcd {
+            false
+        } else {
+            requested == Trace::Fst
+        }
+    } else {
+        requested == Trace::Fst
+    };
+
+    (verilator_trace, icarus_fst)
+}
+
+fn simulator_tool_fingerprint(simulator: Simulator, toolchain: &Toolchain) -> String {
+    let tool = match simulator {
+        Simulator::Icarus => Tool::Iverilog,
+        Simulator::Verilator => Tool::Verilator,
+    };
+    let path = toolchain.path(tool);
+    let meta_sig = fs::metadata(&path)
+        .map(|meta| {
+            let len = meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            format!("{len}:{mtime}")
+        })
+        .unwrap_or_default();
+    format!("{}|{meta_sig}", posix_path(&path))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bench_hash(
     sources: &[PathBuf],
     includes: &[PathBuf],
+    defines: &[(String, String)],
     extra_toplevels: &[String],
     bench: &Path,
     bench_text: &str,
     simulator: Simulator,
-    trace: Trace,
+    verilator_trace: Trace,
+    icarus_fst: bool,
+    verilator_assert: bool,
+    verilator_optimize: bool,
     bench_has_dump: bool,
+    tool_fingerprint: &str,
     out_dir: &Path,
 ) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"sv_bench_v2\0");
+    hash.update(b"sv_bench_v4\0");
+    hash.update(tool_fingerprint.as_bytes());
+    hash.update([0]);
     for source in sources {
         hash.update(source.to_string_lossy().as_bytes());
         hash.update([0]);
@@ -1017,6 +1151,12 @@ fn bench_hash(
         hash.update([0]);
     }
     crate::hash_include_headers(&mut hash, includes);
+    for (k, v) in defines {
+        hash.update(k.as_bytes());
+        hash.update(b"=");
+        hash.update(v.as_bytes());
+        hash.update([0]);
+    }
     for extra in extra_toplevels {
         hash.update(extra.as_bytes());
         hash.update([0]);
@@ -1024,8 +1164,21 @@ fn bench_hash(
     hash.update(bench.to_string_lossy().as_bytes());
     hash.update([0]);
     hash.update(bench_text.as_bytes());
-    hash.update([simulator as u8, trace as u8, u8::from(bench_has_dump)]);
-    if !bench_has_dump && trace != Trace::None {
+    hash.update([
+        simulator as u8,
+        verilator_trace as u8,
+        u8::from(icarus_fst),
+        u8::from(verilator_assert),
+        u8::from(verilator_optimize),
+        u8::from(bench_has_dump),
+    ]);
+    if simulator == Simulator::Verilator {
+        for flag in crate::sim_runner::VERILATOR_WARN_FLAGS {
+            hash.update(flag.as_bytes());
+            hash.update([0]);
+        }
+    }
+    if !bench_has_dump && verilator_trace != Trace::None {
         // Injected `alchitry_sv_dump.sv` embeds `out_dir` in `$dumpfile(...)`.
         hash.update(posix_path(out_dir).as_bytes());
     }
@@ -1056,9 +1209,12 @@ fn errored(bench: &Path, name: &str, message: String, output: String) -> TestRep
 mod tests {
     use std::path::Path;
 
-    use crate::Simulator;
+    use crate::{Simulator, Trace};
 
-    use super::{detect_sv_bench_top, find_failure_line, parse_sim_time_ps, verilator_safe_dir};
+    use super::{
+        detect_sv_bench_top, effective_dump_trace, find_failure_line, parse_sim_time_ps,
+        verilator_safe_dir,
+    };
 
     #[test]
     fn parse_sim_time_ps_handles_icarus_and_verilator_units_and_missing() {
@@ -1125,6 +1281,11 @@ mod tests {
     #[test]
     fn find_failure_line_detects_all_simulator_error_prefixes() {
         assert_eq!(find_failure_line("hello\n$finish called at 10 (1ns)"), None);
+        // Arbitrary `$display` messages mentioning "Assertion failed" must not trigger failures.
+        assert_eq!(
+            find_failure_line("INFO: Assertion failed count = 0\n$finish called at 10 (1ns)"),
+            None
+        );
         assert_eq!(
             find_failure_line("info\n  ERROR: bad value\nmore"),
             Some("ERROR: bad value".to_owned())
@@ -1138,12 +1299,52 @@ mod tests {
             Some("%Error: tb.sv:4: failed".to_owned())
         );
         assert_eq!(
+            find_failure_line("[10] %Error: tb.sv:4: Assertion failed in tb"),
+            Some("[10] %Error: tb.sv:4: Assertion failed in tb".to_owned())
+        );
+        assert_eq!(
             find_failure_line("%Fatal: tb.sv:4: abort"),
             Some("%Fatal: tb.sv:4: abort".to_owned())
         );
         assert_eq!(
             find_failure_line("tb.sv:5: Assertion failed in tb"),
             Some("tb.sv:5: Assertion failed in tb".to_owned())
+        );
+    }
+
+    #[test]
+    fn effective_dump_trace_handles_verilator_none_and_custom_fst_vcd_extensions() {
+        // Verilator with Trace::None + user $dumpfile must enable tracing.
+        assert_eq!(
+            effective_dump_trace(Trace::None, true, Some("custom.vcd")),
+            (Trace::Vcd, false)
+        );
+        assert_eq!(
+            effective_dump_trace(Trace::None, true, Some("custom.fst")),
+            (Trace::Fst, true)
+        );
+        assert_eq!(
+            effective_dump_trace(Trace::None, true, None),
+            (Trace::Vcd, false)
+        );
+        // Custom `.fst` with requested `Trace::Vcd` must switch both simulators to FST.
+        assert_eq!(
+            effective_dump_trace(Trace::Vcd, true, Some("wave.fst")),
+            (Trace::Fst, true)
+        );
+        // Custom `.vcd` with requested `Trace::Fst` must switch both simulators to VCD.
+        assert_eq!(
+            effective_dump_trace(Trace::Fst, true, Some("wave.vcd")),
+            (Trace::Vcd, false)
+        );
+        // Without user dump calls, follow requested trace.
+        assert_eq!(
+            effective_dump_trace(Trace::None, false, None),
+            (Trace::None, false)
+        );
+        assert_eq!(
+            effective_dump_trace(Trace::Fst, false, None),
+            (Trace::Fst, true)
         );
     }
 
@@ -1156,7 +1357,13 @@ mod tests {
         );
         assert_eq!(
             detect_sv_bench_top(Path::new("unrelated.sv"), multi).as_deref(),
-            Ok("other_tb")
+            Ok("preferred_tb")
+        );
+        let with_helper =
+            "module clk_helper; endmodule\nmodule real_tb; clk_helper u0(); endmodule\n";
+        assert_eq!(
+            detect_sv_bench_top(Path::new("unrelated.sv"), with_helper).as_deref(),
+            Ok("real_tb")
         );
 
         // Syntax error falls back to line scanner so compiler reports the real error.
@@ -1196,6 +1403,12 @@ mod tests {
     fn silent_finish_zero_is_detected_and_allowed_without_banner() {
         assert!(sv_adapter::has_silent_finish(
             "module tb; initial begin #1; $finish(0); end endmodule"
+        ));
+        assert!(sv_adapter::has_silent_finish(
+            "module tb; initial begin $finish((0)); end endmodule"
+        ));
+        assert!(sv_adapter::has_silent_finish(
+            "module tb; initial begin $finish(((32'd0))); end endmodule"
         ));
         assert!(sv_adapter::has_silent_finish(
             "module tb; initial begin $finish(32'd0); end endmodule"
@@ -1339,7 +1552,135 @@ endmodule
     }
 
     #[test]
-    fn bench_hash_and_stamp_cache_invalidate_on_source_or_dump_change() {
+    fn parameterized_dut_port_shapes_apply_sv_bench_overrides() {
+        use alchitry_project::{FileRole, Workspace};
+
+        let mut ws = Workspace::new();
+        ws.upsert_file(
+            "source/counter.sv",
+            "module counter #(parameter int W = 8) (input logic clk, output logic [W-1:0] count);\n    assign count = '0;\nendmodule\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        let tb_src = r#"
+module counter_tb;
+    localparam int TEST_W = 16;
+    logic clk;
+    logic [TEST_W-1:0] count;
+    counter #(.W(TEST_W)) dut (.clk(clk), .count(count));
+    initial $finish;
+endmodule
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "alchitry-sv-bench-param-dut-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staged = crate::stage(&mut ws, dir.join("staged")).expect("stage");
+
+        let overrides = sv_adapter::extract_sv_instance_param_overrides(
+            Path::new("counter_tb.sv"),
+            tb_src,
+            &[],
+            &[],
+            &[],
+            "counter_tb",
+            "dut",
+        );
+        assert_eq!(
+            overrides,
+            vec![sv_adapter::SvParamOverride::Named("W".to_owned(), 16)]
+        );
+        let ports =
+            crate::manifest::port_shapes_for_module(&mut ws, &staged, "counter", &overrides);
+        let count_port = ports
+            .iter()
+            .find(|p| p.lucid_name == "count")
+            .expect("count port");
+        assert_eq!(count_port.bits, 16, "overridden W=16 must decode as 16-bit");
+
+        // Positional override `#(24)` should also resolve to `W = 24`.
+        let pos_tb = "module counter_tb; logic clk; logic [23:0] count; counter #(24) dut (.clk(clk), .count(count)); endmodule\n";
+        let pos_overrides = sv_adapter::extract_sv_instance_param_overrides(
+            Path::new("counter_tb.sv"),
+            pos_tb,
+            &[],
+            &[],
+            &[],
+            "counter_tb",
+            "dut",
+        );
+        let pos_ports =
+            crate::manifest::port_shapes_for_module(&mut ws, &staged, "counter", &pos_overrides);
+        let pos_count = pos_ports
+            .iter()
+            .find(|p| p.lucid_name == "count")
+            .expect("count port");
+        assert_eq!(
+            pos_count.bits, 24,
+            "positional override #(24) must decode as 24-bit"
+        );
+
+        // Positional overrides with an earlier un-evaluable type parameter or unknown symbol
+        // must preserve slot index (slot 1 -> W, never shifting onto slot 0).
+        let mut ws_typed = Workspace::new();
+        ws_typed
+            .upsert_file(
+                "source/typed_dut.sv",
+                "module typed_dut #(parameter type T = logic, parameter int W = 8) (input logic clk, output logic [W-1:0] data);\n    assign data = '0;\nendmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        let staged_typed = crate::stage(&mut ws_typed, dir.join("staged_typed")).expect("stage");
+        let typed_tb = "module tb; logic clk; logic [19:0] data; typed_dut #(logic [3:0], 20) dut (.clk(clk), .data(data)); endmodule\n";
+        let typed_overrides = sv_adapter::extract_sv_instance_param_overrides(
+            Path::new("tb.sv"),
+            typed_tb,
+            &[],
+            &[],
+            &[],
+            "tb",
+            "dut",
+        );
+        assert_eq!(
+            typed_overrides,
+            vec![sv_adapter::SvParamOverride::Positional(1, 20)]
+        );
+        let typed_ports = crate::manifest::port_shapes_for_module(
+            &mut ws_typed,
+            &staged_typed,
+            "typed_dut",
+            &typed_overrides,
+        );
+        let data_port = typed_ports
+            .iter()
+            .find(|p| p.lucid_name == "data")
+            .expect("data port");
+        assert_eq!(
+            data_port.bits, 20,
+            "slot-1 override after type parameter must apply to W=20"
+        );
+
+        let unknown_first_tb = "module tb; logic clk; logic [15:0] data; typed_dut #(UNKNOWN_PKG_CONST, 16) dut (.clk(clk), .data(data)); endmodule\n";
+        let unknown_overrides = sv_adapter::extract_sv_instance_param_overrides(
+            Path::new("tb.sv"),
+            unknown_first_tb,
+            &[],
+            &[],
+            &[],
+            "tb",
+            "dut",
+        );
+        assert_eq!(
+            unknown_overrides,
+            vec![sv_adapter::SvParamOverride::Positional(1, 16)]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bench_hash_and_stamp_cache_invalidate_on_source_dump_tool_or_flag_change() {
         let dir = std::env::temp_dir().join(format!(
             "alchitry-sv-bench-cache-unit-{}",
             std::process::id()
@@ -1356,25 +1697,89 @@ endmodule
             std::slice::from_ref(&src),
             &[],
             &[],
+            &[],
             &bench,
             bench_text,
             Simulator::Icarus,
-            crate::Trace::Fst,
+            Trace::Fst,
+            true,
+            true,
             false,
+            false,
+            "/usr/bin/iverilog|100:1",
             &dir,
         );
         let h2 = super::bench_hash(
             std::slice::from_ref(&src),
             &[],
             &[],
+            &[],
             &bench,
             bench_text,
             Simulator::Icarus,
-            crate::Trace::Fst,
+            Trace::Fst,
             true,
+            true,
+            false,
+            true,
+            "/usr/bin/iverilog|100:1",
+            &dir,
+        );
+        let h3 = super::bench_hash(
+            std::slice::from_ref(&src),
+            &[],
+            &[],
+            &[],
+            &bench,
+            bench_text,
+            Simulator::Icarus,
+            Trace::Fst,
+            true,
+            true,
+            false,
+            false,
+            "/usr/bin/iverilog|200:2",
+            &dir,
+        );
+        let h4 = super::bench_hash(
+            std::slice::from_ref(&src),
+            &[],
+            &[],
+            &[],
+            &bench,
+            bench_text,
+            Simulator::Icarus,
+            Trace::Fst,
+            false,
+            true,
+            false,
+            false,
+            "/usr/bin/iverilog|100:1",
+            &dir,
+        );
+        let h5 = super::bench_hash(
+            std::slice::from_ref(&src),
+            &[],
+            &[("SIM_FAST".to_owned(), "1".to_owned())],
+            &[],
+            &bench,
+            bench_text,
+            Simulator::Icarus,
+            Trace::Fst,
+            true,
+            true,
+            false,
+            false,
+            "/usr/bin/iverilog|100:1",
             &dir,
         );
         assert_ne!(h1, h2, "dump-call flag must affect build cache hash");
+        assert_ne!(
+            h1, h3,
+            "tool binary fingerprint must affect build cache hash"
+        );
+        assert_ne!(h1, h4, "effective trace flags must affect build cache hash");
+        assert_ne!(h1, h5, "project defines must affect build cache hash");
 
         let stamp = dir.join(".built");
         let artifact = dir.join("dut_tb.vvp");

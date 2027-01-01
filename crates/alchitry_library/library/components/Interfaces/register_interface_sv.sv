@@ -51,7 +51,7 @@ module register_interface_sv #(
     input  logic [31:0] reg_read_data,  // 32-bit read response data
     input  logic        reg_drdy        // 1 = read response valid
 );
-    localparam int TIMEOUT_BITS = $clog2(CLK_FREQ / 4);
+    localparam int TIMEOUT_BITS = (CLK_FREQ >= 16) ? $clog2(CLK_FREQ / 4) : 2;
 
     typedef enum logic [2:0] {
         IDLE,

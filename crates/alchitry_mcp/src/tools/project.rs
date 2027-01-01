@@ -504,15 +504,19 @@ pub fn manage_project(state: &mut ServerState, args: Value) -> ToolOutcome {
                     return ToolOutcome::error(format!("failed to set project top: {error}"));
                 }
             };
-            let top_module = state
-                .load_project(&project_path, &[])
-                .ok()
-                .and_then(|info| info.top);
+            let info = match state.load_project(&project_path, &[]) {
+                Ok(info) => info,
+                Err(error) => {
+                    return ToolOutcome::error(format!(
+                        "set top file to '{top_file}', but failed to reload project: {error}"
+                    ));
+                }
+            };
             ToolOutcome::ok(json!({
                 "action": "set_top",
                 "project": project_path.display().to_string(),
                 "topFile": top_file,
-                "topModule": top_module,
+                "topModule": info.top,
             }))
         }
         "format_file" => {
@@ -810,6 +814,7 @@ pub(crate) fn module_decl_json(decl: &ModuleDeclaration, path: &Path, role: File
                     PortDirection::Input => "input",
                     PortDirection::Output => "output",
                     PortDirection::InOut => "inout",
+                    PortDirection::Ref => "ref",
                 },
                 "dims": port.dims,
             })

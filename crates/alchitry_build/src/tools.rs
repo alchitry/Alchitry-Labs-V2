@@ -495,6 +495,7 @@ mod tests {
                 hls_reports: Vec::new(),
             },
             started_at: SystemTime::UNIX_EPOCH,
+            warnings: Vec::new(),
         };
 
         let vivado = vivado_command(Path::new("/opt/vivado"), &prepared);

@@ -307,6 +307,9 @@ pub(crate) fn run_prepared(
         captured_output.push('\n');
         output(line);
     };
+    for warning in &prepared.warnings {
+        capture_output(warning);
+    }
     let status = if prepared.board.family() == FpgaFamily::Artix7 {
         if config.artix7_backend == Artix7Backend::OpenSource {
             xray::build(&prepared, config, cancelled, &mut capture_output)?
@@ -713,6 +716,7 @@ mod tests {
                 hls_reports: Vec::new(),
             },
             started_at: SystemTime::UNIX_EPOCH,
+            warnings: Vec::new(),
         }
     }
 

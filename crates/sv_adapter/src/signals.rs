@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 use alchitry_diagnostics::FileId;
@@ -105,6 +105,7 @@ pub struct SvElaborationSession {
     adapter_file_ids: Vec<FileId>,
     stub_file_index: Option<usize>,
     stub_by_sv: HashMap<String, LucidStubSpec>,
+    default_module_cache: Mutex<HashMap<String, Option<Arc<SvElaboratedModule>>>>,
 }
 
 impl SvElaborationSession {
@@ -252,6 +253,7 @@ impl SvElaborationSession {
             adapter_file_ids,
             stub_file_index,
             stub_by_sv,
+            default_module_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -427,6 +429,21 @@ impl SvElaborationSession {
         }))
         .ok()
         .flatten()
+    }
+
+    /// Elaborates `module_name` with default parameters and caches the result for the
+    /// lifetime of this session so repeated hover queries in the same module avoid re-elaboration.
+    pub fn elaborate_module_cached(&self, module_name: &str) -> Option<Arc<SvElaboratedModule>> {
+        if let Ok(cache) = self.default_module_cache.lock()
+            && let Some(cached) = cache.get(module_name)
+        {
+            return cached.clone();
+        }
+        let elaborated = self.elaborate_module(module_name, &[]).map(Arc::new);
+        if let Ok(mut cache) = self.default_module_cache.lock() {
+            cache.insert(module_name.to_owned(), elaborated.clone());
+        }
+        elaborated
     }
 
     fn elaborate_module_inner(

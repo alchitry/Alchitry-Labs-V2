@@ -93,6 +93,7 @@ impl Workspace {
         self.sv_defines.clear();
         self.sv_include_dirs.clear();
         self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+        self.project_root = path.parent().map(Path::to_path_buf);
         self.project_info = None;
         if self.project.top(&self.db).is_some() {
             self.project.set_top(&mut self.db).to(None);

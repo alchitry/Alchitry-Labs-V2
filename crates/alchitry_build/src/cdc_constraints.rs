@@ -17,7 +17,7 @@ pub(crate) fn vivado_ref_module_name(path: &std::path::Path) -> Option<&str> {
 /// `sv_top` that declares timing/CDC attributes.
 ///
 /// Returns `(sv_module, xdc_contents)` pairs sorted deterministically by `sv_module`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn vivado_ref_xdcs(name_map: &NameMap, sv_top: &str) -> Vec<(String, String)> {
     vivado_ref_xdcs_with_hierarchy(name_map, sv_top, None)
 }
@@ -55,7 +55,7 @@ pub(crate) fn vivado_ref_xdcs_with_hierarchy(
 
 /// Generates flat hierarchical Synplify/iCEcube2 SDC constraints for all reachable instances
 /// starting at `sv_top`.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn icecube_component_sdc(name_map: &NameMap, sv_top: &str) -> String {
     icecube_component_sdc_with_hierarchy(name_map, sv_top, None)
 }
@@ -141,6 +141,20 @@ fn reachable_sv_modules<'a>(name_map: &'a NameMap, seeds: &[&'a str]) -> HashSet
     visited
 }
 
+fn constraint_uses_instance_endpoint(constraint: &ModuleTimingConstraint) -> bool {
+    match constraint {
+        ModuleTimingConstraint::AsyncReg { endpoint }
+        | ModuleTimingConstraint::FalsePathEndpoint { endpoint } => {
+            matches!(endpoint, TimingEndpoint::Instance { .. })
+        }
+        ModuleTimingConstraint::CdcMaxDelay { from, to, .. }
+        | ModuleTimingConstraint::FalsePath { from, to } => {
+            matches!(from, TimingEndpoint::Instance { .. })
+                || matches!(to, TimingEndpoint::Instance { .. })
+        }
+    }
+}
+
 fn render_vivado_ref_xdc(module: &ModuleName, is_top: bool) -> String {
     let mut out = if module.lucid_module == module.sv_module {
         format!(
@@ -153,6 +167,22 @@ fn render_vivado_ref_xdc(module: &ModuleName, is_top: bool) -> String {
             module.lucid_module, module.sv_module
         )
     };
+    if !is_top
+        && module
+            .timing_constraints
+            .iter()
+            .any(constraint_uses_instance_endpoint)
+    {
+        out.push_str(
+            "set _alchitry_inst_name [get_property -quiet NAME [current_instance .]]\n\
+             if {$_alchitry_inst_name ne \"\"} {\n\
+                 set _alchitry_inst_pfx [string map [list \"\\\\\" \"\\\\\\\\\" {[} {\\[} {]} {\\]} {*} {\\*} {?} {\\?}] $_alchitry_inst_name]\n\
+                 append _alchitry_inst_pfx /\n\
+             } else {\n\
+                 set _alchitry_inst_pfx \"\"\n\
+             }\n",
+        );
+    }
     for constraint in &module.timing_constraints {
         match constraint {
             ModuleTimingConstraint::AsyncReg { endpoint } => {
@@ -310,26 +340,25 @@ fn render_vivado_ref_xdc(module: &ModuleName, is_top: bool) -> String {
 }
 
 fn vivado_cell_query(endpoint: &TimingEndpoint, is_top: bool) -> Option<String> {
-    let push_pattern = |clauses: &mut Vec<String>, pattern: String| {
-        if !is_top {
-            clauses.push(format!("NAME =~ */{pattern}"));
-        }
-        clauses.push(format!("NAME =~ {pattern}"));
-    };
     match endpoint {
         TimingEndpoint::Register { sv_name, indices } => {
             let idx_pat = vivado_escaped_indices(indices);
             if let Some((scope, leaf)) = sv_name.rsplit_once('.') {
                 let scope_segs: Vec<&str> = scope.split('.').collect();
-                let scope_variants = vivado_scope_variants(&scope_segs);
-                let mut clauses = Vec::new();
-                for prefix in &scope_variants {
-                    push_pattern(&mut clauses, format!("{prefix}/{leaf}_reg{idx_pat}"));
-                    push_pattern(&mut clauses, format!("{prefix}/{leaf}_reg{idx_pat}\\[*\\]"));
+                let mut patterns = Vec::new();
+                // Vivado names generate blocks inside a module with `.` (e.g. `gen_lane[0].x_reg[0]`)
+                // and in hierarchical/unflattened flows with `/` (e.g. `gen_lane[0]/x_reg[0]`).
+                // Omit `-hier` so Vivado resolves both relative to `[current_instance .]` without
+                // over-matching identically named generate blocks in child instances.
+                for sep in ['.', '/'] {
+                    for prefix in vivado_scope_variants(&scope_segs, sep) {
+                        patterns.push(format!("{prefix}{sep}{leaf}_reg{idx_pat}"));
+                        patterns.push(format!("{prefix}{sep}{leaf}_reg{idx_pat}\\[*\\]"));
+                    }
                 }
                 Some(format!(
-                    "[get_cells -quiet -hier -filter {{IS_SEQUENTIAL && ({})}}]",
-                    clauses.join(" || ")
+                    "[get_cells -quiet -filter {{IS_SEQUENTIAL}} {{{}}}]",
+                    patterns.join(" ")
                 ))
             } else {
                 Some(format!(
@@ -338,48 +367,67 @@ fn vivado_cell_query(endpoint: &TimingEndpoint, is_top: bool) -> Option<String> 
             }
         }
         TimingEndpoint::Instance { sv_name, indices } => {
-            let mut clauses = Vec::new();
+            let mut rel_patterns = Vec::new();
             if let Some((scope, leaf)) = sv_name.rsplit_once('.') {
                 let scope_segs: Vec<&str> = scope.split('.').collect();
-                let scope_variants = vivado_scope_variants(&scope_segs);
-                if indices.is_empty() {
-                    for prefix in &scope_variants {
-                        push_pattern(&mut clauses, format!("{prefix}/{leaf}/*"));
-                        push_pattern(&mut clauses, format!("{prefix}/{leaf}\\[*\\]/*"));
-                    }
-                } else {
-                    let idx_pat = vivado_escaped_indices(indices);
-                    for prefix in &scope_variants {
-                        push_pattern(&mut clauses, format!("{prefix}/{leaf}{idx_pat}/*"));
+                let idx_pat = vivado_escaped_indices(indices);
+                for sep in ['.', '/'] {
+                    for prefix in vivado_scope_variants(&scope_segs, sep) {
+                        if indices.is_empty() {
+                            rel_patterns.push(format!("{prefix}{sep}{leaf}/*"));
+                            rel_patterns.push(format!("{prefix}{sep}{leaf}\\[*\\]/*"));
+                        } else {
+                            rel_patterns.push(format!("{prefix}{sep}{leaf}{idx_pat}/*"));
+                        }
                     }
                 }
             } else if indices.is_empty() {
-                push_pattern(&mut clauses, format!("{sv_name}/*"));
-                push_pattern(&mut clauses, format!("{sv_name}\\[*\\]/*"));
+                rel_patterns.push(format!("{sv_name}/*"));
+                rel_patterns.push(format!("{sv_name}\\[*\\]/*"));
             } else {
                 let idx_pat = vivado_escaped_indices(indices);
-                push_pattern(&mut clauses, format!("{sv_name}{idx_pat}/*"));
+                rel_patterns.push(format!("{sv_name}{idx_pat}/*"));
             }
-            Some(format!(
-                "[get_cells -quiet -hier -filter {{IS_SEQUENTIAL && ({})}}]",
-                clauses.join(" || ")
-            ))
+
+            if is_top {
+                let clauses: Vec<String> = rel_patterns
+                    .into_iter()
+                    .map(|pat| format!("NAME =~ {pat}"))
+                    .collect();
+                Some(format!(
+                    "[get_cells -quiet -hier -filter {{IS_SEQUENTIAL && ({})}}]",
+                    clauses.join(" || ")
+                ))
+            } else {
+                // Anchor `-hier` to `[current_instance .]` so identically named generate blocks or
+                // sub-instances nested deeper inside children are never matched.
+                let clauses: Vec<String> = rel_patterns
+                    .into_iter()
+                    .map(|pat| format!("NAME =~ __PFX__{pat}"))
+                    .collect();
+                Some(format!(
+                    "[get_cells -quiet -hier -filter [string map [list __PFX__ $_alchitry_inst_pfx] {{IS_SEQUENTIAL && ({})}}]]",
+                    clauses.join(" || ")
+                ))
+            }
         }
         TimingEndpoint::Port { .. } => None,
     }
 }
 
 /// Expands generate-block path segments into Vivado glob path prefixes that match both
-/// non-indexed (`generate if`: `gen_blk/...`) and indexed (`generate for`: `gen_blk\[*\]/...`)
-/// hierarchy names. Caps exact expansion at depth 3 to avoid combinatorial blowup.
-fn vivado_scope_variants(segments: &[&str]) -> Vec<String> {
+/// non-indexed (`generate if`: `gen_blk`) and indexed (`generate for`: `gen_blk\[*\]`)
+/// hierarchy names using `sep` (`.` or `/`). Caps exact expansion at depth 3 to avoid
+/// combinatorial blowup.
+fn vivado_scope_variants(segments: &[&str], sep: char) -> Vec<String> {
     if segments.len() > 3 {
+        let sep_str = sep.to_string();
         return vec![
             segments
                 .iter()
                 .map(|seg| format!("{seg}*"))
                 .collect::<Vec<_>>()
-                .join("/"),
+                .join(&sep_str),
         ];
     }
     let mut acc = vec![String::new()];
@@ -390,7 +438,7 @@ fn vivado_scope_variants(segments: &[&str]) -> Vec<String> {
                 if prefix.is_empty() {
                     next.push(candidate);
                 } else {
-                    next.push(format!("{prefix}/{candidate}"));
+                    next.push(format!("{prefix}{sep}{candidate}"));
                 }
             }
         }
@@ -978,27 +1026,37 @@ endmodule
             .expect("top XDC")
             .1;
 
-        // Top-level XDC is loaded without `-ref`, so it must ONLY emit anchored `NAME =~ ...`
-        // clauses (never `NAME =~ */...`, which would match identically named child blocks).
+        // Top-level XDC is loaded without `-ref`, so neither Registers nor Instances use `*/...`.
         assert!(!top_xdc.contains("NAME =~ */"), "{top_xdc}");
         assert!(
-            top_xdc.contains("get_cells -quiet -hier -filter")
-                && top_xdc.contains(r"NAME =~ gen_lane/sync_ff_reg")
-                && top_xdc.contains(r"NAME =~ gen_lane\[*\]/sync_ff_reg")
-                && top_xdc.contains(r"NAME =~ gen_lane\[*\]/meta_ff_reg")
+            top_xdc.contains(r"gen_lane.sync_ff_reg")
+                && top_xdc.contains(r"gen_lane\[*\].sync_ff_reg")
+                && top_xdc.contains(r"gen_lane/sync_ff_reg")
+                && top_xdc.contains(r"gen_lane\[*\]/sync_ff_reg")
+                && top_xdc.contains(r"gen_lane\[*\].meta_ff_reg")
                 && top_xdc.contains("set_false_path -to $_alchitry_fp_dst")
+                && top_xdc.contains(r"NAME =~ gen_lane.u_sync/*")
+                && top_xdc.contains(r"NAME =~ gen_lane\[*\].u_sync/*")
                 && top_xdc.contains(r"NAME =~ gen_lane/u_sync/*")
-                && top_xdc.contains(r"NAME =~ gen_lane\[*\]/u_sync/*")
-                && !top_xdc.contains("gen_lane.u_sync"),
+                && top_xdc.contains(r"NAME =~ gen_lane\[*\]/u_sync/*"),
             "{top_xdc}"
         );
 
-        // Child `-ref` XDC retains `NAME =~ */...` clauses for scoped Vivado hierarchical lookup.
+        // Child `-ref` XDC anchors Registers directly to `current_instance` (no `-hier` / `*/`)
+        // and anchors `-hier` Instance filters to `$_alchitry_inst_pfx`.
+        assert!(!child_xdc.contains("NAME =~ */"), "{child_xdc}");
         assert!(
-            child_xdc.contains(r"NAME =~ */gen_lane/sync_ff_reg")
-                && child_xdc.contains(r"NAME =~ */gen_lane\[*\]/sync_ff_reg")
-                && child_xdc.contains(r"NAME =~ */gen_lane/u_sync/*")
-                && child_xdc.contains(r"NAME =~ */gen_lane\[*\]/u_sync/*"),
+            child_xdc.contains(
+                "set _alchitry_inst_name [get_property -quiet NAME [current_instance .]]"
+            ) && child_xdc
+                .contains(r#"string map [list "\\" "\\\\" {[} {\[} {]} {\]} {*} {\*} {?} {\?}]"#)
+                && !child_xdc.contains(r"{\}")
+                && child_xdc.contains(r"gen_lane.sync_ff_reg")
+                && child_xdc.contains(r"gen_lane\[*\].sync_ff_reg")
+                && child_xdc.contains(r"NAME =~ __PFX__gen_lane.u_sync/*")
+                && child_xdc.contains(r"NAME =~ __PFX__gen_lane\[*\].u_sync/*")
+                && child_xdc.contains(r"NAME =~ __PFX__gen_lane/u_sync/*")
+                && child_xdc.contains(r"NAME =~ __PFX__gen_lane\[*\]/u_sync/*"),
             "{child_xdc}"
         );
 
@@ -1013,5 +1071,128 @@ endmodule
             ),
             "{sdc}"
         );
+    }
+
+    /// Minimal Tcl `string match` / Vivado glob matcher (`*`, `?`, `[...]`, and `\` escapes)
+    /// used to verify generated XDC queries against realistic Vivado post-synthesis cell paths.
+    fn tcl_glob_matches(pattern: &str, text: &str) -> bool {
+        fn rec(p: &[u8], t: &[u8]) -> bool {
+            if p.is_empty() {
+                return t.is_empty();
+            }
+            match p[0] {
+                b'*' => {
+                    for split in 0..=t.len() {
+                        if rec(&p[1..], &t[split..]) {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                b'?' => !t.is_empty() && rec(&p[1..], &t[1..]),
+                b'\\' if p.len() >= 2 => !t.is_empty() && t[0] == p[1] && rec(&p[2..], &t[1..]),
+                b'[' => {
+                    let Some(end) = p[1..].iter().position(|&b| b == b']') else {
+                        return !t.is_empty() && t[0] == b'[' && rec(&p[1..], &t[1..]);
+                    };
+                    let class = &p[1..1 + end];
+                    !t.is_empty() && class.contains(&t[0]) && rec(&p[2 + end..], &t[1..])
+                }
+                ch => !t.is_empty() && t[0] == ch && rec(&p[1..], &t[1..]),
+            }
+        }
+        rec(pattern.as_bytes(), text.as_bytes())
+    }
+
+    fn escape_vivado_glob_prefix(inst_name: &str) -> String {
+        let mut out = String::with_capacity(inst_name.len() + 8);
+        for ch in inst_name.chars() {
+            if matches!(ch, '[' | ']' | '*' | '?') {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('/');
+        out
+    }
+
+    #[test]
+    fn vivado_generated_queries_match_real_vivado_netlist_paths_without_overmatching() {
+        // Verify Register query patterns relative to `current_instance`.
+        let reg_query = super::vivado_cell_query(
+            &TimingEndpoint::Register {
+                sv_name: "gen_lane.sync_ff".into(),
+                indices: vec![],
+            },
+            false,
+        )
+        .expect("register query");
+        let pat_list = reg_query
+            .rsplit_once('{')
+            .and_then(|(_, tail)| tail.strip_suffix("}]"))
+            .expect("pattern list in get_cells");
+        let reg_patterns: Vec<&str> = pat_list.split_whitespace().collect();
+        let matches_reg = |rel_cell: &str| {
+            // Without `-hier`, Vivado requires matching `/` depth (no `*` across `/`).
+            reg_patterns.iter().any(|pat| {
+                pat.matches('/').count() == rel_cell.matches('/').count()
+                    && tcl_glob_matches(pat, rel_cell)
+            })
+        };
+
+        assert!(matches_reg("gen_lane[0].sync_ff_reg"));
+        assert!(matches_reg("gen_lane[3].sync_ff_reg[7]"));
+        assert!(matches_reg("gen_lane.sync_ff_reg[0]"));
+        assert!(matches_reg("gen_lane[0]/sync_ff_reg[0]"));
+        assert!(!matches_reg("u_other/gen_lane[0].sync_ff_reg[0]"));
+        assert!(!matches_reg("u_other/gen_lane[0]/sync_ff_reg[0]"));
+
+        // Verify Instance `-hier` query anchored to `[current_instance .]` with brackets in prefix.
+        let inst_query = super::vivado_cell_query(
+            &TimingEndpoint::Instance {
+                sv_name: "gen_lane.u_sync".into(),
+                indices: vec![],
+            },
+            false,
+        )
+        .expect("instance query");
+        let filter_body = inst_query
+            .split("IS_SEQUENTIAL && (")
+            .nth(1)
+            .and_then(|s| s.strip_suffix(")}]]"))
+            .expect("filter clauses");
+        let inst_pfx = escape_vivado_glob_prefix("u_top/gen_outer[12].u_mid");
+        let inst_patterns: Vec<String> = filter_body
+            .split(" || ")
+            .map(|clause| {
+                clause
+                    .strip_prefix("NAME =~ ")
+                    .expect("NAME clause")
+                    .replace("__PFX__", &inst_pfx)
+            })
+            .collect();
+        let matches_inst = |full_cell: &str| {
+            inst_patterns
+                .iter()
+                .any(|pat| tcl_glob_matches(pat, full_cell))
+        };
+
+        assert!(matches_inst(
+            "u_top/gen_outer[12].u_mid/gen_lane[0].u_sync/u_deep/ff_reg[0]"
+        ));
+        assert!(matches_inst(
+            "u_top/gen_outer[12].u_mid/gen_lane[0].u_sync[1]/ff_reg"
+        ));
+        assert!(matches_inst(
+            "u_top/gen_outer[12].u_mid/gen_lane[0]/u_sync/ff_reg[0]"
+        ));
+        // Must NOT match sibling instance index (`[1]` vs escaped `[12]`).
+        assert!(!matches_inst(
+            "u_top/gen_outer[1].u_mid/gen_lane[0].u_sync/ff_reg[0]"
+        ));
+        // Must NOT over-match identically named generate block inside a child instance.
+        assert!(!matches_inst(
+            "u_top/gen_outer[12].u_mid/u_other/gen_lane[0].u_sync/ff_reg[0]"
+        ));
     }
 }

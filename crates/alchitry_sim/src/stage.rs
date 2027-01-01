@@ -16,6 +16,7 @@ pub struct StagedDesign {
     pub source_directory: PathBuf,
     pub sources: Vec<PathBuf>,
     pub includes: Vec<PathBuf>,
+    pub defines: Vec<(String, String)>,
     pub extra_toplevels: Vec<String>,
     pub translation: Translation,
 }
@@ -138,10 +139,7 @@ pub(crate) fn stage_with_benches_and_instances(
 
     for dir in &inputs.sv_include_dirs {
         let resolved = if dir.is_relative() {
-            project_root
-                .as_deref()
-                .map(|root| root.join(dir))
-                .unwrap_or_else(|| dir.clone())
+            std::path::absolute(dir).unwrap_or_else(|_| dir.clone())
         } else {
             dir.clone()
         };
@@ -260,6 +258,7 @@ pub(crate) fn stage_with_benches_and_instances(
         source_directory,
         sources,
         includes,
+        defines: inputs.sv_defines,
         extra_toplevels,
         translation,
     })

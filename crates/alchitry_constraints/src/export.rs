@@ -27,6 +27,19 @@ pub fn default_board_bitstream_xdc(board: Board) -> String {
     default_bitstream_xdc(board.spi_bus_width())
 }
 
+/// Controls how native SystemVerilog top-level port paths are formatted for synthesis/PnR tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SvPortNaming {
+    /// Preserve multi-dimensional packed array indices (`io_led[2][0]`) for tools such as Vivado
+    /// and Synplify/iCEcube2, while flattening packed structs to 1D bit offsets.
+    #[default]
+    Vivado,
+    /// Flatten multi-dimensional packed arrays (`output logic [2:0][7:0] io_led` -> `io_led[16]`)
+    /// to 1D bit offsets to match `yosys-slang` / `nextpnr` netlist wire names, while preserving
+    /// declared 1D vector bounds (`bus[7:4]` -> `bus[4]`).
+    FlattenedPacked,
+}
+
 pub fn to_xdc(set: &ConstraintSet, top: &TopPorts, spi_bus_width: u8) -> String {
     to_xdc_with_bitstream_xdc(set, top, &default_bitstream_xdc(spi_bus_width))
 }
@@ -36,10 +49,19 @@ pub fn to_xdc_with_bitstream_xdc(
     top: &TopPorts,
     bitstream_xdc: &str,
 ) -> String {
+    to_xdc_with_bitstream_xdc_and_naming(set, top, bitstream_xdc, SvPortNaming::Vivado)
+}
+
+pub fn to_xdc_with_bitstream_xdc_and_naming(
+    set: &ConstraintSet,
+    top: &TopPorts,
+    bitstream_xdc: &str,
+    sv_naming: SvPortNaming,
+) -> String {
     let mut output = String::new();
     let mut clock_aliases = HashMap::new();
     for pin in &set.pins {
-        let Some(port) = exported_port(pin, top) else {
+        let Some(port) = exported_port_with_naming(pin, top, sv_naming) else {
             continue;
         };
         if let Some(fpga_pin) = pin.fpga_pin.as_deref() {
@@ -117,7 +139,7 @@ pub fn to_xdc_with_bitstream_xdc(
             register_clock_aliases(&mut clock_aliases, pin, &port, &clock_name);
         }
     }
-    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases);
+    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases, sv_naming);
     emit_clock_groups(&mut output, set, &clock_aliases);
     // Bitstream and configuration XDC snippet injected for `[current_design]`.
     if !bitstream_xdc.trim().is_empty() {
@@ -132,12 +154,16 @@ pub fn to_xdc_with_bitstream_xdc(
 }
 
 pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
+    to_pcf_with_naming(set, top, SvPortNaming::FlattenedPacked)
+}
+
+pub fn to_pcf_with_naming(set: &ConstraintSet, top: &TopPorts, sv_naming: SvPortNaming) -> String {
     let mut output = String::new();
     for pin in &set.pins {
         let Some(fpga_pin) = pin.fpga_pin.as_deref() else {
             continue;
         };
-        if let Some(port) = exported_port(pin, top) {
+        if let Some(port) = exported_port_with_naming(pin, top, sv_naming) {
             if pin
                 .attributes
                 .pull
@@ -167,11 +193,15 @@ pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
 }
 
 pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
+    to_sdc_with_naming(set, top, SvPortNaming::Vivado)
+}
+
+pub fn to_sdc_with_naming(set: &ConstraintSet, top: &TopPorts, sv_naming: SvPortNaming) -> String {
     let mut output = String::new();
     let mut clock_aliases = HashMap::new();
     for pin in &set.pins {
         let (Some(port), Some(frequency)) = (
-            exported_port(pin, top),
+            exported_port_with_naming(pin, top, sv_naming),
             pin.attributes.frequency_hz.as_ref(),
         ) else {
             continue;
@@ -191,7 +221,7 @@ pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
         .unwrap();
         register_clock_aliases(&mut clock_aliases, pin, &port, &clock_name);
     }
-    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases);
+    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases, sv_naming);
     emit_clock_groups(&mut output, set, &clock_aliases);
     append_native(&mut output, set);
     output
@@ -222,9 +252,10 @@ fn emit_pin_timing_constraints(
     set: &ConstraintSet,
     top: &TopPorts,
     clock_aliases: &HashMap<String, String>,
+    sv_naming: SvPortNaming,
 ) {
     for pin in &set.pins {
-        let Some(port) = exported_port(pin, top) else {
+        let Some(port) = exported_port_with_naming(pin, top, sv_naming) else {
             continue;
         };
         let direction = top.get(&pin.port.name).map(|p| p.direction);
@@ -380,14 +411,26 @@ fn unique_clock_name(port: &PortPath, pins: &[PinConstraint]) -> String {
     name
 }
 
-fn exported_port(pin: &PinConstraint, top: &TopPorts) -> Option<String> {
-    exported_port_path(&pin.port, top).or_else(|| pin.resolved_port.clone())
+fn exported_port_with_naming(
+    pin: &PinConstraint,
+    top: &TopPorts,
+    sv_naming: SvPortNaming,
+) -> Option<String> {
+    exported_port_path_with_naming(&pin.port, top, sv_naming).or_else(|| pin.resolved_port.clone())
 }
 
 pub(crate) fn exported_port_path(path: &PortPath, top: &TopPorts) -> Option<String> {
+    exported_port_path_with_naming(path, top, SvPortNaming::Vivado)
+}
+
+fn exported_port_path_with_naming(
+    path: &PortPath,
+    top: &TopPorts,
+    sv_naming: SvPortNaming,
+) -> Option<String> {
     let port = top.get(&path.name)?;
     if let Some(shape) = &port.sv_shape {
-        native_sv_port_path(path, shape)
+        native_sv_port_path(path, shape, sv_naming)
     } else {
         flattened_port_path(path, top)
     }
@@ -405,14 +448,21 @@ fn native_sv_contains_struct(shape: &crate::NativePortType) -> bool {
     }
 }
 
-fn native_sv_port_path(path: &PortPath, shape: &crate::NativePortType) -> Option<String> {
+fn native_sv_port_path(
+    path: &PortPath,
+    shape: &crate::NativePortType,
+    sv_naming: SvPortNaming,
+) -> Option<String> {
     use crate::NativePortType;
 
     let mut prefix = path.name.clone();
     let mut current = shape;
     let mut selectors = path.selectors.as_slice();
     while let Some((selector, rest)) = selectors.split_first() {
-        if native_sv_contains_struct(current) {
+        let should_flatten = native_sv_contains_struct(current)
+            || (sv_naming == SvPortNaming::FlattenedPacked
+                && matches!(current, NativePortType::Array { packed: true, .. }));
+        if should_flatten {
             let total_bits = current.bit_count()?;
             let offset = packed_sv_bit_offset(current, selectors)?;
             return if total_bits == 1 {
@@ -912,9 +962,39 @@ mod tests {
         );
 
         let pcf = to_pcf(&constraints, &top);
-        assert!(pcf.contains("set_io io_led[2][0] A1"), "{pcf}");
+        assert!(pcf.contains("set_io io_led[16] A1"), "{pcf}");
         assert!(pcf.contains("set_io bus[4] A3"), "{pcf}");
+        assert!(pcf.contains("set_io asc[0] A4"), "{pcf}");
         assert!(pcf.contains("set_io pkt[4] A5"), "{pcf}");
+
+        let pcf_vivado = super::to_pcf_with_naming(&constraints, &top, super::SvPortNaming::Vivado);
+        assert!(
+            pcf_vivado.contains("set_io io_led[2][0] A1"),
+            "{pcf_vivado}"
+        );
+
+        let xdc_oss = super::to_xdc_with_bitstream_xdc_and_naming(
+            &constraints,
+            &top,
+            "",
+            super::SvPortNaming::FlattenedPacked,
+        );
+        assert!(
+            xdc_oss.contains("PACKAGE_PIN {A1} [get_ports {io_led[16]}]"),
+            "{xdc_oss}"
+        );
+        assert!(
+            xdc_oss.contains("PACKAGE_PIN {A3} [get_ports {bus[4]}]"),
+            "{xdc_oss}"
+        );
+        assert!(
+            xdc_oss.contains("PACKAGE_PIN {A4} [get_ports {asc[0]}]"),
+            "{xdc_oss}"
+        );
+        assert!(
+            xdc_oss.contains("PACKAGE_PIN {A5} [get_ports {pkt[4]}]"),
+            "{xdc_oss}"
+        );
     }
 
     #[test]

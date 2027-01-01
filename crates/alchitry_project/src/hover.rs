@@ -182,18 +182,31 @@ impl Workspace {
                 }
                 Language::SystemVerilog | Language::SystemVerilogHeader => {
                     if let Some(sv_key) = symbol_key_to_sv(&occurrence.key) {
-                        let (mut sources, headers) = self.sv_context_sources_and_headers();
-                        sources.extend(self.synthetic_lucid_globals_source());
-                        if let Some(sv_decl) = sv_adapter::format_sv_declaration_hover(
+                        let needs_elab = matches!(
+                            sv_key,
+                            sv_adapter::SvSymbolKey::Local(
+                                _,
+                                _,
+                                sv_adapter::SvLocalKind::Net | sv_adapter::SvLocalKind::Variable
+                            )
+                        );
+                        if needs_elab {
+                            self.ensure_cached_sv_elab_session();
+                        }
+                        let session = needs_elab
+                            .then(|| {
+                                self.cached_sv_elab_session
+                                    .as_ref()
+                                    .and_then(|(_, _, sess)| sess.as_ref())
+                            })
+                            .flatten();
+                        if let Some(sv_decl) = sv_adapter::format_sv_declaration_hover_with_session(
                             &decl_path,
                             &decl_text,
                             decl.range,
                             &sv_key,
                             &self.cached_sv_analysis.modules,
-                            &sources,
-                            &headers,
-                            &self.sv_defines,
-                            &self.sv_include_dirs,
+                            session,
                         ) {
                             return Some(HoverDeclaration {
                                 line: sv_decl.line,

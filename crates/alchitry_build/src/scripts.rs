@@ -81,7 +81,7 @@ pub(super) fn vivado_script_with_options(
         .collect();
     let ordered_sources = sv_adapter::order_sv_source_paths(&hdl_sources);
     for source in &ordered_sources {
-        let use_sv = should_read_as_systemverilog(source);
+        let use_sv = should_read_as_systemverilog(source, source_directory, include_dirs);
         if use_sv {
             script.push_str(&format!("read_verilog -sv {}\n", tcl_list(source)));
         } else {
@@ -388,7 +388,11 @@ fn is_hdl_source(path: &Path) -> bool {
         })
 }
 
-fn should_read_as_systemverilog(path: &Path) -> bool {
+fn should_read_as_systemverilog(
+    path: &Path,
+    source_directory: &Path,
+    include_dirs: &[std::path::PathBuf],
+) -> bool {
     if path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -396,9 +400,103 @@ fn should_read_as_systemverilog(path: &Path) -> bool {
     {
         return true;
     }
-    fs::read_to_string(path)
-        .ok()
-        .is_some_and(|text| sv_adapter::verilog_file_uses_sv_constructs(&text))
+    let mut visited = std::collections::HashSet::new();
+    file_or_includes_use_sv(path, source_directory, include_dirs, &mut visited)
+}
+
+fn file_or_includes_use_sv(
+    path: &Path,
+    source_directory: &Path,
+    include_dirs: &[std::path::PathBuf],
+    visited: &mut std::collections::HashSet<std::path::PathBuf>,
+) -> bool {
+    if !visited.insert(path.to_path_buf()) {
+        return false;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    if sv_adapter::verilog_file_uses_sv_constructs(&text) {
+        return true;
+    }
+    for include_name in extract_verilog_include_paths(&text) {
+        if Path::new(&include_name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svh") || ext.eq_ignore_ascii_case("sv"))
+        {
+            return true;
+        }
+        let mut candidates = Vec::new();
+        if let Some(parent) = path.parent() {
+            candidates.push(parent.join(&include_name));
+        }
+        candidates.push(source_directory.join(&include_name));
+        for dir in include_dirs {
+            candidates.push(dir.join(&include_name));
+        }
+        for candidate in candidates {
+            if candidate.is_file()
+                && file_or_includes_use_sv(&candidate, source_directory, include_dirs, visited)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn extract_verilog_include_paths(text: &str) -> Vec<String> {
+    let mut includes = Vec::new();
+    let mut in_block_comment = false;
+    for raw_line in text.lines() {
+        let mut line = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        let mut span_start = (!in_block_comment).then_some(0usize);
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                    span_start = Some(i);
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                if let Some(start) = span_start.take() {
+                    line.push_str(&raw_line[start..i]);
+                }
+                break;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                if let Some(start) = span_start.take() {
+                    line.push_str(&raw_line[start..i]);
+                }
+                in_block_comment = true;
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(start) = span_start {
+            line.push_str(&raw_line[start..]);
+        }
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("`include") else {
+            continue;
+        };
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            continue;
+        }
+        let rest = rest.trim_start();
+        if let Some(after_quote) = rest.strip_prefix('"')
+            && let Some((inc, _)) = after_quote.split_once('"')
+            && !inc.is_empty()
+        {
+            includes.push(inc.to_owned());
+        }
+    }
+    includes
 }
 
 fn push_unique_path(list: &mut Vec<std::path::PathBuf>, candidate: &Path) {
@@ -1010,5 +1108,52 @@ mod tests {
             default_tcl.contains("string is double -strict") && default_tcl.contains("inf"),
             "TCL JSON helper must guard against non-finite Vivado SLACK values (`inf`)"
         );
+    }
+
+    #[test]
+    fn vivado_script_reads_dot_v_as_sv_when_included_header_uses_sv() {
+        let temp = TempDir::new("dot_v_inc");
+        let src_dir = temp.path().join("source");
+        let inc_dir = temp.path().join("inc");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&inc_dir).unwrap();
+
+        fs::write(inc_dir.join("café.vh"), "typedef logic [7:0] byte_t;\n").unwrap();
+        let dot_v_sv = src_dir.join("uses_sv_inc.v");
+        fs::write(
+            &dot_v_sv,
+            "/* comment with résumé */ `include \"café.vh\" // trailing\nmodule uses_sv_inc(input a, output b);\n    assign b = a;\nendmodule\n",
+        )
+        .unwrap();
+        let dot_v_pure = src_dir.join("pure_v2k.v");
+        fs::write(
+            &dot_v_pure,
+            "module pure_v2k(input a, output b);\n    assign b = a;\nendmodule\n",
+        )
+        .unwrap();
+
+        let tcl = vivado_script(
+            Board::Au,
+            "uses_sv_inc",
+            &src_dir,
+            &[dot_v_sv.clone(), dot_v_pure.clone()],
+            &[inc_dir],
+            &[],
+            &temp.path().join("constraint"),
+            &[],
+            None,
+        );
+        let sv_line = tcl
+            .lines()
+            .find(|line| line.contains("uses_sv_inc.v"))
+            .expect("uses_sv_inc line");
+        assert!(sv_line.starts_with("read_verilog -sv [list"), "{sv_line}");
+        assert!(!sv_line.contains("pure_v2k.v"), "{sv_line}");
+        let pure_line = tcl
+            .lines()
+            .find(|line| line.contains("pure_v2k.v"))
+            .expect("pure_v2k line");
+        assert!(pure_line.starts_with("read_verilog [list"), "{pure_line}");
+        assert!(!pure_line.contains("uses_sv_inc.v"), "{pure_line}");
     }
 }

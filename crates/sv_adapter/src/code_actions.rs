@@ -144,6 +144,7 @@ pub fn sv_attribute_anchor_offset(path: &Path, text: &str, diag_range: TextRange
                     | SyntaxKind::INSTANTIATION
                     | SyntaxKind::VAR_DECL
                     | SyntaxKind::PARAM_DECL
+                    | SyntaxKind::PORT
                     | SyntaxKind::PORT_DECL
                     | SyntaxKind::CASE_STMT
                     | SyntaxKind::IF_STMT

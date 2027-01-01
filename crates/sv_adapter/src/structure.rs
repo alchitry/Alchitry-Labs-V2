@@ -1153,7 +1153,7 @@ fn parse_sv_cdc_max_delay(
         };
         let (from, to) = parse_sv_arrow_pair(pair_part)?;
         let max_ps = match delay_part {
-            Some(d) if !d.is_empty() => Some(parse_sv_positive_time_ps(d)?),
+            Some(d) if !d.is_empty() => Some(parse_sv_delay_clause(d)?),
             _ => None,
         };
         return Some((from, to, max_ps));
@@ -1170,25 +1170,37 @@ fn parse_sv_cdc_max_delay(
         match key.as_str() {
             "from" | "src" => from = Some(parse_sv_attr_endpoint(val)?),
             "to" | "dst" => to = Some(parse_sv_attr_endpoint(val)?),
-            "max" | "delay" => max_ps = Some(parse_sv_positive_time_ps(val)?),
-            "max_ns" => {
-                let ns: f64 = val.parse().ok()?;
-                if !ns.is_finite() || ns <= 0.0 {
-                    return None;
-                }
-                max_ps = Some((ns * 1_000.0).round() as u64);
-            }
-            "max_ps" => {
-                let ps: f64 = val.parse().ok()?;
-                if !ps.is_finite() || ps <= 0.0 {
-                    return None;
-                }
-                max_ps = Some(ps.round() as u64);
+            "max" | "delay" | "max_ns" | "max_ps" | "max_us" => {
+                max_ps = Some(parse_sv_delay_clause(part)?);
             }
             _ => {}
         }
     }
     Some((from?, to?, max_ps))
+}
+
+fn parse_sv_delay_clause(clause: &str) -> Option<u64> {
+    let trimmed = clause.trim();
+    if let Some((key, val)) = trimmed.split_once('=') {
+        let key = key.trim().to_ascii_lowercase();
+        let val = val.trim();
+        return match key.as_str() {
+            "max" | "delay" => parse_sv_positive_time_ps(val),
+            "max_ns" => parse_scaled_positive_ps(val, 1_000.0),
+            "max_ps" => parse_scaled_positive_ps(val, 1.0),
+            "max_us" => parse_scaled_positive_ps(val, 1_000_000.0),
+            _ => None,
+        };
+    }
+    parse_sv_positive_time_ps(trimmed)
+}
+
+fn parse_scaled_positive_ps(val: &str, multiplier: f64) -> Option<u64> {
+    let num: f64 = val.trim().parse().ok()?;
+    if !num.is_finite() || num <= 0.0 {
+        return None;
+    }
+    Some((num * multiplier).round() as u64)
 }
 
 fn parse_sv_endpoint_pair(entry: &str) -> Option<(ParsedAttrEndpoint, ParsedAttrEndpoint)> {
@@ -1264,11 +1276,7 @@ fn parse_sv_positive_time_ps(raw: &str) -> Option<u64> {
         let s = trimmed.strip_suffix("us")?;
         (s.trim(), 1_000_000.0_f64)
     };
-    let val: f64 = num_str.parse().ok()?;
-    if !val.is_finite() || val <= 0.0 {
-        return None;
-    }
-    Some((val * multiplier).round() as u64)
+    parse_scaled_positive_ps(num_str, multiplier)
 }
 
 fn resolve_cdc_constraints(
@@ -1316,7 +1324,7 @@ fn resolve_cdc_constraints(
     for item in raw {
         match item {
             RawCdcAttr::AsyncReg(target) => match target {
-                AttrTarget::Register(names) | AttrTarget::Port(names) => {
+                AttrTarget::Register(names) => {
                     for name in names {
                         out.push(SvCdcConstraint::AsyncReg {
                             endpoint: SvCdcEndpoint {
@@ -1338,7 +1346,7 @@ fn resolve_cdc_constraints(
                         });
                     }
                 }
-                AttrTarget::Module => {}
+                AttrTarget::Port(_) | AttrTarget::Module => {}
             },
             RawCdcAttr::FalsePathBare(target) => match target {
                 AttrTarget::Port(names) => {
@@ -1900,5 +1908,64 @@ endmodule
             "constraints: {:?}",
             info.timing_constraints
         );
+    }
+
+    #[test]
+    fn arrow_cdc_max_ns_and_async_reg_on_port_is_skipped() {
+        let src = r#"
+(* alchitry_cdc_max_delay = "in_async->sync_ff, max_ns=5" *)
+module cdc_arrow (
+    (* ASYNC_REG = "TRUE" *) input logic in_async,
+    input logic clk,
+    output logic out_q
+);
+    (* ASYNC_REG = "TRUE" *) logic sync_ff;
+    always_ff @(posedge clk) sync_ff <= in_async;
+    assign out_q = sync_ff;
+endmodule
+"#;
+        let infos = extract_sv_timing_info(
+            &[SvSource {
+                file: FileId(1),
+                path: PathBuf::from("cdc_arrow.sv"),
+                text: src.to_owned(),
+            }],
+            &[],
+            &[],
+            &[],
+            &[],
+        );
+        let info = infos
+            .iter()
+            .find(|m| m.name == "cdc_arrow")
+            .expect("module");
+        // Arrow form with `max_ns=5` must parse as 5000 ps.
+        assert!(
+            info.timing_constraints
+                .contains(&SvCdcConstraint::CdcMaxDelay {
+                    from: SvCdcEndpoint {
+                        name: "in_async".to_owned(),
+                        kind: SvCdcEndpointKind::Port,
+                        indices: Vec::new(),
+                    },
+                    to: SvCdcEndpoint {
+                        name: "sync_ff".to_owned(),
+                        kind: SvCdcEndpointKind::Register,
+                        indices: Vec::new(),
+                    },
+                    max_ps: Some(5_000),
+                }),
+            "expected arrow max_ns=5 constraint, got: {:?}",
+            info.timing_constraints
+        );
+        // `ASYNC_REG` on register `sync_ff` is emitted, but `ASYNC_REG` on port `in_async` is NOT.
+        assert!(info.timing_constraints.iter().any(|c| matches!(
+            c,
+            SvCdcConstraint::AsyncReg { endpoint } if endpoint.name == "sync_ff"
+        )));
+        assert!(!info.timing_constraints.iter().any(|c| matches!(
+            c,
+            SvCdcConstraint::AsyncReg { endpoint } if endpoint.name == "in_async"
+        )));
     }
 }

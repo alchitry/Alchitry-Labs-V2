@@ -156,8 +156,9 @@ fn component_names_and_uses(
 ) -> (Vec<String>, HashSet<String>, HashSet<String>) {
     let extension = std::path::Path::new(&component.path)
         .extension()
-        .and_then(|extension| extension.to_str());
-    match extension {
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
+    match extension.as_deref() {
         Some("luc") => {
             let (decls, uses) = lucid_names_and_uses(&component.text);
             (decls, uses, HashSet::new())

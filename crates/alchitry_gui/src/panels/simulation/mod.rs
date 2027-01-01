@@ -50,7 +50,7 @@ use crate::{
     workspace::{SharedWorkspace, WorkspaceShell},
 };
 
-use analysis::{ProjectWaveformIndex, SignalSourceLocation};
+use analysis::{OwnedWaveformSnapshot, ProjectWaveformIndex, SignalSourceLocation};
 use canvas::{CanvasInteractionState, ROW_HEIGHT_PX, RULER_HEIGHT_PX, WaveformCanvas};
 pub(crate) use state::{
     ConsoleFilter, ConsoleSeverity, ExpandedBitsCache, SignalScopeFilter, SimulationModel,
@@ -371,7 +371,7 @@ impl SimulationPanel {
             console_collapsed: false,
             loading_keys: Rc::new(RefCell::new(Vec::new())),
         };
-        panel.ensure_waveform_index_fresh();
+        panel.ensure_waveform_index_fresh(cx);
         panel.ensure_selected_waveform_loading(cx);
         panel
     }
@@ -384,10 +384,33 @@ impl SimulationPanel {
             .and_then(|session| session.info.path.parent().map(Path::to_path_buf))
     }
 
-    fn ensure_waveform_index_fresh(&self) {
+    fn sv_waveform_config(&self) -> (Vec<(String, String)>, Vec<PathBuf>) {
+        let session = self.shared.session.borrow();
+        let Some(session) = session.as_ref() else {
+            return (Vec::new(), Vec::new());
+        };
+        let defines = session.info.sv_defines.clone();
+        let mut include_dirs = session.info.sv_include_dirs.clone();
+        if let Some(root) = session.info.path.parent() {
+            let source_dir = root.join(alchitry_project::SOURCE_DIR);
+            if !include_dirs.contains(&source_dir) {
+                include_dirs.push(source_dir);
+            }
+        }
+        (defines, include_dirs)
+    }
+
+    fn ensure_waveform_index_fresh(&self, cx: &mut Context<Self>) {
+        let (sv_defines, sv_include_dirs) = self.sv_waveform_config();
         let docs = self.shared.documents.borrow();
         let mut count = 0usize;
         let mut sig_hash = 0u64;
+        let mix_bytes = |h: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *h = h.wrapping_mul(1_099_511_628_211).wrapping_add(u64::from(b));
+            }
+            *h = h.wrapping_mul(1_099_511_628_211).wrapping_add(0xff);
+        };
         for doc in docs.iter() {
             count += 1;
             sig_hash = sig_hash
@@ -396,18 +419,102 @@ impl SimulationPanel {
                 .wrapping_add(doc.revision.wrapping_mul(31))
                 .wrapping_add(doc.text.len() as u64);
         }
+        for (k, v) in &sv_defines {
+            mix_bytes(&mut sig_hash, k.as_bytes());
+            mix_bytes(&mut sig_hash, v.as_bytes());
+        }
+        for dir in &sv_include_dirs {
+            mix_bytes(&mut sig_hash, dir.to_string_lossy().as_bytes());
+        }
         let signature = (count, sig_hash);
         let mut sim = self.shared.simulation.borrow_mut();
-        if sim.waveform_index_sig != Some(signature) {
-            let built = Arc::new(ProjectWaveformIndex::from_document_store(&docs));
-            sim.viewport.waveform_index = built;
-            sim.waveform_index_sig = Some(signature);
-        }
         let target_module = sim
             .selected_entry()
             .and_then(|entry| entry.report.target_module.clone());
         if sim.viewport.target_module != target_module {
             sim.viewport.target_module = target_module;
+        }
+        if sim.waveform_index_sig == Some(signature)
+            || sim.waveform_index_inflight_sig == Some(signature)
+        {
+            return;
+        }
+
+        let snapshot =
+            OwnedWaveformSnapshot::from_document_store(&docs, sv_defines, sv_include_dirs);
+        drop(docs);
+
+        #[cfg(test)]
+        {
+            let _ = cx;
+            let built = Arc::new(ProjectWaveformIndex::from_snapshot(&snapshot));
+            sim.viewport.waveform_index = built;
+            sim.waveform_index_sig = Some(signature);
+            sim.waveform_index_inflight_sig = None;
+            self.visible_rows_cache.borrow_mut().invalidate();
+            *self.value_search_cache.borrow_mut() = None;
+        }
+
+        #[cfg(not(test))]
+        {
+            struct InflightResetGuard {
+                sim: Rc<RefCell<SimulationModel>>,
+                signature: (usize, u64),
+                armed: bool,
+            }
+
+            impl InflightResetGuard {
+                fn disarm(mut self) {
+                    self.armed = false;
+                }
+            }
+
+            impl Drop for InflightResetGuard {
+                fn drop(&mut self) {
+                    if self.armed
+                        && let Ok(mut sim) = self.sim.try_borrow_mut()
+                        && sim.waveform_index_inflight_sig == Some(self.signature)
+                    {
+                        sim.waveform_index_inflight_sig = None;
+                    }
+                }
+            }
+
+            sim.waveform_index_inflight_sig = Some(signature);
+            drop(sim);
+
+            let shared_sim = self.shared.simulation.clone();
+            let guard = InflightResetGuard {
+                sim: shared_sim.clone(),
+                signature,
+                armed: true,
+            };
+            let panel = cx.entity().downgrade();
+            cx.spawn(async move |_, cx| {
+                let built = cx
+                    .background_executor()
+                    .spawn(async move { Arc::new(ProjectWaveformIndex::from_snapshot(&snapshot)) })
+                    .await;
+                let mut updated = false;
+                {
+                    let mut sim = shared_sim.borrow_mut();
+                    if sim.waveform_index_inflight_sig == Some(signature) {
+                        sim.viewport.waveform_index = built;
+                        sim.waveform_index_sig = Some(signature);
+                        sim.waveform_index_inflight_sig = None;
+                        updated = true;
+                    }
+                }
+                guard.disarm();
+                if updated {
+                    let _ = panel.update(cx, |this, cx| {
+                        this.visible_rows_cache.borrow_mut().invalidate();
+                        *this.value_search_cache.borrow_mut() = None;
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
         }
     }
 
@@ -426,14 +533,14 @@ impl SimulationPanel {
     }
 
     pub(crate) fn on_simulation_updated(&mut self, cx: &mut Context<Self>) {
-        self.ensure_waveform_index_fresh();
+        self.ensure_waveform_index_fresh(cx);
         self.ensure_selected_waveform_loading(cx);
         self.notify_tab_group(cx);
         cx.notify();
     }
 
     pub(crate) fn select_test(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.ensure_waveform_index_fresh();
+        self.ensure_waveform_index_fresh(cx);
         let project_root = self.project_root();
         {
             let mut sim = self.shared.simulation.borrow_mut();
@@ -524,7 +631,7 @@ impl SimulationPanel {
         {
             let result = load_fn();
             self.loading_keys.borrow_mut().retain(|k| k != &key);
-            self.apply_waveform_result(run_id, &key, result);
+            self.apply_waveform_result(run_id, &key, result, cx);
             cx.notify();
         }
 
@@ -546,7 +653,7 @@ impl SimulationPanel {
                 };
                 let _ = panel.update(cx, |this, cx| {
                     loading_keys.borrow_mut().retain(|k| k != &key);
-                    this.apply_waveform_result(run_id, &key, result);
+                    this.apply_waveform_result(run_id, &key, result, cx);
                     cx.notify();
                 });
             })
@@ -559,8 +666,9 @@ impl SimulationPanel {
         run_id: u64,
         key: &str,
         result: Result<(Arc<LoadedWaveform>, Option<Arc<NameMap>>), String>,
+        cx: &mut Context<Self>,
     ) {
-        self.ensure_waveform_index_fresh();
+        self.ensure_waveform_index_fresh(cx);
         let project_root = self.project_root();
         let mut sim = self.shared.simulation.borrow_mut();
         if sim.run_id != run_id {
@@ -963,7 +1071,7 @@ impl SimulationPanel {
     }
 
     pub(crate) fn jump_value_match(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
-        self.ensure_waveform_index_fresh();
+        self.ensure_waveform_index_fresh(cx);
         let live_input = self.value_search_input.read(cx).value().to_string();
         let mut sim = self.shared.simulation.borrow_mut();
         sim.viewport.value_search_query = live_input;
@@ -1026,7 +1134,6 @@ impl SimulationPanel {
         &self,
         signal: &WaveSignal,
     ) -> Option<SignalSourceLocation> {
-        self.ensure_waveform_index_fresh();
         let sim = self.shared.simulation.borrow();
         let entry = sim.selected_entry();
         let target_module = entry.and_then(|e| e.report.target_module.as_deref());
@@ -3083,7 +3190,7 @@ impl SimulationPanel {
 
 impl Render for SimulationPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.ensure_waveform_index_fresh();
+        self.ensure_waveform_index_fresh(cx);
         self.ensure_selected_waveform_loading(cx);
         self.synchronize_console(window, cx);
         let theme = cx.theme().clone();

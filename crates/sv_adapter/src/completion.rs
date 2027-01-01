@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
+use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
 use alchitry_diagnostics::FileId;
@@ -78,6 +80,9 @@ enum SyntacticContext {
     InterfaceBody,
 }
 
+/// `(field_name, field_type_name, field_array_dims)` for struct/union member completions.
+type StructField = (String, String, usize);
+
 #[derive(Clone, Debug)]
 struct LocalEntry {
     name: String,
@@ -87,17 +92,156 @@ struct LocalEntry {
     /// or module name for instances, used to power `<expr>.` completions.
     type_name: Option<String>,
     /// Inline struct/union fields if declared anonymously (e.g. `struct packed { ... } pkt;`).
-    inline_fields: Vec<(String, String)>,
+    inline_fields: Vec<StructField>,
+    /// Number of packed + unpacked array dimensions on this declaration (excluding builtin scalar vectors).
+    array_dims: usize,
 }
 
 #[derive(Clone, Debug, Default)]
 struct WorkspaceSvIndex {
     packages: HashMap<String, Vec<LocalEntry>>,
     interfaces: HashMap<String, InterfaceInfo>,
-    typedef_fields: HashMap<String, Vec<(String, String)>>,
+    typedef_fields: HashMap<String, Vec<StructField>>,
     typedef_aliases: HashMap<String, String>,
     macros: Vec<(String, Option<String>)>,
     global_typedefs: Vec<LocalEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedFileSvIndex {
+    content_hash: u64,
+    text_len: usize,
+    data: WorkspaceSvIndex,
+}
+
+/// Per-file content-hash-cached workspace index for SystemVerilog completion
+/// (packages, interfaces, global typedefs, struct fields, typedef aliases, macros).
+///
+/// Calling [`SvCompletionIndex::sync`] re-indexes only files whose contents changed
+/// and reuses cached entries for every unchanged file in the project.
+#[derive(Clone, Debug, Default)]
+pub struct SvCompletionIndex {
+    by_file: HashMap<FileId, CachedFileSvIndex>,
+    file_order: Vec<FileId>,
+    merged: WorkspaceSvIndex,
+    hits: usize,
+    misses: usize,
+}
+
+impl SvCompletionIndex {
+    /// Incrementally updates the index for the supplied workspace files, reparsing only
+    /// files whose content hash or length changed since the last sync.
+    pub fn sync(&mut self, sources: &[SvSource], headers: &[SvSource], extra_sources: &[SvSource]) {
+        let mut active_order =
+            Vec::with_capacity(headers.len() + sources.len() + extra_sources.len());
+        let mut active_ids = HashSet::with_capacity(active_order.capacity());
+        let mut dirty = false;
+
+        for src in headers
+            .iter()
+            .chain(sources.iter())
+            .chain(extra_sources.iter())
+        {
+            if !active_ids.insert(src.file) {
+                continue;
+            }
+            active_order.push(src.file);
+            let content_hash = hash_completion_text(&src.text);
+            let text_len = src.text.len();
+            let unchanged = self
+                .by_file
+                .get(&src.file)
+                .is_some_and(|e| e.content_hash == content_hash && e.text_len == text_len);
+            if unchanged {
+                self.hits += 1;
+            } else {
+                self.misses += 1;
+                dirty = true;
+                let mut data = WorkspaceSvIndex::default();
+                let mut seen_macros = HashSet::new();
+                index_sv_text(&src.text, &mut data, &mut seen_macros);
+                self.by_file.insert(
+                    src.file,
+                    CachedFileSvIndex {
+                        content_hash,
+                        text_len,
+                        data,
+                    },
+                );
+            }
+        }
+
+        let prev_len = self.by_file.len();
+        self.by_file.retain(|id, _| active_ids.contains(id));
+        if self.by_file.len() != prev_len || self.file_order != active_order {
+            dirty = true;
+            self.file_order = active_order;
+        }
+
+        if dirty {
+            self.rebuild_merged();
+        }
+    }
+
+    /// Returns `(cache_hits, cache_misses)` accumulated across [`Self::sync`] calls.
+    pub fn stats(&self) -> (usize, usize) {
+        (self.hits, self.misses)
+    }
+
+    pub fn clear(&mut self) {
+        self.by_file.clear();
+        self.file_order.clear();
+        self.merged = WorkspaceSvIndex::default();
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    fn matches_file(&self, file: FileId, text: &str) -> bool {
+        self.by_file.get(&file).is_some_and(|entry| {
+            entry.text_len == text.len() && entry.content_hash == hash_completion_text(text)
+        })
+    }
+
+    fn rebuild_merged(&mut self) {
+        let mut merged = WorkspaceSvIndex::default();
+        let mut seen_macros = HashSet::new();
+        for file_id in &self.file_order {
+            let Some(entry) = self.by_file.get(file_id) else {
+                continue;
+            };
+            for (pkg, members) in &entry.data.packages {
+                merged
+                    .packages
+                    .entry(pkg.clone())
+                    .or_default()
+                    .extend(members.iter().cloned());
+            }
+            for (iface, info) in &entry.data.interfaces {
+                merged.interfaces.insert(iface.clone(), info.clone());
+            }
+            for (td, fields) in &entry.data.typedef_fields {
+                merged.typedef_fields.insert(td.clone(), fields.clone());
+            }
+            for (td, alias) in &entry.data.typedef_aliases {
+                merged.typedef_aliases.insert(td.clone(), alias.clone());
+            }
+            for (name, detail) in &entry.data.macros {
+                if seen_macros.insert(name.clone()) {
+                    merged.macros.push((name.clone(), detail.clone()));
+                }
+            }
+            merged
+                .global_typedefs
+                .extend(entry.data.global_typedefs.iter().cloned());
+        }
+        self.merged = merged;
+    }
+}
+
+fn hash_completion_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 #[derive(Clone, Debug, Default)]
@@ -109,6 +253,15 @@ struct InterfaceInfo {
 
 /// Computes context- and scope-aware SystemVerilog completions at `ctx.offset`.
 pub fn sv_completions(ctx: &SvCompletionContext<'_>) -> Vec<SvCompletionItem> {
+    sv_completions_with_index(ctx, None)
+}
+
+/// Like [`sv_completions`], reusing a cached [`SvCompletionIndex`] when available so
+/// unchanged workspace files are not re-lexed or re-parsed on every completion request.
+pub fn sv_completions_with_index(
+    ctx: &SvCompletionContext<'_>,
+    cached_index: Option<&SvCompletionIndex>,
+) -> Vec<SvCompletionItem> {
     let cursor = floor_char_boundary(ctx.text, ctx.offset);
     let tokens = tokenize(ctx.text);
 
@@ -136,34 +289,27 @@ pub fn sv_completions(ctx: &SvCompletionContext<'_>) -> Vec<SvCompletionItem> {
         return filter_and_sort(attribute_completions(), prefix);
     }
 
-    // 3. Preprocessor directive / macro context `` ` ``.
+    let get_index = || -> Cow<'_, WorkspaceSvIndex> {
+        if let Some(cached) = cached_index
+            && cached.matches_file(ctx.file, ctx.text)
+        {
+            Cow::Borrowed(&cached.merged)
+        } else {
+            Cow::Owned(build_workspace_index(ctx))
+        }
+    };
+
+    // 3. Preprocessor directive / macro context (`` ` `` or bare macro after `` `ifdef ``/`` `undef ``).
     if prefix.starts_with('`') {
-        let index = build_workspace_index(ctx);
+        let index = get_index();
         let mut items = directive_completions();
-        for (macro_name, detail) in index.macros {
-            items.push(SvCompletionItem {
-                label: format!("`{macro_name}"),
-                kind: SvCompletionKind::Macro,
-                detail,
-                insert_text: None,
-            });
-        }
-        for (name, val) in ctx.defines {
-            let trimmed = name.trim();
-            if !trimmed.is_empty() {
-                let detail = if val.is_empty() {
-                    Some("Project define".to_owned())
-                } else {
-                    Some(format!("define = {val}"))
-                };
-                items.push(SvCompletionItem {
-                    label: format!("`{trimmed}"),
-                    kind: SvCompletionKind::Macro,
-                    detail,
-                    insert_text: None,
-                });
-            }
-        }
+        push_macro_completions(&mut items, &index.macros, ctx.defines, true);
+        return filter_and_sort(items, prefix);
+    }
+    if is_macro_name_directive_context(&sig_before, ctx.text) {
+        let index = get_index();
+        let mut items = Vec::new();
+        push_macro_completions(&mut items, &index.macros, ctx.defines, false);
         return filter_and_sort(items, prefix);
     }
 
@@ -174,7 +320,7 @@ pub fn sv_completions(ctx: &SvCompletionContext<'_>) -> Vec<SvCompletionItem> {
 
     // 5. Package scope resolution `<pkg>::[prefix]`.
     if let Some(pkg_name) = package_scope_before(&sig_before, ctx.text) {
-        let index = build_workspace_index(ctx);
+        let index = get_index();
         if let Some(members) = index.packages.get(pkg_name) {
             let items: Vec<SvCompletionItem> = members
                 .iter()
@@ -191,7 +337,7 @@ pub fn sv_completions(ctx: &SvCompletionContext<'_>) -> Vec<SvCompletionItem> {
     }
 
     // 6. Named parameter override `#(...)` or named port connection `mod inst (...)`.
-    let index = build_workspace_index(ctx);
+    let index = get_index();
     if let Some(conn_ctx) =
         detect_connection_list_context(&tokens, ctx.text, prefix_start, ctx, &index)
     {
@@ -201,13 +347,17 @@ pub fn sv_completions(ctx: &SvCompletionContext<'_>) -> Vec<SvCompletionItem> {
                 already_used,
                 dot_typed,
             } => {
-                let items = param_connection_completions(
+                let mut items = param_connection_completions(
                     ctx,
                     &index,
                     &target_module,
                     &already_used,
                     dot_typed,
                 );
+                if !dot_typed && !prefix.is_empty() {
+                    let scope = collect_enclosing_scope(ctx.text, cursor);
+                    push_expression_scope_completions(&mut items, &scope, &index);
+                }
                 return filter_and_sort(items, prefix);
             }
             ConnectionContext::Port {
@@ -215,13 +365,17 @@ pub fn sv_completions(ctx: &SvCompletionContext<'_>) -> Vec<SvCompletionItem> {
                 already_used,
                 dot_typed,
             } => {
-                let items = port_connection_completions(
+                let mut items = port_connection_completions(
                     ctx,
                     &index,
                     &target_module,
                     &already_used,
                     dot_typed,
                 );
+                if !dot_typed && !prefix.is_empty() {
+                    let scope = collect_enclosing_scope(ctx.text, cursor);
+                    push_expression_scope_completions(&mut items, &scope, &index);
+                }
                 return filter_and_sort(items, prefix);
             }
         }
@@ -915,7 +1069,107 @@ fn make_connection_item(
     }
 }
 
-fn member_access_chain(sig_before: &[Token], text: &str) -> Option<Vec<String>> {
+fn is_macro_name_directive_context(sig_before: &[Token], text: &str) -> bool {
+    sig_before.last().is_some_and(|tok| {
+        tok.kind == SyntaxKind::TICK_IDENT
+            && matches!(tok.text(text), "`ifdef" | "`ifndef" | "`elsif" | "`undef")
+    })
+}
+
+fn push_macro_completions(
+    items: &mut Vec<SvCompletionItem>,
+    macros: &[(String, Option<String>)],
+    defines: &[(String, String)],
+    with_backtick: bool,
+) {
+    for (macro_name, detail) in macros {
+        let label = if with_backtick {
+            format!("`{macro_name}")
+        } else {
+            macro_name.clone()
+        };
+        items.push(SvCompletionItem {
+            label,
+            kind: SvCompletionKind::Macro,
+            detail: detail.clone(),
+            insert_text: None,
+        });
+    }
+    for (name, val) in defines {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            let detail = if val.is_empty() {
+                Some("Project define".to_owned())
+            } else {
+                Some(format!("define = {val}"))
+            };
+            let label = if with_backtick {
+                format!("`{trimmed}")
+            } else {
+                trimmed.to_owned()
+            };
+            items.push(SvCompletionItem {
+                label,
+                kind: SvCompletionKind::Macro,
+                detail,
+                insert_text: None,
+            });
+        }
+    }
+}
+
+fn push_expression_scope_completions(
+    items: &mut Vec<SvCompletionItem>,
+    scope: &EnclosingScope,
+    index: &WorkspaceSvIndex,
+) {
+    for entry in &scope.locals {
+        items.push(SvCompletionItem {
+            label: entry.name.clone(),
+            kind: entry.kind,
+            detail: entry.detail.clone(),
+            insert_text: None,
+        });
+    }
+    for (pkg, specific) in &scope.imports {
+        if let Some(members) = index.packages.get(pkg) {
+            for entry in members {
+                if specific.as_deref().is_none_or(|sym| sym == entry.name) {
+                    items.push(SvCompletionItem {
+                        label: entry.name.clone(),
+                        kind: entry.kind,
+                        detail: Some(
+                            entry
+                                .detail
+                                .as_deref()
+                                .map(|d| format!("{d} (from {pkg})"))
+                                .unwrap_or_else(|| format!("from {pkg}")),
+                        ),
+                        insert_text: None,
+                    });
+                }
+            }
+        }
+    }
+    for entry in &index.global_typedefs {
+        items.push(SvCompletionItem {
+            label: entry.name.clone(),
+            kind: entry.kind,
+            detail: entry.detail.clone(),
+            insert_text: None,
+        });
+    }
+    for pkg_name in index.packages.keys() {
+        items.push(SvCompletionItem {
+            label: pkg_name.clone(),
+            kind: SvCompletionKind::Package,
+            detail: Some("Package".to_owned()),
+            insert_text: None,
+        });
+    }
+}
+
+fn member_access_chain(sig_before: &[Token], text: &str) -> Option<Vec<(String, usize)>> {
     if sig_before.last().map(|t| t.kind) != Some(SyntaxKind::DOT) {
         return None;
     }
@@ -925,17 +1179,36 @@ fn member_access_chain(sig_before: &[Token], text: &str) -> Option<Vec<String>> 
         if idx == 0 {
             break;
         }
-        // Skip optional `[...]` index expressions before `.`.
+        // Skip optional `[...]` index expressions before `.`, counting scalar element subscripts
+        // (ignoring part-select slices like `[1:0]`, `[i+:4]`, `[i-:4]` which keep array rank,
+        // while allowing ternary expressions like `[sel ? 1 : 0]`).
+        let mut scalar_indices = 0usize;
         while idx > 0 && sig_before[idx - 1].kind == SyntaxKind::R_BRACK {
             let mut depth = 1usize;
+            let mut is_indexed_part_select = false;
+            let mut colon_count = 0usize;
+            let mut question_count = 0usize;
             idx -= 1;
             while idx > 0 && depth > 0 {
                 idx -= 1;
                 match sig_before[idx].kind {
                     SyntaxKind::R_BRACK => depth += 1,
                     SyntaxKind::L_BRACK => depth -= 1,
+                    SyntaxKind::PLUS_COLON | SyntaxKind::MINUS_COLON if depth == 1 => {
+                        is_indexed_part_select = true;
+                    }
+                    SyntaxKind::COLON if depth == 1 => {
+                        colon_count += 1;
+                    }
+                    SyntaxKind::QUESTION if depth == 1 => {
+                        question_count += 1;
+                    }
                     _ => {}
                 }
+            }
+            let is_slice = is_indexed_part_select || colon_count > question_count;
+            if !is_slice {
+                scalar_indices += 1;
             }
         }
         if idx == 0 {
@@ -945,7 +1218,7 @@ fn member_access_chain(sig_before: &[Token], text: &str) -> Option<Vec<String>> 
         if !matches!(tok.kind, SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT) {
             break;
         }
-        chain.push(tok.text(text).trim().to_owned());
+        chain.push((tok.text(text).trim().to_owned(), scalar_indices));
         idx -= 1;
         if idx > 0 && sig_before[idx - 1].kind == SyntaxKind::DOT {
             idx -= 1;
@@ -958,17 +1231,18 @@ fn member_access_chain(sig_before: &[Token], text: &str) -> Option<Vec<String>> 
 }
 
 fn resolve_member_completions(
-    chain: &[String],
+    chain: &[(String, usize)],
     scope: &EnclosingScope,
     ctx: &SvCompletionContext<'_>,
     index: &WorkspaceSvIndex,
 ) -> Vec<SvCompletionItem> {
-    let Some((first, rest)) = chain.split_first() else {
+    let Some(((first, first_indices), rest)) = chain.split_first() else {
         return Vec::new();
     };
 
     // 1. Direct interface name (e.g. `bus_if.` in a module port list -> modports!).
     if rest.is_empty()
+        && *first_indices == 0
         && let Some(iface) = index.interfaces.get(first)
     {
         return iface
@@ -993,6 +1267,9 @@ fn resolve_member_completions(
     if local.kind == SvCompletionKind::Instance
         && let Some(target) = &local.type_name
     {
+        if *first_indices < local.array_dims {
+            return Vec::new();
+        }
         if rest.is_empty() {
             if let Some(iface) = index.interfaces.get(target) {
                 return interface_member_completions(iface, None);
@@ -1009,28 +1286,35 @@ fn resolve_member_completions(
             None => (type_name.as_str(), None),
         };
         if let Some(iface) = index.interfaces.get(base_iface) {
+            if *first_indices < local.array_dims {
+                return Vec::new();
+            }
             if rest.is_empty() {
                 return interface_member_completions(iface, modport);
             }
             // Nested member inside an interface signal (e.g. `bus.pkt.`)
-            if let Some(sig) = iface.members.iter().find(|m| m.name == rest[0]) {
-                return resolve_fields_chain(sig, &rest[1..], scope, index);
+            if let Some(sig) = iface.members.iter().find(|m| m.name == rest[0].0) {
+                return resolve_fields_chain(sig, rest[0].1, &rest[1..], scope, index);
             }
             return Vec::new();
         }
     }
 
     // 2c. Struct / union typed variable or port (including nested `a.b.` chains).
-    resolve_fields_chain(local, rest, scope, index)
+    resolve_fields_chain(local, *first_indices, rest, scope, index)
 }
 
 fn resolve_fields_chain(
     entry: &LocalEntry,
-    rest: &[String],
+    root_indices: usize,
+    rest: &[(String, usize)],
     scope: &EnclosingScope,
     index: &WorkspaceSvIndex,
 ) -> Vec<SvCompletionItem> {
-    let (mut fields, mut owner_pkg): (Vec<(String, String)>, Option<String>) =
+    if root_indices < entry.array_dims {
+        return Vec::new();
+    }
+    let (mut fields, mut owner_pkg): (Vec<StructField>, Option<String>) =
         if !entry.inline_fields.is_empty() {
             (entry.inline_fields.clone(), None)
         } else if let Some(ty) = &entry.type_name {
@@ -1039,10 +1323,14 @@ fn resolve_fields_chain(
             (Vec::new(), None)
         };
 
-    for segment in rest {
-        let Some((_, field_ty)) = fields.iter().find(|(fname, _)| fname == segment) else {
+    for (segment, seg_indices) in rest {
+        let Some((_, field_ty, field_dims)) = fields.iter().find(|(fname, _, _)| fname == segment)
+        else {
             return Vec::new();
         };
+        if *seg_indices < *field_dims {
+            return Vec::new();
+        }
         let next_ty = field_ty.clone();
         let (next_fields, next_pkg) =
             lookup_struct_fields(&next_ty, owner_pkg.as_deref(), scope, index);
@@ -1052,7 +1340,7 @@ fn resolve_fields_chain(
 
     fields
         .into_iter()
-        .map(|(fname, fty)| SvCompletionItem {
+        .map(|(fname, fty, _)| SvCompletionItem {
             label: fname,
             kind: SvCompletionKind::Field,
             detail: (!fty.is_empty()).then_some(fty),
@@ -1066,7 +1354,7 @@ fn lookup_struct_fields(
     owner_pkg: Option<&str>,
     scope: &EnclosingScope,
     index: &WorkspaceSvIndex,
-) -> (Vec<(String, String)>, Option<String>) {
+) -> (Vec<StructField>, Option<String>) {
     let mut cur = type_name.trim().to_owned();
     let mut cur_pkg = owner_pkg.map(str::to_owned);
     let mut visited = HashSet::new();
@@ -1239,7 +1527,7 @@ fn module_member_completions(
 struct EnclosingScope {
     locals: Vec<LocalEntry>,
     imports: Vec<(String, Option<String>)>,
-    typedef_fields: HashMap<String, Vec<(String, String)>>,
+    typedef_fields: HashMap<String, Vec<StructField>>,
     typedef_aliases: HashMap<String, String>,
 }
 
@@ -1263,7 +1551,9 @@ fn collect_enclosing_scope(text: &str, cursor: usize) -> EnclosingScope {
                 &mut scope.typedef_fields,
                 &mut scope.typedef_aliases,
             ),
-            SyntaxKind::PARAM_DECL => collect_param_decl(&item, &mut scope.locals),
+            SyntaxKind::PARAM_DECL => {
+                let _ = collect_param_decl(&item, None, &mut scope.locals);
+            }
             _ => {}
         }
     }
@@ -1292,11 +1582,12 @@ fn collect_scope_node(node: &SyntaxNode, cursor: TextSize, scope: &mut Enclosing
     for child in node.children() {
         match child.kind() {
             SyntaxKind::PARAM_PORT_LIST => {
+                let mut sticky_local = false;
                 for p in child
                     .children()
                     .filter(|n| n.kind() == SyntaxKind::PARAM_DECL)
                 {
-                    collect_param_decl(&p, &mut scope.locals);
+                    sticky_local = collect_param_decl(&p, Some(sticky_local), &mut scope.locals);
                 }
             }
             SyntaxKind::PORT_LIST => {
@@ -1305,7 +1596,9 @@ fn collect_scope_node(node: &SyntaxNode, cursor: TextSize, scope: &mut Enclosing
                 }
             }
             SyntaxKind::PORT_DECL => collect_port_decl(&child, &mut scope.locals),
-            SyntaxKind::PARAM_DECL => collect_param_decl(&child, &mut scope.locals),
+            SyntaxKind::PARAM_DECL => {
+                let _ = collect_param_decl(&child, None, &mut scope.locals);
+            }
             SyntaxKind::VAR_DECL => collect_var_decl(&child, &mut scope.locals),
             SyntaxKind::TYPEDEF => collect_typedef(
                 &child,
@@ -1324,6 +1617,7 @@ fn collect_scope_node(node: &SyntaxNode, cursor: TextSize, scope: &mut Enclosing
                         detail: Some("Function".to_owned()),
                         type_name: None,
                         inline_fields: Vec::new(),
+                        array_dims: 0,
                     });
                 }
                 if child.text_range().start() <= cursor && cursor <= child.text_range().end() {
@@ -1338,6 +1632,7 @@ fn collect_scope_node(node: &SyntaxNode, cursor: TextSize, scope: &mut Enclosing
                         detail: Some("Task".to_owned()),
                         type_name: None,
                         inline_fields: Vec::new(),
+                        array_dims: 0,
                     });
                 }
                 if child.text_range().start() <= cursor && cursor <= child.text_range().end() {
@@ -1353,6 +1648,7 @@ fn collect_scope_node(node: &SyntaxNode, cursor: TextSize, scope: &mut Enclosing
                             detail: Some("Modport".to_owned()),
                             type_name: None,
                             inline_fields: Vec::new(),
+                            array_dims: 0,
                         });
                     }
                 }
@@ -1388,12 +1684,22 @@ fn build_workspace_index(ctx: &SvCompletionContext<'_>) -> WorkspaceSvIndex {
 }
 
 fn index_sv_text(text: &str, index: &mut WorkspaceSvIndex, seen_macros: &mut HashSet<String>) {
-    // Tokenized scan for `` `define NAME `` macros (ignores comments and string literals).
-    if text.contains("`define") {
-        for tok in tokenize(text) {
-            if tok.kind == SyntaxKind::TICK_IDENT
-                && tok.text(text) == "`define"
-                && let Some(rest_of_file) = text.get(tok.end as usize..)
+    let may_have_define = text.contains("`define");
+    let may_have_decl =
+        text.contains("package") || text.contains("interface") || text.contains("typedef");
+    if !may_have_define && !may_have_decl {
+        return;
+    }
+
+    // Single token pass: extract `` `define `` macros AND check whether `package`/`interface`/`typedef`
+    // actually appear as real SV keywords (skipping comments and string literals!).
+    let mut has_indexable_kw = false;
+    for tok in tokenize(text) {
+        match tok.kind {
+            SyntaxKind::TICK_IDENT
+                if may_have_define
+                    && tok.text(text) == "`define"
+                    && let Some(rest_of_file) = text.get(tok.end as usize..) =>
             {
                 let rest = rest_of_file
                     .split('\n')
@@ -1421,11 +1727,14 @@ fn index_sv_text(text: &str, index: &mut WorkspaceSvIndex, seen_macros: &mut Has
                     }
                 }
             }
+            SyntaxKind::PACKAGE_KW | SyntaxKind::INTERFACE_KW | SyntaxKind::TYPEDEF_KW => {
+                has_indexable_kw = true;
+            }
+            _ => {}
         }
     }
 
-    // Only parse files that actually define a package, interface, or typedef to keep completion snappy.
-    if !text.contains("package") && !text.contains("interface") && !text.contains("typedef") {
+    if !has_indexable_kw {
         return;
     }
 
@@ -1448,7 +1757,9 @@ fn index_sv_text(text: &str, index: &mut WorkspaceSvIndex, seen_macros: &mut Has
                             &mut index.typedef_fields,
                             &mut index.typedef_aliases,
                         ),
-                        SyntaxKind::PARAM_DECL => collect_param_decl(&child, &mut members),
+                        SyntaxKind::PARAM_DECL => {
+                            let _ = collect_param_decl(&child, None, &mut members);
+                        }
                         SyntaxKind::VAR_DECL => collect_var_decl(&child, &mut members),
                         SyntaxKind::FUNCTION_DECL | SyntaxKind::TASK_DECL => {
                             if let Some(name) = subroutine_name(&child) {
@@ -1462,6 +1773,7 @@ fn index_sv_text(text: &str, index: &mut WorkspaceSvIndex, seen_macros: &mut Has
                                     }),
                                     type_name: None,
                                     inline_fields: Vec::new(),
+                                    array_dims: 0,
                                 });
                             }
                         }
@@ -1478,11 +1790,13 @@ fn index_sv_text(text: &str, index: &mut WorkspaceSvIndex, seen_macros: &mut Has
                 for child in item.children() {
                     match child.kind() {
                         SyntaxKind::PARAM_PORT_LIST => {
+                            let mut sticky_local = false;
                             for p in child
                                 .children()
                                 .filter(|n| n.kind() == SyntaxKind::PARAM_DECL)
                             {
-                                collect_param_names(&p, &mut info.params);
+                                sticky_local =
+                                    collect_param_names(&p, sticky_local, &mut info.params);
                             }
                         }
                         SyntaxKind::PORT_LIST => {
@@ -1491,7 +1805,9 @@ fn index_sv_text(text: &str, index: &mut WorkspaceSvIndex, seen_macros: &mut Has
                             }
                         }
                         SyntaxKind::VAR_DECL => collect_var_decl(&child, &mut info.members),
-                        SyntaxKind::PARAM_DECL => collect_param_decl(&child, &mut info.members),
+                        SyntaxKind::PARAM_DECL => {
+                            let _ = collect_param_decl(&child, None, &mut info.members);
+                        }
                         SyntaxKind::FUNCTION_DECL | SyntaxKind::TASK_DECL => {
                             if let Some(name) = subroutine_name(&child) {
                                 info.members.push(LocalEntry {
@@ -1500,6 +1816,7 @@ fn index_sv_text(text: &str, index: &mut WorkspaceSvIndex, seen_macros: &mut Has
                                     detail: Some("Interface method".to_owned()),
                                     type_name: None,
                                     inline_fields: Vec::new(),
+                                    array_dims: 0,
                                 });
                             }
                         }
@@ -1588,7 +1905,7 @@ fn collect_typedef(
     node: &SyntaxNode,
     pkg_prefix: Option<&str>,
     locals: &mut Vec<LocalEntry>,
-    typedef_fields: &mut HashMap<String, Vec<(String, String)>>,
+    typedef_fields: &mut HashMap<String, Vec<StructField>>,
     typedef_aliases: &mut HashMap<String, String>,
 ) {
     let name = node
@@ -1631,6 +1948,7 @@ fn collect_typedef(
             }),
             type_name: None,
             inline_fields: Vec::new(),
+            array_dims: 0,
         });
         return;
     }
@@ -1650,6 +1968,7 @@ fn collect_typedef(
                     detail: Some(format!("enum {name}")),
                     type_name: None,
                     inline_fields: Vec::new(),
+                    array_dims: 0,
                 });
             }
         }
@@ -1659,6 +1978,7 @@ fn collect_typedef(
             detail: Some("Enum typedef".to_owned()),
             type_name: None,
             inline_fields: Vec::new(),
+            array_dims: 0,
         });
         return;
     }
@@ -1679,10 +1999,35 @@ fn collect_typedef(
         detail: Some("Typedef".to_owned()),
         type_name: None,
         inline_fields: Vec::new(),
+        array_dims: 0,
     });
 }
 
-fn extract_struct_fields(struct_node: &SyntaxNode) -> Vec<(String, String)> {
+fn count_direct_dims(node: &SyntaxNode) -> usize {
+    node.children()
+        .filter(|n| n.kind() == SyntaxKind::DIMENSION)
+        .count()
+}
+
+fn count_aggregate_type_dims(node: &SyntaxNode) -> usize {
+    let mut dims = 0usize;
+    let mut has_named_or_struct = false;
+    for child in node.children() {
+        match child.kind() {
+            SyntaxKind::TYPE_REF | SyntaxKind::STRUCT_TYPE | SyntaxKind::UNION_TYPE => {
+                has_named_or_struct = true;
+                dims += count_direct_dims(&child);
+            }
+            _ => {}
+        }
+    }
+    if has_named_or_struct {
+        dims += count_direct_dims(node);
+    }
+    dims
+}
+
+fn extract_struct_fields(struct_node: &SyntaxNode) -> Vec<StructField> {
     let mut fields = Vec::new();
     for member in struct_node
         .children()
@@ -1693,22 +2038,45 @@ fn extract_struct_fields(struct_node: &SyntaxNode) -> Vec<(String, String)> {
             .find(|n| n.kind() == SyntaxKind::TYPE_REF)
             .and_then(|tr| extract_named_type(&tr))
             .unwrap_or_else(|| compact_type_prefix(&member));
+        let base_dims = count_aggregate_type_dims(&member);
         for decl in member
             .children()
             .filter(|n| n.kind() == SyntaxKind::DECLARATOR)
         {
             if let Some(fname) = first_ident(&decl) {
-                fields.push((fname, ty_name.clone()));
+                let dims = base_dims + count_direct_dims(&decl);
+                fields.push((fname, ty_name.clone(), dims));
             }
         }
     }
     fields
 }
 
-fn collect_param_decl(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
-    let is_local = node
-        .children_with_tokens()
-        .any(|el| el.kind() == SyntaxKind::LOCALPARAM_KW);
+fn resolve_param_is_local(node: &SyntaxNode, sticky_local: Option<bool>) -> bool {
+    let mut keyword = None;
+    for el in node.children_with_tokens() {
+        if let SyntaxElement::Token(tok) = el
+            && matches!(
+                tok.kind(),
+                SyntaxKind::LOCALPARAM_KW | SyntaxKind::PARAMETER_KW | SyntaxKind::SPECPARAM_KW
+            )
+        {
+            keyword = Some(tok.kind());
+        }
+    }
+    match keyword {
+        Some(SyntaxKind::LOCALPARAM_KW | SyntaxKind::SPECPARAM_KW) => true,
+        Some(SyntaxKind::PARAMETER_KW) => false,
+        _ => sticky_local.unwrap_or(false),
+    }
+}
+
+fn collect_param_decl(
+    node: &SyntaxNode,
+    sticky_local: Option<bool>,
+    locals: &mut Vec<LocalEntry>,
+) -> bool {
+    let is_local = resolve_param_is_local(node, sticky_local);
     let kind = if is_local {
         SvCompletionKind::Constant
     } else {
@@ -1730,17 +2098,21 @@ fn collect_param_decl(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
                 detail: Some(detail.clone()),
                 type_name: None,
                 inline_fields: Vec::new(),
+                array_dims: 0,
             });
         }
     }
+    is_local
 }
 
-fn collect_param_names(node: &SyntaxNode, out: &mut Vec<(String, Option<String>)>) {
-    let is_local = node
-        .children_with_tokens()
-        .any(|el| el.kind() == SyntaxKind::LOCALPARAM_KW);
+fn collect_param_names(
+    node: &SyntaxNode,
+    sticky_local: bool,
+    out: &mut Vec<(String, Option<String>)>,
+) -> bool {
+    let is_local = resolve_param_is_local(node, Some(sticky_local));
     if is_local {
-        return;
+        return true;
     }
     for decl in node
         .children()
@@ -1750,6 +2122,7 @@ fn collect_param_names(node: &SyntaxNode, out: &mut Vec<(String, Option<String>)
             out.push((name, None));
         }
     }
+    false
 }
 
 fn collect_port_node(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
@@ -1763,6 +2136,7 @@ fn collect_port_node(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
         .find(|n| matches!(n.kind(), SyntaxKind::STRUCT_TYPE | SyntaxKind::UNION_TYPE))
         .map(|st| extract_struct_fields(&st))
         .unwrap_or_default();
+    let base_dims = count_aggregate_type_dims(node);
 
     let mut found_decl = false;
     for decl in node
@@ -1777,6 +2151,7 @@ fn collect_port_node(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
                 detail: Some(compact_type_prefix(node)),
                 type_name: type_name.clone(),
                 inline_fields: inline_fields.clone(),
+                array_dims: base_dims + count_direct_dims(&decl),
             });
         }
     }
@@ -1800,6 +2175,7 @@ fn collect_port_node(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
                     .or_else(|| Some("Port".to_owned())),
                 type_name,
                 inline_fields,
+                array_dims: count_direct_dims(node),
             });
         }
     }
@@ -1840,6 +2216,7 @@ fn collect_port_decl(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
         .find(|n| matches!(n.kind(), SyntaxKind::STRUCT_TYPE | SyntaxKind::UNION_TYPE))
         .map(|st| extract_struct_fields(&st))
         .unwrap_or_default();
+    let base_dims = count_aggregate_type_dims(node);
     let detail = compact_type_prefix(node);
     for decl in node
         .children()
@@ -1852,6 +2229,7 @@ fn collect_port_decl(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
                 detail: Some(detail.clone()),
                 type_name: type_name.clone(),
                 inline_fields: inline_fields.clone(),
+                array_dims: base_dims + count_direct_dims(&decl),
             });
         }
     }
@@ -1867,6 +2245,7 @@ fn collect_var_decl(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
         .find(|n| matches!(n.kind(), SyntaxKind::STRUCT_TYPE | SyntaxKind::UNION_TYPE))
         .map(|st| extract_struct_fields(&st))
         .unwrap_or_default();
+    let base_dims = count_aggregate_type_dims(node);
     if let Some(en) = node
         .descendants()
         .find(|n| n.kind() == SyntaxKind::ENUM_TYPE)
@@ -1882,6 +2261,7 @@ fn collect_var_decl(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
                     detail: Some("Enum variant".to_owned()),
                     type_name: None,
                     inline_fields: Vec::new(),
+                    array_dims: 0,
                 });
             }
         }
@@ -1898,6 +2278,7 @@ fn collect_var_decl(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
                 detail: (!detail.is_empty()).then_some(detail.clone()),
                 type_name: type_name.clone(),
                 inline_fields: inline_fields.clone(),
+                array_dims: base_dims + count_direct_dims(&decl),
             });
         }
     }
@@ -1920,6 +2301,7 @@ fn collect_instantiation(node: &SyntaxNode, locals: &mut Vec<LocalEntry>) {
                 detail: Some(format!("instance of {target}")),
                 type_name: Some(target.clone()),
                 inline_fields: Vec::new(),
+                array_dims: count_direct_dims(&inst),
             });
         }
     }
@@ -2069,11 +2451,20 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
         Class,
     }
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ProcBlock {
+        Begin,
+        Case,
+        Fork,
+    }
+
     let mut unit_stack: Vec<Unit> = Vec::new();
     let mut in_header = false;
     let mut header_paren_depth = 0usize;
-    let mut proc_depth = 0usize;
+    let mut proc_blocks: Vec<ProcBlock> = Vec::new();
     let mut pending_proc_stmt = false;
+    let mut proc_if_depth = 0usize;
+    let mut awaiting_else = false;
     let mut in_subroutine = false;
     let mut paren_depth = 0usize;
     let mut stmt_is_prototype = false;
@@ -2082,6 +2473,10 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
     for (idx, tok) in sig_before.iter().enumerate() {
         let prev = idx.checked_sub(1).map(|i| sig_before[i].kind);
         let next = sig_before.get(idx + 1).map(|t| t.kind);
+        if awaiting_else && tok.kind != SyntaxKind::ELSE_KW {
+            awaiting_else = false;
+            proc_if_depth = 0;
+        }
         match tok.kind {
             SyntaxKind::EXTERN_KW
             | SyntaxKind::PURE_KW
@@ -2100,8 +2495,10 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
             SyntaxKind::ENDMODULE_KW => {
                 unit_stack.pop();
                 in_header = false;
-                proc_depth = 0;
+                proc_blocks.clear();
                 pending_proc_stmt = false;
+                proc_if_depth = 0;
+                awaiting_else = false;
                 in_subroutine = false;
                 stmt_is_prototype = false;
                 stmt_is_typedef = false;
@@ -2109,8 +2506,11 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
             SyntaxKind::INTERFACE_KW
                 if !stmt_is_prototype
                     && !stmt_is_typedef
+                    && !in_header
+                    && paren_depth == 0
                     && prev != Some(SyntaxKind::VIRTUAL_KW)
-                    && next != Some(SyntaxKind::CLASS_KW) =>
+                    && next != Some(SyntaxKind::CLASS_KW)
+                    && next != Some(SyntaxKind::DOT) =>
             {
                 unit_stack.push(Unit::Interface);
                 in_header = true;
@@ -2119,7 +2519,10 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
             SyntaxKind::ENDINTERFACE_KW => {
                 unit_stack.pop();
                 in_header = false;
-                proc_depth = 0;
+                proc_blocks.clear();
+                pending_proc_stmt = false;
+                proc_if_depth = 0;
+                awaiting_else = false;
                 stmt_is_prototype = false;
                 stmt_is_typedef = false;
             }
@@ -2161,8 +2564,11 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
                 if in_header && header_paren_depth == 0 {
                     in_header = false;
                 }
-                if pending_proc_stmt && proc_depth == 0 {
+                if pending_proc_stmt && proc_blocks.is_empty() && paren_depth == 0 {
                     pending_proc_stmt = false;
+                    if proc_if_depth > 0 {
+                        awaiting_else = true;
+                    }
                 }
                 stmt_is_prototype = false;
                 stmt_is_typedef = false;
@@ -2174,6 +2580,16 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
             | SyntaxKind::INITIAL_KW
             | SyntaxKind::FINAL_KW => {
                 pending_proc_stmt = true;
+                proc_if_depth = 0;
+                awaiting_else = false;
+            }
+            SyntaxKind::IF_KW if pending_proc_stmt && proc_blocks.is_empty() => {
+                proc_if_depth += 1;
+            }
+            SyntaxKind::ELSE_KW if awaiting_else => {
+                awaiting_else = false;
+                proc_if_depth = proc_if_depth.saturating_sub(1);
+                pending_proc_stmt = true;
             }
             SyntaxKind::FUNCTION_KW | SyntaxKind::TASK_KW if !stmt_is_prototype => {
                 in_subroutine = true;
@@ -2184,24 +2600,56 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
             SyntaxKind::BEGIN_KW => {
                 stmt_is_prototype = false;
                 stmt_is_typedef = false;
-                if pending_proc_stmt || proc_depth > 0 || in_subroutine {
-                    proc_depth += 1;
+                if pending_proc_stmt || !proc_blocks.is_empty() || in_subroutine {
+                    proc_blocks.push(ProcBlock::Begin);
                     pending_proc_stmt = false;
                 }
             }
             SyntaxKind::END_KW => {
                 stmt_is_prototype = false;
                 stmt_is_typedef = false;
-                proc_depth = proc_depth.saturating_sub(1);
+                if proc_blocks.last() == Some(&ProcBlock::Begin) {
+                    proc_blocks.pop();
+                    if proc_blocks.is_empty() && proc_if_depth > 0 {
+                        awaiting_else = true;
+                    }
+                }
+            }
+            SyntaxKind::CASE_KW | SyntaxKind::CASEX_KW | SyntaxKind::CASEZ_KW
+                if pending_proc_stmt || !proc_blocks.is_empty() || in_subroutine =>
+            {
+                proc_blocks.push(ProcBlock::Case);
+                pending_proc_stmt = false;
+            }
+            SyntaxKind::ENDCASE_KW if proc_blocks.last() == Some(&ProcBlock::Case) => {
+                proc_blocks.pop();
+                if proc_blocks.is_empty() && proc_if_depth > 0 {
+                    awaiting_else = true;
+                }
+            }
+            SyntaxKind::FORK_KW
+                if pending_proc_stmt || !proc_blocks.is_empty() || in_subroutine =>
+            {
+                proc_blocks.push(ProcBlock::Fork);
+                pending_proc_stmt = false;
+            }
+            SyntaxKind::JOIN_KW | SyntaxKind::JOIN_ANY_KW | SyntaxKind::JOIN_NONE_KW
+                if proc_blocks.last() == Some(&ProcBlock::Fork) =>
+            {
+                proc_blocks.pop();
+                if proc_blocks.is_empty() && proc_if_depth > 0 {
+                    awaiting_else = true;
+                }
             }
             _ => {}
         }
     }
 
+    let in_proc_block = !proc_blocks.is_empty();
     match unit_stack.last().copied() {
         None => SyntacticContext::TopLevel,
         Some(Unit::Package) => {
-            if in_subroutine || proc_depth > 0 {
+            if in_subroutine || in_proc_block {
                 SyntacticContext::Procedural
             } else {
                 SyntacticContext::PackageBody
@@ -2210,7 +2658,7 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
         Some(Unit::Interface) => {
             if in_header {
                 SyntacticContext::PortOrParamHeader
-            } else if in_subroutine || proc_depth > 0 || pending_proc_stmt {
+            } else if in_subroutine || in_proc_block || pending_proc_stmt {
                 SyntacticContext::Procedural
             } else {
                 SyntacticContext::InterfaceBody
@@ -2220,7 +2668,7 @@ fn classify_syntactic_context(sig_before: &[Token], _text: &str) -> SyntacticCon
         Some(Unit::Module) => {
             if in_header {
                 SyntacticContext::PortOrParamHeader
-            } else if in_subroutine || proc_depth > 0 || pending_proc_stmt {
+            } else if in_subroutine || in_proc_block || pending_proc_stmt {
                 SyntacticContext::Procedural
             } else {
                 // Determine if we are at statement-start inside a module body (where
@@ -3535,6 +3983,229 @@ endmodule
         assert!(
             unimported.is_empty(),
             "unimported package typedef leaked into unqualified lookup: {unimported:?}"
+        );
+    }
+
+    #[test]
+    fn macro_completion_after_ifdef_and_undef() {
+        let top_src = r#"
+`define USE_FAST 1
+module top;
+    `ifdef US
+    `endif
+    `undef US
+endmodule
+"#;
+        let sources = vec![SvSource {
+            file: FileId(1),
+            path: PathBuf::from("top.sv"),
+            text: top_src.to_owned(),
+        }];
+        let run = |needle: &str| {
+            let pos = top_src.find(needle).expect(needle) + needle.len();
+            sv_completions(&SvCompletionContext {
+                file: FileId(1),
+                text: top_src,
+                offset: pos,
+                sources: &sources,
+                headers: &[],
+                extra_sources: &[],
+                defines: &[("PROJ_FLAG".to_owned(), "1".to_owned())],
+                modules: &[],
+                external_modules: &[],
+                primitive_modules: &[],
+            })
+        };
+
+        let ifdef_items = run("`ifdef US");
+        assert!(
+            labels(&ifdef_items).contains(&"USE_FAST"),
+            "expected USE_FAST after `ifdef: {ifdef_items:?}"
+        );
+        let undef_items = run("`undef US");
+        assert!(
+            labels(&undef_items).contains(&"USE_FAST"),
+            "expected USE_FAST after `undef: {undef_items:?}"
+        );
+    }
+
+    #[test]
+    fn positional_param_and_port_connections_offer_enclosing_scope_symbols() {
+        let sub_src = r#"
+module worker #(parameter int W = 8) (
+    input logic clk,
+    output logic done
+);
+endmodule
+"#;
+        let top_src = r#"
+module top (
+    input logic clk,
+    interface.slave raw_bus
+);
+    localparam int MY_WIDTH = 16;
+    logic my_clk;
+    worker #(MY_W) u0 (my_c);
+endmodule
+"#;
+        let sources = vec![
+            SvSource {
+                file: FileId(1),
+                path: PathBuf::from("worker.sv"),
+                text: sub_src.to_owned(),
+            },
+            SvSource {
+                file: FileId(2),
+                path: PathBuf::from("top.sv"),
+                text: top_src.to_owned(),
+            },
+        ];
+        let analysis = analyze(&sources, &[], &SvOptions::default());
+        let run = |needle: &str| {
+            let pos = top_src.find(needle).expect(needle) + needle.len();
+            sv_completions(&SvCompletionContext {
+                file: FileId(2),
+                text: top_src,
+                offset: pos,
+                sources: &sources,
+                headers: &[],
+                extra_sources: &[],
+                defines: &[],
+                modules: &analysis.modules,
+                external_modules: &[],
+                primitive_modules: &[],
+            })
+        };
+
+        let pos_param = run("worker #(MY_W");
+        assert!(
+            labels(&pos_param).contains(&"MY_WIDTH"),
+            "expected MY_WIDTH in positional #(...): {pos_param:?}"
+        );
+        let pos_port = run("u0 (my_c");
+        assert!(
+            labels(&pos_port).contains(&"my_clk"),
+            "expected my_clk in positional port list: {pos_port:?}"
+        );
+    }
+
+    #[test]
+    fn interface_port_and_single_stmt_procedural_contexts_classify_properly() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "module top (input logic clk, interface.slave raw_bus); logic y; always_comb if (clk) y = 1'b1; else ca",
+                "else ca",
+                "case",
+            ),
+            (
+                "module top (input logic clk, interface.slave raw_bus); always_comb case (clk) 1'b1: if",
+                "1'b1: if",
+                "if",
+            ),
+            (
+                "module top (input logic clk, interface.slave raw_bus); logic y; initial fork y = 1'b0; cas",
+                "y = 1'b0; cas",
+                "case",
+            ),
+        ];
+
+        for (src, needle, expected) in cases {
+            let sources = vec![SvSource {
+                file: FileId(1),
+                path: PathBuf::from("top.sv"),
+                text: (*src).to_owned(),
+            }];
+            let pos = src.find(needle).expect(needle) + needle.len();
+            let items = sv_completions(&SvCompletionContext {
+                file: FileId(1),
+                text: src,
+                offset: pos,
+                sources: &sources,
+                headers: &[],
+                extra_sources: &[],
+                defines: &[],
+                modules: &[],
+                external_modules: &[],
+                primitive_modules: &[],
+            });
+            assert!(
+                labels(&items).contains(expected),
+                "expected Procedural keyword `{expected}` for `{needle}`: {items:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn struct_array_member_completion_requires_scalar_indexing() {
+        let top_src = r#"
+module top;
+    typedef struct packed {
+        logic [7:0] tag;
+        logic [7:0] data;
+    } pkt_t;
+    pkt_t pkt_arr [3:0];
+    pkt_t [1:0] packed_arr;
+
+    always_comb begin
+        logic sel;
+        logic [7:0] a, b, c;
+        a = pkt_arr.
+        b = pkt_arr[0].
+        c = packed_arr.
+        a = packed_arr[1].
+        b = pkt_arr[1:0].
+        c = pkt_arr[sel ? 1 : 0].
+    end
+endmodule
+"#;
+        let sources = vec![SvSource {
+            file: FileId(1),
+            path: PathBuf::from("top.sv"),
+            text: top_src.to_owned(),
+        }];
+        let run = |needle: &str| {
+            let pos = top_src.find(needle).expect(needle) + needle.len();
+            sv_completions(&SvCompletionContext {
+                file: FileId(1),
+                text: top_src,
+                offset: pos,
+                sources: &sources,
+                headers: &[],
+                extra_sources: &[],
+                defines: &[],
+                modules: &[],
+                external_modules: &[],
+                primitive_modules: &[],
+            })
+        };
+
+        assert!(
+            run("a = pkt_arr.").is_empty(),
+            "unindexed unpacked struct array must not offer fields"
+        );
+        assert!(
+            run("c = packed_arr.").is_empty(),
+            "unindexed packed struct array must not offer fields"
+        );
+        assert!(
+            run("b = pkt_arr[1:0].").is_empty(),
+            "sliced struct array must not offer fields"
+        );
+        let indexed_unpacked = run("b = pkt_arr[0].");
+        assert!(
+            labels(&indexed_unpacked).contains(&"tag")
+                && labels(&indexed_unpacked).contains(&"data"),
+            "expected struct fields on pkt_arr[0].: {indexed_unpacked:?}"
+        );
+        let indexed_packed = run("a = packed_arr[1].");
+        assert!(
+            labels(&indexed_packed).contains(&"tag") && labels(&indexed_packed).contains(&"data"),
+            "expected struct fields on packed_arr[1].: {indexed_packed:?}"
+        );
+        let indexed_ternary = run("c = pkt_arr[sel ? 1 : 0].");
+        assert!(
+            labels(&indexed_ternary).contains(&"tag") && labels(&indexed_ternary).contains(&"data"),
+            "expected struct fields on pkt_arr[sel ? 1 : 0].: {indexed_ternary:?}"
         );
     }
 }

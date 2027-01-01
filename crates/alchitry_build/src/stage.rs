@@ -7,12 +7,13 @@ use std::{
 
 use alchitry_boards::FpgaFamily;
 use alchitry_constraints::{
-    default_board_bitstream_xdc, to_pcf, to_sdc, to_xdc_with_bitstream_xdc,
+    SvPortNaming, default_board_bitstream_xdc, to_pcf_with_naming, to_sdc_with_naming,
+    to_xdc_with_bitstream_xdc_and_naming,
 };
 use alchitry_diagnostics::Severity;
 use alchitry_project::{CONSTRAINT_DIR, CORES_DIR, Language, SOURCE_DIR, Workspace};
 
-use crate::{BuildError, PreparedBuild, StagedSources, scripts};
+use crate::{Artix7Backend, BuildError, Ice40Backend, PreparedBuild, StagedSources, scripts};
 
 fn reset_directory(directory: &Path) -> Result<(), std::io::Error> {
     if directory.exists() {
@@ -57,6 +58,7 @@ pub(crate) fn prepare_with_config(
     let constraint_directory = directory.join(CONSTRAINT_DIR);
     reset_directory(&constraint_directory)?;
     let mut source_list = staged.sources;
+    let mut warnings = Vec::new();
 
     let constraint_set = workspace.constraint_set();
     let native_clocks = workspace.native_clock_constraints();
@@ -147,18 +149,36 @@ pub(crate) fn prepare_with_config(
     let project_root = workspace
         .project_info()
         .and_then(|info| info.path.parent().map(Path::to_path_buf));
-    let cdc_sv_root = elaborate_cdc_hierarchy(
+    let cdc_sv_root = match elaborate_cdc_hierarchy(
         &source_directory,
         project_root.as_deref(),
         &inputs,
         &translation,
         &sv_top,
-    );
+    ) {
+        CdcHierarchyOutcome::NotNeeded => None,
+        CdcHierarchyOutcome::Elaborated(root) => Some(root),
+        CdcHierarchyOutcome::Failed(reason) => {
+            warnings.push(format!(
+                "Warning: failed to elaborate SystemVerilog hierarchy for top `{sv_top}` ({reason}); auto-generated CDC constraints for submodules instantiated under SystemVerilog may be incomplete."
+            ));
+            None
+        }
+    };
 
     if board.family() == FpgaFamily::Artix7 {
+        let sv_naming = match config.map(|cfg| cfg.artix7_backend) {
+            Some(Artix7Backend::OpenSource) => SvPortNaming::FlattenedPacked,
+            _ => SvPortNaming::Vivado,
+        };
         fs::write(
             constraint_directory.join("alchitry.xdc"),
-            to_xdc_with_bitstream_xdc(&constraint_set, &top_ports, &bitstream_xdc),
+            to_xdc_with_bitstream_xdc_and_naming(
+                &constraint_set,
+                &top_ports,
+                &bitstream_xdc,
+                sv_naming,
+            ),
         )?;
         for (sv_module, ref_xdc) in crate::cdc_constraints::vivado_ref_xdcs_with_hierarchy(
             &translation.name_map,
@@ -174,13 +194,17 @@ pub(crate) fn prepare_with_config(
             )?;
         }
     } else {
+        let sv_naming = match config.map(|cfg| cfg.ice40_backend) {
+            Some(Ice40Backend::OpenSource) => SvPortNaming::FlattenedPacked,
+            _ => SvPortNaming::Vivado,
+        };
         fs::write(
             constraint_directory.join("alchitry.pcf"),
-            to_pcf(&constraint_set, &top_ports),
+            to_pcf_with_naming(&constraint_set, &top_ports, sv_naming),
         )?;
         fs::write(
             constraint_directory.join("alchitry.sdc"),
-            to_sdc(&constraint_set, &top_ports),
+            to_sdc_with_naming(&constraint_set, &top_ports, sv_naming),
         )?;
         let component_sdc = crate::cdc_constraints::icecube_component_sdc_with_hierarchy(
             &translation.name_map,
@@ -265,6 +289,7 @@ pub(crate) fn prepare_with_config(
         script,
         translation,
         started_at,
+        warnings,
     })
 }
 
@@ -347,10 +372,7 @@ pub fn stage_sources(
 
     for dir in &inputs.sv_include_dirs {
         let resolved = if dir.is_relative() {
-            project_root
-                .as_deref()
-                .map(|root| root.join(dir))
-                .unwrap_or_else(|| dir.clone())
+            std::path::absolute(dir).unwrap_or_else(|_| dir.clone())
         } else {
             dir.clone()
         };
@@ -695,6 +717,12 @@ fn staged_header_relative_path(path: &Path, project_root: Option<&Path>) -> Path
         .unwrap_or_else(|| PathBuf::from("header.svh"))
 }
 
+enum CdcHierarchyOutcome {
+    NotNeeded,
+    Elaborated(sv_adapter::SvElaboratedModule),
+    Failed(&'static str),
+}
+
 /// Elaborates the staged SV + translated Lucid design starting at `sv_top` when the project
 /// mixes SystemVerilog with CDC-annotated Lucid modules (such as an SV top or SV intermediary
 /// instantiating `reset_conditioner` or `async_fifo`).
@@ -704,13 +732,13 @@ fn elaborate_cdc_hierarchy(
     inputs: &alchitry_project::BuildInputs,
     translation: &lucid_sv::Translation,
     sv_top: &str,
-) -> Option<sv_adapter::SvElaboratedModule> {
+) -> CdcHierarchyOutcome {
     let has_cdc = translation
         .name_map
         .all_modules()
         .any(|module| !module.timing_constraints.is_empty());
     if !has_cdc {
-        return None;
+        return CdcHierarchyOutcome::NotNeeded;
     }
     let has_sv_files = inputs
         .source_files
@@ -722,7 +750,7 @@ fn elaborate_cdc_hierarchy(
         .iter()
         .any(|module| module.sv_module == sv_top);
     if !has_sv_files && top_in_name_map {
-        return None;
+        return CdcHierarchyOutcome::NotNeeded;
     }
 
     let mut sv_sources = Vec::new();
@@ -773,9 +801,7 @@ fn elaborate_cdc_hierarchy(
     include_dirs.push(source_root);
     for dir in &inputs.sv_include_dirs {
         let resolved = if dir.is_relative() {
-            project_root
-                .map(|root| root.join(dir))
-                .unwrap_or_else(|| dir.clone())
+            std::path::absolute(dir).unwrap_or_else(|_| dir.clone())
         } else {
             dir.clone()
         };
@@ -787,15 +813,20 @@ fn elaborate_cdc_hierarchy(
         include_dirs.push(source_directory.to_path_buf());
     }
 
-    let session = sv_adapter::SvElaborationSession::new_with_config(
+    let Some(session) = sv_adapter::SvElaborationSession::new_with_config(
         &sv_sources,
         &sv_headers,
         &[],
         &inputs.sv_defines,
         &include_dirs,
         &[],
-    )?;
-    session.elaborate_module(sv_top, &[])
+    ) else {
+        return CdcHierarchyOutcome::Failed("could not create SystemVerilog elaboration session");
+    };
+    match session.elaborate_module(sv_top, &[]) {
+        Some(root) => CdcHierarchyOutcome::Elaborated(root),
+        None => CdcHierarchyOutcome::Failed("top module elaboration returned no hierarchy"),
+    }
 }
 
 #[cfg(test)]
@@ -1853,5 +1884,167 @@ STANDARD(LVCMOS33) {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn relative_alp_include_dirs_are_not_double_joined_when_staging() {
+        let cwd = std::env::current_dir().unwrap();
+        let rel_dir = PathBuf::from(format!("../../target/rel-inc-test-{}", std::process::id()));
+        let abs_dir = cwd.join(&rel_dir);
+        let _ = std::fs::remove_dir_all(&abs_dir);
+        std::fs::create_dir_all(abs_dir.join("source")).unwrap();
+        std::fs::create_dir_all(abs_dir.join("inc")).unwrap();
+        std::fs::write(abs_dir.join("inc/defs.svh"), "`define LED_VAL 8'hA5\n").unwrap();
+        std::fs::write(
+            abs_dir.join("source/top.sv"),
+            "`include \"defs.svh\"\nmodule top (output logic [7:0] led);\n    assign led = `LED_VAL;\nendmodule\n",
+        )
+        .unwrap();
+        let alp_text = serde_json::json!({
+            "project": {
+                "type": "V1.3",
+                "projectName": "rel_inc",
+                "board": "Alchitry Au",
+                "includeDirs": ["inc"],
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/top.sv" }, "top": true }
+                ],
+                "constraintFiles": []
+            }
+        })
+        .to_string();
+        let rel_alp = rel_dir.join("rel_inc.alp");
+        std::fs::write(cwd.join(&rel_alp), &alp_text).unwrap();
+
+        let mut ws = Workspace::new_empty();
+        ws.load_project(
+            &rel_alp,
+            alp_text,
+            &alchitry_library::ComponentLibrary::default(),
+        );
+
+        let expected_inc = abs_dir.join("inc");
+        let build_dir = abs_dir.join("build");
+        let prepared = super::prepare(&mut ws, &build_dir).expect("prepare should succeed");
+        assert!(
+            prepared.include_dirs.contains(&expected_inc),
+            "expected {} in {:?}",
+            expected_inc.display(),
+            prepared.include_dirs
+        );
+        let doubled = abs_dir.join(&rel_dir).join("inc");
+        assert!(
+            !prepared.include_dirs.contains(&doubled),
+            "include_dirs must not double-join relative project root: {:?}",
+            prepared.include_dirs
+        );
+        let _ = std::fs::remove_dir_all(&abs_dir);
+    }
+
+    #[test]
+    fn open_source_backends_flatten_2d_packed_sv_top_ports_while_vivado_preserves_multidim() {
+        let sv_top = "\
+module sv_top (
+    output logic [2:0][7:0] io_led,
+    output logic [7:4] bus
+);
+    assign io_led = '0;
+    assign bus = '0;
+endmodule
+";
+        let acf = "\
+STANDARD(LVCMOS33) {
+    pin io_led[2][0] A2
+    pin bus[4] A3
+}
+";
+        let mut ws = Workspace::new_empty();
+        ws.set_board(Some(Board::Au));
+        ws.set_top(Some("sv_top".to_owned()));
+        ws.upsert_file("source/sv_top.sv", sv_top, FileRole::Source)
+            .unwrap();
+        ws.upsert_file("constraint/pins.acf", acf, FileRole::Source)
+            .unwrap();
+
+        let dir_vivado = std::env::temp_dir().join(format!(
+            "alchitry_sv_port_naming_vivado_{}",
+            std::process::id()
+        ));
+        let dir_oss = std::env::temp_dir().join(format!(
+            "alchitry_sv_port_naming_oss_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_vivado);
+        let _ = std::fs::remove_dir_all(&dir_oss);
+
+        let vivado_cfg = crate::BuildConfig {
+            artix7_backend: crate::Artix7Backend::Vivado,
+            ..Default::default()
+        };
+        let prep_vivado =
+            super::prepare_with_config(&mut ws, &dir_vivado, Some(&vivado_cfg)).unwrap();
+        let xdc_vivado =
+            std::fs::read_to_string(prep_vivado.constraint_directory.join("alchitry.xdc")).unwrap();
+        assert!(
+            xdc_vivado.contains("[get_ports {io_led[2][0]}]"),
+            "{xdc_vivado}"
+        );
+        assert!(xdc_vivado.contains("[get_ports {bus[4]}]"), "{xdc_vivado}");
+
+        let oss_cfg = crate::BuildConfig {
+            artix7_backend: crate::Artix7Backend::OpenSource,
+            ..Default::default()
+        };
+        let prep_oss = super::prepare_with_config(&mut ws, &dir_oss, Some(&oss_cfg)).unwrap();
+        let xdc_oss =
+            std::fs::read_to_string(prep_oss.constraint_directory.join("alchitry.xdc")).unwrap();
+        assert!(xdc_oss.contains("[get_ports {io_led[16]}]"), "{xdc_oss}");
+        assert!(xdc_oss.contains("[get_ports {bus[4]}]"), "{xdc_oss}");
+
+        let _ = std::fs::remove_dir_all(&dir_vivado);
+        let _ = std::fs::remove_dir_all(&dir_oss);
+    }
+
+    #[test]
+    fn elaborate_cdc_hierarchy_reports_failure_instead_of_silently_returning_none() {
+        let translation = lucid_sv::Translation {
+            files: Vec::new(),
+            name_map: lucid_sv::NameMap {
+                modules: vec![lucid_sv::ModuleName {
+                    lucid_module: "sync".into(),
+                    lucid_file: "source/sync.luc".into(),
+                    sv_module: "sync".into(),
+                    sv_file: "sync.sv".into(),
+                    signals: vec![],
+                    instances: vec![],
+                    timing_constraints: vec![lucid_sv::ModuleTimingConstraint::AsyncReg {
+                        endpoint: lucid_sv::TimingEndpoint::Register {
+                            sv_name: "D_s_q".into(),
+                            indices: vec![],
+                        },
+                    }],
+                }],
+                sv_modules: vec![],
+            },
+            diagnostics: vec![],
+            hls_reports: vec![],
+        };
+        let inputs = alchitry_project::BuildInputs {
+            board: Some(Board::Au),
+            top: Some("missing_sv_top".into()),
+            source_files: vec![],
+            constraint_files: vec![],
+            ip_cores: vec![],
+            sv_defines: vec![],
+            sv_include_dirs: vec![],
+        };
+        let outcome = super::elaborate_cdc_hierarchy(
+            Path::new("."),
+            None,
+            &inputs,
+            &translation,
+            "missing_sv_top",
+        );
+        assert!(matches!(outcome, super::CdcHierarchyOutcome::Failed(_)));
     }
 }

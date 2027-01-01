@@ -5,15 +5,17 @@ use std::{
 
 use alchitry_diagnostics::FileId;
 use astli::{
-    parse::SyntaxTree,
+    parse::{Parsed, parse_expanded},
+    preproc::{Build, ExpandedToken, Session},
     syntax::{
         SyntaxKind, SyntaxNode, SyntaxToken,
         ast::{self, AstNode},
         tokenize,
     },
+    text::{Origins, SourceId, clean},
 };
 
-use crate::{SvElaborationSession, SvSource, signals::is_syntactically_signed_type};
+use crate::{OverlayReader, SvElaborationSession, SvSource, signals::is_syntactically_signed_type};
 
 /// Decoded SystemVerilog enum or usage-inferred `localparam`/`parameter` FSM state table.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -50,24 +52,97 @@ pub struct SvWaveformModuleInfo {
     pub signed_signals: Vec<String>,
 }
 
-/// Returns `true` when SystemVerilog source text contains an active `$dumpfile` or `$dumpvars`
-/// system task call (ignoring comments and string literals).
+fn expand_single_file_tokens(
+    path: &Path,
+    text: &str,
+    headers: &[SvSource],
+    defines: &[(String, String)],
+    include_dirs: &[PathBuf],
+) -> (Vec<ExpandedToken>, Origins) {
+    let reader = OverlayReader::new(headers.iter());
+    let mut build =
+        Build::new().include_files(headers.iter().map(|h| h.path.clone()).collect::<Vec<_>>());
+    let mut seen_dirs = HashSet::new();
+    for dir in include_dirs {
+        let cleaned = clean(dir);
+        if !cleaned.as_os_str().is_empty() && seen_dirs.insert(cleaned.clone()) {
+            build = build.include_dir(cleaned);
+        }
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let cleaned = clean(parent);
+        if seen_dirs.insert(cleaned.clone()) {
+            build = build.include_dir(cleaned);
+        }
+    }
+    for header in headers {
+        if let Some(parent) = header.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let cleaned = clean(parent);
+            if seen_dirs.insert(cleaned.clone()) {
+                build = build.include_dir(cleaned);
+            }
+        }
+    }
+    for (name, value) in defines {
+        if !name.trim().is_empty() {
+            build = build.define(name.clone(), value.clone());
+        }
+    }
+    let mut session = Session::reading(&reader).building(build);
+    let src_id = session.add(path.to_path_buf(), text.to_owned());
+    let expanded = session.expand(src_id);
+    (expanded.tokens, session.into_origins())
+}
+
+/// Returns `true` when preprocessed SystemVerilog source text contains an active `$dumpfile`
+/// or `$dumpvars` system task call (ignoring comments, string literals, and inactive `` `ifdef ``
+/// branches).
 pub fn has_dump_calls(text: &str) -> bool {
-    tokenize(text).into_iter().any(|tok| {
-        tok.kind == SyntaxKind::SYSTEM_IDENT && matches!(tok.text(text), "$dumpfile" | "$dumpvars")
+    has_dump_calls_with_config(Path::new("__tb.sv"), text, &[], &[], &[])
+}
+
+/// Like [`has_dump_calls`], preprocessing with the supplied headers, defines, and include dirs.
+pub fn has_dump_calls_with_config(
+    path: &Path,
+    text: &str,
+    headers: &[SvSource],
+    defines: &[(String, String)],
+    include_dirs: &[PathBuf],
+) -> bool {
+    let (tokens, origins) = expand_single_file_tokens(path, text, headers, defines, include_dirs);
+    tokens.into_iter().any(|tok| {
+        tok.kind == SyntaxKind::SYSTEM_IDENT
+            && matches!(origins.slice(tok.span), "$dumpfile" | "$dumpvars")
     })
 }
 
-/// Extracts the static string path argument from the first `$dumpfile("...")` call in `text`,
-/// ignoring comments and non-literal arguments.
+/// Extracts the static string path argument from the first active `$dumpfile("...")` call in
+/// `text`, ignoring comments, non-literal arguments, and inactive `` `ifdef `` branches.
 pub fn extract_dumpfile_path(text: &str) -> Option<String> {
-    let sig: Vec<_> = tokenize(text)
+    extract_dumpfile_path_with_config(Path::new("__tb.sv"), text, &[], &[], &[])
+}
+
+/// Like [`extract_dumpfile_path`], preprocessing with the supplied headers, defines, and
+/// include dirs.
+pub fn extract_dumpfile_path_with_config(
+    path: &Path,
+    text: &str,
+    headers: &[SvSource],
+    defines: &[(String, String)],
+    include_dirs: &[PathBuf],
+) -> Option<String> {
+    let (tokens, origins) = expand_single_file_tokens(path, text, headers, defines, include_dirs);
+    let sig: Vec<ExpandedToken> = tokens
         .into_iter()
         .filter(|tok| !tok.kind.is_trivia() && tok.kind != SyntaxKind::EOF)
         .collect();
     for i in 0..sig.len() {
         if sig[i].kind == SyntaxKind::SYSTEM_IDENT
-            && sig[i].text(text) == "$dumpfile"
+            && origins.slice(sig[i].span) == "$dumpfile"
             && sig
                 .get(i + 1)
                 .is_some_and(|t| t.kind == SyntaxKind::L_PAREN)
@@ -77,7 +152,7 @@ pub fn extract_dumpfile_path(text: &str) -> Option<String> {
                 .get(i + 3)
                 .is_some_and(|t| t.kind == SyntaxKind::R_PAREN)
         {
-            let raw = arg.text(text);
+            let raw = origins.slice(arg.span);
             if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
                 let unescaped = unescape_sv_string(inner);
                 if !unescaped.is_empty() {
@@ -112,6 +187,35 @@ fn unescape_sv_string(raw: &str) -> String {
     out
 }
 
+struct TokenOffsetMapper<'a> {
+    parsed: &'a Parsed,
+    origins: &'a Origins,
+    file_src_id: SourceId,
+}
+
+impl TokenOffsetMapper<'_> {
+    fn offset_of(&self, tok: &SyntaxToken) -> usize {
+        let Some(span) = self.parsed.span(tok) else {
+            return 0;
+        };
+        let spelled = self.origins.spelled(span);
+        if spelled.src_id == self.file_src_id {
+            return spelled.start as usize;
+        }
+        let reported = self.origins.spelled(self.origins.reported_at(span));
+        if reported.src_id == self.file_src_id {
+            return reported.start as usize;
+        }
+        for inc in self.origins.include_trace(reported.src_id) {
+            let inc_spelled = self.origins.spelled(inc);
+            if inc_spelled.src_id == self.file_src_id {
+                return inc_spelled.start as usize;
+            }
+        }
+        0
+    }
+}
+
 /// Extracts AST- and CTFE-backed waveform metadata across all SystemVerilog sources and headers:
 /// - Enum tables (including one-hot / constant-expression values and `pkg::type_t` namespacing),
 /// - Usage-inferred `localparam`/`parameter` FSM tables (`case`, `==`, `!=`, `=`, `<=`),
@@ -131,8 +235,60 @@ pub fn extract_sv_waveform_index(
     let session =
         SvElaborationSession::new_with_config(sources, headers, &[], defines, include_dirs, &[]);
 
+    // Preprocess all headers and sources with active defines and include_dirs so inactive
+    // `ifdef` branches are excluded and included macros/types are visible to Passes 1 and 2.
+    let reader = OverlayReader::new(sources.iter().chain(headers));
+    let mut build = Build::new().include_files(
+        sources
+            .iter()
+            .chain(headers)
+            .map(|s| s.path.clone())
+            .collect::<Vec<_>>(),
+    );
+    let mut seen_dirs = HashSet::new();
+    for dir in include_dirs {
+        let cleaned = clean(dir);
+        if !cleaned.as_os_str().is_empty() && seen_dirs.insert(cleaned.clone()) {
+            build = build.include_dir(cleaned);
+        }
+    }
+    for src in sources.iter().chain(headers) {
+        if let Some(parent) = src.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let cleaned = clean(parent);
+            if seen_dirs.insert(cleaned.clone()) {
+                build = build.include_dir(cleaned);
+            }
+        }
+    }
+    for (name, value) in defines {
+        if !name.trim().is_empty() {
+            build = build.define(name.clone(), value.clone());
+        }
+    }
+    let mut pp_session = Session::reading(&reader).building(build);
+    let parsed_headers: Vec<Parsed> = headers
+        .iter()
+        .map(|src| {
+            let src_id = pp_session.add(src.path.clone(), src.text.clone());
+            let expanded = pp_session.expand(src_id);
+            parse_expanded(&pp_session, &expanded.tokens)
+        })
+        .collect();
+    let parsed_sources: Vec<(&SvSource, SourceId, Parsed)> = sources
+        .iter()
+        .map(|src| {
+            let src_id = pp_session.add(src.path.clone(), src.text.clone());
+            let expanded = pp_session.expand(src_id);
+            let parsed = parse_expanded(&pp_session, &expanded.tokens);
+            (src, src_id, parsed)
+        })
+        .collect();
+    let origins = pp_session.into_origins();
+
     // Pass 1: collect compilation-unit and package-level typedef enums, typedef signedness,
-    // and scalar `parameter`/`localparam` values across all sources and headers.
+    // and scalar `parameter`/`localparam` values across all preprocessed headers and sources.
     let mut global_enums: HashMap<String, SvWaveformEnum> = HashMap::new();
     let mut pkg_enums: HashMap<(String, String), SvWaveformEnum> = HashMap::new();
     let mut global_signed_typedefs: HashSet<String> = HashSet::new();
@@ -140,9 +296,12 @@ pub fn extract_sv_waveform_index(
     let mut global_params: HashMap<String, u64> = HashMap::new();
     let mut pkg_params: HashMap<(String, String), u64> = HashMap::new();
 
-    for src in headers.iter().chain(sources.iter()) {
-        let tree = SyntaxTree::parse(src.path.clone(), src.text.clone());
-        let Some(file) = ast::SourceFile::cast(tree.root().clone()) else {
+    for root in parsed_headers
+        .iter()
+        .map(|p| &p.root)
+        .chain(parsed_sources.iter().map(|(_, _, p)| &p.root))
+    {
+        let Some(file) = ast::SourceFile::cast(root.clone()) else {
             continue;
         };
         for item in file.items() {
@@ -203,12 +362,17 @@ pub fn extract_sv_waveform_index(
         }
     }
 
-    // Pass 2: index every module declaration in `sources`.
+    // Pass 2: index every module declaration in preprocessed `sources`, mapping CST token
+    // positions back to their original source byte offsets via `Origins`.
     let mut modules = Vec::new();
-    for src in sources {
-        let tree = SyntaxTree::parse(src.path.clone(), src.text.clone());
-        let Some(file) = ast::SourceFile::cast(tree.root().clone()) else {
+    for (src, src_id, parsed) in &parsed_sources {
+        let Some(file) = ast::SourceFile::cast(parsed.root.clone()) else {
             continue;
+        };
+        let offsets = TokenOffsetMapper {
+            parsed,
+            origins: &origins,
+            file_src_id: *src_id,
         };
         let file_imports = collect_imports(file.items());
         for item in file.items() {
@@ -217,6 +381,7 @@ pub fn extract_sv_waveform_index(
                     src.file,
                     &src.path,
                     &module,
+                    &offsets,
                     &file_imports,
                     session.as_ref(),
                     &global_enums,
@@ -283,6 +448,7 @@ fn extract_module_waveform_info(
     file: FileId,
     _path: &Path,
     module: &ast::ModuleDecl,
+    offsets: &TokenOffsetMapper<'_>,
     file_imports: &[ImportTarget],
     session: Option<&SvElaborationSession>,
     global_enums: &HashMap<String, SvWaveformEnum>,
@@ -297,7 +463,7 @@ fn extract_module_waveform_info(
     if module_name.is_empty() {
         return None;
     }
-    let module_offset = usize::from(name_tok.text_range().start());
+    let module_offset = offsets.offset_of(&name_tok);
 
     let elab_meta = session.and_then(|s| s.waveform_module_metadata(&module_name));
 
@@ -480,7 +646,7 @@ fn extract_module_waveform_info(
                 &mut declarations,
                 &mut decl_index,
                 &name,
-                usize::from(name_tok.text_range().start()),
+                offsets.offset_of(&name_tok),
                 signed,
             );
             if !fsm_map.contains_key(&name)
@@ -500,6 +666,7 @@ fn extract_module_waveform_info(
 
     // 2. Module body items (including generate blocks, multi-var lines, typedef vars, multi-instances).
     let mut ctx = ModuleWalkCtx {
+        offsets,
         local_enums: &mut local_enums,
         pkg_enums,
         local_signed_typedefs: &mut local_signed_typedefs,
@@ -507,6 +674,7 @@ fn extract_module_waveform_info(
         local_params: &mut local_params,
         pkg_params: &effective_pkg_params,
         gen_prefix: Vec::new(),
+        in_generate: false,
         declarations: &mut declarations,
         decl_index: &mut decl_index,
         instances: &mut instances,
@@ -550,6 +718,7 @@ fn extract_module_waveform_info(
 }
 
 struct ModuleWalkCtx<'a> {
+    offsets: &'a TokenOffsetMapper<'a>,
     local_enums: &'a mut HashMap<String, SvWaveformEnum>,
     pkg_enums: &'a HashMap<(String, String), SvWaveformEnum>,
     local_signed_typedefs: &'a mut HashSet<String>,
@@ -557,6 +726,7 @@ struct ModuleWalkCtx<'a> {
     local_params: &'a mut HashMap<String, u64>,
     pkg_params: &'a HashMap<(String, String), u64>,
     gen_prefix: Vec<String>,
+    in_generate: bool,
     declarations: &'a mut Vec<SvWaveformDecl>,
     decl_index: &'a mut HashMap<String, usize>,
     instances: &'a mut Vec<SvWaveformInstance>,
@@ -619,7 +789,7 @@ fn walk_waveform_item(item: &ast::Item, ctx: &mut ModuleWalkCtx<'_>) {
                     ctx.declarations,
                     ctx.decl_index,
                     &name,
-                    usize::from(tok.text_range().start()),
+                    ctx.offsets.offset_of(&tok),
                     signed,
                 );
                 if let Some(table) = &enum_table
@@ -661,7 +831,7 @@ fn walk_waveform_item(item: &ast::Item, ctx: &mut ModuleWalkCtx<'_>) {
                 if bare.is_empty() {
                     continue;
                 }
-                let offset = usize::from(tok.text_range().start());
+                let offset = ctx.offsets.offset_of(&tok);
                 if ctx.gen_prefix.is_empty() {
                     let signed = signed_ty || ctx.signed_set.contains(&bare);
                     if signed {
@@ -703,7 +873,7 @@ fn walk_waveform_item(item: &ast::Item, ctx: &mut ModuleWalkCtx<'_>) {
                 });
             }
         }
-        ast::Item::Typedef(td) if !ctx.gen_prefix.is_empty() => {
+        ast::Item::Typedef(td) if ctx.in_generate => {
             let mut dummy_pkg_enums = HashMap::new();
             let mut dummy_pkg_signed = HashSet::new();
             collect_typedef_info(
@@ -717,15 +887,20 @@ fn walk_waveform_item(item: &ast::Item, ctx: &mut ModuleWalkCtx<'_>) {
                 &mut dummy_pkg_signed,
             );
         }
-        ast::Item::ParamDecl(param_decl) if !ctx.gen_prefix.is_empty() => {
+        ast::Item::ParamDecl(param_decl) if ctx.in_generate => {
             let _ = collect_param_constants(param_decl, ctx.local_params, ctx.pkg_params);
         }
         ast::Item::GenerateRegion(region) => {
+            let prev = ctx.in_generate;
+            ctx.in_generate = true;
             for child in region.items() {
                 walk_waveform_item(&child, ctx);
             }
+            ctx.in_generate = prev;
         }
         ast::Item::Block(block) => {
+            let prev = ctx.in_generate;
+            ctx.in_generate = true;
             let label = block_label(block.syntax());
             let has_local_defs = block
                 .syntax()
@@ -755,25 +930,37 @@ fn walk_waveform_item(item: &ast::Item, ctx: &mut ModuleWalkCtx<'_>) {
                 *ctx.local_signed_typedefs = saved_signed;
                 *ctx.local_params = saved_params;
             }
+            ctx.in_generate = prev;
         }
         ast::Item::IfStmt(if_stmt) => {
+            let prev = ctx.in_generate;
+            ctx.in_generate = true;
             for child in if_stmt.syntax().children().filter_map(ast::Item::cast) {
                 walk_waveform_item(&child, ctx);
             }
+            ctx.in_generate = prev;
         }
         ast::Item::ForStmt(for_stmt) => {
+            let prev = ctx.in_generate;
+            ctx.in_generate = true;
             for child in for_stmt.syntax().children().filter_map(ast::Item::cast) {
                 walk_waveform_item(&child, ctx);
             }
+            ctx.in_generate = prev;
         }
         ast::Item::CaseStmt(case_stmt) => {
+            let prev = ctx.in_generate;
+            ctx.in_generate = true;
             for case_item in case_stmt.case_items() {
                 if let Some(child) = case_item.item() {
                     walk_waveform_item(&child, ctx);
                 }
             }
+            ctx.in_generate = prev;
         }
         ast::Item::LabeledStmt(labeled) => {
+            let prev = ctx.in_generate;
+            ctx.in_generate = true;
             let label = labeled.label().map(|t| clean_ident(&t));
             if let Some(child) = labeled.item() {
                 if let Some(label) = label.filter(|l| !l.is_empty()) {
@@ -784,6 +971,7 @@ fn walk_waveform_item(item: &ast::Item, ctx: &mut ModuleWalkCtx<'_>) {
                     walk_waveform_item(&child, ctx);
                 }
             }
+            ctx.in_generate = prev;
         }
         _ => {}
     }
@@ -919,7 +1107,7 @@ fn extract_enum_from_data_type(
 
     let mut local_env = env.clone();
     let mut states = Vec::new();
-    let mut next_val: u64 = 0;
+    let mut next_val: Option<u64> = Some(0);
 
     for variant in variants {
         let Some(name_tok) = variant.name() else {
@@ -931,9 +1119,16 @@ fn extract_enum_from_data_type(
         }
         let val = if let Some(expr) = variant.expr() {
             let expr_text = expr.syntax().text().to_string();
-            eval_sv_const_expr(&expr_text, &local_env, pkg_env)?
+            let Some(v) = eval_sv_const_expr(&expr_text, &local_env, pkg_env) else {
+                next_val = None;
+                continue;
+            };
+            v
         } else {
-            next_val
+            let Some(v) = next_val else {
+                continue;
+            };
+            v
         };
         // Support enum range syntax (`S[2] = 0` -> `S0=0, S1=1` or `S[1:2]` -> `S1, S2`).
         if let Some(dim) = variant.dimension() {
@@ -958,9 +1153,11 @@ fn extract_enum_from_data_type(
                         states.push((cur, member));
                         cur = cur.saturating_add(1);
                     }
-                    next_val = cur;
+                    next_val = Some(cur);
                     continue;
                 }
+                next_val = None;
+                continue;
             } else if let Some(count) = eval_sv_const_expr(inner, &local_env, pkg_env) {
                 let count = count.min(64);
                 let mut cur = val;
@@ -970,13 +1167,16 @@ fn extract_enum_from_data_type(
                     states.push((cur, member));
                     cur = cur.saturating_add(1);
                 }
-                next_val = cur;
+                next_val = Some(cur);
+                continue;
+            } else {
+                next_val = None;
                 continue;
             }
         }
         local_env.insert(base_name.clone(), val);
         states.push((val, base_name));
-        next_val = val.saturating_add(1);
+        next_val = Some(val.saturating_add(1));
     }
 
     (!states.is_empty()).then(|| SvWaveformEnum {
@@ -1394,10 +1594,246 @@ fn clean_text(text: &str) -> String {
     trimmed.strip_prefix('\\').unwrap_or(trimmed).to_owned()
 }
 
+/// Parameter override extracted from a SystemVerilog module instantiation (`#(.W(16))` or `#(16)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SvParamOverride {
+    Named(String, i128),
+    /// `(positional_slot_index, evaluated_value)` preserving slot indices when earlier
+    /// positional arguments (such as type parameters or non-constant expressions) are skipped.
+    Positional(usize, i128),
+}
+
+/// Extracts constant integer parameter overrides from an instantiation of `instance_name`
+/// inside `top_module` in `text` (evaluating against the testbench's own `localparam`/`parameter`
+/// definitions, file/package constants, and optional preprocessed headers/defines).
+pub fn extract_sv_instance_param_overrides(
+    bench: &Path,
+    text: &str,
+    headers: &[SvSource],
+    defines: &[(String, String)],
+    include_dirs: &[PathBuf],
+    top_module: &str,
+    instance_name: &str,
+) -> Vec<SvParamOverride> {
+    let bench_src = SvSource {
+        file: FileId(0),
+        path: bench.to_path_buf(),
+        text: text.to_owned(),
+    };
+    let reader = crate::OverlayReader::new(std::iter::once(&bench_src).chain(headers.iter()));
+    let mut build = astli::preproc::Build::new().include_files(
+        std::iter::once(&bench_src)
+            .chain(headers.iter())
+            .map(|s| s.path.clone())
+            .collect::<Vec<_>>(),
+    );
+    let mut all_inc = Vec::new();
+    for dir in include_dirs {
+        let dir = astli::text::clean(dir);
+        if !dir.as_os_str().is_empty() && !all_inc.contains(&dir) {
+            all_inc.push(dir);
+        }
+    }
+    for src in std::iter::once(&bench_src).chain(headers.iter()) {
+        if let Some(parent) = src.path.parent() {
+            let parent = astli::text::clean(parent);
+            if !all_inc.contains(&parent) {
+                all_inc.push(parent);
+            }
+        }
+    }
+    for dir in all_inc {
+        build = build.include_dir(dir);
+    }
+    for (name, val) in defines {
+        if !name.trim().is_empty() {
+            build = build.define(name.clone(), val.clone());
+        }
+    }
+    let mut session = astli::preproc::Session::reading(&reader).building(build);
+    let file_id = session.add(bench_src.path.clone(), bench_src.text.clone());
+    let expanded = session.expand(file_id);
+    let parsed = astli::parse::parse_expanded(&session, &expanded.tokens);
+    let Some(file) = ast::SourceFile::cast(parsed.root.clone()) else {
+        return Vec::new();
+    };
+
+    let mut global_params: HashMap<String, u64> = HashMap::new();
+    let mut pkg_params: HashMap<(String, String), u64> = HashMap::new();
+    for item in file.items() {
+        match item {
+            ast::Item::ParamDecl(param) => {
+                let _ = collect_param_constants(&param, &mut global_params, &pkg_params);
+            }
+            ast::Item::PackageDecl(pkg) => {
+                let Some(pkg_name) = pkg.name().map(|t| clean_ident(&t)) else {
+                    continue;
+                };
+                if pkg_name.is_empty() {
+                    continue;
+                }
+                let mut local_pkg = global_params.clone();
+                for pkg_item in pkg.items() {
+                    if let ast::Item::ParamDecl(param) = pkg_item {
+                        for (k, v) in collect_param_constants(&param, &mut local_pkg, &pkg_params) {
+                            pkg_params.insert((pkg_name.clone(), k), v);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(module) = file.items().find_map(|item| match item {
+        ast::Item::ModuleDecl(m) if m.name().is_some_and(|n| clean_ident(&n) == top_module) => {
+            Some(m)
+        }
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+
+    let mut local_params = global_params;
+    for child in module.syntax().children() {
+        if child.kind() == SyntaxKind::PARAM_PORT_LIST {
+            for decl in child.children().filter_map(ast::ParamDecl::cast) {
+                let _ = collect_param_constants(&decl, &mut local_params, &pkg_params);
+            }
+        }
+    }
+    for item in module.items() {
+        if let ast::Item::ParamDecl(decl) = item {
+            let _ = collect_param_constants(&decl, &mut local_params, &pkg_params);
+        }
+    }
+
+    let Some(inst) = module
+        .syntax()
+        .descendants()
+        .filter_map(ast::Instantiation::cast)
+        .find(|inst| {
+            inst.instances()
+                .any(|i| i.name().is_some_and(|n| clean_ident(&n) == instance_name))
+        })
+    else {
+        return Vec::new();
+    };
+
+    let Some(param_list) = inst
+        .syntax()
+        .children()
+        .find(|n| n.kind() == SyntaxKind::ARG_LIST)
+    else {
+        return Vec::new();
+    };
+
+    let mut overrides = Vec::new();
+    let mut positional_slot = 0usize;
+    for arg in param_list.children().filter_map(ast::Arg::cast) {
+        if arg.dot_token().is_some() {
+            let Some(name_tok) = arg.name() else {
+                continue;
+            };
+            let formal = clean_ident(&name_tok);
+            if formal.is_empty() {
+                continue;
+            }
+            let expr_text = if let Some(expr) = arg.exprs().next() {
+                expr.syntax().text().to_string()
+            } else if arg
+                .syntax()
+                .children_with_tokens()
+                .any(|e| e.kind() == SyntaxKind::L_PAREN)
+            {
+                // Explicit empty `.W()` leaves the parameter at its default value.
+                continue;
+            } else {
+                // Implicit `.W` override binds to same-named identifier in enclosing scope.
+                formal.clone()
+            };
+            if let Some(val) = eval_sv_const_i128(&expr_text, &local_params, &pkg_params) {
+                overrides.push(SvParamOverride::Named(formal, val));
+            }
+        } else {
+            let slot = positional_slot;
+            positional_slot += 1;
+            if let Some(expr) = arg.exprs().next() {
+                let expr_text = expr.syntax().text().to_string();
+                if let Some(val) = eval_sv_const_i128(&expr_text, &local_params, &pkg_params) {
+                    overrides.push(SvParamOverride::Positional(slot, val));
+                }
+            }
+        }
+    }
+    overrides
+}
+
+fn is_bare_unsigned_u64_literal(expr: &str) -> bool {
+    let sig: Vec<_> = tokenize(expr)
+        .into_iter()
+        .filter(|tok| !tok.kind.is_trivia() && tok.kind != SyntaxKind::EOF)
+        .collect();
+    let mut slice = sig.as_slice();
+    while slice.len() >= 2
+        && slice.first().is_some_and(|t| t.kind == SyntaxKind::L_PAREN)
+        && slice.last().is_some_and(|t| t.kind == SyntaxKind::R_PAREN)
+    {
+        let mut depth = 0usize;
+        let mut wraps_all = true;
+        for (idx, tok) in slice.iter().enumerate() {
+            match tok.kind {
+                SyntaxKind::L_PAREN => depth += 1,
+                SyntaxKind::R_PAREN => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && idx + 1 < slice.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !wraps_all {
+            break;
+        }
+        slice = &slice[1..slice.len() - 1];
+    }
+    match slice {
+        [width_tok, based_tok]
+            if width_tok.kind == SyntaxKind::INT_LITERAL
+                && based_tok.kind == SyntaxKind::BASED_LITERAL =>
+        {
+            let width = parse_sv_number_literal(width_tok.text(expr));
+            let base = based_tok.text(expr).to_ascii_lowercase();
+            width == Some(64) && !base.starts_with("'s")
+        }
+        [single] if single.kind == SyntaxKind::BASED_LITERAL => {
+            let text = single.text(expr).to_ascii_lowercase();
+            text.starts_with("64'") && !text.starts_with("64's")
+        }
+        _ => false,
+    }
+}
+
+fn eval_sv_const_i128(
+    expr: &str,
+    env: &HashMap<String, u64>,
+    pkg_env: &HashMap<(String, String), u64>,
+) -> Option<i128> {
+    let val = eval_sv_const_expr(expr, env, pkg_env)?;
+    if !is_bare_unsigned_u64_literal(expr) && (val as i64) < 0 {
+        Some(i128::from(val as i64))
+    } else {
+        Some(i128::from(val))
+    }
+}
+
 // --- SystemVerilog Constant Expression Evaluator (token-based, no regex) ---
 
 /// Evaluates a scalar SystemVerilog constant expression (`1 << 0`, `4'b0001 << 2`,
-/// `IDLE | RUN`, `(1 << N) - 1`, `pkg::BASE + 1`, etc.) to a `u64`.
+/// `IDLE | RUN`, `(1 << N) - 1`, `2 ** 4`, `$clog2(16)`, `int'(3'd5)`, `pkg::BASE + 1`, etc.)
+/// to a `u64`.
 pub(crate) fn eval_sv_const_expr(
     expr: &str,
     env: &HashMap<String, u64>,
@@ -1437,6 +1873,10 @@ impl<'a> ConstExprParser<'a> {
         self.tokens.get(self.pos).map(|t| t.kind)
     }
 
+    fn peek_at(&self, offset: usize) -> Option<SyntaxKind> {
+        self.tokens.get(self.pos + offset).map(|t| t.kind)
+    }
+
     fn bump(&mut self) -> Option<astli::syntax::Token> {
         let tok = *self.tokens.get(self.pos)?;
         self.pos += 1;
@@ -1444,7 +1884,7 @@ impl<'a> ConstExprParser<'a> {
     }
 
     fn parse_ternary(&mut self) -> Option<u64> {
-        let cond = self.parse_bitor()?;
+        let cond = self.parse_logor()?;
         if self.peek() == Some(SyntaxKind::QUESTION) {
             self.bump();
             let then_v = self.parse_ternary()?;
@@ -1456,6 +1896,26 @@ impl<'a> ConstExprParser<'a> {
             return Some(if cond != 0 { then_v } else { else_v });
         }
         Some(cond)
+    }
+
+    fn parse_logor(&mut self) -> Option<u64> {
+        let mut lhs = self.parse_logand()?;
+        while self.peek() == Some(SyntaxKind::PIPE_PIPE) {
+            self.bump();
+            let rhs = self.parse_logand()?;
+            lhs = u64::from(lhs != 0 || rhs != 0);
+        }
+        Some(lhs)
+    }
+
+    fn parse_logand(&mut self) -> Option<u64> {
+        let mut lhs = self.parse_bitor()?;
+        while self.peek() == Some(SyntaxKind::AMP_AMP) {
+            self.bump();
+            let rhs = self.parse_bitor()?;
+            lhs = u64::from(lhs != 0 && rhs != 0);
+        }
+        Some(lhs)
     }
 
     fn parse_bitor(&mut self) -> Option<u64> {
@@ -1587,17 +2047,17 @@ impl<'a> ConstExprParser<'a> {
     }
 
     fn parse_mul(&mut self) -> Option<u64> {
-        let mut lhs = self.parse_unary()?;
+        let mut lhs = self.parse_pow()?;
         loop {
             match self.peek() {
                 Some(SyntaxKind::STAR) => {
                     self.bump();
-                    let rhs = self.parse_unary()?;
+                    let rhs = self.parse_pow()?;
                     lhs = lhs.wrapping_mul(rhs);
                 }
                 Some(SyntaxKind::SLASH) => {
                     self.bump();
-                    let rhs = self.parse_unary()?;
+                    let rhs = self.parse_pow()?;
                     if rhs == 0 {
                         return None;
                     }
@@ -1605,7 +2065,7 @@ impl<'a> ConstExprParser<'a> {
                 }
                 Some(SyntaxKind::PERCENT) => {
                     self.bump();
-                    let rhs = self.parse_unary()?;
+                    let rhs = self.parse_pow()?;
                     if rhs == 0 {
                         return None;
                     }
@@ -1613,6 +2073,26 @@ impl<'a> ConstExprParser<'a> {
                 }
                 _ => break,
             }
+        }
+        Some(lhs)
+    }
+
+    fn parse_pow(&mut self) -> Option<u64> {
+        let mut lhs = self.parse_unary()?;
+        while self.peek() == Some(SyntaxKind::STAR_STAR) {
+            self.bump();
+            let rhs = self.parse_unary()?;
+            lhs = if rhs == 0 {
+                1
+            } else if lhs == 0 {
+                0
+            } else if lhs == 1 {
+                1
+            } else if rhs > 63 {
+                return None;
+            } else {
+                lhs.checked_pow(rhs as u32)?
+            };
         }
         Some(lhs)
     }
@@ -1639,6 +2119,36 @@ impl<'a> ConstExprParser<'a> {
         }
     }
 
+    fn parse_cast_operand(&mut self, width_bits: Option<u64>, signed_cast: bool) -> Option<u64> {
+        // Expect `'(expr)`
+        if self.peek() != Some(SyntaxKind::APOSTROPHE)
+            || self.peek_at(1) != Some(SyntaxKind::L_PAREN)
+        {
+            return None;
+        }
+        self.bump();
+        self.bump();
+        let val = self.parse_ternary()?;
+        if self.peek() != Some(SyntaxKind::R_PAREN) {
+            return None;
+        }
+        self.bump();
+        match width_bits {
+            Some(0) => None,
+            Some(w) if signed_cast && w < 64 => {
+                let masked = mask_to_width(val, w);
+                let sign_bit = 1u64 << (w - 1);
+                if masked & sign_bit != 0 {
+                    Some(masked | !((1u64 << w) - 1))
+                } else {
+                    Some(masked)
+                }
+            }
+            Some(w) => Some(mask_to_width(val, w)),
+            None => Some(val),
+        }
+    }
+
     fn parse_primary(&mut self) -> Option<u64> {
         let tok = self.bump()?;
         match tok.kind {
@@ -1650,19 +2160,53 @@ impl<'a> ConstExprParser<'a> {
                 self.bump();
                 Some(val)
             }
+            SyntaxKind::SYSTEM_IDENT => {
+                let name = tok.text(self.source);
+                if name == "$clog2" && self.peek() == Some(SyntaxKind::L_PAREN) {
+                    self.bump();
+                    let arg = self.parse_ternary()?;
+                    if self.peek() != Some(SyntaxKind::R_PAREN) {
+                        return None;
+                    }
+                    self.bump();
+                    return Some(sv_clog2(arg));
+                }
+                None
+            }
             SyntaxKind::INT_LITERAL
             | SyntaxKind::BASED_LITERAL
             | SyntaxKind::UNBASED_UNSIZED_LITERAL => {
                 let text = tok.text(self.source);
-                // Handle sized based literal tokenized as `INT_LITERAL` + `BASED_LITERAL` (`4'b0001`).
+                // Width cast: `8'(expr)`
+                if tok.kind == SyntaxKind::INT_LITERAL
+                    && self.peek() == Some(SyntaxKind::APOSTROPHE)
+                    && self.peek_at(1) == Some(SyntaxKind::L_PAREN)
+                {
+                    let width = parse_sv_number_literal(text)?;
+                    return self.parse_cast_operand(Some(width), false);
+                }
+                // Sized based literal tokenized as `INT_LITERAL` + `BASED_LITERAL` (`2'd5` -> `1`).
                 if tok.kind == SyntaxKind::INT_LITERAL
                     && self.peek() == Some(SyntaxKind::BASED_LITERAL)
                 {
+                    let width = parse_sv_number_literal(text)?;
+                    if width == 0 {
+                        return None;
+                    }
                     let base_tok = self.bump()?;
-                    return parse_sv_number_literal(base_tok.text(self.source));
+                    let raw_val = parse_sv_number_literal(base_tok.text(self.source))?;
+                    return Some(mask_to_width(raw_val, width));
                 }
                 parse_sv_number_literal(text)
             }
+            SyntaxKind::BIT_KW | SyntaxKind::LOGIC_KW | SyntaxKind::REG_KW => {
+                self.parse_cast_operand(Some(1), false)
+            }
+            SyntaxKind::BYTE_KW => self.parse_cast_operand(Some(8), true),
+            SyntaxKind::SHORTINT_KW => self.parse_cast_operand(Some(16), true),
+            SyntaxKind::INT_KW | SyntaxKind::INTEGER_KW => self.parse_cast_operand(Some(32), true),
+            SyntaxKind::LONGINT_KW => self.parse_cast_operand(Some(64), true),
+            SyntaxKind::SIGNED_KW | SyntaxKind::UNSIGNED_KW => self.parse_cast_operand(None, false),
             SyntaxKind::IDENT | SyntaxKind::ESCAPED_IDENT => {
                 let name = clean_text(tok.text(self.source));
                 if self.peek() == Some(SyntaxKind::COLON_COLON) {
@@ -1672,12 +2216,40 @@ impl<'a> ConstExprParser<'a> {
                         return None;
                     }
                     let sym = clean_text(rhs.text(self.source));
+                    if self.peek() == Some(SyntaxKind::APOSTROPHE)
+                        && self.peek_at(1) == Some(SyntaxKind::L_PAREN)
+                    {
+                        let width = self.pkg_env.get(&(name, sym)).copied();
+                        return self.parse_cast_operand(width, false);
+                    }
                     return self.pkg_env.get(&(name, sym)).copied();
+                }
+                if self.peek() == Some(SyntaxKind::APOSTROPHE)
+                    && self.peek_at(1) == Some(SyntaxKind::L_PAREN)
+                {
+                    let width = self.env.get(&name).copied();
+                    return self.parse_cast_operand(width, false);
                 }
                 self.env.get(&name).copied()
             }
             _ => None,
         }
+    }
+}
+
+fn mask_to_width(val: u64, width: u64) -> u64 {
+    if width >= 64 {
+        val
+    } else {
+        val & ((1u64 << width) - 1)
+    }
+}
+
+fn sv_clog2(val: u64) -> u64 {
+    if val <= 1 {
+        0
+    } else {
+        u64::from(64 - (val - 1).leading_zeros())
     }
 }
 
@@ -1690,7 +2262,16 @@ fn parse_sv_number_literal(raw: &str) -> Option<u64> {
         // Unbased unsized `'1` fills all bits with 1 depending on context width.
         return None;
     }
-    if let Some((_, rest)) = clean.split_once('\'') {
+    if let Some((size_str, rest)) = clean.split_once('\'') {
+        let width = if size_str.is_empty() {
+            None
+        } else {
+            let w = size_str.parse::<u64>().ok()?;
+            if w == 0 {
+                return None;
+            }
+            Some(w)
+        };
         let rest = rest
             .strip_prefix('s')
             .or_else(|| rest.strip_prefix('S'))
@@ -1698,13 +2279,17 @@ fn parse_sv_number_literal(raw: &str) -> Option<u64> {
         let mut chars = rest.chars();
         let base_ch = chars.next()?;
         let digits = chars.as_str();
-        return match base_ch.to_ascii_lowercase() {
-            'd' => digits.parse::<u64>().ok(),
-            'h' => u64::from_str_radix(digits, 16).ok(),
-            'b' => u64::from_str_radix(digits, 2).ok(),
-            'o' => u64::from_str_radix(digits, 8).ok(),
-            _ => None,
+        let raw_val = match base_ch.to_ascii_lowercase() {
+            'd' => digits.parse::<u64>().ok()?,
+            'h' => u64::from_str_radix(digits, 16).ok()?,
+            'b' => u64::from_str_radix(digits, 2).ok()?,
+            'o' => u64::from_str_radix(digits, 8).ok()?,
+            _ => return None,
         };
+        return Some(match width {
+            Some(w) => mask_to_width(raw_val, w),
+            None => raw_val,
+        });
     }
     if let Some(hex) = clean
         .strip_prefix("0x")
@@ -2062,6 +2647,217 @@ endmodule
         assert!(
             m.fsm_signals.iter().any(|(s, _)| s == "real_state"),
             "actual enum variable `real_state` must still have its enum table"
+        );
+    }
+
+    #[test]
+    fn const_expr_ops_resilient_enums_and_unlabeled_generate_blocks() {
+        let env = std::collections::HashMap::from([("N".to_owned(), 4u64)]);
+        let pkg = std::collections::HashMap::new();
+        assert_eq!(super::eval_sv_const_expr("2 ** 4", &env, &pkg), Some(16));
+        assert_eq!(super::eval_sv_const_expr("$clog2(16)", &env, &pkg), Some(4));
+        assert_eq!(super::eval_sv_const_expr("$clog2(1)", &env, &pkg), Some(0));
+        assert_eq!(
+            super::eval_sv_const_expr("(1 && 2) + (0 || 5)", &env, &pkg),
+            Some(2)
+        );
+        assert_eq!(super::eval_sv_const_expr("2'd5", &env, &pkg), Some(1));
+        assert_eq!(super::eval_sv_const_expr("3'(7 + 2)", &env, &pkg), Some(1));
+        assert_eq!(
+            super::eval_sv_const_expr("int'(4'hA)", &env, &pkg),
+            Some(10)
+        );
+
+        // Resilient enum: one unevaluable member (`BAD = UNKNOWN_SYM`) must NOT drop the rest!
+        // Unlabeled generate block: localparam + typedef enum inside unlabeled `if (1) begin`
+        // must still be resolved for signals inside that block.
+        let src = r#"
+module edge_mod (input logic clk);
+    typedef enum logic [2:0] {
+        S_IDLE = 3'd0,
+        S_BAD  = UNKNOWN_SYM,
+        S_DONE = 3'd5
+    } partial_e;
+    partial_e partial_st;
+
+    generate
+        if (1) begin
+            localparam int BASE = 2 ** 2;
+            typedef enum logic [3:0] {
+                G_ZERO = 4'd0,
+                G_BASE = BASE
+            } gen_e;
+            gen_e unlabeled_st;
+        end
+    endgenerate
+endmodule
+"#;
+        let modules = extract_sv_waveform_index(
+            &[SvSource {
+                file: FileId(1),
+                path: PathBuf::from("edge_mod.sv"),
+                text: src.to_owned(),
+            }],
+            &[],
+            &[],
+            &[],
+        );
+        let m = modules.iter().find(|m| m.name == "edge_mod").unwrap();
+        let (_, partial) = m
+            .fsm_signals
+            .iter()
+            .find(|(s, _)| s == "partial_st")
+            .expect("partial enum should survive single bad variant");
+        assert_eq!(
+            partial.states,
+            vec![(0, "S_IDLE".to_owned()), (5, "S_DONE".to_owned())]
+        );
+        let (_, gen_fsm) = m
+            .fsm_signals
+            .iter()
+            .find(|(s, _)| s == "unlabeled_st")
+            .expect("typedef/localparam inside unlabeled generate block must be resolved");
+        assert_eq!(
+            gen_fsm.states,
+            vec![(0, "G_ZERO".to_owned()), (4, "G_BASE".to_owned())]
+        );
+    }
+
+    #[test]
+    fn waveform_index_and_dump_detection_respect_defines_and_preserve_source_offsets() {
+        let tb_src = r#"
+module tb;
+    initial begin
+`ifdef ENABLE_WAVES
+        $dumpfile("gated.fst");
+        $dumpvars(0, tb);
+`endif
+    end
+endmodule
+"#;
+        assert!(
+            !has_dump_calls(tb_src),
+            "inactive `ifdef $dumpvars must not count as active dump call"
+        );
+        assert_eq!(extract_dumpfile_path(tb_src), None);
+        assert!(
+            super::has_dump_calls_with_config(
+                std::path::Path::new("tb.sv"),
+                tb_src,
+                &[],
+                &[("ENABLE_WAVES".to_owned(), "1".to_owned())],
+                &[],
+            ),
+            "active `ifdef $dumpvars must be detected when define is set"
+        );
+        assert_eq!(
+            super::extract_dumpfile_path_with_config(
+                std::path::Path::new("tb.sv"),
+                tb_src,
+                &[],
+                &[("ENABLE_WAVES".to_owned(), "1".to_owned())],
+                &[],
+            )
+            .as_deref(),
+            Some("gated.fst")
+        );
+
+        let src = r#"
+module gated_mod (
+    input logic clk
+);
+`ifdef ALT_MODE
+    typedef enum logic [1:0] { ALT_A = 2'd0, ALT_B = 2'd3 } mode_e;
+    logic signed [7:0] active_sig;
+`else
+    typedef enum logic [1:0] { STD_X = 2'd1, STD_Y = 2'd2 } mode_e;
+    logic [7:0] active_sig;
+`endif
+    mode_e cur_mode;
+endmodule
+"#;
+        let sources = [SvSource {
+            file: FileId(7),
+            path: PathBuf::from("gated_mod.sv"),
+            text: src.to_owned(),
+        }];
+
+        let default_mods = extract_sv_waveform_index(&sources, &[], &[], &[]);
+        let default_m = default_mods
+            .iter()
+            .find(|m| m.name == "gated_mod")
+            .expect("gated_mod in default config");
+        assert!(!default_m.signed_signals.contains(&"active_sig".to_owned()));
+        let (_, default_fsm) = default_m
+            .fsm_signals
+            .iter()
+            .find(|(s, _)| s == "cur_mode")
+            .expect("default cur_mode enum");
+        assert_eq!(
+            default_fsm.states,
+            vec![(1, "STD_X".to_owned()), (2, "STD_Y".to_owned())]
+        );
+
+        let alt_mods = extract_sv_waveform_index(
+            &sources,
+            &[],
+            &[("ALT_MODE".to_owned(), "1".to_owned())],
+            &[],
+        );
+        let alt_m = alt_mods
+            .iter()
+            .find(|m| m.name == "gated_mod")
+            .expect("gated_mod in ALT_MODE");
+        assert!(alt_m.signed_signals.contains(&"active_sig".to_owned()));
+        let (_, alt_fsm) = alt_m
+            .fsm_signals
+            .iter()
+            .find(|(s, _)| s == "cur_mode")
+            .expect("ALT_MODE cur_mode enum");
+        assert_eq!(
+            alt_fsm.states,
+            vec![(0, "ALT_A".to_owned()), (3, "ALT_B".to_owned())]
+        );
+        // Verify declaration offsets map back to original un-preprocessed source text!
+        let cur_decl = alt_m
+            .declarations
+            .iter()
+            .find(|d| d.name == "cur_mode")
+            .expect("cur_mode decl");
+        assert_eq!(
+            &src[cur_decl.offset..cur_decl.offset + "cur_mode".len()],
+            "cur_mode"
+        );
+        assert_eq!(
+            &src[alt_m.module_offset..alt_m.module_offset + "gated_mod".len()],
+            "gated_mod"
+        );
+    }
+
+    #[test]
+    fn empty_named_override_and_signed_const_casts() {
+        let tb = r#"
+module tb;
+    localparam int W = 32;
+    dut #(.W(), .NEG_A(-64'd1), .NEG_B(int'(-1)), .POS(64'hffff_ffff_ffff_ffff)) u_dut ();
+endmodule
+"#;
+        let overrides = super::extract_sv_instance_param_overrides(
+            std::path::Path::new("tb.sv"),
+            tb,
+            &[],
+            &[],
+            &[],
+            "tb",
+            "u_dut",
+        );
+        assert_eq!(
+            overrides,
+            vec![
+                super::SvParamOverride::Named("NEG_A".to_owned(), -1),
+                super::SvParamOverride::Named("NEG_B".to_owned(), -1),
+                super::SvParamOverride::Named("POS".to_owned(), i128::from(u64::MAX)),
+            ]
         );
     }
 }

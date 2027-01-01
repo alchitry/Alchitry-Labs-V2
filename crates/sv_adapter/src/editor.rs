@@ -426,8 +426,12 @@ pub fn sv_fold_ranges(text: &str) -> Vec<(usize, usize)> {
                 close_fold(&mut stack, SvFoldKind::Module, line, &mut folds);
             }
             SyntaxKind::INTERFACE_KW => {
-                // Skip `interface class` (closed by `endclass`) and `virtual interface` variables.
-                if next_kind != Some(SyntaxKind::CLASS_KW)
+                // Skip `interface class` (closed by `endclass`), `virtual interface` variables,
+                // and generic interface ports (`interface bus`, `interface.mp bus`).
+                let in_paren = stack.iter().any(|(kind, _)| *kind == SvFoldKind::Paren);
+                if !in_paren
+                    && next_kind != Some(SyntaxKind::CLASS_KW)
+                    && next_kind != Some(SyntaxKind::DOT)
                     && prev_kind != Some(SyntaxKind::VIRTUAL_KW)
                 {
                     stack.push((SvFoldKind::Interface, line));
@@ -785,6 +789,28 @@ endmodule
                 (SvBracketKind::ForkJoin, false),
                 (SvBracketKind::BeginEnd, false),
             ]
+        );
+    }
+
+    #[test]
+    fn fold_ranges_ignores_generic_interface_port_in_port_list() {
+        let src = r#"module consumer (
+    input logic clk,
+    interface.slave bus,
+    interface raw_bus
+);
+    always_ff @(posedge clk) begin
+        // body
+    end
+endmodule
+"#;
+        let folds = sv_fold_ranges(src);
+        let module_fold = folds.iter().find(|&&(s, _)| s == 0).copied();
+        assert_eq!(module_fold, Some((0, 8)), "folds: {folds:?}");
+        // Must NOT create any bogus fold starting on `interface.slave` or `interface raw_bus` lines.
+        assert!(
+            !folds.iter().any(|&(s, _)| s == 2 || s == 3),
+            "folds: {folds:?}"
         );
     }
 }

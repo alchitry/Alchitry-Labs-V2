@@ -238,8 +238,14 @@ impl Workspace {
         offset: TextSize,
     ) -> Vec<WorkspaceCompletion> {
         self.refresh_sv_analysis();
+        let rev_key = (self.sv_input_revision, self.lucid_input_revision);
         let (sources, headers) = self.sv_context_sources_and_headers();
         let extra_sources = self.synthetic_lucid_globals_source();
+        if self.cached_sv_completion_revision != Some(rev_key) {
+            self.cached_sv_completion_index
+                .sync(&sources, &headers, &extra_sources);
+            self.cached_sv_completion_revision = Some(rev_key);
+        }
         let primitive_modules = self.primitive_module_names();
         let external_modules = self.lucid_modules_for_sv_completion();
 
@@ -255,7 +261,7 @@ impl Workspace {
             external_modules: &external_modules,
             primitive_modules: &primitive_modules,
         };
-        sv_adapter::sv_completions(&ctx)
+        sv_adapter::sv_completions_with_index(&ctx, Some(&self.cached_sv_completion_index))
             .into_iter()
             .map(|item| WorkspaceCompletion {
                 label: item.label,

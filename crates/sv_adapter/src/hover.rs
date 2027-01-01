@@ -22,18 +22,15 @@ pub struct SvHoverDeclaration {
     pub detail: Option<String>,
 }
 
-/// Formats an AST- and elaboration-backed hover declaration for a SystemVerilog symbol.
-#[allow(clippy::too_many_arguments)]
-pub fn format_sv_declaration_hover(
+/// Formats an AST- and elaboration-backed hover declaration for a SystemVerilog symbol,
+/// reusing an existing [`SvElaborationSession`] instead of rebuilding one per hover request.
+pub fn format_sv_declaration_hover_with_session(
     decl_path: &Path,
     decl_text: &str,
     decl_range: TextRange,
     key: &SvSymbolKey,
     modules: &[SvModule],
-    sources: &[SvSource],
-    headers: &[SvSource],
-    defines: &[(String, String)],
-    include_dirs: &[PathBuf],
+    session: Option<&SvElaborationSession>,
 ) -> Option<SvHoverDeclaration> {
     let tree = SyntaxTree::parse(decl_path.to_owned(), decl_text.to_owned());
     let root = tree.root();
@@ -187,20 +184,45 @@ pub fn format_sv_declaration_hover(
             let name = decl_text
                 .get(usize::from(decl_range.start())..usize::from(decl_range.end()))
                 .unwrap_or_default();
-            format_local_hover(
-                tok,
-                name,
-                *decl_file,
-                *local_kind,
-                modules,
-                sources,
-                headers,
-                defines,
-                include_dirs,
-            )
+            format_local_hover(tok, name, *decl_file, *local_kind, modules, session)
         }
         SvSymbolKey::Include(_) => None,
     }
+}
+
+/// Formats an AST- and elaboration-backed hover declaration for a SystemVerilog symbol.
+///
+/// Prefer [`format_sv_declaration_hover_with_session`] on interactive hover paths so a
+/// revision-cached [`SvElaborationSession`] is reused instead of rebuilt per request.
+#[allow(clippy::too_many_arguments)]
+pub fn format_sv_declaration_hover(
+    decl_path: &Path,
+    decl_text: &str,
+    decl_range: TextRange,
+    key: &SvSymbolKey,
+    modules: &[SvModule],
+    sources: &[SvSource],
+    headers: &[SvSource],
+    defines: &[(String, String)],
+    include_dirs: &[PathBuf],
+) -> Option<SvHoverDeclaration> {
+    let needs_elab = matches!(
+        key,
+        SvSymbolKey::Local(_, _, SvLocalKind::Net | SvLocalKind::Variable)
+    ) && (!sources.is_empty() || !headers.is_empty());
+    let session = needs_elab
+        .then(|| {
+            SvElaborationSession::new_with_config(sources, headers, &[], defines, include_dirs, &[])
+        })
+        .flatten();
+    format_sv_declaration_hover_with_session(
+        decl_path,
+        decl_text,
+        decl_range,
+        key,
+        modules,
+        session.as_ref(),
+    )
 }
 
 /// Returns `(attribute_name, name_range)` if `offset` lies on a SystemVerilog
@@ -329,17 +351,13 @@ pub fn sv_attribute_at_offset(text: &str, offset: usize) -> Option<(String, Text
     None
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_local_hover(
     tok: &astli::syntax::SyntaxToken,
     name: &str,
-    decl_file: FileId,
+    _decl_file: FileId,
     local_kind: SvLocalKind,
     modules: &[SvModule],
-    sources: &[SvSource],
-    headers: &[SvSource],
-    defines: &[(String, String)],
-    include_dirs: &[PathBuf],
+    session: Option<&SvElaborationSession>,
 ) -> Option<SvHoverDeclaration> {
     match local_kind {
         SvLocalKind::Typedef | SvLocalKind::Struct | SvLocalKind::Enum => {
@@ -423,18 +441,11 @@ fn format_local_hover(
 
             // Attach elaborated bit width & signedness for module-scope nets/variables.
             let detail = if matches!(local_kind, SvLocalKind::Net | SvLocalKind::Variable)
+                && let Some(session) = session
                 && let Some(mod_node) = find_ancestor(tok, SyntaxKind::MODULE_DECL)
                 && let Some(mod_name) = design_unit_name(&mod_node)
             {
-                elaborated_signal_detail(
-                    &mod_name,
-                    name,
-                    decl_file,
-                    sources,
-                    headers,
-                    defines,
-                    include_dirs,
-                )
+                elaborated_signal_detail(&mod_name, name, session)
             } else {
                 None
             };
@@ -450,18 +461,9 @@ fn format_local_hover(
 fn elaborated_signal_detail(
     module_name: &str,
     signal_name: &str,
-    _decl_file: FileId,
-    sources: &[SvSource],
-    headers: &[SvSource],
-    defines: &[(String, String)],
-    include_dirs: &[PathBuf],
+    session: &SvElaborationSession,
 ) -> Option<String> {
-    if sources.is_empty() && headers.is_empty() {
-        return None;
-    }
-    let session =
-        SvElaborationSession::new_with_config(sources, headers, &[], defines, include_dirs, &[])?;
-    let elaborated = session.elaborate_module(module_name, &[])?;
+    let elaborated = session.elaborate_module_cached(module_name)?;
     let sig = elaborated.signals.iter().find(|s| s.name == signal_name)?;
     let sign = if sig.signed { "signed" } else { "unsigned" };
     let kind_label = signal_kind_label(sig.kind);
@@ -887,7 +889,8 @@ fn format_typedef_decl(typedef_node: &SyntaxNode) -> String {
     if raw.len() <= 80 {
         return raw;
     }
-    // Pretty-print struct/union/enum members across indented lines.
+    // Pretty-print struct/union/enum members across indented lines without splitting inside
+    // nested `{ ... }` (nested structs/unions, concatenations like `{a, b}`) or `(...)`/`[...]`.
     if let Some(open) = raw.find('{')
         && let Some(close) = raw.rfind('}')
         && open < close
@@ -895,18 +898,13 @@ fn format_typedef_decl(typedef_node: &SyntaxNode) -> String {
         let head = raw[..=open].trim_end();
         let body = raw[open + 1..close].trim();
         let tail = raw[close..].trim();
-        let items: Vec<&str> = if body.contains(';') {
-            body.split(';')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect()
+        let semi_items = split_top_level(body, ';');
+        let has_top_semi = has_top_level_char(body, ';');
+        let (items, sep) = if has_top_semi {
+            (semi_items, ";")
         } else {
-            body.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect()
+            (split_top_level(body, ','), ",")
         };
-        let sep = if body.contains(';') { ";" } else { "," };
         let mut out = String::new();
         let _ = writeln!(out, "{head}");
         for (idx, item) in items.iter().take(16).enumerate() {
@@ -924,6 +922,82 @@ fn format_typedef_decl(typedef_node: &SyntaxNode) -> String {
         return out;
     }
     raw
+}
+
+fn has_top_level_char(text: &str, needle: char) -> bool {
+    let mut brace = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            c if c == needle && brace == 0 && paren == 0 && bracket == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn split_top_level(text: &str, delim: char) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut brace = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => brace += 1,
+            '}' => brace = brace.saturating_sub(1),
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            c if c == delim && brace == 0 && paren == 0 && bracket == 0 => {
+                let piece = text[start..idx].trim();
+                if !piece.is_empty() {
+                    items.push(piece);
+                }
+                start = idx + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail);
+    }
+    items
 }
 
 fn describe_typedef_node(typedef_node: &SyntaxNode) -> Option<String> {
@@ -1183,12 +1257,19 @@ fn clean_prefix_before_first_declarator(node: &SyntaxNode) -> String {
 
 fn clean_sv_node(node: &SyntaxNode) -> String {
     let mut tokens = Vec::new();
+    let mut brace_depth = 0usize;
     for el in node.descendants_with_tokens() {
         let SyntaxElement::Token(tok) = el else {
             continue;
         };
-        if tok.kind().is_trivia() || tok.kind() == SyntaxKind::SEMICOLON {
+        if tok.kind().is_trivia() {
             continue;
+        }
+        match tok.kind() {
+            SyntaxKind::L_BRACE => brace_depth += 1,
+            SyntaxKind::R_BRACE => brace_depth = brace_depth.saturating_sub(1),
+            SyntaxKind::SEMICOLON if brace_depth == 0 => continue,
+            _ => {}
         }
         tokens.push(tok);
     }
@@ -1249,7 +1330,8 @@ fn join_sv_tokens(tokens: &[astli::syntax::SyntaxToken]) -> String {
                     | SyntaxKind::COLON
                     | SyntaxKind::L_BRACK
             ) || (!had_gap
-                && matches!(kind, SyntaxKind::MINUS | SyntaxKind::PLUS));
+                && (matches!(kind, SyntaxKind::MINUS | SyntaxKind::PLUS)
+                    || text.starts_with('\'')));
             let no_space_after = matches!(
                 prev_kind,
                 SyntaxKind::L_PAREN
@@ -1532,6 +1614,92 @@ endmodule
                 .contains("1 typedef"),
             "{:?}",
             pkg_hover.detail
+        );
+    }
+
+    #[test]
+    fn typedef_hover_preserves_nested_structs_and_concatenation_commas() {
+        let src = r#"
+package fmt_pkg;
+    typedef struct packed {
+        struct packed { logic [3:0] hi; logic [3:0] lo; } nested_pair;
+        logic [7:0] payload_bytes;
+        logic [15:0] checksum_word;
+    } outer_pkt_t;
+
+    typedef enum logic [1:0] {
+        ST_ALPHA = {1'b0, 1'b0},
+        ST_BETA  = {1'b0, 1'b1},
+        ST_GAMMA = {1'b1, 1'b0},
+        ST_DELTA = {1'b1, 1'b1}
+    } concat_enum_t;
+endpackage
+"#;
+        let path = PathBuf::from("fmt_pkg.sv");
+        let sources = vec![SvSource {
+            file: FileId(0),
+            path: path.clone(),
+            text: src.to_owned(),
+        }];
+        let analysis = analyze(&sources, &[], &SvOptions::default());
+
+        let struct_occ = analysis
+            .occurrences
+            .iter()
+            .find(|o| {
+                o.decl
+                    && matches!(o.key, SvSymbolKey::Local(_, _, crate::SvLocalKind::Struct))
+                    && &src[usize::from(o.range.start())..usize::from(o.range.end())]
+                        == "outer_pkt_t"
+            })
+            .expect("outer_pkt_t decl");
+        let struct_hover = format_sv_declaration_hover(
+            &path,
+            src,
+            struct_occ.range,
+            &struct_occ.key,
+            &analysis.modules,
+            &sources,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("outer_pkt_t hover");
+        assert!(
+            struct_hover
+                .line
+                .contains("struct packed { logic [3:0] hi; logic [3:0] lo; } nested_pair;"),
+            "nested struct must stay intact on one field line, got:\n{}",
+            struct_hover.line
+        );
+
+        let enum_occ = analysis
+            .occurrences
+            .iter()
+            .find(|o| {
+                o.decl
+                    && matches!(o.key, SvSymbolKey::Local(_, _, crate::SvLocalKind::Enum))
+                    && &src[usize::from(o.range.start())..usize::from(o.range.end())]
+                        == "concat_enum_t"
+            })
+            .expect("concat_enum_t decl");
+        let enum_hover = format_sv_declaration_hover(
+            &path,
+            src,
+            enum_occ.range,
+            &enum_occ.key,
+            &analysis.modules,
+            &sources,
+            &[],
+            &[],
+            &[],
+        )
+        .expect("concat_enum_t hover");
+        assert!(
+            enum_hover.line.contains("ST_ALPHA = { 1'b0, 1'b0 },")
+                || enum_hover.line.contains("ST_ALPHA = {1'b0, 1'b0},"),
+            "concatenation comma must NOT split enum member, got:\n{}",
+            enum_hover.line
         );
     }
 }

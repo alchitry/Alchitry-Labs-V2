@@ -222,19 +222,24 @@ pub fn resolve_sv_probe_at_offset(path: &Path, text: &str, offset: usize) -> Opt
         }
     }
 
-    // 3. Reject package/scope right-hand side (`pkg::item`), and resolve struct member chains (`pkt.hdr`, `pkt.a.b`).
+    // 3. Reject method/function/task calls (`state.next()`, `arr.size()`, `foo(x)`).
+    if next_non_trivia(&token).is_some_and(|tok| tok.kind() == SyntaxKind::L_PAREN) {
+        return None;
+    }
+
+    // 4. Reject package/scope right-hand side (`pkg::item`), and resolve struct member chains (`pkt.hdr`, `pkt.a.b`).
     let (root_ident, target_path) = match resolve_member_chain(&token) {
         MemberChain::ScopeRhs => return None,
         MemberChain::Plain => (ident.clone(), ident),
         MemberChain::FieldChain { root, full_path } => (root, full_path),
     };
 
-    // 4. Reject if shadowed by an enclosing procedural block / function / task / for-loop local decl.
+    // 5. Reject if shadowed by an enclosing procedural block / function / task / for-loop local decl.
     if is_shadowed_by_local_sv_decl(&token, &root_ident) {
         return None;
     }
 
-    // 5. Collect module-level declared ports/nets/variables and confirm the root signal is one of them.
+    // 6. Collect module-level declared ports/nets/variables and confirm the root signal is one of them.
     let module_signals = collect_module_signal_names(&module);
     if module_signals.contains(&root_ident) {
         return Some(SvProbeHit {
@@ -279,6 +284,17 @@ fn prev_non_trivia(token: &SyntaxToken) -> Option<SyntaxToken> {
             return Some(tok);
         }
         prev = tok.prev_token();
+    }
+    None
+}
+
+fn next_non_trivia(token: &SyntaxToken) -> Option<SyntaxToken> {
+    let mut next = token.next_token();
+    while let Some(tok) = next {
+        if !tok.kind().is_trivia() {
+            return Some(tok);
+        }
+        next = tok.next_token();
     }
     None
 }
@@ -359,14 +375,26 @@ fn is_shadowed_by_local_sv_decl(token: &SyntaxToken, ident: &str) -> bool {
 
 fn collect_module_signal_names(module: &ast::ModuleDecl) -> HashSet<String> {
     let mut names = HashSet::new();
+    let interface_ports: HashSet<String> = crate::library::extract_module_ports(module)
+        .into_iter()
+        .filter(|p| p.direction == crate::library::SvComponentPortDirection::Interface)
+        .map(|p| p.name)
+        .collect();
     if let Some(port_list) = module.port_list() {
         for port in port_list.ports() {
+            let text = port
+                .data_type()
+                .map(|d| d.syntax().text().to_string())
+                .unwrap_or_default();
+            if crate::signals::is_non_packed_type_text(&text) {
+                continue;
+            }
             if let Some(decl) = port.declarator()
                 && decl.dimensions().next().is_none()
                 && let Some(tok) = decl.name()
             {
                 let name = clean_ident(&tok);
-                if !name.is_empty() {
+                if !name.is_empty() && !interface_ports.contains(&name) {
                     names.insert(name);
                 }
             }
@@ -545,5 +573,36 @@ endmodule
             })
         );
         assert!(hit_at(src, "my_pkg::INIT_HDR", 10).is_none());
+    }
+
+    #[test]
+    fn rejects_method_calls_and_interface_ports() {
+        let src = r#"
+module top (
+    input logic clk,
+    bus_if.master bus,
+    interface.slave generic_bus
+);
+    typedef enum logic [1:0] { IDLE, RUN } state_t;
+    state_t state;
+    always_ff @(posedge clk) begin
+        if (bus.valid && generic_bus.ready)
+            state <= state.next();
+    end
+endmodule
+"#;
+        // Method call `state.next()` must NOT resolve as `OwnSignal("state.next")`.
+        assert!(hit_at(src, "state.next()", 7).is_none());
+        // Interface ports `bus.valid` and `generic_bus.ready` must NOT resolve as own signals.
+        assert!(hit_at(src, "bus.valid", 5).is_none());
+        assert!(hit_at(src, "generic_bus.ready", 13).is_none());
+        // Plain `state` still resolves.
+        assert_eq!(
+            hit_at(src, "state <=", 1),
+            Some(SvProbeHit {
+                module_name: "top".into(),
+                kind: SvLocalProbeKind::OwnSignal("state".into()),
+            })
+        );
     }
 }

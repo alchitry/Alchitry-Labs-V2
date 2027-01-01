@@ -248,12 +248,12 @@ fn yosys_script(
         }
     }
     for input in inputs {
+        let rel = format!(
+            "{SOURCE_DIR}/{}",
+            input.file_name().unwrap_or_default().to_string_lossy()
+        );
         script.push(' ');
-        script.push_str(SOURCE_DIR);
-        script.push('/');
-        script.push_str(&yosys_escape(
-            &input.file_name().unwrap_or_default().to_string_lossy(),
-        ));
+        script.push_str(&yosys_arg(&rel));
     }
     script.push_str("\nsynth_ice40 -top ");
     script.push_str(top);
@@ -286,10 +286,6 @@ fn yosys_arg(value: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn yosys_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace(' ', "\\ ")
 }
 
 fn nextpnr_args(
@@ -369,6 +365,7 @@ fn append_lines(output: &mut String, text: &str) {
 fn parse_clock_constraints(text: &str) -> Vec<(String, f64)> {
     alchitry_constraints::parse_native_clock_constraints(text)
         .into_iter()
+        .filter(|clock| clock.target_kind == alchitry_constraints::NativeClockTargetKind::Port)
         .map(|clock| (clock.port, 1000.0 / clock.period_ns))
         .collect()
 }
@@ -385,7 +382,7 @@ mod tests {
 
     use super::{
         merged_pcf, nextpnr_args, parse_clock_constraints, remove_stale_icecube_reports,
-        source_files, yosys_escape, yosys_script,
+        source_files, yosys_arg, yosys_script,
     };
     use crate::BuildError;
 
@@ -440,7 +437,10 @@ mod tests {
 create_clock -period 5.0 [get_ports {clk}];
 create_clock -period 20 [get_ports \"data_clk\"]
 create_clock -period 25 \\
-    [get_ports 'aux_clk']
+    [get_ports aux_clk]
+create_clock -period 10 [get_ports {clk_a clk_b}]
+create_clock -period 10 [get_pins u_pll/clk_out]
+create_clock -period 10 [get_nets internal_clk]
 create_generated_clock -divide_by 2 -source [get_ports clk] [get_pins u_div/q]
 create_clock -period 0 [get_ports zero]
 create_clock -period -5 [get_ports neg]
@@ -455,13 +455,15 @@ create_clock -period 10 [get_ports unclosed
                 ("clk".to_owned(), 200.0),
                 ("data_clk".to_owned(), 50.0),
                 ("aux_clk".to_owned(), 40.0),
+                ("clk_a".to_owned(), 100.0),
+                ("clk_b".to_owned(), 100.0),
             ]
         );
     }
 
     #[test]
     fn generates_slang_script_escaping_spaces_and_backslashes() {
-        assert_eq!(yosys_escape(r"a\b c.sv"), r"a\\b\ c.sv");
+        assert_eq!(yosys_arg(r"a\b c.sv"), r#""a\\b c.sv""#);
         let script = yosys_script(
             "alchitry_top",
             &[
@@ -487,7 +489,7 @@ create_clock -period 10 [get_ports unclosed
             "{script}"
         );
         assert!(script.contains("source/a.sv"));
-        assert!(script.contains(r"source/my\ mod.sv"));
+        assert!(script.contains("\"source/my mod.sv\""));
         assert!(script.contains("synth_ice40 -top alchitry_top -json alchitry.json"));
     }
 

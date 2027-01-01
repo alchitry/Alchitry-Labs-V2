@@ -36,6 +36,7 @@ pub enum PortDirection {
     Input,
     Output,
     InOut,
+    Ref,
 }
 
 pub fn module_declaration_from_sv(module: &SvModule) -> ModuleDeclaration {
@@ -64,9 +65,8 @@ pub fn module_declaration_from_sv(module: &SvModule) -> ModuleDeclaration {
                 direction: match port.direction {
                     SvDirection::Input => PortDirection::Input,
                     SvDirection::Output => PortDirection::Output,
-                    SvDirection::InOut | SvDirection::Ref | SvDirection::Unspecified => {
-                        PortDirection::InOut
-                    }
+                    SvDirection::Ref => PortDirection::Ref,
+                    SvDirection::InOut | SvDirection::Unspecified => PortDirection::InOut,
                 },
                 dims: port.packed_ranges.clone(),
                 unpacked_dims: port.unpacked_ranges.clone(),
@@ -626,7 +626,9 @@ pub fn system_verilog_testbench_template(module: &ModuleDeclaration) -> String {
                     format!("    logic{packed} {}{unpacked};\n", port.name)
                 }
             }
-            PortDirection::Output => format!("    logic{packed} {}{unpacked};\n", port.name),
+            PortDirection::Output | PortDirection::Ref => {
+                format!("    logic{packed} {}{unpacked};\n", port.name)
+            }
             PortDirection::InOut => format!("    wire{packed} {}{unpacked};\n", port.name),
         };
         output.push_str(&decl);

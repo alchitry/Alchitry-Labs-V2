@@ -602,6 +602,7 @@ mod tests {
             source_directory: PathBuf::from("staged"),
             sources: Vec::new(),
             includes: Vec::new(),
+            defines: Vec::new(),
             extra_toplevels: Vec::new(),
             translation: Translation {
                 files: Vec::new(),

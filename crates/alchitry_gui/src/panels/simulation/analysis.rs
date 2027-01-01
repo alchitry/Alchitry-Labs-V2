@@ -66,8 +66,65 @@ pub(crate) struct SourceDocRef<'a> {
     pub(crate) text: &'a str,
 }
 
+/// Owned copy of a single HDL document for off-thread waveform index building.
+#[derive(Clone, Debug)]
+pub(crate) struct OwnedWaveformDoc {
+    pub(crate) id: FileId,
+    pub(crate) path: PathBuf,
+    pub(crate) language: Language,
+    pub(crate) text: String,
+}
+
+/// Sendable snapshot of project HDL documents and SV preprocessor config for background indexing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OwnedWaveformSnapshot {
+    pub(crate) docs: Vec<OwnedWaveformDoc>,
+    pub(crate) sv_defines: Vec<(String, String)>,
+    pub(crate) sv_include_dirs: Vec<PathBuf>,
+}
+
+impl OwnedWaveformSnapshot {
+    pub(crate) fn from_document_store(
+        documents: &DocumentStore,
+        sv_defines: Vec<(String, String)>,
+        sv_include_dirs: Vec<PathBuf>,
+    ) -> Self {
+        let docs = documents
+            .iter()
+            .filter(|doc| {
+                matches!(
+                    doc.language,
+                    Language::Lucid | Language::SystemVerilog | Language::SystemVerilogHeader
+                )
+            })
+            .map(|doc| OwnedWaveformDoc {
+                id: doc.id,
+                path: doc.path.clone(),
+                language: doc.language,
+                text: doc.text.clone(),
+            })
+            .collect();
+        Self {
+            docs,
+            sv_defines,
+            sv_include_dirs,
+        }
+    }
+}
+
 impl ProjectWaveformIndex {
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn from_document_store(documents: &DocumentStore) -> Self {
+        Self::from_document_store_with_config(documents, &[], &[])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_document_store_with_config(
+        documents: &DocumentStore,
+        sv_defines: &[(String, String)],
+        sv_include_dirs: &[PathBuf],
+    ) -> Self {
         let docs: Vec<SourceDocRef<'_>> = documents
             .iter()
             .filter(|doc| {
@@ -83,10 +140,33 @@ impl ProjectWaveformIndex {
                 text: &doc.text,
             })
             .collect();
-        Self::from_sources(&docs)
+        Self::from_sources_with_config(&docs, sv_defines, sv_include_dirs)
     }
 
+    pub(crate) fn from_snapshot(snapshot: &OwnedWaveformSnapshot) -> Self {
+        let docs: Vec<SourceDocRef<'_>> = snapshot
+            .docs
+            .iter()
+            .map(|doc| SourceDocRef {
+                id: doc.id,
+                path: &doc.path,
+                language: doc.language,
+                text: &doc.text,
+            })
+            .collect();
+        Self::from_sources_with_config(&docs, &snapshot.sv_defines, &snapshot.sv_include_dirs)
+    }
+
+    #[cfg(test)]
     pub(crate) fn from_sources(docs: &[SourceDocRef<'_>]) -> Self {
+        Self::from_sources_with_config(docs, &[], &[])
+    }
+
+    pub(crate) fn from_sources_with_config(
+        docs: &[SourceDocRef<'_>],
+        sv_defines: &[(String, String)],
+        extra_sv_include_dirs: &[PathBuf],
+    ) -> Self {
         let mut index = Self::default();
 
         // Pass 1: collect global Lucid enums and gather SystemVerilog sources/headers.
@@ -95,6 +175,11 @@ impl ProjectWaveformIndex {
         let mut sv_headers: Vec<SvSource> = Vec::new();
         let mut sv_include_dirs: Vec<PathBuf> = Vec::new();
         let mut seen_include_dirs: HashSet<PathBuf> = HashSet::new();
+        for dir in extra_sv_include_dirs {
+            if !dir.as_os_str().is_empty() && seen_include_dirs.insert(dir.clone()) {
+                sv_include_dirs.push(dir.clone());
+            }
+        }
         let mut docs_by_id: HashMap<FileId, &SourceDocRef<'_>> = HashMap::new();
 
         for doc in docs {
@@ -167,7 +252,7 @@ impl ProjectWaveformIndex {
 
         if !sv_sources.is_empty() || !sv_headers.is_empty() {
             let sv_modules =
-                extract_sv_waveform_index(&sv_sources, &sv_headers, &[], &sv_include_dirs);
+                extract_sv_waveform_index(&sv_sources, &sv_headers, sv_defines, &sv_include_dirs);
             index_sv_modules(
                 sv_modules,
                 &docs_by_id,
@@ -1659,6 +1744,60 @@ endmodule
                 .resolve_fsm_table(&child_gen_st, Some("sv_shadow"))
                 .is_none(),
             "plain child generate-local `u_child.gen_c.st` must not inherit parent enum `st`"
+        );
+    }
+
+    #[test]
+    fn sv_waveform_index_respects_project_defines_and_include_dirs() {
+        let src = r#"
+module cfg_mod (
+    input logic clk
+);
+`ifdef FAST_SIM
+    typedef enum logic [1:0] { F_IDLE = 2'd0, F_GO = 2'd2 } state_e;
+    logic signed [7:0] sample;
+`else
+    typedef enum logic [1:0] { S_IDLE = 2'd0, S_RUN = 2'd1 } state_e;
+    logic [7:0] sample;
+`endif
+    state_e cur_state;
+endmodule
+"#;
+        let docs = [SourceDocRef {
+            id: FileId(1),
+            path: Path::new("source/cfg_mod.sv"),
+            language: Language::SystemVerilog,
+            text: src,
+        }];
+        let sample_sig = dummy_signal("sample", "cfg_mod.sample");
+        let state_sig = dummy_signal("cur_state", "cfg_mod.cur_state");
+
+        let default_idx = ProjectWaveformIndex::from_sources_with_config(&docs, &[], &[]);
+        assert!(!default_idx.is_signal_signed(&sample_sig, Some("cfg_mod")));
+        assert_eq!(
+            default_idx
+                .resolve_fsm_table(&state_sig, Some("cfg_mod"))
+                .and_then(|t| t.decode(1).map(str::to_owned)),
+            Some("S_RUN".to_owned())
+        );
+
+        let fast_idx = ProjectWaveformIndex::from_sources_with_config(
+            &docs,
+            &[("FAST_SIM".to_owned(), "1".to_owned())],
+            &[],
+        );
+        assert!(fast_idx.is_signal_signed(&sample_sig, Some("cfg_mod")));
+        assert_eq!(
+            fast_idx
+                .resolve_fsm_table(&state_sig, Some("cfg_mod"))
+                .and_then(|t| t.decode(2).map(str::to_owned)),
+            Some("F_GO".to_owned())
+        );
+        assert!(
+            fast_idx
+                .resolve_fsm_table(&state_sig, Some("cfg_mod"))
+                .and_then(|t| t.decode(1).map(str::to_owned))
+                .is_none()
         );
     }
 }

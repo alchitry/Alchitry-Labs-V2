@@ -383,7 +383,12 @@ pub fn list_templates() -> Result<Vec<Template>, TemplateError> {
     collect_project_files(&PROJECTS, "", &mut files);
     let mut templates = files
         .into_iter()
-        .filter(|(path, _)| Path::new(path).extension().is_some_and(|ext| ext == "alp"))
+        .filter(|(path, _)| {
+            Path::new(path)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("alp"))
+        })
         .map(|(id, bytes)| parse_template(&id, bytes))
         .collect::<Result<Vec<_>, _>>()?;
     templates.sort_by(|left, right| {
@@ -620,7 +625,12 @@ fn materialize_template(
     collect_project_files(&PROJECTS, "", &mut files);
     for (path, bytes) in files {
         let relative = Path::new(&path);
-        if relative == template_path || relative.extension().is_some_and(|ext| ext == "alp") {
+        if relative == template_path
+            || relative
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("alp"))
+        {
             continue;
         }
         let Some(relative) = relative.strip_prefix(template_directory).ok() else {
@@ -851,8 +861,12 @@ fn collect_directory(root: &Path, directory: &Path, output: &mut Vec<(String, Pa
 }
 
 fn is_component_file(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase);
     matches!(
-        path.extension().and_then(|extension| extension.to_str()),
+        ext.as_deref(),
         Some("luc" | "v" | "sv" | "svh" | "vh" | "acf" | "xdc" | "pcf" | "sdc")
     )
 }
@@ -1019,7 +1033,7 @@ fn matches_component_path(path: &str, requested: &str) -> bool {
                     && Path::new(candidate)
                         .extension()
                         .and_then(|ext| ext.to_str())
-                        == Some(extension)
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(extension))
         } else {
             Path::new(candidate)
                 .file_stem()

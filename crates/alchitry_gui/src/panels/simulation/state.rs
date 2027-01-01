@@ -1503,6 +1503,7 @@ pub(crate) struct SimulationModel {
     pub(crate) saved_layouts: HashMap<String, SavedWaveformLayout>,
     pub(crate) layouts_loaded_for_root: Option<PathBuf>,
     pub(crate) waveform_index_sig: Option<(usize, u64)>,
+    pub(crate) waveform_index_inflight_sig: Option<(usize, u64)>,
     pub(crate) console_filter: ConsoleFilter,
     pub(crate) console_line_wrap: bool,
     pub(crate) run_log: Vec<String>,

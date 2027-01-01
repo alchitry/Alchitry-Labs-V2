@@ -153,6 +153,7 @@ pub struct PreparedBuild {
     pub script: PathBuf,
     pub translation: Translation,
     pub started_at: SystemTime,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

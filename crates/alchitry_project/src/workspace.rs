@@ -117,12 +117,16 @@ pub struct Workspace {
     next_file_id: u32,
     pub(crate) sv_input_revision: u64,
     cached_sv_input_revision: Option<u64>,
-    lucid_input_revision: u64,
+    pub(crate) lucid_input_revision: u64,
     cached_lucid_primitives_revision: Option<u64>,
     cached_loaded_primitives: HashSet<String>,
     cached_lucid_sv_stubs: lucid_sv::SynthesizedSvStubs,
     cached_sv_top_modules: Vec<String>,
     sv_lint_cache: SvLintCache,
+    pub(crate) cached_sv_completion_index: sv_adapter::SvCompletionIndex,
+    pub(crate) cached_sv_completion_revision: Option<(u64, u64)>,
+    pub(crate) cached_sv_elab_session: Option<(u64, u64, Option<sv_adapter::SvElaborationSession>)>,
+    pub(crate) sv_elab_session_builds: usize,
     sv_analysis_revision: u64,
     synced_externals_revision: Option<u64>,
     cached_externals: Vec<ExternalModule>,
@@ -136,6 +140,7 @@ pub struct Workspace {
     pub(crate) bitstream_xdc: Option<String>,
     pub(crate) project_default_top: Option<String>,
     pub(crate) top_override: Option<String>,
+    pub(crate) project_root: Option<PathBuf>,
     pub(crate) project_info: Option<ProjectInfo>,
     pub(crate) project_load_diagnostics: Vec<Diagnostic>,
     pub(crate) component_library: ComponentLibrary,
@@ -181,6 +186,10 @@ impl Workspace {
             cached_lucid_sv_stubs: lucid_sv::SynthesizedSvStubs::default(),
             cached_sv_top_modules: Vec::new(),
             sv_lint_cache: SvLintCache::default(),
+            cached_sv_completion_index: sv_adapter::SvCompletionIndex::default(),
+            cached_sv_completion_revision: None,
+            cached_sv_elab_session: None,
+            sv_elab_session_builds: 0,
             sv_analysis_revision: 0,
             synced_externals_revision: None,
             cached_externals: Vec::new(),
@@ -194,6 +203,7 @@ impl Workspace {
             bitstream_xdc: None,
             project_default_top: None,
             top_override: None,
+            project_root: None,
             project_info: None,
             project_load_diagnostics: Vec::new(),
             component_library: ComponentLibrary::default(),
@@ -386,6 +396,33 @@ impl Workspace {
             self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
             self.cached_symbols = None;
         }
+    }
+
+    /// Returns the canonical SystemVerilog include search directories: the project's
+    /// `source/` directory (when applicable) followed by every configured `sv_include_dirs`
+    /// entry. Entries are never re-joined with the project root because `.alp` loading
+    /// already resolves relative `includeDirs` against the `.alp` directory once.
+    pub fn resolved_sv_include_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let project_root = self.project_root.as_deref().or_else(|| {
+            self.project_info
+                .as_ref()
+                .and_then(|info| info.path.parent())
+        });
+        if let Some(root) = project_root {
+            let source_root = root.join(crate::SOURCE_DIR);
+            if !source_root.as_os_str().is_empty() {
+                dirs.push(source_root);
+            }
+        } else if !self.files.is_empty() {
+            dirs.push(PathBuf::from(crate::SOURCE_DIR));
+        }
+        for dir in &self.sv_include_dirs {
+            if !dir.as_os_str().is_empty() && !dirs.contains(dir) {
+                dirs.push(dir.clone());
+            }
+        }
+        dirs
     }
 
     pub fn sv_diagnostic_fixes(&mut self) -> Vec<SvDiagnosticFix> {
@@ -727,14 +764,7 @@ impl Workspace {
         if sv_sources.is_empty() {
             return Vec::new();
         }
-        let mut extra_sources = Vec::new();
-        if let Some(globals_sv) = &self.cached_lucid_sv_stubs.globals_sv {
-            extra_sources.push(sv_adapter::SvSource {
-                file: FileId(u32::MAX - 3),
-                path: PathBuf::from("lucid_globals.sv"),
-                text: globals_sv.clone(),
-            });
-        }
+        let extra_sources = self.synthetic_lucid_globals_source();
         let lucid_by_sv: HashMap<String, String> =
             lucid_analysis::project_index(&self.db, self.project)
                 .modules
@@ -743,27 +773,7 @@ impl Workspace {
                 .map(|(lucid_name, _)| (lucid_sv::sv_signal_name(lucid_name), lucid_name.clone()))
                 .collect();
 
-        let project_root = self
-            .project_info
-            .as_ref()
-            .and_then(|info| info.path.parent());
-        let mut include_dirs = Vec::new();
-        let source_root = project_root
-            .map(|root| root.join(crate::SOURCE_DIR))
-            .unwrap_or_else(|| PathBuf::from(crate::SOURCE_DIR));
-        include_dirs.push(source_root);
-        for dir in &self.sv_include_dirs {
-            let resolved = if dir.is_relative() {
-                project_root
-                    .map(|root| root.join(dir))
-                    .unwrap_or_else(|| dir.clone())
-            } else {
-                dir.clone()
-            };
-            if !include_dirs.contains(&resolved) {
-                include_dirs.push(resolved);
-            }
-        }
+        let include_dirs = self.resolved_sv_include_dirs();
 
         let infos = sv_adapter::extract_sv_timing_info(
             &sv_sources,
@@ -834,27 +844,7 @@ impl Workspace {
         }
         let lucid_stubs = self.lucid_stub_specs();
         let extra_globals = self.synthetic_lucid_globals_source();
-        let project_root = self
-            .project_info
-            .as_ref()
-            .and_then(|info| info.path.parent());
-        let mut include_dirs = Vec::new();
-        let source_root = project_root
-            .map(|root| root.join(crate::SOURCE_DIR))
-            .unwrap_or_else(|| PathBuf::from(crate::SOURCE_DIR));
-        include_dirs.push(source_root);
-        for dir in &self.sv_include_dirs {
-            let resolved = if dir.is_relative() {
-                project_root
-                    .map(|root| root.join(dir))
-                    .unwrap_or_else(|| dir.clone())
-            } else {
-                dir.clone()
-            };
-            if !include_dirs.contains(&resolved) {
-                include_dirs.push(resolved);
-            }
-        }
+        let include_dirs = self.resolved_sv_include_dirs();
         SvElaborationSession::new_with_config(
             &sv_sources,
             &sv_headers,
@@ -863,6 +853,20 @@ impl Workspace {
             &include_dirs,
             extra_globals.as_slice(),
         )
+    }
+
+    pub(crate) fn ensure_cached_sv_elab_session(&mut self) {
+        let rev_key = (self.sv_input_revision, self.lucid_input_revision);
+        let up_to_date = self
+            .cached_sv_elab_session
+            .as_ref()
+            .is_some_and(|(sv_rev, lucid_rev, _)| (*sv_rev, *lucid_rev) == rev_key);
+        if up_to_date {
+            return;
+        }
+        let session = self.sv_elaboration_session();
+        self.sv_elab_session_builds = self.sv_elab_session_builds.saturating_add(1);
+        self.cached_sv_elab_session = Some((rev_key.0, rev_key.1, session));
     }
 
     pub fn translate_with(&self, options: &lucid_sv::TranslateOptions) -> lucid_sv::Translation {
@@ -964,6 +968,7 @@ impl Workspace {
         }
 
         let extra_globals = self.synthetic_lucid_globals_source();
+        let include_dirs = self.resolved_sv_include_dirs();
         for _ in 0..8 {
             let discovered = sv_adapter::discover_lucid_instantiations_with_config(
                 &sv_sources,
@@ -971,7 +976,7 @@ impl Workspace {
                 &lucid_stubs,
                 &sv_root_overrides,
                 &self.sv_defines,
-                &self.sv_include_dirs,
+                &include_dirs,
                 extra_globals.as_slice(),
             );
             resolved_options.external_instances = options.external_instances.clone();
@@ -1031,7 +1036,7 @@ impl Workspace {
                 &sv_headers,
                 &lucid_stubs,
                 &self.sv_defines,
-                &self.sv_include_dirs,
+                &include_dirs,
                 extra_globals.as_slice(),
             )
         {
@@ -1279,6 +1284,43 @@ impl Workspace {
         })
     }
 
+    /// Returns overridable parameter names for `module` in declaration order
+    /// (for mapping positional `#(...)` overrides in SystemVerilog testbenches).
+    pub fn module_parameter_names(&mut self, module: &str) -> Vec<String> {
+        self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
+
+        if let Some(sv_module) = self
+            .cached_sv_analysis
+            .modules
+            .iter()
+            .find(|candidate| candidate.name == module)
+        {
+            return sv_module
+                .params
+                .iter()
+                .filter(|param| !param.local)
+                .map(|param| param.name.clone())
+                .collect();
+        }
+        if let Some(ModuleRef::Lucid(module_id)) =
+            project_index(&self.db, self.project).module(module)
+        {
+            return lucid_analysis::module_signature_with_sim(
+                &self.db,
+                self.project,
+                module_id,
+                true,
+            )
+            .params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect();
+        }
+        Vec::new()
+    }
+
     fn elaborate_sv_sim_target(
         &self,
         sv_module: &SvModule,
@@ -1334,12 +1376,13 @@ impl Workspace {
             let (sv_sources, sv_headers) = self.sv_context_sources_and_headers();
             let lucid_stubs = self.lucid_stub_specs();
             let extra_globals = self.synthetic_lucid_globals_source();
+            let include_dirs = self.resolved_sv_include_dirs();
             let Some(session) = SvElaborationSession::new_with_config(
                 &sv_sources,
                 &sv_headers,
                 &lucid_stubs,
                 &self.sv_defines,
-                &self.sv_include_dirs,
+                &include_dirs,
                 extra_globals.as_slice(),
             ) else {
                 return Err(vec![format!(
@@ -1554,7 +1597,7 @@ impl Workspace {
         };
 
         let defines = self.sv_defines.clone();
-        let include_dirs = self.sv_include_dirs.clone();
+        let include_dirs = self.resolved_sv_include_dirs();
         let fallback_known_modules = desired_lucid_stubs.fallback_known_modules.clone();
 
         self.cached_sv_analysis = if primitive_files.is_empty() {
@@ -3176,5 +3219,112 @@ mod tests {
                 .iter()
                 .all(|diag| diag.code != "unknown-definition")
         );
+    }
+
+    #[test]
+    fn sv_completion_and_hover_reuse_per_revision_caches_across_multi_file_workspace() {
+        let mut ws = Workspace::new_empty();
+        // Populate 8 background package/interface files plus an active top module.
+        for idx in 0..8 {
+            let pkg_src = format!(
+                "package util_pkg_{idx};\n    localparam int CONST_{idx} = {idx};\nendpackage\n"
+            );
+            ws.upsert_file(
+                format!("source/util_pkg_{idx}.sv"),
+                pkg_src,
+                FileRole::Source,
+            )
+            .unwrap();
+        }
+        let top_v1 = r#"module top #(parameter int W = 8) (
+    input logic clk,
+    output logic [W-1:0] out_bus
+);
+    logic [W-1:0] alpha_sig;
+    logic signed [15:0] beta_sig;
+    assign out_bus = alpha_sig + beta_sig[W-1:0];
+endmodule
+"#;
+        let top_file = ws
+            .upsert_file("source/top.sv", top_v1, FileRole::Source)
+            .unwrap();
+
+        // 1. First completion populates the incremental index (all 9 files missed once).
+        let pos_pkg = top_v1.find("alpha_sig").unwrap() + 3;
+        let _ = ws.completions(top_file, text_size::TextSize::from(pos_pkg as u32));
+        let (hits_1, misses_1) = ws.cached_sv_completion_index.stats();
+        assert_eq!(hits_1, 0);
+        assert_eq!(misses_1, 9);
+
+        // 2. Repeated completions at the same revision must not re-sync or re-index any file.
+        for _ in 0..5 {
+            let _ = ws.completions(top_file, text_size::TextSize::from(pos_pkg as u32));
+        }
+        assert_eq!(ws.cached_sv_completion_index.stats(), (0, 9));
+
+        // 3. Editing only top.sv must hit cache for all 8 unchanged packages and miss only top.sv!
+        let top_v2 = top_v1.replace("W = 8", "W = 12");
+        ws.upsert_file("source/top.sv", &top_v2, FileRole::Source)
+            .unwrap();
+        let pos_pkg_v2 = top_v2.find("alpha_sig").unwrap() + 3;
+        let _ = ws.completions(top_file, text_size::TextSize::from(pos_pkg_v2 as u32));
+        let (hits_2, misses_2) = ws.cached_sv_completion_index.stats();
+        assert_eq!(hits_2, 8, "all 8 unchanged files must be cache hits");
+        assert_eq!(misses_2, 10, "only the 1 edited file should be re-indexed");
+
+        // 4. Hovering a parameter reference must build 0 elaboration sessions.
+        let param_ref_off = top_v2.rfind("W-1").unwrap();
+        let param_hover = ws
+            .hover(top_file, text_size::TextSize::from(param_ref_off as u32))
+            .expect("parameter hover");
+        assert!(param_hover.declaration.is_some());
+        assert_eq!(ws.sv_elab_session_builds, 0);
+
+        // 5. Hovering multiple net/variable references at the same revision builds ONE session total!
+        let alpha_off = top_v2.rfind("alpha_sig").unwrap();
+        let beta_off = top_v2.rfind("beta_sig").unwrap();
+        let alpha_hover = ws
+            .hover(top_file, text_size::TextSize::from(alpha_off as u32))
+            .expect("alpha_sig hover");
+        assert_eq!(
+            alpha_hover
+                .declaration
+                .as_ref()
+                .and_then(|d| d.detail.as_deref()),
+            Some("12-bit unsigned (logic)")
+        );
+        assert_eq!(ws.sv_elab_session_builds, 1);
+
+        let beta_hover = ws
+            .hover(top_file, text_size::TextSize::from(beta_off as u32))
+            .expect("beta_sig hover");
+        assert_eq!(
+            beta_hover
+                .declaration
+                .as_ref()
+                .and_then(|d| d.detail.as_deref()),
+            Some("16-bit signed (logic)")
+        );
+        assert_eq!(
+            ws.sv_elab_session_builds, 1,
+            "second variable hover must reuse cached SvElaborationSession"
+        );
+
+        // 6. Editing top.sv invalidates the cached session and picks up the new width.
+        let top_v3 = top_v2.replace("W = 12", "W = 20");
+        ws.upsert_file("source/top.sv", &top_v3, FileRole::Source)
+            .unwrap();
+        let alpha_off_v3 = top_v3.rfind("alpha_sig").unwrap();
+        let alpha_hover_v3 = ws
+            .hover(top_file, text_size::TextSize::from(alpha_off_v3 as u32))
+            .expect("alpha_sig v3 hover");
+        assert_eq!(
+            alpha_hover_v3
+                .declaration
+                .as_ref()
+                .and_then(|d| d.detail.as_deref()),
+            Some("20-bit unsigned (logic)")
+        );
+        assert_eq!(ws.sv_elab_session_builds, 2);
     }
 }

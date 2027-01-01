@@ -16,7 +16,10 @@ use crate::{
     manifest::port_shapes_for_module,
     run_python_tests_with_cancel,
     stage::stage_with_benches,
-    sv_bench::{detect_sv_bench_top, infer_sv_bench_dut, run_sv_bench_with_ports_and_cancel},
+    sv_bench::{
+        collect_staged_headers, detect_sv_bench_top_with_headers, infer_sv_bench_dut_instance,
+        run_sv_bench_with_ports_and_cancel,
+    },
 };
 
 #[derive(Clone, Debug)]
@@ -74,22 +77,41 @@ pub fn run_project_tests_with_cancel(
         .collect();
 
     if !filtered_benches.is_empty() && !request.cancelled.load(Ordering::Relaxed) {
-        // Precompute DUT PortShapes for each SV testbench using `workspace` before spawning workers.
+        // Precompute DUT PortShapes (including instantiation parameter overrides) for each SV
+        // testbench using `workspace` before spawning workers.
         let known_modules: HashSet<String> = staged
             .translation
             .name_map
             .all_modules()
             .flat_map(|m| [m.lucid_module.clone(), m.sv_module.clone()])
             .collect();
+        let staged_headers = collect_staged_headers(&staged.includes);
+        let sv_defines = request.workspace.sv_defines().to_vec();
         let bench_jobs: Vec<(&PathBuf, Vec<PortShape>)> = filtered_benches
             .into_iter()
             .map(|bench| {
                 let ports = fs::read_to_string(bench)
                     .ok()
                     .and_then(|text| {
-                        let top = detect_sv_bench_top(bench, &text).ok()?;
-                        let dut = infer_sv_bench_dut(bench, &text, &top, &known_modules)?;
-                        Some(port_shapes_for_module(request.workspace, &staged, &dut))
+                        let top =
+                            detect_sv_bench_top_with_headers(bench, &text, &staged_headers).ok()?;
+                        let (dut_module, dut_instance) =
+                            infer_sv_bench_dut_instance(bench, &text, &top, &known_modules)?;
+                        let param_overrides = sv_adapter::extract_sv_instance_param_overrides(
+                            bench,
+                            &text,
+                            &staged_headers,
+                            &sv_defines,
+                            &staged.includes,
+                            &top,
+                            &dut_instance,
+                        );
+                        Some(port_shapes_for_module(
+                            request.workspace,
+                            &staged,
+                            &dut_module,
+                            &param_overrides,
+                        ))
                     })
                     .unwrap_or_default();
                 (bench, ports)

@@ -922,7 +922,13 @@ pub fn build_harness(
 ) -> Result<BuiltHarness, SimError> {
     require(simulator, toolchain, false).map_err(SimError::Build)?;
     let (harness_sv, input_ports) = generate_harness_sv(binding);
-    let hash = harness_hash(&staged.sources, &staged.includes, &harness_sv, simulator);
+    let hash = harness_hash(
+        &staged.sources,
+        &staged.includes,
+        &staged.defines,
+        &harness_sv,
+        simulator,
+    );
     let cache_dir = std::env::temp_dir()
         .join("alchitry-interactive")
         .join(format!("{:?}_{}", simulator, &hash[..16]).to_ascii_lowercase());
@@ -992,6 +998,7 @@ pub fn build_harness(
         top_module: "alchitry_interactive_tb",
         sources: &sources,
         includes: &staged.includes,
+        defines: &staged.defines,
         backend,
     };
     let cancelled = AtomicBool::new(false);
@@ -1040,6 +1047,7 @@ fn compile_error_to_sim_error(simulator: Simulator, error: SimCompileError) -> S
 fn harness_hash(
     sources: &[PathBuf],
     includes: &[PathBuf],
+    defines: &[(String, String)],
     harness_sv: &str,
     simulator: Simulator,
 ) -> String {
@@ -1050,6 +1058,12 @@ fn harness_hash(
         }
     }
     crate::hash_include_headers(&mut hash, includes);
+    for (k, v) in defines {
+        hash.update(k.as_bytes());
+        hash.update(b"=");
+        hash.update(v.as_bytes());
+        hash.update([0]);
+    }
     hash.update(harness_sv.as_bytes());
     hash.update([simulator as u8]);
     let digest = hash.finalize();
@@ -1579,6 +1593,7 @@ mod tests {
             source_directory: src_dir.clone(),
             sources: vec![src_file.clone()],
             includes: Vec::new(),
+            defines: Vec::new(),
             extra_toplevels: Vec::new(),
             translation: Translation {
                 files: Vec::new(),
@@ -1591,6 +1606,7 @@ mod tests {
         let hash = harness_hash(
             &staged.sources,
             &staged.includes,
+            &staged.defines,
             &harness_sv,
             Simulator::Icarus,
         );
@@ -1622,6 +1638,7 @@ mod tests {
         let new_hash = harness_hash(
             &staged.sources,
             &staged.includes,
+            &staged.defines,
             &harness_sv,
             Simulator::Icarus,
         );

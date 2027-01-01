@@ -350,12 +350,12 @@ fn yosys_script(
         }
     }
     for input in inputs {
+        let rel = format!(
+            "{SOURCE_DIR}/{}",
+            input.file_name().unwrap_or_default().to_string_lossy()
+        );
         script.push(' ');
-        script.push_str(SOURCE_DIR);
-        script.push('/');
-        script.push_str(&yosys_escape(
-            &input.file_name().unwrap_or_default().to_string_lossy(),
-        ));
+        script.push_str(&yosys_arg(&rel));
     }
     script.push_str("\nsynth_xilinx -top ");
     script.push_str(top);
@@ -388,10 +388,6 @@ fn yosys_arg(value: &str) -> String {
     }
     out.push('"');
     out
-}
-
-fn yosys_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace(' ', "\\ ")
 }
 
 fn merged_xdc(directory: &Path) -> Result<String, std::io::Error> {
@@ -651,7 +647,7 @@ mod tests {
         assert!(script.starts_with(
             "read_slang --target xilinx -top hello_top -I source -I source/inc -D TARGET_XC7=1 -D \"INIT_VAL=8'h5A\" source/top.sv"
         ));
-        assert!(script.contains("source/module\\ with\\ space.sv"));
+        assert!(script.contains("\"source/module with space.sv\""));
         assert!(script.contains("synth_xilinx -top hello_top -flatten -arch xc7"));
         assert!(script.ends_with("write_json alchitry.json\n"));
     }

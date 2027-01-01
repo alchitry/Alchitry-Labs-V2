@@ -71,15 +71,15 @@ pub fn synthesize_sv_stubs(
         return SynthesizedSvStubs::default();
     }
 
+    let options = TranslateOptions::default();
     let global_names: HashSet<String> =
         index.globals.iter().map(|(name, _)| name.clone()).collect();
     let mut struct_layouts = HashMap::new();
     for (_, global) in &index.globals {
-        for structure in &global_scope(db, project, *global).structs {
+        for structure in &global_scope_with_sim(db, project, *global, options.simulation).structs {
             struct_layouts.insert(structure.id, structure.clone());
         }
     }
-    let options = TranslateOptions::default();
     let globals = globals::translate_globals(db, project, &index.globals, &global_names, &options);
     let globals_sv = globals.file.map(|file| file.text);
 

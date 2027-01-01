@@ -658,7 +658,9 @@ pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCor
                 .find(|path| path.file_name().and_then(|file| file.to_str()) == Some(&expected_xci))
                 .or_else(|| {
                     files.iter().find(|path| {
-                        path.extension().and_then(|extension| extension.to_str()) == Some("xci")
+                        path.extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("xci"))
                     })
                 });
             let Some(xci) = xci else {
@@ -757,7 +759,11 @@ fn normalize_component_path(path: &str) -> io::Result<String> {
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
         || !matches!(
-            parsed.extension().and_then(|extension| extension.to_str()),
+            parsed
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
             Some("luc" | "v" | "sv" | "svh" | "vh" | "acf" | "xdc" | "pcf" | "sdc")
         )
     {
@@ -2191,7 +2197,11 @@ fn project_file_path(path: &Path) -> io::Result<PathBuf> {
             format!("Project path {} is not a regular file.", path.display()),
         ));
     }
-    if path.extension().and_then(|extension| extension.to_str()) != Some("alp") {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("alp"))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Project file must have the .alp extension.",

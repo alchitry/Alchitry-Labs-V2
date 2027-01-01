@@ -378,16 +378,26 @@ impl Workspace {
             if diag.origin == Origin::SystemVerilog && is_suppressible_astli_lint_rule(diag.code) {
                 let anchor = sv_attribute_anchor_offset(&file_path, text, diag.range);
                 let line_start = line_start_offset(text, anchor);
-                let indent = line_indent(text, anchor);
-                let insert_at = TextSize::from(line_start.min(u32::MAX as usize) as u32);
+                let clamped_anchor = anchor.min(text.len());
+                let leading_only_ws = text
+                    .get(line_start..clamped_anchor)
+                    .is_some_and(|prefix| prefix.bytes().all(|b| b == b' ' || b == b'\t'));
+                let (insert_at, replacement) = if leading_only_ws {
+                    let indent = line_indent(text, clamped_anchor);
+                    (
+                        TextSize::from(line_start.min(u32::MAX as usize) as u32),
+                        format!("{indent}(* astli_allow = \"{}\" *)\n", diag.code),
+                    )
+                } else {
+                    (
+                        TextSize::from(clamped_anchor.min(u32::MAX as usize) as u32),
+                        format!("(* astli_allow = \"{}\" *) ", diag.code),
+                    )
+                };
                 actions.push(WorkspaceCodeAction {
                     title: format!("Suppress `{}` with `(* astli_allow *)`", diag.code),
                     kind: CodeActionKind::QuickFix,
-                    edits: vec![(
-                        file,
-                        TextRange::empty(insert_at),
-                        format!("{indent}(* astli_allow = \"{}\" *)\n", diag.code),
-                    )],
+                    edits: vec![(file, TextRange::empty(insert_at), replacement)],
                     is_preferred: false,
                     diagnostic_code: Some(diag.code.to_owned()),
                 });

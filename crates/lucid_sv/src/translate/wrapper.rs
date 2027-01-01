@@ -71,7 +71,7 @@ pub(super) fn emit_sv_stub<'a>(
     lucid_name: &str,
 ) -> Option<String> {
     let source = module_id.file(ctx.db);
-    let sig = module_signature(ctx.db, ctx.project, module_id);
+    let sig = module_signature_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
     if sig.kind.is_hls() {
         let parsed = parse_file(ctx.db, source);
         let hls_module = parsed.tree().items().find_map(|item| match item {

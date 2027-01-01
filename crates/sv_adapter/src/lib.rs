@@ -16,8 +16,8 @@ pub use code_actions::{
     sv_attribute_anchor_offset,
 };
 pub use completion::{
-    SvCompletionContext, SvCompletionItem, SvCompletionKind, SvExternalModuleCompletion,
-    sv_completions,
+    SvCompletionContext, SvCompletionIndex, SvCompletionItem, SvCompletionKind,
+    SvExternalModuleCompletion, sv_completions, sv_completions_with_index,
 };
 pub use discover::{
     LucidStubParam, LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvLucidInstantiation, SvRootOverride,
@@ -27,7 +27,10 @@ pub use editor::{
     SvBracketKind, SvBracketToken, SvHighlightToken, sv_bracket_tokens, sv_fold_ranges,
     sv_highlight_tokens,
 };
-pub use hover::{SvHoverDeclaration, format_sv_declaration_hover, sv_attribute_at_offset};
+pub use hover::{
+    SvHoverDeclaration, format_sv_declaration_hover, format_sv_declaration_hover_with_session,
+    sv_attribute_at_offset,
+};
 pub use instrument::{
     StagedSvFile, SvInstrumentPlanSpec, SvInstrumentationPlan, SvResolvedSignal, SvTapRequest,
     SvTopGlueContext, apply_sv_instrumentation, plan_sv_instrumentation,
@@ -48,8 +51,9 @@ pub use structure::{
     verilog_file_uses_sv_constructs,
 };
 pub use waveform::{
-    SvWaveformDecl, SvWaveformEnum, SvWaveformInstance, SvWaveformModuleInfo,
-    extract_dumpfile_path, extract_sv_waveform_index, has_dump_calls,
+    SvParamOverride, SvWaveformDecl, SvWaveformEnum, SvWaveformInstance, SvWaveformModuleInfo,
+    extract_dumpfile_path, extract_dumpfile_path_with_config, extract_sv_instance_param_overrides,
+    extract_sv_waveform_index, has_dump_calls, has_dump_calls_with_config,
 };
 
 /// Returns all module names declared in `text` via `astli` syntax parsing.
@@ -476,20 +480,45 @@ fn is_sv_zero_literal(raw: &str) -> bool {
         .chars()
         .filter(|ch| !ch.is_whitespace() && *ch != '_')
         .collect();
-    if clean.is_empty() {
+    let mut inner = clean.as_str();
+    while let Some(unwrapped) = strip_balanced_outer_parens(inner) {
+        inner = unwrapped;
+    }
+    if inner.is_empty() {
         return false;
     }
-    if clean == "'0" {
+    if inner == "'0" {
         return true;
     }
-    if let Some((_, digits)) = clean.split_once('\'') {
+    if let Some((_, digits)) = inner.split_once('\'') {
         let digits = digits.strip_prefix(['s', 'S']).unwrap_or(digits);
         let digits = digits
             .strip_prefix(['b', 'B', 'o', 'O', 'd', 'D', 'h', 'H'])
             .unwrap_or(digits);
         return !digits.is_empty() && digits.chars().all(|ch| ch == '0');
     }
-    clean.chars().all(|ch| ch == '0')
+    inner.chars().all(|ch| ch == '0')
+}
+
+fn strip_balanced_outer_parens(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && idx + 1 < bytes.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then(|| &s[1..s.len() - 1])
 }
 
 fn internal_error(file: FileId, path: &str) -> Diagnostic {
@@ -2406,12 +2435,12 @@ fn source_location(
     (fallback, TextRange::empty(TextSize::from(0)))
 }
 
-struct OverlayReader {
+pub(crate) struct OverlayReader {
     files: HashMap<PathBuf, String>,
 }
 
 impl OverlayReader {
-    fn new<'a>(sources: impl Iterator<Item = &'a SvSource>) -> Self {
+    pub(crate) fn new<'a>(sources: impl Iterator<Item = &'a SvSource>) -> Self {
         Self {
             files: sources
                 .map(|source| (clean(&source.path), source.text.clone()))

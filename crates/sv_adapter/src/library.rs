@@ -197,19 +197,33 @@ pub fn extract_sv_component_signature(source: &str) -> Option<SvComponentSignatu
     let mut params = Vec::new();
     let mut seen_params = HashSet::new();
 
-    // 1. ANSI `#(...)` parameter port list (skipping `localparam`).
+    // 1. ANSI `#(...)` parameter port list (skipping `localparam`, carrying sticky
+    //    `localparam`/`parameter`/`type`/data_type across comma-separated entries).
+    let mut has_param_port_list = false;
     for child in module.syntax().children() {
         if child.kind() == SyntaxKind::PARAM_PORT_LIST {
-            for param_decl in child.descendants().filter_map(ast::ParamDecl::cast) {
-                collect_component_params(&param_decl, true, &mut params, &mut seen_params);
+            has_param_port_list = true;
+            let mut prev_style: Option<ParamPortStyle> = None;
+            for param_decl in child.children().filter_map(ast::ParamDecl::cast) {
+                let style = collect_component_params(
+                    &param_decl,
+                    true,
+                    prev_style.as_ref(),
+                    &mut params,
+                    &mut seen_params,
+                );
+                prev_style = Some(style);
             }
         }
     }
 
-    // 2. Non-ANSI body `parameter` declarations (strictly excluding `localparam`).
-    for item in module.items() {
-        if let ast::Item::ParamDecl(param_decl) = item {
-            collect_component_params(&param_decl, false, &mut params, &mut seen_params);
+    // 2. Non-ANSI body `parameter` declarations (strictly excluding `localparam`, and per
+    //    IEEE 1800-2017 §6.20.1 demoting body `parameter`s to local when `#(...)` is present).
+    if !has_param_port_list {
+        for item in module.items() {
+            if let ast::Item::ParamDecl(param_decl) = item {
+                collect_component_params(&param_decl, false, None, &mut params, &mut seen_params);
+            }
         }
     }
 
@@ -223,39 +237,76 @@ pub fn extract_sv_component_signature(source: &str) -> Option<SvComponentSignatu
     })
 }
 
+#[derive(Clone, Debug)]
+struct ParamPortStyle {
+    is_local: bool,
+    is_type_param: bool,
+    type_label: Option<String>,
+}
+
 fn collect_component_params(
     param_decl: &ast::ParamDecl,
     in_param_port_list: bool,
+    previous: Option<&ParamPortStyle>,
     out: &mut Vec<SvComponentParam>,
     seen: &mut HashSet<String>,
-) {
-    let mut has_localparam = false;
-    let mut has_parameter = false;
-    let mut is_type_param = false;
+) -> ParamPortStyle {
+    let mut keyword = None;
+    let mut explicit_type_kw = false;
     for tok in param_decl
         .syntax()
         .children_with_tokens()
         .filter_map(|el| el.into_token())
     {
         match tok.kind() {
-            SyntaxKind::LOCALPARAM_KW => has_localparam = true,
-            SyntaxKind::PARAMETER_KW => has_parameter = true,
-            SyntaxKind::TYPE_KW => is_type_param = true,
+            SyntaxKind::LOCALPARAM_KW | SyntaxKind::PARAMETER_KW | SyntaxKind::SPECPARAM_KW => {
+                keyword = Some(tok.kind());
+            }
+            SyntaxKind::TYPE_KW => explicit_type_kw = true,
             _ => {}
         }
     }
-    if has_localparam || (!in_param_port_list && !has_parameter) {
-        return;
-    }
 
-    let type_label = if is_type_param {
-        Some("type".to_owned())
-    } else {
-        param_decl
-            .data_type()
-            .map(|dt| normalize_sv_text(&dt.syntax().text().to_string()))
-            .filter(|t| !t.is_empty())
+    let is_local = match keyword {
+        Some(SyntaxKind::LOCALPARAM_KW | SyntaxKind::SPECPARAM_KW) => true,
+        Some(SyntaxKind::PARAMETER_KW) => false,
+        Some(_) => true,
+        None => {
+            if in_param_port_list {
+                previous.is_some_and(|prev| prev.is_local)
+            } else {
+                true
+            }
+        }
     };
+
+    let explicit_data_type = param_decl
+        .data_type()
+        .map(|dt| normalize_sv_text(&dt.syntax().text().to_string()))
+        .filter(|t| !t.is_empty());
+    let written_type = explicit_type_kw || explicit_data_type.is_some();
+
+    let (is_type_param, type_label) = if keyword.is_none() && !written_type {
+        if let Some(prev) = previous {
+            (prev.is_type_param, prev.type_label.clone())
+        } else {
+            (false, None)
+        }
+    } else if explicit_type_kw {
+        (true, Some("type".to_owned()))
+    } else {
+        (false, explicit_data_type)
+    };
+
+    let style = ParamPortStyle {
+        is_local,
+        is_type_param,
+        type_label: type_label.clone(),
+    };
+
+    if is_local || (!in_param_port_list && keyword != Some(SyntaxKind::PARAMETER_KW)) {
+        return style;
+    }
 
     for declarator in param_decl.declarators() {
         let Some(name_tok) = declarator.name() else {
@@ -272,6 +323,7 @@ fn collect_component_params(
             type_label: type_label.clone(),
         });
     }
+    style
 }
 
 fn extract_declarator_default(declarator: &ast::Declarator) -> Option<String> {
@@ -299,7 +351,7 @@ fn extract_declarator_default(declarator: &ast::Declarator) -> Option<String> {
     (!joined.is_empty()).then_some(joined)
 }
 
-fn extract_module_ports(module: &ast::ModuleDecl) -> Vec<SvComponentPort> {
+pub(crate) fn extract_module_ports(module: &ast::ModuleDecl) -> Vec<SvComponentPort> {
     let Some(port_list) = module.port_list() else {
         return Vec::new();
     };
@@ -1082,5 +1134,45 @@ mod tests {
         );
         assert_eq!(sig.ports[2].direction, SvComponentPortDirection::Output);
         assert_eq!(sig.ports[2].type_or_width.as_deref(), Some("[WIDTH-1:0]"));
+    }
+
+    #[test]
+    fn param_port_list_carries_sticky_localparam_and_type_keywords() {
+        let src = r#"
+            module sticky_params #(
+                localparam A = 1,
+                B = 2,
+                int C = 3,
+                parameter type T = logic [7:0],
+                U = int,
+                int W = 16,
+                H = 8
+            ) (
+                input logic clk
+            );
+                parameter BODY_DEMOTED = 42;
+            endmodule
+        "#;
+        let sig = extract_sv_component_signature(src).expect("signature");
+        let got: Vec<(&str, Option<&str>, Option<&str>)> = sig
+            .params
+            .iter()
+            .map(|p| {
+                (
+                    p.name.as_str(),
+                    p.type_label.as_deref(),
+                    p.default.as_deref(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                ("T", Some("type"), Some("logic [7:0]")),
+                ("U", Some("type"), Some("int")),
+                ("W", Some("int"), Some("16")),
+                ("H", Some("int"), Some("8")),
+            ]
+        );
     }
 }

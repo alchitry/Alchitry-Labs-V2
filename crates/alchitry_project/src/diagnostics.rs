@@ -200,34 +200,47 @@ impl Workspace {
             .iter()
             .find(|module| module.name == interface.interface.name)
         {
-            return TopPorts {
-                ports: sv_module
-                    .ports
-                    .iter()
-                    .map(|port| {
-                        let (file, range) = ranges
-                            .get(&port.name)
-                            .copied()
-                            .unwrap_or((sv_module.file, sv_module.name_range));
-                        let native = sv_type_to_native_port_type(&port.ty);
-                        let width = native.to_port_type();
-                        TopPort {
-                            name: port.name.clone(),
-                            direction: match port.direction {
-                                SvDirection::Input => PortDirection::Input,
-                                SvDirection::Output => PortDirection::Output,
-                                SvDirection::InOut
-                                | SvDirection::Ref
-                                | SvDirection::Unspecified => PortDirection::InOut,
-                            },
-                            width,
-                            sv_shape: Some(native),
-                            file,
-                            range,
-                        }
-                    })
-                    .collect(),
-            };
+            let mut ports: Vec<TopPort> = sv_module
+                .ports
+                .iter()
+                .map(|port| {
+                    let (file, range) = ranges
+                        .get(&port.name)
+                        .copied()
+                        .unwrap_or((sv_module.file, sv_module.name_range));
+                    let native = sv_type_to_native_port_type(&port.ty);
+                    let width = native.to_port_type();
+                    TopPort {
+                        name: port.name.clone(),
+                        direction: match port.direction {
+                            SvDirection::Input => PortDirection::Input,
+                            SvDirection::Output => PortDirection::Output,
+                            SvDirection::InOut | SvDirection::Ref | SvDirection::Unspecified => {
+                                PortDirection::InOut
+                            }
+                        },
+                        width,
+                        sv_shape: Some(native),
+                        file,
+                        range,
+                    }
+                })
+                .collect();
+            for iface in &sv_module.interface_ports {
+                let (file, range) = ranges
+                    .get(&iface.name)
+                    .copied()
+                    .unwrap_or((sv_module.file, sv_module.name_range));
+                ports.push(TopPort {
+                    name: iface.name.clone(),
+                    direction: PortDirection::InOut,
+                    width: PortType::Unknown,
+                    sv_shape: Some(NativePortType::Unknown),
+                    file,
+                    range,
+                });
+            }
+            return TopPorts { ports };
         }
 
         TopPorts {

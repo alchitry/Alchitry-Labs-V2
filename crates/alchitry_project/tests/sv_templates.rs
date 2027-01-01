@@ -107,6 +107,14 @@ fn all_systemverilog_templates_pass_workspace_checks_and_translate_for_every_boa
                 template.id,
                 board
             );
+            let hierarchy = ws.design_hierarchy_with_resolved_widths();
+            assert_eq!(
+                hierarchy.root.as_ref().map(|r| r.module_name.as_str()),
+                Some("alchitry_top"),
+                "template {} on {} failed SV hierarchy elaboration",
+                template.id,
+                board
+            );
         }
     }
 

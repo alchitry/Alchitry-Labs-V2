@@ -104,6 +104,7 @@ pub(crate) struct SimCompileConfig<'a> {
     pub top_module: &'a str,
     pub sources: &'a [PathBuf],
     pub includes: &'a [PathBuf],
+    pub defines: &'a [(String, String)],
     pub backend: SimBackend,
 }
 
@@ -262,6 +263,17 @@ pub(crate) fn compile_sim(
             for include in config.includes {
                 cmd.arg("-I").arg(posix_path(include));
             }
+            for (name, value) in config.defines {
+                let key = name.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if value.is_empty() {
+                    cmd.arg(format!("-D{key}"));
+                } else {
+                    cmd.arg(format!("-D{key}={value}"));
+                }
+            }
             for source in config.sources {
                 cmd.arg(posix_path(source));
             }
@@ -337,6 +349,17 @@ pub(crate) fn compile_sim(
                 .args(VERILATOR_WARN_FLAGS);
             for include in config.includes {
                 cmd.arg(format!("-I{}", posix_path(include)));
+            }
+            for (name, value) in config.defines {
+                let key = name.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if value.is_empty() {
+                    cmd.arg(format!("-D{key}"));
+                } else {
+                    cmd.arg(format!("-D{key}={value}"));
+                }
             }
             for source in &final_sources {
                 cmd.arg(posix_path(source));
@@ -469,15 +492,6 @@ pub(crate) fn run_compiled_sim(
         run_result,
         wall_ms,
     }
-}
-
-#[allow(dead_code)]
-pub(crate) fn compile_and_run_sim(
-    config: &SimCompileConfig<'_>,
-    cancelled: &AtomicBool,
-) -> Result<SimRunOutput, SimCompileError> {
-    let compiled = compile_sim(config, cancelled)?;
-    Ok(run_compiled_sim(&compiled, config.toolchain, cancelled))
 }
 
 fn is_harmless_icarus_line(line: &str) -> bool {

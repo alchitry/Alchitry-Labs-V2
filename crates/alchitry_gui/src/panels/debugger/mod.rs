@@ -743,6 +743,12 @@ impl HardwareDebuggerPanel {
         if expr.is_empty() {
             return;
         }
+        if let Err(err) = validate_manual_probe_expr(&expr, self.cached_signal_tree.as_ref()) {
+            self.config_error = Some(err);
+            cx.notify();
+            return;
+        }
+        self.config_error = None;
         self.add_probe_signal(expr, cx);
         self.manual_probe_expr.clear();
         self.manual_probe_input.update(cx, |input, cx| {
@@ -1953,10 +1959,10 @@ impl HardwareDebuggerPanel {
         };
         let reset_tooltip = match current_reset.as_deref() {
             Some(rst) => format!(
-                "Capture domain reset: {rst} — click to change or clear (None uses auto reset)"
+                "Active-high capture domain reset: {rst} — click to change or clear (None uses auto reset)"
             ),
             None => {
-                "Optional capture domain reset signal (None lets the debugger core run without tapping a reset signal)"
+                "Optional active-high capture domain reset signal (use conditioned rst, not raw active-low rst_n; None runs without tapping a reset)"
                     .to_owned()
             }
         };
@@ -1995,7 +2001,7 @@ impl HardwareDebuggerPanel {
                 if !detected.is_empty() {
                     menu = menu
                         .separator()
-                        .item(PopupMenuItem::new("Detected Resets").disabled(true));
+                        .item(PopupMenuItem::new("Detected Resets (active-high)").disabled(true));
                     for cand in detected {
                         let panel = panel_for_reset.clone();
                         let path = cand.full_path.clone();
@@ -4744,10 +4750,45 @@ fn collect_clock_candidates(node: &SignalTreeNode) -> Vec<ClockCandidate> {
     out
 }
 
+fn is_active_low_reset_name(name: &str) -> bool {
+    let tokens: Vec<String> = name
+        .split('_')
+        .filter(|seg| !seg.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    let has_reset_token = tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "rst"
+                | "reset"
+                | "arst"
+                | "srst"
+                | "rstn"
+                | "resetn"
+                | "arstn"
+                | "srstn"
+                | "nrst"
+                | "nreset"
+        )
+    });
+    if !has_reset_token {
+        return false;
+    }
+    tokens.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "n" | "b" | "l" | "rstn" | "resetn" | "arstn" | "srstn" | "nrst" | "nreset"
+        )
+    })
+}
+
 fn collect_reset_candidates(node: &SignalTreeNode) -> Vec<ResetCandidate> {
     fn walk(node: &SignalTreeNode, out: &mut Vec<ResetCandidate>) {
         for sig in &node.signals {
-            if sig.unsupported_reason.is_some() {
+            if sig.unsupported_reason.is_some() || is_active_low_reset_name(&sig.local_name) {
                 continue;
             }
             let lower = sig.local_name.to_ascii_lowercase();
@@ -4767,6 +4808,131 @@ fn collect_reset_candidates(node: &SignalTreeNode) -> Vec<ResetCandidate> {
     let mut out = Vec::new();
     walk(node, &mut out);
     out
+}
+
+fn validate_manual_probe_expr(expr: &str, tree: Option<&SignalTreeNode>) -> Result<(), String> {
+    let trimmed = expr.trim();
+    if trimmed.is_empty() {
+        return Err("Probe expression cannot be empty.".to_owned());
+    }
+    let mut depth = 0usize;
+    let mut prev_dot = false;
+    let mut prev_close_brack = false;
+    let mut bracket_has_content: Vec<bool> = Vec::new();
+    let mut saw_ident = false;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '[' => {
+                if !saw_ident || prev_dot {
+                    return Err(format!("Invalid probe expression `{trimmed}`."));
+                }
+                if let Some(has_content) = bracket_has_content.last_mut() {
+                    *has_content = true;
+                }
+                depth += 1;
+                bracket_has_content.push(false);
+                prev_dot = false;
+                prev_close_brack = false;
+            }
+            ']' => {
+                if depth == 0 {
+                    return Err(format!("Unmatched `]` in probe expression `{trimmed}`."));
+                }
+                if !bracket_has_content.pop().unwrap_or(false) {
+                    return Err(format!("Empty `[]` in probe expression `{trimmed}`."));
+                }
+                depth -= 1;
+                prev_dot = false;
+                prev_close_brack = depth == 0;
+            }
+            '.' if depth == 0 => {
+                if idx == 0 || prev_dot || idx + 1 == trimmed.len() {
+                    return Err(format!("Invalid `.` in probe expression `{trimmed}`."));
+                }
+                prev_dot = true;
+                prev_close_brack = false;
+            }
+            c if depth > 0 => {
+                if !(c.is_ascii_alphanumeric()
+                    || matches!(
+                        c,
+                        '_' | ':' | '+' | '-' | ' ' | '\t' | '$' | '(' | ')' | '*' | '/'
+                    ))
+                {
+                    return Err(format!(
+                        "Unsupported character `{c}` in probe slice `{trimmed}`."
+                    ));
+                }
+                if !c.is_ascii_whitespace()
+                    && let Some(has_content) = bracket_has_content.last_mut()
+                {
+                    *has_content = true;
+                }
+            }
+            c if c.is_ascii_alphanumeric() || matches!(c, '_' | '$') => {
+                if prev_close_brack {
+                    return Err(format!(
+                        "Missing `.` after `]` in probe expression `{trimmed}`."
+                    ));
+                }
+                if (idx == 0 || prev_dot) && c.is_ascii_digit() {
+                    return Err(format!(
+                        "Invalid identifier segment in probe expression `{trimmed}`."
+                    ));
+                }
+                saw_ident = true;
+                prev_dot = false;
+            }
+            other => {
+                return Err(format!(
+                    "Unsupported character `{other}` in probe expression `{trimmed}`."
+                ));
+            }
+        }
+    }
+    if depth != 0 || !saw_ident {
+        return Err(format!("Unclosed `[` in probe expression `{trimmed}`."));
+    }
+
+    if let Some(root) = tree
+        && let Some(reason) = find_unsupported_probe_reason(root, trimmed)
+    {
+        return Err(reason);
+    }
+    Ok(())
+}
+
+fn find_unsupported_probe_reason(node: &SignalTreeNode, expr: &str) -> Option<String> {
+    if let Some(reason) = &node.unsupported_reason {
+        let prefix_match = !node.node_id.is_empty()
+            && (expr == node.node_id
+                || expr.starts_with(&format!("{}.", node.node_id))
+                || expr.starts_with(&format!("{}[", node.node_id)));
+        let base_label = node
+            .node_id
+            .split('[')
+            .next()
+            .filter(|base| !base.is_empty() && *base != node.node_id);
+        let array_match = base_label.is_some_and(|base| expr.starts_with(&format!("{base}[")));
+        if prefix_match || array_match {
+            return Some((*reason).to_owned());
+        }
+    }
+    for sig in &node.signals {
+        if let Some(reason) = &sig.unsupported_reason
+            && (expr == sig.full_path
+                || expr.starts_with(&format!("{}.", sig.full_path))
+                || expr.starts_with(&format!("{}[", sig.full_path)))
+        {
+            return Some((*reason).to_owned());
+        }
+    }
+    for child in &node.children {
+        if let Some(reason) = find_unsupported_probe_reason(child, expr) {
+            return Some(reason);
+        }
+    }
+    None
 }
 
 enum VisibleSignalTreeRow {
@@ -5222,7 +5388,8 @@ mod tests {
 
     use super::{
         SignalTreeLeaf, collect_module_signal_leaves, extract_lucid_module_signals,
-        format_clock_freq_hz, parse_width_hint_bits, resolve_selected_clock_freq_hz,
+        format_clock_freq_hz, is_active_low_reset_name, parse_width_hint_bits,
+        resolve_selected_clock_freq_hz,
     };
 
     #[test]
@@ -5600,7 +5767,7 @@ endmodule
 
         use super::{
             SignalTreeLeaf, SignalTreeNode, build_signal_tree, collect_clock_candidates,
-            collect_reset_candidates,
+            collect_reset_candidates, validate_manual_probe_expr,
         };
         use crate::services::document::DocumentStore;
 
@@ -5608,15 +5775,15 @@ endmodule
         let mut sources: Vec<(String, String)> = Vec::new();
         sources.push((
             "source/lvl8.sv".to_owned(),
-            "module lvl8(input logic clk, input logic rst_n, output logic y); assign y = clk ^ rst_n; endmodule\n".to_owned(),
+            "module lvl8(input logic clk, input logic rst, output logic y); assign y = clk ^ rst; endmodule\n".to_owned(),
         ));
         for level in (1..=7).rev() {
             let next = level + 1;
             sources.push((
                 format!("source/lvl{level}.sv"),
                 format!(
-                    "module lvl{level}(input logic clk, input logic rst_n, output logic y);\n\
-                     lvl{next} u_l{next} (.clk(clk), .rst_n(rst_n), .y(y));\n\
+                    "module lvl{level}(input logic clk, input logic rst, output logic y);\n\
+                     lvl{next} u_l{next} (.clk(clk), .rst(rst), .y(y));\n\
                      endmodule\n"
                 ),
             ));
@@ -5628,14 +5795,16 @@ endmodule
     input  logic rst_n,
     output logic y
 );
+    logic rst;
     logic y_deep;
     logic y_arr [0:1];
     logic y_loop [0:1];
 
-    lvl1 u_l1 (.clk(clk), .rst_n(rst_n), .y(y_deep));
-    lvl8 u_arr [0:1] (.clk(clk), .rst_n(rst_n), .y(y_arr));
+    assign rst = ~rst_n;
+    lvl1 u_l1 (.clk(clk), .rst(rst), .y(y_deep));
+    lvl8 u_arr [0:1] (.clk(clk), .rst(rst), .y(y_arr));
     for (genvar i = 0; i < 2; i = i + 1) begin : g_loop
-        lvl8 u_loop (.clk(clk), .rst_n(rst_n), .y(y_loop[i]));
+        lvl8 u_loop (.clk(clk), .rst(rst), .y(y_loop[i]));
     end
     assign y = y_deep ^ y_arr[0] ^ y_loop[0];
 endmodule
@@ -5704,13 +5873,42 @@ endmodule
         assert!(!clocks.iter().any(|c| c.full_path.starts_with("u_arr[0]")));
         assert!(!clocks.iter().any(|c| c.full_path.starts_with("g_loop[")));
 
+        // Active-high conditioned `rst` is detected; raw active-low board input `rst_n` is excluded.
         let resets = collect_reset_candidates(&tree);
         assert!(
             resets
                 .iter()
-                .any(|c| c.full_path == "rst_n" && c.likely_reset)
+                .any(|c| c.full_path == "rst" && c.likely_reset)
+        );
+        assert!(
+            !resets.iter().any(|c| c.full_path == "rst_n"),
+            "active-low rst_n must not be offered for the active-high debugger core reset"
         );
         assert!(!resets.iter().any(|c| c.full_path.starts_with("u_arr[0]")));
+
+        // Manual probe expression validator accepts valid slices/fields and rejects syntax errors
+        // or paths targeting unsupported arrayed / generate-for subtrees.
+        assert!(validate_manual_probe_expr("y_deep", Some(&tree)).is_ok());
+        assert!(validate_manual_probe_expr("bus[7:0]", Some(&tree)).is_ok());
+        assert!(validate_manual_probe_expr("pkt.hdr[0 +: 4]", Some(&tree)).is_ok());
+        assert!(validate_manual_probe_expr("bus[7:0", Some(&tree)).is_err());
+        assert!(validate_manual_probe_expr("bad; expr", Some(&tree)).is_err());
+        assert!(validate_manual_probe_expr("foo.[0]", Some(&tree)).is_err());
+        assert!(validate_manual_probe_expr("foo[]", Some(&tree)).is_err());
+        assert!(validate_manual_probe_expr("foo[0]bar", Some(&tree)).is_err());
+        assert!(validate_manual_probe_expr("u_arr[0].y", Some(&tree)).is_err());
+        assert!(validate_manual_probe_expr("u_arr[1].y", Some(&tree)).is_err());
+        assert!(validate_manual_probe_expr("g_loop[0].u_loop.y", Some(&tree)).is_err());
+
+        // Active-low reset helper matches token-bounded suffixes/prefixes without false positives.
+        assert!(is_active_low_reset_name("rst_n"));
+        assert!(is_active_low_reset_name("rst_n_i"));
+        assert!(is_active_low_reset_name("rst_n_sync"));
+        assert!(is_active_low_reset_name("rstn_in"));
+        assert!(is_active_low_reset_name("sys_reset_b"));
+        assert!(!is_active_low_reset_name("rst"));
+        assert!(!is_active_low_reset_name("first_n"));
+        assert!(!is_active_low_reset_name("burst_b"));
 
         // 2. Typedef'd unknown-width clock/reset candidates are still offered in CST fallback.
         let synthetic_tree = SignalTreeNode {

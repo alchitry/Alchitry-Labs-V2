@@ -230,14 +230,50 @@ impl ManifestBuilder {
 }
 
 /// Resolves `PortShape` descriptors for a module instantiated inside an SV testbench,
-/// enabling `Ports` vs. `Internal` grouping and port-direction icons on SV bench waveforms.
+/// applying any constant parameter overrides from the DUT instantiation so parameterized
+/// port widths decode accurately on SV bench waveforms.
 pub(crate) fn port_shapes_for_module(
     workspace: &mut alchitry_project::Workspace,
     staged: &StagedDesign,
     module: &str,
+    sv_overrides: &[sv_adapter::SvParamOverride],
 ) -> Vec<PortShape> {
-    let Ok(sim_interface) = workspace.sim_target(module, &[]) else {
-        return Vec::new();
+    let overrides: Vec<(String, Value)> = if sv_overrides.is_empty() {
+        Vec::new()
+    } else {
+        let param_names = if sv_overrides
+            .iter()
+            .any(|ov| matches!(ov, sv_adapter::SvParamOverride::Positional(_, _)))
+        {
+            workspace.module_parameter_names(module)
+        } else {
+            Vec::new()
+        };
+        let mut resolved = Vec::with_capacity(sv_overrides.len());
+        for ov in sv_overrides {
+            match ov {
+                sv_adapter::SvParamOverride::Named(name, val) => {
+                    resolved.push((name.clone(), value_from_i128(*val)));
+                }
+                sv_adapter::SvParamOverride::Positional(slot, val) => {
+                    if let Some(name) = param_names.get(*slot) {
+                        resolved.push((name.clone(), value_from_i128(*val)));
+                    }
+                }
+            }
+        }
+        resolved
+    };
+
+    let sim_interface = match workspace.sim_target(module, &overrides) {
+        Ok(iface) => iface,
+        Err(_) if !overrides.is_empty() => {
+            let Ok(iface) = workspace.sim_target(module, &[]) else {
+                return Vec::new();
+            };
+            iface
+        }
+        Err(_) => return Vec::new(),
     };
     let port_sv_names: BTreeMap<String, String> = staged
         .translation
@@ -278,6 +314,18 @@ pub(crate) fn port_shapes_for_module(
     ports
 }
 
+fn value_from_i128(number: i128) -> Value {
+    let integer = num_bigint::BigInt::from(number);
+    let signed = number < 0;
+    let bit_width =
+        if (signed && number >= i32::MIN as i128) || (!signed && number <= u32::MAX as i128) {
+            32
+        } else {
+            64
+        };
+    Value::Bits(BitList::from_bigint(&integer, bit_width, signed))
+}
+
 pub(crate) fn parse_target_param_overrides(
     params: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Vec<(String, Value)>, SimError> {
@@ -293,19 +341,7 @@ pub(crate) fn parse_target_param_overrides(
                     "parameter '{name}' must be an integer"
                 )]));
             };
-            let integer = num_bigint::BigInt::from(number);
-            let signed = number < 0;
-            let bit_width = if (signed && number >= i32::MIN as i128)
-                || (!signed && number <= u32::MAX as i128)
-            {
-                32
-            } else {
-                64
-            };
-            Ok((
-                name.clone(),
-                Value::Bits(BitList::from_bigint(&integer, bit_width, signed)),
-            ))
+            Ok((name.clone(), value_from_i128(number)))
         })
         .collect()
 }

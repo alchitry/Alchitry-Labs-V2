@@ -370,3 +370,80 @@ fn sv_code_actions_handle_utf8_comments_single_line_constructs_and_genvar() {
         "expected dead_g removed:\n{patched_genvar}"
     );
 }
+
+#[test]
+fn sv_astli_allow_inserts_inline_for_else_if_and_single_line_constructs() {
+    // 1. `end else if (b)` must insert inline before `if`, NEVER before `end`.
+    let else_if_src = concat!(
+        "module top (\n",
+        "    input logic clk, input logic a, input logic b,\n",
+        "    output logic r, output logic q\n",
+        ");\n",
+        "    always_ff @(posedge clk) begin\n",
+        "        if (a) begin\n",
+        "            r <= 1'b0;\n",
+        "        end else if (b) begin\n",
+        "            q = 1'b1;\n",
+        "        end\n",
+        "    end\n",
+        "endmodule\n",
+    );
+    let mut ws = Workspace::new();
+    let file = ws
+        .upsert_file("top.sv", else_if_src, FileRole::Source)
+        .unwrap();
+
+    let else_if_actions = ws.code_actions(file, range_of(else_if_src, "q = 1'b1;"));
+    let suppress_else_if = find_action(&else_if_actions, "Suppress `always-ff-non-blocking`")
+        .unwrap_or_else(|| panic!("expected astli_allow on else-if, got: {else_if_actions:#?}"));
+    let patched_else_if = apply_edits(else_if_src, file, &suppress_else_if.edits);
+    assert!(
+        patched_else_if
+            .contains("end else (* astli_allow = \"always-ff-non-blocking\" *) if (b) begin"),
+        "expected inline astli_allow after `else` and before `if`, got:\n{patched_else_if}"
+    );
+    ws.upsert_file("top.sv", &patched_else_if, FileRole::Source)
+        .unwrap();
+    let diags_after = ws.diagnostics();
+    assert!(
+        !diags_after.iter().any(|d| {
+            d.code == "always-ff-non-blocking"
+                || d.severity == alchitry_diagnostics::Severity::Error
+        }),
+        "patched else-if should waive warning without errors, got: {diags_after:#?}"
+    );
+
+    // 2. Single-line `logic unused_inline; always_comb if (a) y <= b;`:
+    //    attaching to `if` must insert inline before `if`, not before `logic unused_inline;`.
+    let single_line_src = concat!(
+        "module top (\n",
+        "    input logic a, input logic b,\n",
+        "    output logic y\n",
+        ");\n",
+        "    logic unused_inline; always_comb if (a) y <= b; else y <= 1'b0;\n",
+        "endmodule\n",
+    );
+    ws.upsert_file("top.sv", single_line_src, FileRole::Source)
+        .unwrap();
+    let single_line_actions = ws.code_actions(file, range_of(single_line_src, "y <= b;"));
+    let suppress_single = find_action(&single_line_actions, "Suppress `always-comb-blocking`")
+        .unwrap_or_else(|| {
+            panic!("expected astli_allow on single-line if, got: {single_line_actions:#?}")
+        });
+    let patched_single = apply_edits(single_line_src, file, &suppress_single.edits);
+    assert!(
+        patched_single.contains(
+            "logic unused_inline; always_comb (* astli_allow = \"always-comb-blocking\" *) if (a) y <= b;"
+        ),
+        "expected inline astli_allow before `if` without attaching to outer item, got:\n{patched_single}"
+    );
+    ws.upsert_file("top.sv", &patched_single, FileRole::Source)
+        .unwrap();
+    let diags_single = ws.diagnostics();
+    assert!(
+        !diags_single.iter().any(|d| {
+            d.code == "always-comb-blocking" || d.severity == alchitry_diagnostics::Severity::Error
+        }),
+        "patched single-line if should waive warning without errors, got: {diags_single:#?}"
+    );
+}

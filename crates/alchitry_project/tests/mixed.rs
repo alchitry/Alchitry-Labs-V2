@@ -865,8 +865,13 @@ endmodule
         .find(|f| f.name == "top.sv")
         .expect("translated top.sv");
     assert!(
-        top_sv.text.contains("logic [3:0] M_u_arr [0:1];"),
-        "expected unpacked dimensions after net name (and no leaked localparam HALF):\n{}",
+        top_sv.text.contains("logic [1:0][3:0] M_u_arr;")
+            && top_sv.text.contains("logic [3:0] U_M_u_arr [0:1];")
+            && top_sv.text.contains(".arr(U_M_u_arr)")
+            && top_sv
+                .text
+                .contains("assign U_M_u_arr[G_M_u_arr_0] = M_u_arr[G_M_u_arr_0];"),
+        "expected packed Lucid net + unpacked U_M_ bridge for SV unpacked port (and no leaked localparam HALF):\n{}",
         top_sv.text
     );
     assert!(
@@ -1030,8 +1035,13 @@ module top (
         .find(|f| f.name.starts_with("wrap") && f.name.ends_with(".sv"))
         .expect("translated wrap SV file");
     assert!(
-        wrap_sv.text.contains("logic [7:0] M_u0_arr [0:1];"),
-        "expected overridden HALF=8 net width for arr:\n{}",
+        wrap_sv.text.contains("logic [1:0][7:0] M_u0_arr;")
+            && wrap_sv.text.contains("logic [7:0] U_M_u0_arr [0:1];")
+            && wrap_sv.text.contains(".arr(U_M_u0_arr)")
+            && wrap_sv
+                .text
+                .contains("assign U_M_u0_arr[G_M_u0_arr_0] = M_u0_arr[G_M_u0_arr_0];"),
+        "expected overridden HALF=8 packed+unpacked bridge for arr:\n{}",
         wrap_sv.text
     );
     assert!(
@@ -1108,26 +1118,38 @@ endmodule
     assert!(
         top_sv
             .text
-            .contains("logic [7:0] M_u_def_arr [0:_MP_u_def_N-1];")
+            .contains("logic [7:0] U_M_u_def_arr [0:_MP_u_def_N-1];")
             && top_sv
                 .text
-                .contains("logic [7:0] M_u_def_pkts [0:_MP_u_def_N-1];")
+                .contains("logic [7:0] U_M_u_def_pkts [0:_MP_u_def_N-1];")
             && top_sv
                 .text
-                .contains("logic signed [31:0] M_u_def_words [0:_MP_u_def_N-1];"),
+                .contains("logic signed [31:0] U_M_u_def_words [0:_MP_u_def_N-1];")
+            && top_sv
+                .text
+                .contains("assign U_M_u_def_arr[G_M_u_def_arr_0] = M_u_def_arr[G_M_u_def_arr_0];")
+            && top_sv.text.contains(
+                "assign M_u_def_pkts[G_M_u_def_pkts_0] = U_M_u_def_pkts[G_M_u_def_pkts_0];"
+            ),
         "expected preserved typedef/struct/int element widths on default SV unpacked arrays:\n{}",
         top_sv.text
     );
     assert!(
         top_sv
             .text
-            .contains("logic [7:0] M_u_ov_arr [0:_MP_u_ov_N-1];")
+            .contains("logic [7:0] U_M_u_ov_arr [0:_MP_u_ov_N-1];")
             && top_sv
                 .text
-                .contains("logic [7:0] M_u_ov_pkts [0:_MP_u_ov_N-1];")
+                .contains("logic [7:0] U_M_u_ov_pkts [0:_MP_u_ov_N-1];")
             && top_sv
                 .text
-                .contains("logic signed [31:0] M_u_ov_words [0:_MP_u_ov_N-1];"),
+                .contains("logic signed [31:0] U_M_u_ov_words [0:_MP_u_ov_N-1];")
+            && top_sv
+                .text
+                .contains("assign U_M_u_ov_arr[G_M_u_ov_arr_0] = M_u_ov_arr[G_M_u_ov_arr_0];")
+            && top_sv
+                .text
+                .contains("assign M_u_ov_pkts[G_M_u_ov_pkts_0] = U_M_u_ov_pkts[G_M_u_ov_pkts_0];"),
         "expected preserved typedef/struct/int element widths on overridden SV unpacked arrays:\n{}",
         top_sv.text
     );
