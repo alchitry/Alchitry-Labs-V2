@@ -23,7 +23,9 @@ pub use protocol::{
     STREAM_SYNC_BYTE, TriggerRule, encode_basic_trigger_rules, pack_serial_config_bits,
     parse_micro_frames,
 };
-pub use transport::{DEFAULT_DEBUG_TCK_HZ, DebugClient, DebugTransport, JtagDebugTransport};
+pub use transport::{
+    DEFAULT_DEBUG_TCK_HZ, DebugClient, DebugTransport, JtagDebugTransport, StreamBurst,
+};
 
 #[cfg(test)]
 mod tests {

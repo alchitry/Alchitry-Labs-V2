@@ -12,7 +12,7 @@ use crate::{
     panels::simulation::{
         canvas::{
             RULER_HEIGHT_PX, WaveformPalette, paint_ruler, paint_signal_row_with_palette,
-            signal_color_palette, snap_to_nearest_edge,
+            signal_color_palette, snap_to_nearest_bit_edge, snap_to_nearest_edge,
         },
         state::WaveformViewport,
     },
@@ -32,6 +32,9 @@ pub(crate) type CanvasScrollCallback = Rc<dyn Fn(f32, &mut App)>;
 #[derive(Clone)]
 pub(crate) struct DebuggerCanvasRow {
     pub(crate) signal: Option<Arc<WaveSignal>>,
+    /// When `Some(bit)`, renders bit `bit` directly from the parent multi-bit
+    /// `WaveSignal` without allocating or copying a separate bit-slice signal.
+    pub(crate) bit_index: Option<u32>,
     pub(crate) radix: ValueRadix,
     pub(crate) signed: bool,
     pub(crate) enabled: bool,
@@ -49,6 +52,7 @@ pub(crate) struct DebuggerWaveformCanvas {
     pub(crate) scroll_y: f32,
     pub(crate) interaction: Rc<RefCell<DragPanInteraction>>,
     pub(crate) on_change: CanvasChangeCallback,
+    pub(crate) on_user_pan: Option<CanvasChangeCallback>,
     pub(crate) on_select_row: CanvasRowSelectCallback,
     pub(crate) on_scroll_y: CanvasScrollCallback,
 }
@@ -106,7 +110,7 @@ impl Element for DebuggerWaveformCanvas {
             return;
         }
 
-        let viewport = self.viewport.borrow().clone();
+        let viewport = self.viewport.borrow().time_window();
         let (theme, mono_font, ui_font) = {
             let t = cx.theme();
             (
@@ -173,7 +177,7 @@ impl Element for DebuggerWaveformCanvas {
                     } else {
                         paint_ruler(
                             ruler_bounds,
-                            &viewport,
+                            viewport,
                             &mono_font,
                             theme.muted_foreground,
                             theme.border,
@@ -293,14 +297,27 @@ impl Element for DebuggerWaveformCanvas {
                         }
 
                         if let Some(signal) = &row.signal {
-                            let color = if row.has_trigger && signal.bits <= 1 {
+                            let color = if row.has_trigger
+                                && (row.bit_index.is_some() || signal.bits <= 1)
+                            {
                                 theme.warning
                             } else {
                                 signal_color_palette(signal, theme)
                             };
                             paint_signal_row_with_palette(
-                                row_bounds, signal, row.radix, row.signed, None, None, &viewport,
-                                color, &mono_font, theme, window, cx,
+                                row_bounds,
+                                signal,
+                                row.bit_index,
+                                row.radix,
+                                row.signed,
+                                None,
+                                None,
+                                viewport,
+                                color,
+                                &mono_font,
+                                theme,
+                                window,
+                                cx,
                             );
                         }
                     }
@@ -430,6 +447,7 @@ impl DebuggerWaveformCanvas {
         {
             let viewport = self.viewport.clone();
             let on_change = self.on_change.clone();
+            let on_user_pan = self.on_user_pan.clone();
             let on_scroll_y = self.on_scroll_y.clone();
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
@@ -448,15 +466,20 @@ impl DebuggerWaveformCanvas {
 
                 let local_x = (f32::from(event.position.x - bounds.origin.x)).clamp(0.0, width_px);
                 let mut vp = viewport.borrow_mut();
+                let mut panned = false;
                 if event.modifiers.shift || dx.abs() > dy.abs() {
                     let pan_dx = if dx.abs() > dy.abs() { dx } else { dy };
                     vp.pan_by_pixels(pan_dx, width_px);
+                    panned = true;
                 } else if dy.abs() > 0.01 {
                     let anchor = f64::from(local_x / width_px.max(1.0));
                     let factor = if dy > 0.0 { 0.82 } else { 1.22 };
                     vp.zoom_around(anchor, factor);
                 }
                 drop(vp);
+                if panned && let Some(cb) = &on_user_pan {
+                    cb(cx);
+                }
                 on_change(cx);
                 cx.stop_propagation();
             });
@@ -492,6 +515,7 @@ impl DebuggerWaveformCanvas {
             let viewport = self.viewport.clone();
             let interaction = self.interaction.clone();
             let on_change = self.on_change.clone();
+            let on_user_pan = self.on_user_pan.clone();
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
@@ -501,6 +525,9 @@ impl DebuggerWaveformCanvas {
                 if interaction.borrow().is_dragging() {
                     if let Some(dx) = interaction.borrow_mut().update(local_x) {
                         viewport.borrow_mut().pan_by_pixels(dx, width_px);
+                        if let Some(cb) = &on_user_pan {
+                            cb(cx);
+                        }
                         on_change(cx);
                     }
                     return;
@@ -560,10 +587,17 @@ impl DebuggerWaveformCanvas {
                         selected_row = Some(row_idx as usize);
                         if row.enabled
                             && let Some(signal) = &row.signal
-                            && let Some(snapped) =
-                                snap_to_nearest_edge(signal, &vp, local_x, width_px, 7.0)
                         {
-                            clicked_ps = snapped;
+                            let tw = vp.time_window();
+                            let snapped = match row.bit_index {
+                                Some(bit) => snap_to_nearest_bit_edge(
+                                    signal, bit, tw, local_x, width_px, 7.0,
+                                ),
+                                None => snap_to_nearest_edge(signal, tw, local_x, width_px, 7.0),
+                            };
+                            if let Some(snapped) = snapped {
+                                clicked_ps = snapped;
+                            }
                         }
                     }
                 }

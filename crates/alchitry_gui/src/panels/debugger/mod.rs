@@ -54,7 +54,8 @@ use canvas::{
 };
 pub(crate) use state::HardwareDebuggerState;
 use worker::{
-    ArmCaptureRequest, DebuggerCommand, DebuggerEvent, DebuggerTransportMode, debugger_worker,
+    ArmCaptureRequest, DebuggerCommand, DebuggerEvent, DebuggerTransportMode, StreamTelemetry,
+    StreamingFrame, StreamingFrameSlot, debugger_worker, format_bandwidth_bps,
 };
 
 use crate::{
@@ -83,6 +84,55 @@ const FULL_CAPTURE_WARN_BITS: u32 = 128;
 fn debugger_toolbar_height(window: &Window) -> Pixels {
     let rem = window.rem_size();
     (rem * 2.0).max(px(30.0)) + (rem * 0.75).max(px(12.0)) + px(1.0)
+}
+
+/// Compact single-element toggle pill for dense repeating rows in the Capture
+/// signal table, avoiding per-row `Button` layout/shadow overhead at 144 FPS
+/// while preserving hover feedback, theme colors, tooltips, and test IDs.
+fn inline_table_toggle(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    tooltip: impl Into<SharedString>,
+    theme: &gpui_kit::component::Theme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let bg = if active {
+        theme.primary
+    } else {
+        theme.secondary
+    };
+    let fg = if active {
+        theme.primary_foreground
+    } else {
+        theme.secondary_foreground
+    };
+    let hover_bg = if active {
+        theme.primary.opacity(0.9)
+    } else {
+        theme.secondary_hover
+    };
+    let tip = tooltip.into();
+    div()
+        .id(id)
+        .test_support()
+        .h(px(20.0))
+        .min_w(px(22.0))
+        .px_1p5()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .bg(bg)
+        .text_color(fg)
+        .text_xs()
+        .font_semibold()
+        .cursor_pointer()
+        .hover(move |el| el.bg(hover_bg))
+        .tooltip(move |window, cx| labs_tooltip(tip.clone(), window, cx))
+        .on_click(on_click)
+        .child(label.into())
+        .into_any_element()
 }
 
 const RADIX_CHOICES: &[(ValueRadix, &str)] = &[
@@ -230,6 +280,10 @@ pub(crate) struct HardwareDebuggerPanel {
     pub(crate) last_error: Option<String>,
     last_capture_samples: Option<u64>,
     last_capture_dropped: u32,
+    /// Real-time streaming link bandwidth utilization and drop telemetry from the worker thread.
+    pub(crate) stream_telemetry: Option<StreamTelemetry>,
+    /// Oscilloscope live-follow mode: rolls zoomed viewports smoothly with the live leading edge.
+    pub(crate) live_follow: bool,
     show_more_options: bool,
     holdoff_input: Entity<InputState>,
     decim_input: Entity<InputState>,
@@ -458,6 +512,8 @@ impl HardwareDebuggerPanel {
             last_error: None,
             last_capture_samples: None,
             last_capture_dropped: 0,
+            stream_telemetry: None,
+            live_follow: false,
             show_more_options: false,
             holdoff_input,
             decim_input,
@@ -552,6 +608,8 @@ impl HardwareDebuggerPanel {
         self.last_error = None;
         self.last_capture_samples = None;
         self.last_capture_dropped = 0;
+        self.stream_telemetry = None;
+        self.live_follow = false;
         self.capture_scroll_y = 0.0;
         self.selected_capture_row = None;
         self.expanded_capture_signals.clear();
@@ -799,14 +857,14 @@ impl HardwareDebuggerPanel {
         let stop = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = async_channel::unbounded();
         let (evt_tx, evt_rx) = async_channel::unbounded();
-        let streaming_frame_pending = Arc::new(AtomicBool::new(false));
+        let streaming_frame_slot = Arc::new(StreamingFrameSlot::default());
 
         // Skip spawning real USB hardware threads under `cargo test` while keeping
         // the worker pipeline compiled and type-checked in all targets.
         if !cfg!(test) {
             let connections = self.board_connections.read(cx).handle();
             let worker_stop = stop.clone();
-            let worker_frame_pending = streaming_frame_pending.clone();
+            let worker_frame_slot = streaming_frame_slot.clone();
             thread::Builder::new()
                 .name("alchitry-hw-debugger".to_owned())
                 .spawn(move || {
@@ -816,7 +874,7 @@ impl HardwareDebuggerPanel {
                         device_index,
                         mode,
                         worker_stop,
-                        worker_frame_pending,
+                        worker_frame_slot,
                         cmd_rx,
                         evt_tx,
                     );
@@ -842,15 +900,10 @@ impl HardwareDebuggerPanel {
                     while let Ok(next) = evt_rx.try_recv() {
                         match (batch.last(), &next) {
                             (
-                                Some(DebuggerEvent::CaptureComplete {
-                                    streaming_update: true,
-                                    ..
-                                }),
-                                DebuggerEvent::CaptureComplete {
-                                    streaming_update: true,
-                                    ..
-                                },
+                                Some(DebuggerEvent::StreamFrameReady),
+                                DebuggerEvent::StreamFrameReady,
                             )
+                            | (Some(DebuggerEvent::Telemetry(_)), DebuggerEvent::Telemetry(_))
                             | (Some(DebuggerEvent::Status(_)), DebuggerEvent::Status(_)) => {
                                 if let Some(last) = batch.last_mut() {
                                     *last = next;
@@ -859,21 +912,30 @@ impl HardwareDebuggerPanel {
                             _ => batch.push(next),
                         }
                     }
-                    let had_capture_event = batch
-                        .iter()
-                        .any(|ev| matches!(ev, DebuggerEvent::CaptureComplete { .. }));
                     let keep_going = panel.update_in(cx, |panel, window, cx| {
                         if task_stop.load(Ordering::Relaxed) {
                             return false;
                         }
+                        let mut applied_any = false;
                         for event in batch {
-                            panel.handle_worker_event(event, window, cx);
+                            match event {
+                                DebuggerEvent::StreamFrameReady => {
+                                    if let Some(frame) = streaming_frame_slot.take() {
+                                        panel.apply_streaming_frame_inner(frame);
+                                        applied_any = true;
+                                    }
+                                }
+                                other => {
+                                    panel.handle_worker_event(other, window, cx);
+                                    applied_any = true;
+                                }
+                            }
+                        }
+                        if applied_any {
+                            cx.notify();
                         }
                         true
                     });
-                    if had_capture_event {
-                        streaming_frame_pending.store(false, Ordering::Release);
-                    }
                     if !matches!(keep_going, Ok(true)) {
                         break;
                     }
@@ -891,6 +953,8 @@ impl HardwareDebuggerPanel {
         self.reconnecting_after_load = false;
         self.live_status = None;
         self.pending_capture_mode = None;
+        self.stream_telemetry = None;
+        self.live_follow = false;
         self.state.disconnect(reason);
         self.notify_tab_group(cx);
         cx.notify();
@@ -908,6 +972,7 @@ impl HardwareDebuggerPanel {
             });
             self.live_status = None;
             self.pending_capture_mode = None;
+            self.live_follow = false;
             self.state
                 .disconnect(Some("Paused while loading bitstream…"));
             self.notify_tab_group(cx);
@@ -1020,27 +1085,101 @@ impl HardwareDebuggerPanel {
             return;
         };
         let mut vp = self.waveform_viewport.borrow_mut();
-        let prev_duration = vp.duration_ps.max(1) as f64;
-        let was_showing_full_span =
-            vp.view_start_ps <= prev_duration * 0.02 && vp.view_end_ps >= prev_duration * 0.95;
-        let new_duration = wave.duration_ps.max(1);
+        let prev_start = vp.start_time_ps as f64;
+        let prev_duration = vp.duration_ps.max(vp.start_time_ps.saturating_add(1)) as f64;
+        let prev_total = (prev_duration - prev_start).max(1.0);
+        let was_showing_full_span = vp.view_start_ps <= prev_start + prev_total * 0.02
+            && vp.view_end_ps >= prev_start + prev_total * 0.95;
+
+        let new_start = wave.start_time_ps;
+        let new_duration = wave.duration_ps.max(new_start.saturating_add(1));
+        let new_start_f = new_start as f64;
+        let new_duration_f = new_duration as f64;
+        let new_total = (new_duration_f - new_start_f).max(1.0);
+        vp.start_time_ps = new_start;
         vp.duration_ps = new_duration;
+
         if !streaming_update || !had_waveform || vp.view_end_ps <= vp.view_start_ps {
             vp.fit_to_duration();
             vp.ref_cursor_ps = None;
             vp.hover_ps = None;
-            vp.cursor_ps = wave.trigger_marker.as_ref().map(|m| m.time_ps).or(Some(0));
+            vp.cursor_ps = wave
+                .trigger_marker
+                .as_ref()
+                .map(|m| m.time_ps)
+                .or(Some(new_start));
         } else if was_showing_full_span {
             // Live streaming auto-follows the growing trace while the user is
-            // viewing the full timeline, and stops auto-fitting once they zoom in.
+            // viewing the full timeline.
+            vp.fit_to_duration();
+        } else if self.live_follow && new_duration_f > prev_duration {
+            // Oscilloscope roll mode: keep the user's chosen timebase span pinned
+            // to the live leading edge as new samples stream in.
+            let span = (vp.view_end_ps - vp.view_start_ps)
+                .max(1.0)
+                .min(new_total * 1.15);
+            let pad = (span * 0.03).max(1.0);
+            let end = new_duration_f + pad;
+            let start = (end - span).max(new_start_f);
+            vp.view_start_ps = start;
+            vp.view_end_ps = (start + span).max(end);
+        } else {
+            let max_end = new_duration_f + new_total * 0.08;
+            if vp.view_end_ps > max_end {
+                let span = (vp.view_end_ps - vp.view_start_ps).min(max_end - new_start_f);
+                vp.view_end_ps = max_end;
+                vp.view_start_ps = (max_end - span).max(new_start_f);
+            }
+            if vp.view_start_ps < new_start_f {
+                let span = (vp.view_end_ps - vp.view_start_ps).max(1.0);
+                vp.view_start_ps = new_start_f;
+                vp.view_end_ps = (new_start_f + span).min(max_end).max(new_start_f + 1.0);
+            }
+        }
+    }
+
+    fn apply_streaming_frame_inner(&mut self, frame: StreamingFrame) {
+        self.last_error = None;
+        if !frame.streaming_update || frame.status.state != CaptureState::Streaming {
+            self.pending_capture_mode = None;
+        }
+        self.live_status = Some(frame.status);
+        self.stream_telemetry = Some(frame.telemetry);
+        self.last_capture_samples = Some(frame.captured_samples);
+        self.last_capture_dropped = frame.dropped_cycles;
+        let had_waveform = self.state.last_waveform.is_some();
+        self.state.apply_prebuilt_waveform(
+            frame.waveform,
+            frame.cycle_mode,
+            frame.captured_samples,
+            frame.dropped_cycles,
+        );
+        self.sync_viewport_for_capture(frame.streaming_update, had_waveform);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn apply_streaming_frame(&mut self, frame: StreamingFrame, cx: &mut Context<Self>) {
+        self.apply_streaming_frame_inner(frame);
+        cx.notify();
+    }
+
+    fn snap_viewport_to_live_edge(&mut self) {
+        let Some(wave) = self.state.last_waveform.as_ref() else {
+            return;
+        };
+        let mut vp = self.waveform_viewport.borrow_mut();
+        let start_f = wave.start_time_ps as f64;
+        let dur_f = wave.duration_ps.max(wave.start_time_ps.saturating_add(1)) as f64;
+        let total = (dur_f - start_f).max(1.0);
+        let span = (vp.view_end_ps - vp.view_start_ps).max(1.0);
+        if span >= total * 0.95 {
             vp.fit_to_duration();
         } else {
-            let max_end = new_duration as f64 * 1.08;
-            if vp.view_end_ps > max_end {
-                let span = (vp.view_end_ps - vp.view_start_ps).min(max_end);
-                vp.view_end_ps = max_end;
-                vp.view_start_ps = (max_end - span).max(0.0);
-            }
+            let pad = (span * 0.03).max(1.0);
+            let end = dur_f + pad;
+            let start = (end - span).max(start_f);
+            vp.view_start_ps = start;
+            vp.view_end_ps = (start + span).max(end);
         }
     }
 
@@ -1070,9 +1209,19 @@ impl HardwareDebuggerPanel {
                 }
                 self.live_status = Some(status);
             }
-            DebuggerEvent::CaptureComplete {
+            DebuggerEvent::Telemetry(telemetry) => {
+                self.stream_telemetry = Some(telemetry);
+            }
+            DebuggerEvent::StreamFrameReady => {
+                // Handled in the coalescing loop via `StreamingFrameSlot::take()`.
+            }
+            DebuggerEvent::CaptureReady {
                 status,
-                capture,
+                waveform,
+                cycle_mode,
+                captured_samples,
+                dropped_cycles,
+                telemetry,
                 streaming_update,
             } => {
                 self.last_error = None;
@@ -1080,10 +1229,18 @@ impl HardwareDebuggerPanel {
                     self.pending_capture_mode = None;
                 }
                 self.live_status = Some(status);
-                self.last_capture_samples = Some(capture.captured_cycle_count());
-                self.last_capture_dropped = capture.dropped_cycles;
+                if let Some(telemetry) = telemetry {
+                    self.stream_telemetry = Some(telemetry);
+                }
+                self.last_capture_samples = Some(captured_samples);
+                self.last_capture_dropped = dropped_cycles;
                 let had_waveform = self.state.last_waveform.is_some();
-                self.state.apply_decoded_capture(&capture);
+                self.state.apply_prebuilt_waveform(
+                    waveform,
+                    cycle_mode,
+                    captured_samples,
+                    dropped_cycles,
+                );
                 self.sync_viewport_for_capture(streaming_update, had_waveform);
             }
             DebuggerEvent::Error(err) => {
@@ -1095,6 +1252,7 @@ impl HardwareDebuggerPanel {
                 self.connection = None;
                 self.live_status = None;
                 self.pending_capture_mode = None;
+                self.live_follow = false;
                 if self.state.connected_info.is_some() {
                     self.state.disconnect(Some("Board connection closed."));
                 }
@@ -1104,11 +1262,18 @@ impl HardwareDebuggerPanel {
         cx.notify();
     }
 
+    pub(crate) fn reset_capture_session_state(&mut self) {
+        self.last_error = None;
+        self.last_capture_dropped = 0;
+        self.live_status = None;
+        self.stream_telemetry = None;
+        self.live_follow = self.state.streaming_mode;
+    }
+
     fn arm_capture(&mut self, cx: &mut Context<Self>) {
         let Some(conn) = &self.connection else {
             return;
         };
-        self.last_error = None;
         let req = ArmCaptureRequest {
             enable_mask: self.state.build_enable_mask(),
             trigger_rules: self.state.build_trigger_rules(),
@@ -1118,8 +1283,12 @@ impl HardwareDebuggerPanel {
             rle_enabled: self.state.rle_enabled,
             delta_enabled: self.state.delta_enabled,
             stream_mode: self.state.streaming_mode,
+            signal_specs: self.state.build_hardware_signal_specs(),
+            clock_period_ps: self.state.sample_period_ps(),
+            cycle_mode: self.state.is_cycle_mode(),
         };
         let _ = conn.commands.try_send(DebuggerCommand::ArmCapture(req));
+        self.reset_capture_session_state();
         self.pending_capture_mode = Some(self.state.streaming_mode);
         self.state.status_message = if self.state.streaming_mode {
             "Streaming".to_owned()
@@ -1147,9 +1316,9 @@ impl HardwareDebuggerPanel {
     }
 
     fn jump_edge(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let Some(wave) = self.state.last_waveform.clone() else {
+        if self.state.last_waveform.is_none() {
             return;
-        };
+        }
         let key = self.selected_capture_row.clone().or_else(|| {
             self.state
                 .rows
@@ -1160,34 +1329,26 @@ impl HardwareDebuggerPanel {
         let Some(key) = key else {
             return;
         };
-        let sig = match key {
-            CaptureRowKey::Signal(path) => self.state.wave_signal(&path).map(|s| {
-                let mut cache = self.bit_children_cache.borrow_mut();
-                cache.arc_for(&wave, s)
-            }),
-            CaptureRowKey::Bit { path, bit } => self.state.wave_signal(&path).and_then(|parent| {
-                let mut cache = self.bit_children_cache.borrow_mut();
-                cache.bits_for(&wave, parent).get(bit as usize).cloned()
-            }),
-        };
-        let Some(sig) = sig else {
-            return;
-        };
         let mut vp = self.waveform_viewport.borrow_mut();
         let cur = vp.inspect_time_ps();
-        let target = if forward {
-            sig.transitions
-                .iter()
-                .find(|t| t.time_ps > cur)
-                .map(|t| t.time_ps)
-        } else {
-            sig.transitions
-                .iter()
-                .rev()
-                .find(|t| t.time_ps < cur)
-                .map(|t| t.time_ps)
+        let target = match key {
+            CaptureRowKey::Signal(path) => self.state.wave_signal(&path).and_then(|sig| {
+                if forward {
+                    sig.next_edge(cur)
+                } else {
+                    sig.prev_edge(cur)
+                }
+            }),
+            CaptureRowKey::Bit { path, bit } => self.state.wave_signal(&path).and_then(|parent| {
+                if forward {
+                    parent.next_bit_edge(cur, bit)
+                } else {
+                    parent.prev_bit_edge(cur, bit)
+                }
+            }),
         };
         if let Some(ts) = target {
+            self.live_follow = false;
             vp.jump_to_time(ts);
             drop(vp);
             cx.notify();
@@ -1204,6 +1365,7 @@ impl HardwareDebuggerPanel {
         else {
             return;
         };
+        self.live_follow = false;
         self.waveform_viewport.borrow_mut().jump_to_time(trig_ps);
         cx.notify();
     }
@@ -2871,6 +3033,167 @@ impl HardwareDebuggerPanel {
             }
         });
 
+        let show_stream_meters =
+            self.state.streaming_mode || is_streaming_active || self.stream_telemetry.is_some();
+        let telemetry_snapshot = self.stream_telemetry;
+        let dropped_total = telemetry_snapshot.map_or(self.last_capture_dropped, |t| {
+            t.dropped_cycles.max(self.last_capture_dropped)
+        });
+        let overflow_seen = telemetry_snapshot.is_some_and(|t| t.overflow_seen)
+            || self.live_status.as_ref().is_some_and(|s| s.overflow_seen);
+        let seq_gaps = telemetry_snapshot.map_or(0, |t| t.seq_gaps);
+        let dropping_now = telemetry_snapshot.is_some_and(|t| t.dropping_now);
+
+        let bandwidth_meter: Option<AnyElement> = show_stream_meters.then(|| {
+            let (util_pct, rate_str, bar_color, tooltip_text) = match telemetry_snapshot {
+                Some(t) => {
+                    let pct = (t.utilization * 100.0).clamp(0.0, 100.0);
+                    let color = if t.dropping_now || pct >= 88.0 {
+                        theme.danger
+                    } else if pct >= 65.0 {
+                        theme.warning
+                    } else {
+                        theme.success
+                    };
+                    let rate = format_bandwidth_bps(t.bytes_per_sec);
+                    let max_rate = format_bandwidth_bps(t.max_bytes_per_sec.max(t.bytes_per_sec));
+                    let tip = format!(
+                        "Link bandwidth: {rate} / {max_rate} ({pct:.0}% used, peak {:.0}%, burst slot fill {:.0}%)\n\
+                         FPGA FIFO overflow: {} · Dropped cycles: {} · Frame gaps: {}",
+                        (t.peak_utilization * 100.0).clamp(0.0, 100.0),
+                        (t.slot_fill * 100.0).clamp(0.0, 100.0),
+                        if overflow_seen { "YES" } else { "no" },
+                        dropped_total,
+                        t.seq_gaps,
+                    );
+                    (pct, format!("{pct:.0}% · {rate}"), color, tip)
+                }
+                None => (
+                    0.0_f32,
+                    "0% · 0 B/s".to_owned(),
+                    theme.muted_foreground,
+                    "Live stream link bandwidth utilization (waiting for stream)".to_owned(),
+                ),
+            };
+            let bar_w_px = 52.0_f32;
+            let fill_w_px = ((util_pct / 100.0) * bar_w_px).clamp(0.0, bar_w_px);
+            let bw_aria = format!("BW {rate_str}");
+            div()
+                .id("dbg-bandwidth-meter")
+                .test_support()
+                .aria_label(bw_aria)
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_sm()
+                .border_1()
+                .border_color(if dropping_now {
+                    theme.danger.alpha(0.5)
+                } else {
+                    theme.border
+                })
+                .bg(theme.muted.alpha(0.28))
+                .tooltip(move |window, cx| labs_tooltip(tooltip_text.clone(), window, cx))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(theme.muted_foreground)
+                        .child("BW"),
+                )
+                .child(
+                    div()
+                        .w(px(bar_w_px))
+                        .h(px(7.))
+                        .rounded_full()
+                        .bg(theme.muted)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(px(fill_w_px))
+                                .rounded_full()
+                                .bg(bar_color),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family(theme.mono_font_family.clone())
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .text_color(theme.foreground)
+                        .child(rate_str),
+                )
+                .into_any_element()
+        });
+
+        let show_drop_indicator =
+            show_stream_meters || dropped_total > 0 || overflow_seen || seq_gaps > 0;
+        let drop_indicator: Option<AnyElement> = show_drop_indicator.then(|| {
+            let (label, color, tip) = if dropping_now {
+                let text = if dropped_total > 0 {
+                    format!("DROPPING · {dropped_total} cyc")
+                } else if seq_gaps > 0 {
+                    format!("DROPPING · {seq_gaps} gaps")
+                } else {
+                    "DROPPING DATA".to_owned()
+                };
+                (
+                    text,
+                    theme.danger,
+                    "Data is being dropped: FPGA stream FIFO overflowed or host link is saturated. Enable RLE/Delta, mask unused signals, or increase Decim ÷.".to_owned(),
+                )
+            } else if dropped_total > 0 || overflow_seen || seq_gaps > 0 {
+                let text = if dropped_total > 0 {
+                    format!("Dropped {dropped_total} cyc")
+                } else if seq_gaps > 0 {
+                    format!("Dropped · {seq_gaps} gaps")
+                } else {
+                    "FIFO overflow".to_owned()
+                };
+                (
+                    text,
+                    theme.danger,
+                    format!(
+                        "Data loss occurred during capture (FIFO overflow: {}, dropped cycles: {}, frame sequence gaps: {}).",
+                        if overflow_seen { "yes" } else { "no" },
+                        dropped_total,
+                        seq_gaps
+                    ),
+                )
+            } else {
+                (
+                    "0 drops".to_owned(),
+                    theme.success,
+                    "No dropped cycles, FIFO overflows, or frame gaps detected.".to_owned(),
+                )
+            };
+            div()
+                .id("dbg-drop-indicator")
+                .test_support()
+                .aria_label(label.clone())
+                .flex()
+                .items_center()
+                .gap_1()
+                .px_2()
+                .py_0p5()
+                .rounded_full()
+                .border_1()
+                .border_color(color.alpha(0.45))
+                .bg(color.alpha(0.14))
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .font_semibold()
+                .whitespace_nowrap()
+                .text_color(color)
+                .tooltip(move |window, cx| labs_tooltip(tip.clone(), window, cx))
+                .child(div().size(px(6.)).rounded_full().bg(color))
+                .child(label)
+                .into_any_element()
+        });
+
         let row2 = div()
             .flex_none()
             .flex()
@@ -2993,7 +3316,9 @@ impl HardwareDebuggerPanel {
                             .text_xs()
                             .text_color(theme.foreground)
                             .child(depth_text),
-                    ),
+                    )
+                    .children(bandwidth_meter)
+                    .children(drop_indicator),
             )
             .child(
                 div()
@@ -3008,6 +3333,23 @@ impl HardwareDebuggerPanel {
                             .pr_1p5()
                             .child(txt)
                     }))
+                    .when(self.state.streaming_mode || is_streaming_active, |el| {
+                        let follow_on = self.live_follow;
+                        el.child(
+                            toggle_button("dbg-wave-follow", "Follow", follow_on, cx)
+                                .small()
+                                .tooltip(
+                                    "Oscilloscope live follow — roll zoomed view with latest incoming samples",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.live_follow = !this.live_follow;
+                                    if this.live_follow {
+                                        this.snap_viewport_to_live_edge();
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         ghost_button("dbg-wave-zoom-out", "−")
                             .small()
@@ -3196,6 +3538,7 @@ impl HardwareDebuggerPanel {
             visual_row_keys.push(parent_key.clone());
             canvas_rows.push(DebuggerCanvasRow {
                 signal: wave_sig.clone(),
+                bit_index: None,
                 radix: canvas_radix,
                 signed: row.signed,
                 enabled: row_enabled,
@@ -3245,26 +3588,30 @@ impl HardwareDebuggerPanel {
                                     menu
                                 }),
                         )
-                        .child(
-                            toggle_button(("dbg-signed", idx), "±", row_signed, cx)
-                                .xsmall()
-                                .tooltip("Interpret as signed (two's complement)")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.toggle_signal_signed(idx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            toggle_button(("dbg-analog", idx), "∿", row_analog, cx)
-                                .xsmall()
-                                .tooltip("Display as analog waveform")
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.state.toggle_signal_analog(idx);
-                                    cx.notify();
-                                })),
-                        )
+                        .child(inline_table_toggle(
+                            ("dbg-signed", idx),
+                            "±",
+                            row_signed,
+                            "Interpret as signed (two's complement)",
+                            &theme,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.toggle_signal_signed(idx);
+                                cx.notify();
+                            }),
+                        ))
+                        .child(inline_table_toggle(
+                            ("dbg-analog", idx),
+                            "∿",
+                            row_analog,
+                            "Display as analog waveform",
+                            &theme,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.state.toggle_signal_analog(idx);
+                                cx.notify();
+                            }),
+                        ))
                         .into_any_element()
                 } else {
                     div()
@@ -3276,28 +3623,34 @@ impl HardwareDebuggerPanel {
 
                 let trig_cell: AnyElement = if row.width <= 1 {
                     let trig_label = trigger_rule_badge(row.bit_trigger(0));
-                    toggle_button(("dbg-trig", idx), trig_label, trig_active, cx)
-                        .xsmall()
-                        .tooltip("Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)")
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    inline_table_toggle(
+                        ("dbg-trig", idx),
+                        trig_label,
+                        trig_active,
+                        "Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)",
+                        &theme,
+                        cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.state.cycle_trigger_rule(idx);
                             cx.notify();
-                        }))
-                        .into_any_element()
+                        }),
+                    )
                 } else {
                     let (summary_label, summary_tip) = multibit_trigger_summary(row);
                     let expand_for_trig = row.lucid_path.clone();
-                    toggle_button(("dbg-trig", idx), summary_label, trig_active, cx)
-                        .xsmall()
-                        .tooltip(summary_tip)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    inline_table_toggle(
+                        ("dbg-trig", idx),
+                        summary_label,
+                        trig_active,
+                        summary_tip,
+                        &theme,
+                        cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.expanded_capture_signals
                                 .insert(expand_for_trig.clone());
                             cx.notify();
-                        }))
-                        .into_any_element()
+                        }),
+                    )
                 };
 
                 let row_bg = if is_selected {
@@ -3468,14 +3821,10 @@ impl HardwareDebuggerPanel {
             }
 
             if is_expanded {
-                let mut cache_borrow = self.bit_children_cache.borrow_mut();
-                let cached_bits: &[Arc<alchitry_waveform::WaveSignal>] = if has_wave
-                    && row_enabled
-                    && let (Some(wave), Some(parent_sig)) = (&wave_arc, raw_wave_sig)
-                {
-                    cache_borrow.bits_for(wave, parent_sig)
+                let parent_value_at_inspect = if has_wave && row_enabled {
+                    wave_sig.as_deref().and_then(|sig| sig.value_at(inspect_ps))
                 } else {
-                    &[]
+                    None
                 };
                 for bit in 0..row.width {
                     let bit_key = CaptureRowKey::Bit {
@@ -3483,14 +3832,14 @@ impl HardwareDebuggerPanel {
                         bit,
                     };
                     let bit_selected = self.selected_capture_row.as_ref() == Some(&bit_key);
-                    let bit_wave = cached_bits.get(bit as usize).cloned();
 
                     let bit_rule = row.bit_trigger(bit as usize);
                     let bit_trig_active = bit_rule != TriggerRule::DontCare;
                     let bit_visual_idx = visual_row_keys.len();
                     visual_row_keys.push(bit_key.clone());
                     canvas_rows.push(DebuggerCanvasRow {
-                        signal: bit_wave.clone(),
+                        signal: if row_enabled { wave_sig.clone() } else { None },
+                        bit_index: Some(bit),
                         radix: ValueRadix::Binary,
                         signed: false,
                         enabled: row_enabled,
@@ -3502,15 +3851,10 @@ impl HardwareDebuggerPanel {
                         continue;
                     }
 
-                    let bit_value_text = if has_wave && row_enabled {
-                        bit_wave
-                            .as_deref()
-                            .and_then(|sig| sig.value_at(inspect_ps))
-                            .map(|val| val.format(ValueRadix::Binary, false))
-                            .unwrap_or_else(|| "—".to_owned())
-                    } else {
-                        "—".to_owned()
-                    };
+                    let bit_value_text = parent_value_at_inspect
+                        .and_then(|val| val.bit_at(bit as usize))
+                        .map(|b| b.as_str().to_owned())
+                        .unwrap_or_else(|| "—".to_owned());
                     let bit_trig_label = trigger_rule_badge(bit_rule);
                     let bit_row_bg = if bit_selected {
                         theme.primary.alpha(0.10)
@@ -3570,24 +3914,18 @@ impl HardwareDebuggerPanel {
                                     .flex()
                                     .justify_center()
                                     .flex_shrink_0()
-                                    .child(
-                                        toggle_button(
-                                            ("dbg-bit-trig", bit_elem_id),
-                                            bit_trig_label,
-                                            bit_trig_active,
-                                            cx,
-                                        )
-                                        .xsmall()
-                                        .tooltip("Cycle per-bit trigger rule (—, 0, 1, ↑, ↓, ↕)")
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.state
-                                                    .cycle_bit_trigger_rule(idx, bit as usize);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
+                                    .child(inline_table_toggle(
+                                        ("dbg-bit-trig", bit_elem_id),
+                                        bit_trig_label,
+                                        bit_trig_active,
+                                        "Cycle per-bit trigger rule (—, 0, 1, ↑, ↓, ↕)",
+                                        &theme,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.state.cycle_bit_trigger_rule(idx, bit as usize);
+                                            cx.notify();
+                                        }),
+                                    )),
                             )
                             .child(
                                 div()
@@ -3716,6 +4054,13 @@ impl HardwareDebuggerPanel {
         let on_change = Rc::new(move |cx: &mut App| {
             let _ = panel_for_change.update(cx, |_, cx| cx.notify());
         });
+        let panel_for_pan = cx.entity().downgrade();
+        let on_user_pan: Option<canvas::CanvasChangeCallback> =
+            Some(Rc::new(move |cx: &mut App| {
+                let _ = panel_for_pan.update(cx, |this, _| {
+                    this.live_follow = false;
+                });
+            }));
         let panel_for_select = cx.entity().downgrade();
         let keys_for_select = Arc::new(visual_row_keys);
         let on_select_row = Rc::new(move |visual_idx: usize, cx: &mut App| {
@@ -3744,6 +4089,7 @@ impl HardwareDebuggerPanel {
             cycle_mode: waveform_cycle_mode,
             interaction: self.canvas_interaction.clone(),
             on_change,
+            on_user_pan,
             on_select_row,
             on_scroll_y,
         };

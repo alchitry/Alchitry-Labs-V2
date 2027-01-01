@@ -8,8 +8,8 @@ use std::{
 };
 
 use alchitry_waveform::{
-    BitState, EnumStateTable, LoadedWaveform, SignalRole, SignalValueKind, Transition, ValueRadix,
-    WaveSignal, format_time_ps,
+    BitState, EnumStateTable, LoadedWaveform, SignalRole, SignalValueKind, ValueRadix, WaveSignal,
+    WaveTransitions, WaveTransitionsWeak, format_time_ps,
 };
 use gpui_kit::{component::ActiveTheme, *};
 
@@ -18,12 +18,17 @@ use crate::ui::waveform_graph::{
     shape_cached_label,
 };
 
-const MAX_CACHED_WAVEFORM_ROWS: usize = 256;
+const MAX_CACHED_WAVEFORM_ROWS: usize = 512;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct WaveformRowCacheKey {
-    signal_ptr: usize,
+    transitions_ptr: usize,
     transitions_len: usize,
+    transitions_first_ps: u64,
+    transitions_last_ps: u64,
+    bit_index: Option<u32>,
+    is_clock: bool,
+    bits: u32,
     radix_key: u8,
     signed: bool,
     enum_table_ptr: usize,
@@ -32,7 +37,6 @@ struct WaveformRowCacheKey {
     view_end_bits: u64,
     duration_ps: u64,
     origin_x_bits: u32,
-    row_y_bits: u32,
     width_bits: u32,
     row_h_bits: u32,
     color_bits: [u32; 4],
@@ -42,36 +46,45 @@ struct WaveformRowCacheKey {
     font_family_hash: u64,
 }
 
-#[derive(Clone)]
 struct CachedWaveformRow {
-    signal: Weak<WaveSignal>,
+    transitions: WaveTransitionsWeak,
     enum_table: Option<Weak<EnumStateTable>>,
-    quads: Vec<(Bounds<Pixels>, Hsla)>,
-    paths: Vec<(Path, Hsla)>,
+    cached_origin_y: f32,
+    quads: Vec<PaintQuad>,
     labels: Vec<(f32, f32, ShapedLine)>,
 }
 
 impl CachedWaveformRow {
-    fn new(signal: &Arc<WaveSignal>, enum_table: Option<&Arc<EnumStateTable>>) -> Self {
+    fn new(
+        transitions: &WaveTransitions,
+        enum_table: Option<&Arc<EnumStateTable>>,
+        cached_origin_y: f32,
+    ) -> Self {
         Self {
-            signal: Arc::downgrade(signal),
+            transitions: transitions.downgrade(),
             enum_table: enum_table.map(Arc::downgrade),
+            cached_origin_y,
             quads: Vec::new(),
-            paths: Vec::new(),
             labels: Vec::new(),
         }
     }
 
+    #[inline]
+    fn push_fill(&mut self, bounds: Bounds<Pixels>, color: Hsla) {
+        self.quads.push(fill(bounds, color));
+    }
+
+    #[inline]
+    fn push_quad(&mut self, q: PaintQuad) {
+        self.quads.push(q);
+    }
+
     fn matches_identity(
         &self,
-        signal: &Arc<WaveSignal>,
+        transitions: &WaveTransitions,
         enum_table: Option<&Arc<EnumStateTable>>,
     ) -> bool {
-        let signal_matches = self
-            .signal
-            .upgrade()
-            .is_some_and(|cached| Arc::ptr_eq(&cached, signal));
-        if !signal_matches {
+        if !transitions.matches_weak(&self.transitions) {
             return false;
         }
         match (&self.enum_table, enum_table) {
@@ -83,22 +96,39 @@ impl CachedWaveformRow {
         }
     }
 
-    fn paint(&self, window: &mut Window, cx: &mut App) {
-        for &(bounds, color) in &self.quads {
-            window.paint_quad(fill(bounds, color));
-        }
-        for (path, color) in &self.paths {
-            window.paint_path(path.clone(), *color);
-        }
-        for (center_x, text_y, shaped) in &self.labels {
-            let _ = shaped.paint(
-                point(px(*center_x), px(*text_y)),
-                px(14.0),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+    fn paint(&self, current_origin_y: f32, window: &mut Window, cx: &mut App) {
+        let dy = current_origin_y - self.cached_origin_y;
+        if dy.abs() < 1e-4 {
+            for q in &self.quads {
+                window.paint_quad(q.clone());
+            }
+            for (center_x, text_y, shaped) in &self.labels {
+                let _ = shaped.paint(
+                    point(px(*center_x), px(*text_y)),
+                    px(14.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+        } else {
+            let dy_px = px(dy);
+            for q in &self.quads {
+                let mut shifted = q.clone();
+                shifted.bounds.origin.y += dy_px;
+                window.paint_quad(shifted);
+            }
+            for (center_x, text_y, shaped) in &self.labels {
+                let _ = shaped.paint(
+                    point(px(*center_x), px(*text_y + dy)),
+                    px(14.0),
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
         }
     }
 }
@@ -132,7 +162,7 @@ fn hash_font_family(family: &SharedString) -> u64 {
     hasher.finish()
 }
 
-use super::state::{SimulationModel, VisibleRow, WaveformViewport};
+use super::state::{SimulationModel, VisibleRow, WaveformTimeWindow};
 
 pub(crate) const RULER_HEIGHT_PX: f32 = 28.0;
 pub(crate) const ROW_HEIGHT_PX: f32 = 26.0;
@@ -239,7 +269,13 @@ impl Element for WaveformCanvas {
             return;
         }
 
-        let viewport = self.simulation.borrow().viewport.clone();
+        let (viewport, selected_signal_id) = {
+            let sim = self.simulation.borrow();
+            (
+                sim.viewport.time_window(),
+                sim.viewport.selected_signal_id.clone(),
+            )
+        };
         let (theme, mono_font) = {
             let t = cx.theme();
             (
@@ -275,7 +311,7 @@ impl Element for WaveformCanvas {
             |window| {
                 paint_ruler(
                     ruler_bounds,
-                    &viewport,
+                    viewport,
                     &mono_font,
                     theme.muted_foreground,
                     theme.border,
@@ -323,7 +359,7 @@ impl Element for WaveformCanvas {
                         }
                         VisibleRow::Signal { signal, .. } => {
                             let is_selected =
-                                viewport.selected_signal_id.as_deref() == Some(signal.id.as_str());
+                                selected_signal_id.as_deref() == Some(signal.id.as_str());
                             if is_selected {
                                 window.paint_quad(fill(row_bounds, theme.primary.alpha(0.10)));
                             } else if row_idx % 2 == 1 {
@@ -336,7 +372,7 @@ impl Element for WaveformCanvas {
                 // 2. Subtle clock rising-edge vertical gridlines
                 paint_clock_gridlines(
                     body_bounds,
-                    &viewport,
+                    viewport,
                     &self.wave.clock_rising_edges_ps,
                     theme.border.alpha(0.28),
                     window,
@@ -392,11 +428,12 @@ impl Element for WaveformCanvas {
                     paint_signal_row_with_palette(
                         row_bounds,
                         signal,
+                        None,
                         *radix,
                         signal.signed,
                         enum_table.as_ref(),
                         *numeric_range,
-                        &viewport,
+                        viewport,
                         stroke_color,
                         &mono_font,
                         theme,
@@ -667,8 +704,9 @@ impl WaveformCanvas {
                         && let Some(VisibleRow::Signal { signal, .. }) = rows.get(row_idx as usize)
                     {
                         model.viewport.selected_signal_id = Some(signal.id.clone());
+                        let tw = model.viewport.time_window();
                         if let Some(snapped) =
-                            snap_to_nearest_edge(signal, &model.viewport, local_x, width_px, 7.0)
+                            snap_to_nearest_edge(signal, tw, local_x, width_px, 7.0)
                         {
                             clicked_ps = snapped;
                         }
@@ -689,15 +727,13 @@ impl WaveformCanvas {
 
 pub(crate) fn snap_to_nearest_edge(
     signal: &WaveSignal,
-    viewport: &WaveformViewport,
+    viewport: WaveformTimeWindow,
     click_x: f32,
     width_px: f32,
     threshold_px: f32,
 ) -> Option<u64> {
     let raw_ps = viewport.x_to_time_ps(click_x, width_px);
-    let idx = signal
-        .transitions
-        .partition_point(|transition| transition.time_ps < raw_ps);
+    let idx = signal.transitions.partition_point_time_lt(raw_ps);
     let mut best: Option<(f32, u64)> = None;
     for candidate_idx in [idx.checked_sub(1), Some(idx)].into_iter().flatten() {
         if let Some(t) = signal.transitions.get(candidate_idx) {
@@ -706,6 +742,30 @@ pub(crate) fn snap_to_nearest_edge(
             if dist <= threshold_px && best.is_none_or(|(best_dist, _)| dist < best_dist) {
                 best = Some((dist, t.time_ps));
             }
+        }
+    }
+    best.map(|(_, t)| t)
+}
+
+pub(crate) fn snap_to_nearest_bit_edge(
+    signal: &WaveSignal,
+    bit_index: u32,
+    viewport: WaveformTimeWindow,
+    click_x: f32,
+    width_px: f32,
+    threshold_px: f32,
+) -> Option<u64> {
+    let raw_ps = viewport.x_to_time_ps(click_x, width_px);
+    let candidates = [
+        signal.prev_bit_edge(raw_ps.saturating_add(1), bit_index),
+        signal.next_bit_edge(raw_ps, bit_index),
+    ];
+    let mut best: Option<(f32, u64)> = None;
+    for edge_ps in candidates.into_iter().flatten() {
+        let x = viewport.time_to_x(edge_ps as f64, width_px);
+        let dist = (x - click_x).abs();
+        if dist <= threshold_px && best.is_none_or(|(best_dist, _)| dist < best_dist) {
+            best = Some((dist, edge_ps));
         }
     }
     best.map(|(_, t)| t)
@@ -723,7 +783,7 @@ pub(crate) fn signal_color_palette(signal: &WaveSignal, theme: WaveformPalette) 
 
 pub(crate) fn paint_ruler(
     bounds: Bounds<Pixels>,
-    viewport: &WaveformViewport,
+    viewport: WaveformTimeWindow,
     mono_font: &Font,
     text_color: Hsla,
     tick_color: Hsla,
@@ -750,7 +810,7 @@ pub(crate) fn paint_ruler(
 
 fn paint_clock_gridlines(
     body_bounds: Bounds<Pixels>,
-    viewport: &WaveformViewport,
+    viewport: WaveformTimeWindow,
     rising_edges_ps: &[u64],
     color: Hsla,
     window: &mut Window,
@@ -789,38 +849,56 @@ fn paint_clock_gridlines(
 pub(crate) fn paint_signal_row_with_palette(
     row_bounds: Bounds<Pixels>,
     signal: &Arc<WaveSignal>,
+    bit_index: Option<u32>,
     radix: ValueRadix,
     signed: bool,
     enum_table: Option<&Arc<EnumStateTable>>,
     cached_numeric_range: Option<(f64, f64)>,
-    viewport: &WaveformViewport,
+    viewport: WaveformTimeWindow,
     color: Hsla,
     mono_font: &Font,
     theme: WaveformPalette,
     window: &mut Window,
     cx: &mut App,
 ) {
-    if signal.transitions.is_empty() {
+    let transitions = &signal.transitions;
+    if transitions.is_empty() {
         return;
     }
 
-    let analog_range_bits = if radix == ValueRadix::Analog {
+    let origin_y = f32::from(row_bounds.origin.y);
+    let effective_radix = if bit_index.is_some() {
+        ValueRadix::Binary
+    } else {
+        radix
+    };
+    let effective_enum = if bit_index.is_some() {
+        None
+    } else {
+        enum_table
+    };
+    let analog_range_bits = if bit_index.is_none() && effective_radix == ValueRadix::Analog {
         cached_numeric_range.map(|(lo, hi)| (lo.to_bits(), hi.to_bits()))
     } else {
         None
     };
+
     let cache_key = WaveformRowCacheKey {
-        signal_ptr: Arc::as_ptr(signal) as usize,
-        transitions_len: signal.transitions.len(),
-        radix_key: radix_key(radix),
+        transitions_ptr: transitions.identity_ptr(),
+        transitions_len: transitions.len(),
+        transitions_first_ps: transitions.first().map_or(0, |t| t.time_ps),
+        transitions_last_ps: transitions.last().map_or(0, |t| t.time_ps),
+        bit_index,
+        is_clock: signal.is_clock && bit_index.is_none(),
+        bits: if bit_index.is_some() { 1 } else { signal.bits },
+        radix_key: radix_key(effective_radix),
         signed,
-        enum_table_ptr: enum_table.map_or(0, |t| Arc::as_ptr(t) as usize),
+        enum_table_ptr: effective_enum.map_or(0, |t| Arc::as_ptr(t) as usize),
         analog_range_bits,
         view_start_bits: viewport.view_start_ps.to_bits(),
         view_end_bits: viewport.view_end_ps.to_bits(),
         duration_ps: viewport.duration_ps,
         origin_x_bits: f32::from(row_bounds.origin.x).to_bits(),
-        row_y_bits: f32::from(row_bounds.origin.y).to_bits(),
         width_bits: f32::from(row_bounds.size.width).to_bits(),
         row_h_bits: f32::from(row_bounds.size.height).to_bits(),
         color_bits: hsla_bits(color),
@@ -830,15 +908,17 @@ pub(crate) fn paint_signal_row_with_palette(
         font_family_hash: hash_font_family(&mono_font.family),
     };
 
-    let cached = WAVEFORM_ROW_CACHE.with(|cache| {
-        cache
-            .borrow()
-            .get(&cache_key)
-            .filter(|entry| entry.matches_identity(signal, enum_table))
-            .cloned()
+    let painted_from_cache = WAVEFORM_ROW_CACHE.with(|cache| {
+        let map = cache.borrow();
+        if let Some(entry) = map.get(&cache_key)
+            && entry.matches_identity(transitions, effective_enum)
+        {
+            entry.paint(origin_y, window, cx);
+            return true;
+        }
+        false
     });
-    if let Some(row) = cached {
-        row.paint(window, cx);
+    if painted_from_cache {
         return;
     }
 
@@ -849,37 +929,39 @@ pub(crate) fn paint_signal_row_with_palette(
         .clamp(0.0, viewport.duration_ps as f64) as u64;
 
     // Find the first transition active at or before `view_start_ps`.
-    let first_after_start = signal
-        .transitions
-        .partition_point(|t| t.time_ps <= start_ps);
+    let first_after_start = transitions.partition_point_time_le(start_ps);
     let start_idx = first_after_start.saturating_sub(1);
-    let end_idx = signal
-        .transitions
-        .partition_point(|t| t.time_ps <= end_ps)
-        .min(signal.transitions.len());
+    let end_idx = transitions
+        .partition_point_time_le(end_ps)
+        .min(transitions.len())
+        .max((start_idx + 1).min(transitions.len()));
 
-    if start_idx >= signal.transitions.len() {
+    if start_idx >= end_idx {
         return;
     }
-    let slice = &signal.transitions[start_idx..end_idx.max(start_idx + 1)];
 
-    let mut built = CachedWaveformRow::new(signal, enum_table);
-    let render_as_enum_bus = radix == ValueRadix::Enum && enum_table.is_some();
-    if signal.bits <= 1 && !render_as_enum_bus {
+    let mut built = CachedWaveformRow::new(transitions, effective_enum, origin_y);
+    let render_as_enum_bus =
+        bit_index.is_none() && effective_radix == ValueRadix::Enum && effective_enum.is_some();
+    if bit_index.is_some() || (signal.bits <= 1 && !render_as_enum_bus) {
         build_single_bit_trace(
             row_bounds,
-            slice,
-            signal.is_clock,
+            transitions,
+            start_idx,
+            end_idx,
+            bit_index,
+            signal.is_clock && bit_index.is_none(),
             viewport,
             color,
             theme,
             &mut built,
         );
-    } else if radix == ValueRadix::Analog {
+    } else if effective_radix == ValueRadix::Analog {
         build_analog_trace(
             row_bounds,
             signal,
-            slice,
+            start_idx,
+            end_idx,
             signed,
             cached_numeric_range,
             viewport,
@@ -890,10 +972,12 @@ pub(crate) fn paint_signal_row_with_palette(
     } else {
         build_bus_trace(
             row_bounds,
-            slice,
-            radix,
+            transitions,
+            start_idx,
+            end_idx,
+            effective_radix,
             signed,
-            enum_table.map(Arc::as_ref),
+            effective_enum.map(Arc::as_ref),
             viewport,
             color,
             mono_font,
@@ -903,12 +987,12 @@ pub(crate) fn paint_signal_row_with_palette(
         );
     }
 
-    built.paint(window, cx);
+    built.paint(origin_y, window, cx);
     WAVEFORM_ROW_CACHE.with(|cache| {
         let mut map = cache.borrow_mut();
         if map.len() >= MAX_CACHED_WAVEFORM_ROWS {
             // Reclaim dropped waveforms first before falling back to a full clear.
-            map.retain(|_, entry| entry.signal.strong_count() > 0);
+            map.retain(|_, entry| entry.transitions.strong_count() > 0);
             if map.len() >= MAX_CACHED_WAVEFORM_ROWS {
                 map.clear();
             }
@@ -917,40 +1001,66 @@ pub(crate) fn paint_signal_row_with_palette(
     });
 }
 
+#[inline]
 fn segment_x_span(
-    slice: &[Transition],
+    transitions: &WaveTransitions,
     idx: usize,
-    viewport: &WaveformViewport,
+    end_idx: usize,
+    viewport: WaveformTimeWindow,
     width_px: f32,
 ) -> (f32, f32) {
-    let t0 = slice[idx].time_ps as f64;
-    let t1 = slice
-        .get(idx + 1)
-        .map(|next| next.time_ps as f64)
-        .unwrap_or(viewport.duration_ps as f64);
+    let t0 = transitions.get(idx).map_or(0, |t| t.time_ps) as f64;
+    let t1 = if idx + 1 < end_idx {
+        transitions
+            .get(idx + 1)
+            .map_or(viewport.duration_ps, |t| t.time_ps) as f64
+    } else {
+        viewport.duration_ps as f64
+    };
     let x0 = viewport.time_to_x(t0, width_px).clamp(0.0, width_px);
     let x1 = viewport.time_to_x(t1, width_px).clamp(0.0, width_px);
     (x0, x1)
 }
 
 /// Advances `j` past a contiguous burst of dense sub-pixel transitions whose
-/// individual widths are `< break_width_px`, using binary search (`partition_point`)
+/// individual widths are `< break_width_px`, using binary search (`partition_point_time_from`)
 /// to jump across pixel buckets in O(log N) when thousands of transitions fall
 /// within the visible window.
 fn advance_dense_burst(
-    slice: &[Transition],
+    transitions: &WaveTransitions,
     start_j: usize,
+    end_idx: usize,
     initial_end_x: f32,
     break_width_px: f32,
-    viewport: &WaveformViewport,
+    viewport: WaveformTimeWindow,
     width_px: f32,
 ) -> (usize, f32) {
     let mut j = start_j;
     let mut band_end = initial_end_x;
     let bucket_px = (break_width_px * 0.8).max(1.5);
 
-    while j < slice.len() {
-        let (nx0, nx1) = segment_x_span(slice, j, viewport, width_px);
+    // Leapfrog contiguous dense super-blocks/blocks/subchunks in O(1) via precomputed
+    // `max_gap_ps` summaries before fine-grained pixel-bucket stepping.
+    let break_span_ps = ((f64::from(break_width_px) / f64::from(width_px.max(1.0)))
+        * viewport.visible_span_ps())
+    .floor()
+    .max(0.0) as u64;
+    let safe_max_gap_ps = break_span_ps.saturating_sub(1);
+    if safe_max_gap_ps > 0 && j + 1 < end_idx {
+        let jumped = transitions.advance_dense_index(j, end_idx, safe_max_gap_ps);
+        if jumped > j {
+            if let Some(t) = transitions.get(jumped) {
+                let x = viewport
+                    .time_to_x(t.time_ps as f64, width_px)
+                    .clamp(0.0, width_px);
+                band_end = band_end.max(x);
+            }
+            j = jumped;
+        }
+    }
+
+    while j < end_idx {
+        let (nx0, nx1) = segment_x_span(transitions, j, end_idx, viewport, width_px);
         if nx1 - nx0 >= break_width_px {
             break;
         }
@@ -959,13 +1069,17 @@ fn advance_dense_burst(
         // If many transitions remain and the next pixel bucket contains multiple
         // transitions, jump directly to the last transition in that bucket:
         // none of the skipped transitions can be wider than `bucket_px < break_width_px`.
-        if j + 8 < slice.len() {
+        if j + 8 < end_idx {
             let bucket_end_x = (nx0 + bucket_px).min(width_px);
             let bucket_end_ps = viewport.x_to_time_ps(bucket_end_x, width_px);
-            let rel_end = slice[j + 1..].partition_point(|t| t.time_ps <= bucket_end_ps);
+            let next_after_bucket = transitions
+                .partition_point_time_from(j + 1, bucket_end_ps, true)
+                .min(end_idx);
+            let rel_end = next_after_bucket.saturating_sub(j + 1);
             if rel_end >= 2 {
                 let last_in_bucket = j + rel_end;
-                let (bx0, _) = segment_x_span(slice, last_in_bucket, viewport, width_px);
+                let (bx0, _) =
+                    segment_x_span(transitions, last_in_bucket, end_idx, viewport, width_px);
                 // Guard against `x_to_time_ps` rounding up past `break_width_px`
                 // at high zoom (~1-3 px/ps) with same-timestamp transitions.
                 if bx0 - nx0 < break_width_px {
@@ -981,11 +1095,126 @@ fn advance_dense_burst(
     (j, band_end)
 }
 
+#[inline]
+fn extract_bit_state(value: &SignalValueKind, bit_index: Option<u32>) -> BitState {
+    match bit_index {
+        Some(pos) => value.bit_at(pos as usize).unwrap_or(BitState::X),
+        None => value.bit_at(0).unwrap_or(BitState::X),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_single_bit_span(
+    bit: BitState,
+    x0: f32,
+    x1: f32,
+    origin_x: f32,
+    y_hi: f32,
+    y_lo: f32,
+    y_mid: f32,
+    line_w: f32,
+    is_clock: bool,
+    color: Hsla,
+    theme: WaveformPalette,
+    prev_y: &mut Option<f32>,
+    out: &mut CachedWaveformRow,
+) {
+    if x1 <= x0 {
+        return;
+    }
+    let half_w = line_w * 0.5;
+    match bit {
+        BitState::Zero => {
+            if *prev_y == Some(y_hi) {
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + x0 - half_w), px(y_hi - half_w)),
+                        size(px(line_w), px((y_lo - y_hi) + line_w)),
+                    ),
+                    color,
+                );
+            }
+            out.push_fill(
+                Bounds::new(
+                    point(px(origin_x + x0), px(y_lo - half_w)),
+                    size(px(x1 - x0), px(line_w)),
+                ),
+                color,
+            );
+            *prev_y = Some(y_lo);
+        }
+        BitState::One => {
+            if !is_clock {
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + x0), px(y_hi)),
+                        size(px(x1 - x0), px(y_lo - y_hi)),
+                    ),
+                    color.alpha(0.13),
+                );
+            }
+            if *prev_y == Some(y_lo) {
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + x0 - half_w), px(y_hi - half_w)),
+                        size(px(line_w), px((y_lo - y_hi) + line_w)),
+                    ),
+                    color,
+                );
+            }
+            out.push_fill(
+                Bounds::new(
+                    point(px(origin_x + x0), px(y_hi - half_w)),
+                    size(px(x1 - x0), px(line_w)),
+                ),
+                color,
+            );
+            *prev_y = Some(y_hi);
+        }
+        BitState::X => {
+            out.push_fill(
+                Bounds::new(
+                    point(px(origin_x + x0), px(y_hi)),
+                    size(px(x1 - x0), px(y_lo - y_hi)),
+                ),
+                theme.danger.alpha(0.28),
+            );
+            out.push_fill(
+                Bounds::new(
+                    point(px(origin_x + x0), px(y_mid - 0.6)),
+                    size(px(x1 - x0), px(1.2)),
+                ),
+                theme.danger,
+            );
+            *prev_y = None;
+        }
+        BitState::Z => {
+            let mut dash_x = x0;
+            while dash_x < x1 {
+                let dash_w = (x1 - dash_x).min(5.0);
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + dash_x), px(y_mid - 0.6)),
+                        size(px(dash_w), px(1.2)),
+                    ),
+                    theme.warning.alpha(0.75),
+                );
+                dash_x += 8.0;
+            }
+            *prev_y = None;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_single_bit_trace(
     row_bounds: Bounds<Pixels>,
-    slice: &[Transition],
+    transitions: &WaveTransitions,
+    start_idx: usize,
+    end_idx: usize,
+    bit_index: Option<u32>,
     is_clock: bool,
-    viewport: &WaveformViewport,
+    viewport: WaveformTimeWindow,
     color: Hsla,
     theme: WaveformPalette,
     out: &mut CachedWaveformRow,
@@ -997,22 +1226,212 @@ fn build_single_bit_trace(
     let y_hi = origin_y + 5.0;
     let y_lo = origin_y + row_h - 5.0;
     let y_mid = (y_hi + y_lo) * 0.5;
+    let line_w = if is_clock { 1.1 } else { 1.5 };
 
-    let mut stroke = PathBuilder::stroke(px(if is_clock { 1.1 } else { 1.5 }));
-    let mut has_stroke = false;
+    let visible_len = end_idx.saturating_sub(start_idx);
+    let max_segments = (width_px.ceil() as usize).saturating_mul(2).max(64);
+
+    // Dense bit-sliced view over a multi-bit parent bus: use per-column O(1)
+    // `TransitionRangeSummary::summarize_bit` so quiet MSBs render as crisp flat
+    // spans while toggling LSBs render as coalesced activity bands in O(width_px).
+    if let Some(bit_pos) = bit_index
+        && visible_len > max_segments
+    {
+        let col_step = 2.0_f32;
+        let cols = ((width_px / col_step).ceil() as usize).max(32);
+        let t_init = viewport.x_to_time_ps(0.0, width_px);
+        let after_init = transitions
+            .partition_point_time_from(start_idx, t_init, true)
+            .min(end_idx);
+        let mut cur_idx = after_init.saturating_sub(1).max(start_idx);
+        let mut prev_y: Option<f32> = None;
+        let mut run_state: Option<(BitState, f32, f32)> = None;
+        let mut band_span: Option<(f32, f32)> = None;
+
+        let flush_run = |run: &mut Option<(BitState, f32, f32)>,
+                         prev_y: &mut Option<f32>,
+                         out: &mut CachedWaveformRow| {
+            if let Some((bit, rx0, rx1)) = run.take() {
+                emit_single_bit_span(
+                    bit, rx0, rx1, origin_x, y_hi, y_lo, y_mid, line_w, is_clock, color, theme,
+                    prev_y, out,
+                );
+            }
+        };
+        let flush_band = |band: &mut Option<(f32, f32)>,
+                          prev_y: &mut Option<f32>,
+                          out: &mut CachedWaveformRow| {
+            if let Some((bx0, bx1)) = band.take() {
+                let raw_w = (bx1 - bx0).max(0.0);
+                let draw_w = raw_w.max(2.0).min(width_px);
+                let draw_x = bx0.min((width_px - draw_w).max(0.0));
+                let alpha = if raw_w < 3.0 { 0.65 } else { 0.30 };
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + draw_x), px(y_hi)),
+                        size(px(draw_w), px(y_lo - y_hi)),
+                    ),
+                    color.alpha(alpha),
+                );
+                *prev_y = None;
+            }
+        };
+
+        for col in 0..cols {
+            let x0 = col as f32 * col_step;
+            let x1 = ((col + 1) as f32 * col_step).min(width_px);
+            if x1 <= x0 {
+                break;
+            }
+            let t1 = viewport.x_to_time_ps(x1, width_px);
+            let col_end = transitions
+                .partition_point_time_from(cur_idx + 1, t1, false)
+                .min(end_idx)
+                .max((cur_idx + 1).min(end_idx));
+
+            let col_bit = transitions
+                .summarize_index_range(cur_idx, col_end)
+                .and_then(|s| s.summarize_bit(bit_pos))
+                .unwrap_or_else(|| {
+                    // Fallback for >64-bit or 4-state buses: bounded stride check.
+                    let len = col_end - cur_idx;
+                    let step = if len <= 32 { 1 } else { (len / 32).max(1) };
+                    let first = transitions
+                        .get(cur_idx)
+                        .map_or(BitState::X, |t| extract_bit_state(&t.value, Some(bit_pos)));
+                    let mut idx = cur_idx + step;
+                    while idx < col_end {
+                        let b = transitions
+                            .get(idx)
+                            .map_or(BitState::X, |t| extract_bit_state(&t.value, Some(bit_pos)));
+                        if b != first {
+                            return None;
+                        }
+                        idx += step;
+                    }
+                    let last = transitions
+                        .get(col_end - 1)
+                        .map_or(BitState::X, |t| extract_bit_state(&t.value, Some(bit_pos)));
+                    if last != first { None } else { Some(first) }
+                });
+
+            // Advance cur_idx so the next column begins at the transition active at `t1`.
+            if col_end < end_idx && transitions.get(col_end).is_some_and(|t| t.time_ps == t1) {
+                cur_idx = col_end;
+            } else {
+                cur_idx = col_end.saturating_sub(1).max(start_idx);
+            }
+
+            match col_bit {
+                Some(bit) => {
+                    flush_band(&mut band_span, &mut prev_y, out);
+                    match &mut run_state {
+                        Some((rbit, _, rx1)) if *rbit == bit => *rx1 = x1,
+                        _ => {
+                            flush_run(&mut run_state, &mut prev_y, out);
+                            run_state = Some((bit, x0, x1));
+                        }
+                    }
+                }
+                None => {
+                    flush_run(&mut run_state, &mut prev_y, out);
+                    match &mut band_span {
+                        Some((_, bx1)) => *bx1 = x1,
+                        None => band_span = Some((x0, x1)),
+                    }
+                }
+            }
+        }
+        flush_run(&mut run_state, &mut prev_y, out);
+        flush_band(&mut band_span, &mut prev_y, out);
+        return;
+    }
+
     let mut prev_y: Option<f32> = None;
+    let mut i = start_idx;
 
-    let mut i = 0usize;
-    while i < slice.len() {
-        let (x0, mut x1) = segment_x_span(slice, i, viewport, width_px);
+    // Sparse bit-sliced view: coalesce consecutive parent transitions where the
+    // selected bit did not change (so MSBs stay flat across LSB transitions), and
+    // collapse dense `< 2px` bit-toggle runs into a single activity band.
+    if let Some(bit_pos) = bit_index {
+        let mut band_span: Option<(f32, f32)> = None;
+        let flush_sparse_band = |band: &mut Option<(f32, f32)>,
+                                 prev_y: &mut Option<f32>,
+                                 out: &mut CachedWaveformRow| {
+            if let Some((bx0, bx1)) = band.take() {
+                let raw_w = (bx1 - bx0).max(0.0);
+                let draw_w = raw_w.max(2.0).min(width_px);
+                let draw_x = bx0.min((width_px - draw_w).max(0.0));
+                let alpha = if raw_w < 3.0 { 0.65 } else { 0.30 };
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + draw_x), px(y_hi)),
+                        size(px(draw_w), px(y_lo - y_hi)),
+                    ),
+                    color.alpha(alpha),
+                );
+                *prev_y = None;
+            }
+        };
+        while i < end_idx {
+            let Some(first_t) = transitions.get(i) else {
+                break;
+            };
+            let bit = extract_bit_state(&first_t.value, Some(bit_pos));
+            let (x0, mut x1) = segment_x_span(transitions, i, end_idx, viewport, width_px);
+            let mut next_i = i + 1;
+            while next_i < end_idx {
+                let Some(nt) = transitions.get(next_i) else {
+                    break;
+                };
+                if extract_bit_state(&nt.value, Some(bit_pos)) != bit {
+                    break;
+                }
+                let (_, nx1) = segment_x_span(transitions, next_i, end_idx, viewport, width_px);
+                x1 = nx1;
+                next_i += 1;
+            }
+            let seg_w = x1 - x0;
+            if seg_w < 2.0 && (next_i < end_idx || (i > start_idx && seg_w > 0.0)) {
+                match &mut band_span {
+                    Some((_, bx1)) => *bx1 = bx1.max(x1),
+                    None => band_span = Some((x0, x1)),
+                }
+            } else if x1 > x0 {
+                flush_sparse_band(&mut band_span, &mut prev_y, out);
+                emit_single_bit_span(
+                    bit,
+                    x0,
+                    x1,
+                    origin_x,
+                    y_hi,
+                    y_lo,
+                    y_mid,
+                    line_w,
+                    is_clock,
+                    color,
+                    theme,
+                    &mut prev_y,
+                    out,
+                );
+            }
+            i = next_i;
+        }
+        flush_sparse_band(&mut band_span, &mut prev_y, out);
+        return;
+    }
+
+    while i < end_idx {
+        let (x0, x1) = segment_x_span(transitions, i, end_idx, viewport, width_px);
         let seg_w = x1 - x0;
 
         // Collapse ultra-dense or sub-pixel transitions (< 2px per segment,
         // including short UART/pin pulses in multi-second captures) into a
         // guaranteed-visible activity marker/band so pin changes never vanish.
-        if seg_w < 2.0 && (i + 1 < slice.len() || (i > 0 && seg_w > 0.0)) {
+        if seg_w < 2.0 && (i + 1 < end_idx || (i > start_idx && seg_w > 0.0)) {
             let band_start = x0;
-            let (j, band_end) = advance_dense_burst(slice, i + 1, x1, 2.5, viewport, width_px);
+            let (j, band_end) =
+                advance_dense_burst(transitions, i + 1, end_idx, x1, 2.5, viewport, width_px);
             let raw_w = (band_end - band_start).max(0.0);
             let draw_w = raw_w.max(2.0).min(width_px);
             let draw_x = band_start.min((width_px - draw_w).max(0.0));
@@ -1023,13 +1442,13 @@ fn build_single_bit_trace(
             } else {
                 0.30
             };
-            out.quads.push((
+            out.push_fill(
                 Bounds::new(
                     point(px(origin_x + draw_x), px(y_hi)),
                     size(px(draw_w), px(y_lo - y_hi)),
                 ),
                 color.alpha(alpha),
-            ));
+            );
             prev_y = None;
             i = j;
             continue;
@@ -1039,118 +1458,38 @@ fn build_single_bit_trace(
             continue;
         }
 
-        let bit = match &slice[i].value {
-            SignalValueKind::Bit(b) => *b,
-            SignalValueKind::Bits(s) => BitState::from_char(s.chars().last().unwrap_or('x')),
-            _ => BitState::X,
-        };
-        x1 = x1.max(x0);
-
-        match bit {
-            BitState::Zero => {
-                if let Some(py) = prev_y {
-                    stroke.line_to(point(px(origin_x + x0), px(y_lo)));
-                    let _ = py;
-                } else {
-                    stroke.move_to(point(px(origin_x + x0), px(y_lo)));
-                }
-                stroke.line_to(point(px(origin_x + x1), px(y_lo)));
-                has_stroke = true;
-                prev_y = Some(y_lo);
-            }
-            BitState::One => {
-                if !is_clock {
-                    out.quads.push((
-                        Bounds::new(
-                            point(px(origin_x + x0), px(y_hi)),
-                            size(px(x1 - x0), px(y_lo - y_hi)),
-                        ),
-                        color.alpha(0.13),
-                    ));
-                }
-                if prev_y.is_some() {
-                    stroke.line_to(point(px(origin_x + x0), px(y_hi)));
-                } else {
-                    stroke.move_to(point(px(origin_x + x0), px(y_hi)));
-                }
-                stroke.line_to(point(px(origin_x + x1), px(y_hi)));
-                has_stroke = true;
-                prev_y = Some(y_hi);
-            }
-            BitState::X => {
-                out.quads.push((
-                    Bounds::new(
-                        point(px(origin_x + x0), px(y_hi)),
-                        size(px(x1 - x0), px(y_lo - y_hi)),
-                    ),
-                    theme.danger.alpha(0.28),
-                ));
-                out.quads.push((
-                    Bounds::new(
-                        point(px(origin_x + x0), px(y_mid)),
-                        size(px(x1 - x0), px(1.2)),
-                    ),
-                    theme.danger,
-                ));
-                prev_y = None;
-            }
-            BitState::Z => {
-                // Dashed centerline for high-Z
-                let mut dash_x = x0;
-                while dash_x < x1 {
-                    let dash_w = (x1 - dash_x).min(5.0);
-                    out.quads.push((
-                        Bounds::new(
-                            point(px(origin_x + dash_x), px(y_mid)),
-                            size(px(dash_w), px(1.2)),
-                        ),
-                        theme.warning.alpha(0.75),
-                    ));
-                    dash_x += 8.0;
-                }
-                prev_y = None;
-            }
-        }
+        let bit = transitions
+            .get(i)
+            .map_or(BitState::X, |t| extract_bit_state(&t.value, None));
+        emit_single_bit_span(
+            bit,
+            x0,
+            x1,
+            origin_x,
+            y_hi,
+            y_lo,
+            y_mid,
+            line_w,
+            is_clock,
+            color,
+            theme,
+            &mut prev_y,
+            out,
+        );
         i += 1;
-    }
-
-    if has_stroke && let Ok(path) = stroke.build() {
-        out.paths.push((path, color));
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn push_hex_capsule(
-    builder: &mut PathBuilder,
-    left_x: f32,
-    right_x: f32,
-    slope: f32,
-    y_top: f32,
-    y_mid: f32,
-    y_bot: f32,
-    close: bool,
-) {
-    builder.move_to(point(px(left_x), px(y_mid)));
-    builder.line_to(point(px(left_x + slope), px(y_top)));
-    builder.line_to(point(px(right_x - slope), px(y_top)));
-    builder.line_to(point(px(right_x), px(y_mid)));
-    builder.line_to(point(px(right_x - slope), px(y_bot)));
-    builder.line_to(point(px(left_x + slope), px(y_bot)));
-    if close {
-        builder.close();
-    } else {
-        builder.line_to(point(px(left_x), px(y_mid)));
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_bus_trace(
     row_bounds: Bounds<Pixels>,
-    slice: &[Transition],
+    transitions: &WaveTransitions,
+    start_idx: usize,
+    end_idx: usize,
     radix: ValueRadix,
     signed: bool,
     enum_table: Option<&EnumStateTable>,
-    viewport: &WaveformViewport,
+    viewport: WaveformTimeWindow,
     color: Hsla,
     mono_font: &Font,
     theme: WaveformPalette,
@@ -1164,53 +1503,36 @@ fn build_bus_trace(
     let y_top = origin_y + 4.0;
     let y_bot = origin_y + row_h - 4.0;
     let y_mid = (y_top + y_bot) * 0.5;
-
-    // Batch all bus capsule fills and outlines per row into at most 5 PathBuilders
-    // instead of building 2 separate path tessellations per segment.
-    let mut fill_normal = PathBuilder::fill();
-    let mut has_fill_normal = false;
-    let mut fill_enum = PathBuilder::fill();
-    let mut has_fill_enum = false;
-    let mut fill_x = PathBuilder::fill();
-    let mut has_fill_x = false;
-    let mut outline_normal = PathBuilder::stroke(px(1.2));
-    let mut has_outline_normal = false;
-    let mut outline_x = PathBuilder::stroke(px(1.2));
-    let mut has_outline_x = false;
-
+    let capsule_h = (y_bot - y_top).max(2.0);
     let normal_text_color = theme.foreground.alpha(0.92);
 
-    let mut i = 0usize;
-    while i < slice.len() {
-        let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
+    let mut i = start_idx;
+    while i < end_idx {
+        let (x0, x1) = segment_x_span(transitions, i, end_idx, viewport, width_px);
         let seg_w = x1 - x0;
 
         // Coalesce ultra-dense or sub-pixel bus transitions (< 4.5 px, including
         // zero-pixel bursts in multi-second traces) into a visible activity band.
-        if seg_w < 4.5 && (i + 1 < slice.len() || (i > 0 && seg_w > 0.0)) {
+        if seg_w < 4.5 && (i + 1 < end_idx || (i > start_idx && seg_w > 0.0)) {
             let band_start = x0;
-            let (j, band_end) = advance_dense_burst(slice, i + 1, x1, 5.0, viewport, width_px);
-            let burst_len = j - i;
-            // Check for X values accurately on small bursts and with bounded sampling on huge bursts.
-            let any_x = if burst_len <= 64 {
-                slice[i..j].iter().any(|t| t.value.has_x())
-            } else {
-                let stride = (burst_len / 64).max(1);
-                slice[i..j].iter().step_by(stride).any(|t| t.value.has_x())
-                    || slice[j - 1].value.has_x()
-            };
+            let (j, band_end) =
+                advance_dense_burst(transitions, i + 1, end_idx, x1, 5.0, viewport, width_px);
+            // Exact O(1) hierarchical X-value detection across the entire burst.
+            let any_x = transitions
+                .summarize_index_range(i, j)
+                .is_some_and(|s| s.has_x);
             let raw_w = (band_end - band_start).max(0.0);
             let draw_w = raw_w.max(2.0).min(width_px);
             let draw_x = band_start.min((width_px - draw_w).max(0.0));
             let band_color = if any_x { theme.danger } else { color };
             let alpha = if raw_w < 3.0 { 0.65 } else { 0.28 };
-            out.quads.push((
+            out.push_fill(
                 Bounds::new(
                     point(px(origin_x + draw_x), px(y_top)),
-                    size(px(draw_w), px(y_bot - y_top)),
+                    size(px(draw_w), px(capsule_h)),
                 ),
                 band_color.alpha(alpha),
-            ));
+            );
             i = j;
             continue;
         }
@@ -1219,18 +1541,21 @@ fn build_bus_trace(
             continue;
         }
 
-        let value = &slice[i].value;
+        let Some(transition) = transitions.get(i) else {
+            break;
+        };
+        let value = &transition.value;
         if value.is_all_z() {
             let mut dash_x = x0;
             while dash_x < x1 {
                 let dash_w = (x1 - dash_x).min(5.0);
-                out.quads.push((
+                out.push_fill(
                     Bounds::new(
                         point(px(origin_x + dash_x), px(y_mid)),
                         size(px(dash_w), px(1.25)),
                     ),
                     theme.warning.alpha(0.8),
-                ));
+                );
                 dash_x += 8.0;
             }
             i += 1;
@@ -1240,74 +1565,29 @@ fn build_bus_trace(
         let has_x = value.has_x();
         let is_decoded_enum = radix == ValueRadix::Enum
             && enum_table.is_some_and(|table| table.decode_value(value).is_some());
-        let slope = 4.0_f32.min(seg_w * 0.35);
+        let radius = 4.0_f32.min(seg_w * 0.35);
         let left_x = origin_x + x0;
-        let right_x = origin_x + x1;
 
-        if has_x {
-            push_hex_capsule(
-                &mut fill_x,
-                left_x,
-                right_x,
-                slope,
-                y_top,
-                y_mid,
-                y_bot,
-                true,
-            );
-            has_fill_x = true;
-            push_hex_capsule(
-                &mut outline_x,
-                left_x,
-                right_x,
-                slope,
-                y_top,
-                y_mid,
-                y_bot,
-                false,
-            );
-            has_outline_x = true;
+        // Render each bus capsule as a single GPU-rounded, bordered quad — zero CPU
+        // Lyon path tessellation and 100% Y-translatable in WAVEFORM_ROW_CACHE.
+        let (fill_color, border_color) = if has_x {
+            (theme.danger.alpha(0.22), theme.danger.alpha(0.88))
+        } else if is_decoded_enum {
+            (color.alpha(0.16), color.alpha(0.88))
         } else {
-            if is_decoded_enum {
-                push_hex_capsule(
-                    &mut fill_enum,
-                    left_x,
-                    right_x,
-                    slope,
-                    y_top,
-                    y_mid,
-                    y_bot,
-                    true,
-                );
-                has_fill_enum = true;
-            } else {
-                push_hex_capsule(
-                    &mut fill_normal,
-                    left_x,
-                    right_x,
-                    slope,
-                    y_top,
-                    y_mid,
-                    y_bot,
-                    true,
-                );
-                has_fill_normal = true;
-            }
-            push_hex_capsule(
-                &mut outline_normal,
-                left_x,
-                right_x,
-                slope,
-                y_top,
-                y_mid,
-                y_bot,
-                false,
-            );
-            has_outline_normal = true;
-        }
+            (color.alpha(0.10), color.alpha(0.88))
+        };
+        out.push_quad(quad(
+            Bounds::new(point(px(left_x), px(y_top)), size(px(seg_w), px(capsule_h))),
+            px(radius),
+            fill_color,
+            px(1.2),
+            border_color,
+            BorderStyle::Solid,
+        ));
 
         // Value label inside capsule when there's comfortable breathing room
-        let inner_w = seg_w - slope * 2.0 - 6.0;
+        let inner_w = seg_w - radius * 2.0 - 6.0;
         if inner_w >= 18.0 {
             let raw_text = value.format_with_enum(radix, signed, enum_table);
             let label = elide_monospace(&raw_text, inner_w, 6.8);
@@ -1320,7 +1600,7 @@ fn build_bus_trace(
                 let shaped = shape_cached_label(&label, px(11.5), mono_font, text_color, window);
                 let text_w = f32::from(shaped.width());
                 if text_w <= inner_w + 2.0 {
-                    let center_x = left_x + slope + 3.0 + (inner_w - text_w) * 0.5;
+                    let center_x = left_x + radius + 3.0 + (inner_w - text_w) * 0.5;
                     let text_y = origin_y + (row_h - 14.0) * 0.5;
                     out.labels.push((center_x, text_y, shaped));
                 }
@@ -1329,142 +1609,170 @@ fn build_bus_trace(
 
         i += 1;
     }
-
-    if has_fill_normal && let Ok(path) = fill_normal.build() {
-        out.paths.push((path, color.alpha(0.10)));
-    }
-    if has_fill_enum && let Ok(path) = fill_enum.build() {
-        out.paths.push((path, color.alpha(0.16)));
-    }
-    if has_fill_x && let Ok(path) = fill_x.build() {
-        out.paths.push((path, theme.danger.alpha(0.22)));
-    }
-    if has_outline_normal && let Ok(path) = outline_normal.build() {
-        out.paths.push((path, color.alpha(0.88)));
-    }
-    if has_outline_x && let Ok(path) = outline_x.build() {
-        out.paths.push((path, theme.danger.alpha(0.88)));
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn build_analog_trace(
     row_bounds: Bounds<Pixels>,
     signal: &WaveSignal,
-    slice: &[Transition],
+    start_idx: usize,
+    end_idx: usize,
     signed: bool,
     cached_numeric_range: Option<(f64, f64)>,
-    viewport: &WaveformViewport,
+    viewport: WaveformTimeWindow,
     color: Hsla,
     theme: WaveformPalette,
     out: &mut CachedWaveformRow,
 ) {
+    let transitions = &signal.transitions;
     let origin_x = f32::from(row_bounds.origin.x);
     let origin_y = f32::from(row_bounds.origin.y);
     let width_px = f32::from(row_bounds.size.width);
     let row_h = f32::from(row_bounds.size.height);
     let y_top = origin_y + 4.0;
     let y_bot = origin_y + row_h - 4.0;
+    let line_w = 1.5_f32;
+    let half_w = line_w * 0.5;
+
+    // O(1) numeric range from precomputed hierarchical summaries.
     let (min_v, max_v) = cached_numeric_range
-        .or_else(|| {
-            if signed == signal.signed {
-                signal.numeric_range()
-            } else {
-                let mut min_v = f64::INFINITY;
-                let mut max_v = f64::NEG_INFINITY;
-                for t in &signal.transitions {
-                    if let Some(v) = t.value.to_f64(signed) {
-                        min_v = min_v.min(v);
-                        max_v = max_v.max(v);
-                    }
-                }
-                (min_v <= max_v).then_some((min_v, max_v))
-            }
-        })
+        .or_else(|| signal.numeric_range_signed(signed))
         .unwrap_or((0.0, 1.0));
 
-    let mut stroke = PathBuilder::stroke(px(1.5));
-    let mut has_stroke = false;
     let mut prev_y: Option<f32> = None;
+    let visible_len = end_idx.saturating_sub(start_idx);
+    let max_segments = ((width_px / 2.0).ceil() as usize).max(64);
 
-    let max_segments = (width_px.ceil() as usize).saturating_mul(2).max(64);
-    if slice.len() <= max_segments {
-        for (i, transition) in slice.iter().enumerate() {
-            let (x0, x1) = segment_x_span(slice, i, viewport, width_px);
+    if visible_len <= max_segments {
+        for i in start_idx..end_idx {
+            let (x0, x1) = segment_x_span(transitions, i, end_idx, viewport, width_px);
             if x1 <= x0 {
                 continue;
             }
-            let Some(val) = transition.value.to_f64(signed) else {
-                out.quads.push((
+            let Some(val) = transitions.get(i).and_then(|t| t.value.to_f64(signed)) else {
+                out.push_fill(
                     Bounds::new(
                         point(px(origin_x + x0), px(y_top)),
                         size(px(x1 - x0), px(y_bot - y_top)),
                     ),
                     theme.danger.alpha(0.24),
-                ));
+                );
                 prev_y = None;
                 continue;
             };
             let y = normalize_y(val, min_v, max_v, y_top, y_bot);
             if y_bot > y {
-                out.quads.push((
+                out.push_fill(
                     Bounds::new(
                         point(px(origin_x + x0), px(y)),
                         size(px(x1 - x0), px(y_bot - y)),
                     ),
                     color.alpha(0.12),
-                ));
+                );
             }
-            if prev_y.is_some() {
-                stroke.line_to(point(px(origin_x + x0), px(y)));
-            } else {
-                stroke.move_to(point(px(origin_x + x0), px(y)));
+            if let Some(py) = prev_y
+                && (py - y).abs() > 0.25
+            {
+                let v_top = py.min(y);
+                let v_h = (py - y).abs() + line_w;
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + x0 - half_w), px(v_top - half_w)),
+                        size(px(line_w), px(v_h)),
+                    ),
+                    color,
+                );
             }
-            stroke.line_to(point(px(origin_x + x1), px(y)));
-            has_stroke = true;
+            out.push_fill(
+                Bounds::new(
+                    point(px(origin_x + x0), px(y - half_w)),
+                    size(px(x1 - x0), px(line_w)),
+                ),
+                color,
+            );
             prev_y = Some(y);
         }
     } else {
-        // Compute per-pixel column min/max envelope (exact for <= 64 transitions/col,
-        // bounded 64-point stride + endpoints on ultra-dense columns) so zoomed-out
-        // traces preserve signal swings and spikes cleanly in bounded CPU time.
-        let cols = (width_px.ceil() as usize).max(32);
-        let mut cur_idx = 0usize;
+        // Compute exact 2px-column min/max envelopes in O(1) per column via
+        // hierarchical TransitionRangeSummary, coalescing flat adjacent columns
+        // and merging vertical connectors into the envelope bar to keep quad
+        // counts bounded even across 25M+ transitions.
+        let col_step = 2.0_f32;
+        let cols = ((width_px / col_step).ceil() as usize).max(32);
+        let t_init = viewport.x_to_time_ps(0.0, width_px);
+        let after_init = transitions
+            .partition_point_time_from(start_idx, t_init, true)
+            .min(end_idx);
+        let mut cur_idx = after_init.saturating_sub(1).max(start_idx);
+        let mut fill_run: Option<(f32, f32, f32)> = None;
+        let mut bar_run: Option<(f32, f32, f32, f32)> = None;
+
+        let flush_fill_run = |run: &mut Option<(f32, f32, f32)>, out: &mut CachedWaveformRow| {
+            if let Some((fx0, fx1, fy)) = run.take()
+                && y_bot > fy
+            {
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + fx0), px(fy)),
+                        size(px(fx1 - fx0), px(y_bot - fy)),
+                    ),
+                    color.alpha(0.12),
+                );
+            }
+        };
+        let flush_bar_run = |run: &mut Option<(f32, f32, f32, f32)>,
+                             out: &mut CachedWaveformRow| {
+            if let Some((bx0, bx1, btop, bbot)) = run.take() {
+                let span = (bbot - btop).max(0.0);
+                let alpha = if span > 2.5 { 0.82 } else { 1.0 };
+                out.push_fill(
+                    Bounds::new(
+                        point(px(origin_x + bx0), px(btop - half_w)),
+                        size(px((bx1 - bx0).max(line_w)), px(span + line_w)),
+                    ),
+                    color.alpha(alpha),
+                );
+            }
+        };
+
         for col in 0..cols {
-            let x0 = col as f32;
-            let x1 = ((col + 1) as f32).min(width_px);
+            let x0 = col as f32 * col_step;
+            let x1 = ((col + 1) as f32 * col_step).min(width_px);
             if x1 <= x0 {
                 break;
             }
-            let t0 = viewport.x_to_time_ps(x0, width_px);
             let t1 = viewport.x_to_time_ps(x1, width_px);
-            while cur_idx + 1 < slice.len() && slice[cur_idx + 1].time_ps <= t0 {
-                cur_idx += 1;
-            }
-            let mut end_idx = cur_idx + 1;
-            if end_idx < slice.len() && slice[end_idx].time_ps < t1 {
-                let rel = slice[end_idx..].partition_point(|t| t.time_ps < t1);
-                end_idx += rel;
-            }
-            let col_slice = &slice[cur_idx..end_idx.min(slice.len())];
+            let col_end = transitions
+                .partition_point_time_from(cur_idx + 1, t1, false)
+                .min(end_idx)
+                .max((cur_idx + 1).min(end_idx));
+
             let (col_min, col_max, col_first, col_last, any_invalid) =
-                summarize_analog_column(col_slice, signed);
-            cur_idx = end_idx.saturating_sub(1);
+                summarize_analog_column(transitions, cur_idx, col_end, signed);
+            if col_end < end_idx && transitions.get(col_end).is_some_and(|t| t.time_ps == t1) {
+                cur_idx = col_end;
+            } else {
+                cur_idx = col_end.saturating_sub(1).max(start_idx);
+            }
 
             if any_invalid {
-                out.quads.push((
+                flush_fill_run(&mut fill_run, out);
+                flush_bar_run(&mut bar_run, out);
+                out.push_fill(
                     Bounds::new(
                         point(px(origin_x + x0), px(y_top)),
                         size(px(x1 - x0), px(y_bot - y_top)),
                     ),
                     theme.danger.alpha(0.24),
-                ));
+                );
                 prev_y = None;
                 continue;
             }
             let (Some(v_min), Some(v_max), Some(v_first), Some(v_last)) =
                 (col_min, col_max, col_first, col_last)
             else {
+                flush_fill_run(&mut fill_run, out);
+                flush_bar_run(&mut bar_run, out);
                 prev_y = None;
                 continue;
             };
@@ -1473,91 +1781,66 @@ fn build_analog_trace(
             let y_first = normalize_y(v_first, min_v, max_v, y_top, y_bot);
             let y_last = normalize_y(v_last, min_v, max_v, y_top, y_bot);
 
-            if y_bot > y_top_val {
-                out.quads.push((
-                    Bounds::new(
-                        point(px(origin_x + x0), px(y_top_val)),
-                        size(px(x1 - x0), px(y_bot - y_top_val)),
-                    ),
-                    color.alpha(0.12),
-                ));
+            // Coalesce adjacent fill quads with near-identical top height.
+            match &mut fill_run {
+                Some((_, fx1, fy)) if (*fy - y_top_val).abs() < 0.75 => {
+                    *fx1 = x1;
+                }
+                _ => {
+                    flush_fill_run(&mut fill_run, out);
+                    fill_run = Some((x0, x1, y_top_val));
+                }
             }
-            if (y_bot_val - y_top_val) > 1.5 {
-                out.quads.push((
-                    Bounds::new(
-                        point(px(origin_x + x0), px(y_top_val)),
-                        size(px((x1 - x0).max(1.2)), px(y_bot_val - y_top_val)),
-                    ),
-                    color.alpha(0.45),
-                ));
+
+            // Include previous column's trailing y to connect steps seamlessly without extra quads.
+            let bar_top = prev_y.map_or(y_top_val, |py| y_top_val.min(py.min(y_first)));
+            let bar_bot = prev_y.map_or(y_bot_val, |py| y_bot_val.max(py.max(y_first)));
+            match &mut bar_run {
+                Some((_, bx1, btop, bbot))
+                    if (*btop - bar_top).abs() < 0.75 && (*bbot - bar_bot).abs() < 0.75 =>
+                {
+                    *bx1 = x1;
+                }
+                _ => {
+                    flush_bar_run(&mut bar_run, out);
+                    bar_run = Some((x0, x1, bar_top, bar_bot));
+                }
             }
-            if prev_y.is_some() {
-                stroke.line_to(point(px(origin_x + x0), px(y_first)));
-            } else {
-                stroke.move_to(point(px(origin_x + x0), px(y_first)));
-            }
-            if (y_bot_val - y_top_val) > 0.5 {
-                let x_mid = (x0 + x1) * 0.5;
-                stroke.line_to(point(px(origin_x + x_mid), px(y_top_val)));
-                stroke.line_to(point(px(origin_x + x_mid), px(y_bot_val)));
-            }
-            stroke.line_to(point(px(origin_x + x1), px(y_last)));
-            has_stroke = true;
+
             prev_y = Some(y_last);
         }
-    }
-
-    if has_stroke && let Ok(path) = stroke.build() {
-        out.paths.push((path, color));
+        flush_fill_run(&mut fill_run, out);
+        flush_bar_run(&mut bar_run, out);
     }
 }
 
 fn summarize_analog_column(
-    col_slice: &[Transition],
+    transitions: &WaveTransitions,
+    start_idx: usize,
+    end_idx: usize,
     signed: bool,
 ) -> (Option<f64>, Option<f64>, Option<f64>, Option<f64>, bool) {
-    let mut min_v = f64::INFINITY;
-    let mut max_v = f64::NEG_INFINITY;
-    let mut first_v = None;
-    let mut last_v = None;
-    let mut any_invalid = false;
-    // Sample up to 64 evenly distributed points plus exact endpoints if a single
-    // pixel column contains thousands of transitions.
-    let len = col_slice.len();
-    let step = if len <= 64 { 1 } else { (len / 64).max(1) };
-    let mut i = 0;
-    while i < len {
-        match col_slice[i].value.to_f64(signed) {
-            Some(v) => {
-                if first_v.is_none() {
-                    first_v = Some(v);
-                }
-                last_v = Some(v);
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-            }
-            None => any_invalid = true,
-        }
-        i += step;
-    }
-    if len > 0 && !(len - 1).is_multiple_of(step) {
-        match col_slice[len - 1].value.to_f64(signed) {
-            Some(v) => {
-                if first_v.is_none() {
-                    first_v = Some(v);
-                }
-                last_v = Some(v);
-                min_v = min_v.min(v);
-                max_v = max_v.max(v);
-            }
-            None => any_invalid = true,
-        }
-    }
-    if min_v <= max_v {
-        (Some(min_v), Some(max_v), first_v, last_v, any_invalid)
-    } else {
-        (None, None, None, None, any_invalid)
-    }
+    let Some(summary) = transitions.summarize_index_range(start_idx, end_idx) else {
+        return (None, None, None, None, false);
+    };
+    let Some((min_v, max_v)) = summary.numeric_range(signed) else {
+        return (None, None, None, None, summary.has_invalid_numeric);
+    };
+    let first_v = transitions
+        .get(start_idx)
+        .and_then(|t| t.value.to_f64(signed))
+        .or(Some(min_v));
+    let last_v = transitions
+        .get(end_idx.saturating_sub(1))
+        .and_then(|t| t.value.to_f64(signed))
+        .or(Some(max_v));
+    (
+        Some(min_v),
+        Some(max_v),
+        first_v,
+        last_v,
+        summary.has_invalid_numeric,
+    )
 }
 
 fn elide_monospace(text: &str, max_width_px: f32, char_width_px: f32) -> Cow<'_, str> {
@@ -1579,10 +1862,10 @@ fn elide_monospace(text: &str, max_width_px: f32, char_width_px: f32) -> Cow<'_,
 
 #[cfg(test)]
 mod tests {
-    use alchitry_waveform::{BitState, SignalValueKind, Transition};
+    use alchitry_waveform::{BitState, SignalValueKind, Transition, WaveTransitions};
 
     use super::{
-        WaveformViewport, advance_dense_burst, elide_monospace, segment_x_span,
+        WaveformTimeWindow, advance_dense_burst, elide_monospace, segment_x_span,
         summarize_analog_column,
     };
 
@@ -1619,19 +1902,24 @@ mod tests {
                 value: SignalValueKind::Bit(BitState::Zero),
             });
         }
-        let vp = WaveformViewport {
+        let transitions = WaveTransitions::from_vec(slice);
+        let end_idx = transitions.len();
+        let vp = WaveformTimeWindow {
+            start_time_ps: 0,
             duration_ps: 10_000,
             view_start_ps: 0.0,
             view_end_ps: 10_000.0,
-            ..Default::default()
+            cursor_ps: None,
+            ref_cursor_ps: None,
+            hover_ps: None,
         };
         let width_px = 100.0;
 
-        let (_, initial_end_x) = segment_x_span(&slice, 0, &vp, width_px);
+        let (_, initial_end_x) = segment_x_span(&transitions, 0, end_idx, vp, width_px);
         let (next_idx, band_end) =
-            advance_dense_burst(&slice, 1, initial_end_x, 5.0, &vp, width_px);
+            advance_dense_burst(&transitions, 1, end_idx, initial_end_x, 5.0, vp, width_px);
         assert_eq!(next_idx, 10, "should stop at the wide segment index");
-        let (wide_x0, _) = segment_x_span(&slice, 10, &vp, width_px);
+        let (wide_x0, _) = segment_x_span(&transitions, 10, end_idx, vp, width_px);
         assert!(
             band_end <= wide_x0 + 1e-4,
             "dense band end ({band_end}) must not overlap wide segment start ({wide_x0})"
@@ -1640,7 +1928,7 @@ mod tests {
 
     #[test]
     fn summarize_analog_column_preserves_narrow_spikes_and_invalid_states() {
-        let transitions = vec![
+        let transitions = WaveTransitions::from_vec(vec![
             Transition {
                 time_ps: 0,
                 value: SignalValueKind::Bits("00000000".to_owned()),
@@ -1653,16 +1941,16 @@ mod tests {
                 time_ps: 2,
                 value: SignalValueKind::Bits("00000000".to_owned()),
             },
-        ];
+        ]);
         let (min_v, max_v, first_v, last_v, any_invalid) =
-            summarize_analog_column(&transitions, false);
+            summarize_analog_column(&transitions, 0, transitions.len(), false);
         assert_eq!(min_v, Some(0.0));
         assert_eq!(max_v, Some(255.0));
         assert_eq!(first_v, Some(0.0));
         assert_eq!(last_v, Some(0.0));
         assert!(!any_invalid);
 
-        let with_x = vec![
+        let with_x = WaveTransitions::from_vec(vec![
             Transition {
                 time_ps: 0,
                 value: SignalValueKind::Bits("00000001".to_owned()),
@@ -1671,8 +1959,8 @@ mod tests {
                 time_ps: 1,
                 value: SignalValueKind::Bits("0000xxxx".to_owned()),
             },
-        ];
-        let (_, _, _, _, any_invalid_x) = summarize_analog_column(&with_x, false);
+        ]);
+        let (_, _, _, _, any_invalid_x) = summarize_analog_column(&with_x, 0, with_x.len(), false);
         assert!(any_invalid_x);
     }
 }

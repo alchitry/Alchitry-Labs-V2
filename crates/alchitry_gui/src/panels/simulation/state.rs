@@ -224,9 +224,52 @@ impl TestEntry {
     }
 }
 
+/// Lightweight copyable snapshot of the waveform viewport's time axis and markers,
+/// used by waveform canvases during `paint` to avoid deep-cloning `WaveformViewport`
+/// on every frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaveformTimeWindow {
+    pub(crate) start_time_ps: u64,
+    pub(crate) duration_ps: u64,
+    pub(crate) view_start_ps: f64,
+    pub(crate) view_end_ps: f64,
+    pub(crate) cursor_ps: Option<u64>,
+    pub(crate) ref_cursor_ps: Option<u64>,
+    pub(crate) hover_ps: Option<u64>,
+}
+
+impl WaveformTimeWindow {
+    #[inline]
+    pub(crate) fn visible_span_ps(&self) -> f64 {
+        (self.view_end_ps - self.view_start_ps).max(1.0)
+    }
+
+    #[inline]
+    pub(crate) fn time_to_x(&self, time_ps: f64, width_px: f32) -> f32 {
+        if width_px <= 0.0 {
+            return 0.0;
+        }
+        let frac = (time_ps - self.view_start_ps) / self.visible_span_ps();
+        (frac * f64::from(width_px)) as f32
+    }
+
+    #[inline]
+    pub(crate) fn x_to_time_ps(&self, x: f32, width_px: f32) -> u64 {
+        if width_px <= 0.0 {
+            return self.start_time_ps;
+        }
+        let frac = (f64::from(x) / f64::from(width_px)).clamp(0.0, 1.0);
+        let t = self.view_start_ps + frac * self.visible_span_ps();
+        let lo = self.start_time_ps as f64;
+        let hi = self.duration_ps.max(self.start_time_ps) as f64;
+        t.round().clamp(lo, hi) as u64
+    }
+}
+
 /// Interactive timeline and signal display state for the waveform canvas.
 #[derive(Clone, Debug)]
 pub(crate) struct WaveformViewport {
+    pub(crate) start_time_ps: u64,
     pub(crate) duration_ps: u64,
     pub(crate) view_start_ps: f64,
     pub(crate) view_end_ps: f64,
@@ -251,6 +294,7 @@ pub(crate) struct WaveformViewport {
 impl Default for WaveformViewport {
     fn default() -> Self {
         Self {
+            start_time_ps: 0,
             duration_ps: 100_000,
             view_start_ps: 0.0,
             view_end_ps: 100_000.0,
@@ -275,18 +319,34 @@ impl Default for WaveformViewport {
 }
 
 impl WaveformViewport {
+    #[inline]
+    pub(crate) fn time_window(&self) -> WaveformTimeWindow {
+        WaveformTimeWindow {
+            start_time_ps: self.start_time_ps,
+            duration_ps: self.duration_ps,
+            view_start_ps: self.view_start_ps,
+            view_end_ps: self.view_end_ps,
+            cursor_ps: self.cursor_ps,
+            ref_cursor_ps: self.ref_cursor_ps,
+            hover_ps: self.hover_ps,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn sync_for_waveform(
         &mut self,
         wave: &LoadedWaveform,
         failure_time_ps: Option<u64>,
     ) {
-        self.duration_ps = wave.duration_ps.max(1);
+        self.start_time_ps = wave.start_time_ps;
+        self.duration_ps = wave.duration_ps.max(wave.start_time_ps.saturating_add(1));
         self.seed_group_defaults(&wave.groups);
         self.fit_to_duration();
         self.ref_cursor_ps = None;
         self.hover_ps = None;
-        self.cursor_ps = failure_time_ps.filter(|&t| t > 0).or(Some(0));
+        self.cursor_ps = failure_time_ps
+            .filter(|&t| t > 0)
+            .or(Some(self.start_time_ps));
     }
 
     pub(crate) fn sync_for_waveform_with_layout(
@@ -310,11 +370,14 @@ impl WaveformViewport {
             self.hide_static = false;
             self.seed_group_defaults(&wave.groups);
         }
-        self.duration_ps = wave.duration_ps.max(1);
+        self.start_time_ps = wave.start_time_ps;
+        self.duration_ps = wave.duration_ps.max(wave.start_time_ps.saturating_add(1));
         self.fit_to_duration();
         self.ref_cursor_ps = None;
         self.hover_ps = None;
-        self.cursor_ps = failure_time_ps.filter(|&t| t > 0).or(Some(0));
+        self.cursor_ps = failure_time_ps
+            .filter(|&t| t > 0)
+            .or(Some(self.start_time_ps));
     }
 
     pub(crate) fn to_saved_layout(&self) -> SavedWaveformLayout {
@@ -437,51 +500,55 @@ impl WaveformViewport {
     }
 
     pub(crate) fn fit_to_duration(&mut self) {
-        let dur = (self.duration_ps.max(1)) as f64;
-        let pad = (dur * 0.03).max(1.0);
-        self.view_start_ps = 0.0;
-        self.view_end_ps = dur + pad;
+        let start = self.start_time_ps as f64;
+        let end = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
+        let span = (end - start).max(1.0);
+        let pad = (span * 0.03).max(1.0);
+        self.view_start_ps = start;
+        self.view_end_ps = end + pad;
     }
 
     pub(crate) fn visible_span_ps(&self) -> f64 {
         (self.view_end_ps - self.view_start_ps).max(1.0)
     }
 
+    #[cfg(test)]
     pub(crate) fn time_to_x(&self, time_ps: f64, width_px: f32) -> f32 {
-        if width_px <= 0.0 {
-            return 0.0;
-        }
-        let frac = (time_ps - self.view_start_ps) / self.visible_span_ps();
-        (frac * f64::from(width_px)) as f32
+        self.time_window().time_to_x(time_ps, width_px)
     }
 
     pub(crate) fn x_to_time_ps(&self, x: f32, width_px: f32) -> u64 {
         if width_px <= 0.0 {
-            return 0;
+            return self.start_time_ps;
         }
         let frac = (f64::from(x) / f64::from(width_px)).clamp(0.0, 1.0);
         let t = self.view_start_ps + frac * self.visible_span_ps();
-        t.round().clamp(0.0, self.duration_ps as f64) as u64
+        let lo = self.start_time_ps as f64;
+        let hi = self.duration_ps.max(self.start_time_ps) as f64;
+        t.round().clamp(lo, hi) as u64
     }
 
     /// Zooms by `factor` (< 1.0 zooms in, > 1.0 zooms out) keeping `anchor_fraction` (0..=1) fixed.
     pub(crate) fn zoom_around(&mut self, anchor_fraction: f64, factor: f64) {
         let anchor_fraction = anchor_fraction.clamp(0.0, 1.0);
         let old_span = self.visible_span_ps();
-        let max_span = (self.duration_ps.max(1) as f64) * 1.15;
+        let min_start = self.start_time_ps as f64;
+        let end_ps = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
+        let total_span = (end_ps - min_start).max(1.0);
+        let max_span = total_span * 1.15;
         let min_span = 10.0_f64.min(max_span);
         let new_span = (old_span * factor).clamp(min_span, max_span);
         let anchor_time = self.view_start_ps + anchor_fraction * old_span;
         let mut start = anchor_time - anchor_fraction * new_span;
         let mut end = start + new_span;
-        let max_end = (self.duration_ps.max(1) as f64) * 1.08;
-        if start < 0.0 {
-            end -= start;
-            start = 0.0;
+        let max_end = end_ps + total_span * 0.08;
+        if start < min_start {
+            end += min_start - start;
+            start = min_start;
         }
         if end > max_end {
             let overflow = end - max_end;
-            start = (start - overflow).max(0.0);
+            start = (start - overflow).max(min_start);
             end = max_end;
         }
         self.view_start_ps = start;
@@ -494,16 +561,19 @@ impl WaveformViewport {
         }
         let span = self.visible_span_ps();
         let delta_ps = -(f64::from(dx_px) / f64::from(width_px)) * span;
-        let max_end = (self.duration_ps.max(1) as f64) * 1.08;
+        let min_start = self.start_time_ps as f64;
+        let end_ps = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
+        let total_span = (end_ps - min_start).max(1.0);
+        let max_end = end_ps + total_span * 0.08;
         let mut start = self.view_start_ps + delta_ps;
         let mut end = self.view_end_ps + delta_ps;
-        if start < 0.0 {
-            end -= start;
-            start = 0.0;
+        if start < min_start {
+            end += min_start - start;
+            start = min_start;
         }
         if end > max_end {
             let overflow = end - max_end;
-            start = (start - overflow).max(0.0);
+            start = (start - overflow).max(min_start);
             end = max_end;
         }
         self.view_start_ps = start;
@@ -512,17 +582,20 @@ impl WaveformViewport {
 
     /// Moves cursor to `time_ps` and recenters the viewport if `time_ps` is outside the visible span.
     pub(crate) fn jump_to_time(&mut self, time_ps: u64) {
-        let clamped = time_ps.min(self.duration_ps);
+        let clamped = time_ps.clamp(self.start_time_ps, self.duration_ps.max(self.start_time_ps));
         self.cursor_ps = Some(clamped);
         let t = clamped as f64;
         if t < self.view_start_ps || t > self.view_end_ps {
             let span = self.visible_span_ps();
-            let max_end = (self.duration_ps.max(1) as f64) * 1.08;
-            let mut start = (t - span * 0.5).max(0.0);
+            let min_start = self.start_time_ps as f64;
+            let end_ps = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
+            let total_span = (end_ps - min_start).max(1.0);
+            let max_end = end_ps + total_span * 0.08;
+            let mut start = (t - span * 0.5).max(min_start);
             let mut end = start + span;
             if end > max_end {
                 end = max_end;
-                start = (end - span).max(0.0);
+                start = (end - span).max(min_start);
             }
             self.view_start_ps = start;
             self.view_end_ps = end.max(start + 1.0);
@@ -559,7 +632,9 @@ impl WaveformViewport {
     }
 
     pub(crate) fn inspect_time_ps(&self) -> u64 {
-        self.hover_ps.or(self.cursor_ps).unwrap_or(0)
+        self.hover_ps
+            .or(self.cursor_ps)
+            .unwrap_or(self.start_time_ps)
     }
 
     pub(crate) fn delta_label(&self, clock_period_ps: Option<u64>) -> Option<String> {
@@ -802,16 +877,9 @@ fn bit_is_static(parent: &WaveSignal, bit_index: u32) -> bool {
     let bit_pos = bit_index as usize;
     let mut first_val: Option<alchitry_waveform::BitState> = None;
     for transition in &parent.transitions {
-        let alchitry_waveform::SignalValueKind::Bits(bits) = &transition.value else {
+        let Some(val) = transition.value.bit_at(bit_pos) else {
             continue;
         };
-        let bytes = bits.as_bytes();
-        let ch = if bit_pos < bytes.len() {
-            bytes[bytes.len() - 1 - bit_pos] as char
-        } else {
-            '0'
-        };
-        let val = alchitry_waveform::BitState::from_char(ch);
         if let Some(prev) = first_val {
             if prev != val {
                 return false;
@@ -1707,7 +1775,7 @@ def helper():
             is_clock,
             is_static,
             default_radix: ValueRadix::Hex,
-            transitions: Vec::new(),
+            transitions: Default::default(),
             children,
         }
     }
@@ -1728,6 +1796,7 @@ def helper():
         );
 
         LoadedWaveform {
+            start_time_ps: 0,
             duration_ps: 100_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
@@ -2073,8 +2142,10 @@ def helper():
                 time_ps: 10_000,
                 value: SignalValueKind::Bits("1010".to_owned()),
             },
-        ];
+        ]
+        .into();
         let wave = Arc::new(LoadedWaveform {
+            start_time_ps: 0,
             duration_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
@@ -2213,8 +2284,10 @@ def helper():
                 time_ps: 10_000,
                 value: SignalValueKind::Bits("0001".to_owned()),
             },
-        ];
+        ]
+        .into();
         let partial_wave = Arc::new(LoadedWaveform {
+            start_time_ps: 0,
             duration_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
@@ -2263,8 +2336,10 @@ def helper():
                 time_ps: 10_000,
                 value: SignalValueKind::Bits("01".to_owned()),
             },
-        ];
+        ]
+        .into();
         let enum_wave = Arc::new(LoadedWaveform {
+            start_time_ps: 0,
             duration_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),

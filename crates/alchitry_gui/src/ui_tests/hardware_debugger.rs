@@ -1511,3 +1511,267 @@ endmodule
         let _ = (top_file, sub_file);
     }
 }
+
+#[gpui_kit::test]
+fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mut TestAppContext) {
+    use std::sync::Arc;
+
+    use alchitry_waveform::StreamingWaveformBuilder;
+
+    use crate::panels::debugger::worker::{StreamTelemetry, StreamingFrame};
+
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+        });
+        window.render_frame(cx);
+
+        fast_click(window, "hardware-debugger", cx);
+        fast_click(window, "dbg-tab-capture", cx);
+
+        let panel = shell.read(cx).hardware_debuggers[0].clone();
+
+        // Attach a 100 MHz Balanced core with 1-bit `a` and 8-bit `bus`, and enable streaming + Follow.
+        let specs = panel.update(cx, |panel, cx| {
+            let sigs = manifest_signals_from_specs(&[("a", 1), ("bus", 8)]);
+            let manifest = DebugManifest {
+                schema_hash: 0xABCD_1234,
+                board: "Au".into(),
+                profile: ResolvedDebugProfile::Balanced,
+                transport: alchitry_project::DebugTransportChoice::Jtag,
+                probe_width: 16,
+                capture_width: 16,
+                ram_width: 24,
+                ram_depth: 1024,
+                page_words: 0,
+                jtag_chain: 4,
+                clock_signal: "clk".into(),
+                clock_freq_hz: Some(100_000_000),
+                signals: sigs,
+            };
+            let info = CoreInfo {
+                protocol_version: 1,
+                schema_hash: 0xABCD_1234,
+                profile: DebugProfile::Balanced,
+                probe_width: 16,
+                capture_width: 16,
+                ram_width: 24,
+                ram_depth: 1024,
+                page_words: 0,
+                capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_PRETRIGGER,
+            };
+            panel.state.attach(info, Some(manifest));
+            panel.state.streaming_mode = true;
+            panel.live_follow = true;
+            let specs = panel.state.build_hardware_signal_specs();
+            cx.notify();
+            specs
+        });
+
+        let period_ps = 10_000u64;
+        let mut builder = StreamingWaveformBuilder::new(specs, period_ps, 4_096);
+        for c in 0..200u64 {
+            let word = ((c & 1) as u32) | (((c & 0xFF) as u32) << 1);
+            builder.push_sample(c, &[word]);
+        }
+
+        let make_status =
+            |state: CaptureState, overflow: bool, dropped: u32, samples: u64| CoreStatus {
+                state,
+                wrapped: false,
+                overflow_seen: overflow,
+                fifo_avail_words: 0,
+                write_ptr: 0,
+                last_fill: 0,
+                sample_count: samples,
+                trigger_pos: 0,
+                dropped_cycles: dropped,
+            };
+
+        // Frame 1: clean live stream at 42% bandwidth, 0 drops.
+        let frame1 = StreamingFrame {
+            status: make_status(CaptureState::Streaming, false, 0, 200),
+            waveform: Arc::new(builder.snapshot(&[], None, Vec::new())),
+            cycle_mode: false,
+            captured_samples: 200,
+            dropped_cycles: 0,
+            telemetry: StreamTelemetry {
+                bytes_per_sec: 750_000.0,
+                max_bytes_per_sec: 1_785_000.0,
+                utilization: 0.42,
+                peak_utilization: 0.42,
+                slot_fill: 0.45,
+                total_words: 200,
+                overflow_seen: false,
+                dropping_now: false,
+                dropped_cycles: 0,
+                seq_gaps: 0,
+                streaming: true,
+            },
+            streaming_update: true,
+        };
+        panel.update(cx, |panel, cx| panel.apply_streaming_frame(frame1, cx));
+        window.render_frame(cx);
+
+        assert_eq!(
+            window.find("dbg-bandwidth-meter").label(),
+            Some("BW 42% · 750 KB/s")
+        );
+        assert_eq!(window.find("dbg-drop-indicator").label(), Some("0 drops"));
+        assert!(window.try_find("dbg-wave-follow").is_some());
+
+        // Zoom in to a 50-cycle (500,000 ps) oscilloscope window.
+        panel.update(cx, |panel, cx| {
+            let mut vp = panel.waveform_viewport.borrow_mut();
+            vp.view_start_ps = 1_500_000.0;
+            vp.view_end_ps = 2_000_000.0;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // Frame 2: stream grows to 400 cycles (4,000,000 ps) and reports active drops.
+        for c in 200..400u64 {
+            let word = ((c & 1) as u32) | (((c & 0xFF) as u32) << 1);
+            builder.push_sample(c, &[word]);
+        }
+        let frame2 = StreamingFrame {
+            status: make_status(CaptureState::Streaming, true, 42, 400),
+            waveform: Arc::new(builder.snapshot(&[], None, Vec::new())),
+            cycle_mode: false,
+            captured_samples: 400,
+            dropped_cycles: 42,
+            telemetry: StreamTelemetry {
+                bytes_per_sec: 1_750_000.0,
+                max_bytes_per_sec: 1_785_000.0,
+                utilization: 0.98,
+                peak_utilization: 0.98,
+                slot_fill: 1.0,
+                total_words: 400,
+                overflow_seen: true,
+                dropping_now: true,
+                dropped_cycles: 42,
+                seq_gaps: 0,
+                streaming: true,
+            },
+            streaming_update: true,
+        };
+        panel.update(cx, |panel, cx| panel.apply_streaming_frame(frame2, cx));
+        window.render_frame(cx);
+
+        // Oscilloscope Follow must roll the zoomed window to track the live leading edge
+        // while keeping the user's ~500,000 ps zoom span intact.
+        {
+            let vp = panel.read(cx).waveform_viewport.borrow();
+            let span = vp.view_end_ps - vp.view_start_ps;
+            assert!(
+                vp.view_end_ps >= 4_000_000.0,
+                "live follow must roll viewport to live edge (got view_end_ps={})",
+                vp.view_end_ps
+            );
+            assert!(
+                (span - 500_000.0).abs() < 1.0,
+                "live follow must preserve user zoom span (got {span})"
+            );
+        }
+        assert_eq!(
+            window.find("dbg-bandwidth-meter").label(),
+            Some("BW 98% · 1.75 MB/s")
+        );
+        assert_eq!(
+            window.find("dbg-drop-indicator").label(),
+            Some("DROPPING · 42 cyc")
+        );
+
+        // Toggle Follow OFF via the toolbar button -> incoming frames must keep user's window pinned.
+        fast_click(window, "dbg-wave-follow", cx);
+        assert!(!panel.read(cx).live_follow);
+        let (paused_start, paused_end) = {
+            let vp = panel.read(cx).waveform_viewport.borrow();
+            (vp.view_start_ps, vp.view_end_ps)
+        };
+
+        // Frame 3: stream grows to 600 cycles (6,000,000 ps) and stops with latched 42 drops.
+        for c in 400..600u64 {
+            let word = ((c & 1) as u32) | (((c & 0xFF) as u32) << 1);
+            builder.push_sample(c, &[word]);
+        }
+        let frame3 = StreamingFrame {
+            status: make_status(CaptureState::Done, true, 42, 600),
+            waveform: Arc::new(builder.snapshot(&[], None, Vec::new())),
+            cycle_mode: false,
+            captured_samples: 600,
+            dropped_cycles: 42,
+            telemetry: StreamTelemetry {
+                bytes_per_sec: 0.0,
+                max_bytes_per_sec: 1_785_000.0,
+                utilization: 0.0,
+                peak_utilization: 0.98,
+                slot_fill: 0.0,
+                total_words: 600,
+                overflow_seen: true,
+                dropping_now: false,
+                dropped_cycles: 42,
+                seq_gaps: 0,
+                streaming: false,
+            },
+            streaming_update: true,
+        };
+        panel.update(cx, |panel, cx| panel.apply_streaming_frame(frame3, cx));
+        window.render_frame(cx);
+
+        {
+            let vp = panel.read(cx).waveform_viewport.borrow();
+            assert!((vp.view_start_ps - paused_start).abs() < 1e-6);
+            assert!((vp.view_end_ps - paused_end).abs() < 1e-6);
+        }
+        assert_eq!(
+            window.find("dbg-drop-indicator").label(),
+            Some("Dropped 42 cyc")
+        );
+
+        // Toggle Follow back ON -> snaps viewport immediately to live edge (6,000,000 ps).
+        fast_click(window, "dbg-wave-follow", cx);
+        assert!(panel.read(cx).live_follow);
+        {
+            let vp = panel.read(cx).waveform_viewport.borrow();
+            assert!(
+                vp.view_end_ps >= 6_000_000.0,
+                "re-enabling Follow must snap viewport to live edge (got {})",
+                vp.view_end_ps
+            );
+            assert!(((vp.view_end_ps - vp.view_start_ps) - 500_000.0).abs() < 1.0);
+        }
+
+        // Expand the 8-bit `bus` row on the streaming frame and verify zero-copy bit rows & bit edge jump.
+        let bit0_id = 1u64 << 16;
+        fast_click(window, ("dbg-row-expand", 1usize), cx);
+        assert!(window.try_find(("dbg-bit-row", bit0_id)).is_some());
+        fast_click(window, ("dbg-bit-row", bit0_id), cx);
+        panel.update(cx, |panel, cx| {
+            panel.waveform_viewport.borrow_mut().cursor_ps = Some(0);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        fast_click(window, "dbg-wave-next-edge", cx);
+        assert_eq!(
+            panel.read(cx).waveform_viewport.borrow().cursor_ps,
+            Some(period_ps)
+        );
+
+        // Starting a fresh capture session must clear stale drop/overflow state immediately.
+        panel.update(cx, |panel, cx| {
+            panel.reset_capture_session_state();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("dbg-bandwidth-meter").label(),
+            Some("BW 0% · 0 B/s")
+        );
+        assert_eq!(window.find("dbg-drop-indicator").label(), Some("0 drops"));
+    })
+    .unwrap();
+}

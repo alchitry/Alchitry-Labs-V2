@@ -89,6 +89,17 @@ struct PinnedDragState {
     active_slot: Option<usize>,
 }
 
+struct ValueSearchCacheEntry {
+    wave: std::sync::Weak<LoadedWaveform>,
+    transitions: alchitry_waveform::WaveTransitionsWeak,
+    transitions_len: usize,
+    selected_signal_id: Option<String>,
+    waveform_index_ptr: usize,
+    query_text: String,
+    enum_table_ptr: usize,
+    matches: Vec<u64>,
+}
+
 pub(crate) struct SimulationPanel {
     focus_handle: FocusHandle,
     shared: SharedWorkspace,
@@ -106,6 +117,7 @@ pub(crate) struct SimulationPanel {
     canvas_interaction: Rc<RefCell<CanvasInteractionState>>,
     bit_children_cache: RefCell<ExpandedBitsCache>,
     visible_rows_cache: RefCell<VisibleRowsCache>,
+    value_search_cache: RefCell<Option<ValueSearchCacheEntry>>,
     signal_scroll_y: f32,
     pub(crate) console_editor: Entity<EditorState>,
     console_smooth_scroll: SmoothEditorScroll,
@@ -116,6 +128,7 @@ pub(crate) struct SimulationPanel {
     console_last_filter: ConsoleFilter,
     console_last_wrap: bool,
     console_last_test_key: Option<(u64, Option<usize>)>,
+    console_last_source_sig: Option<(usize, usize)>,
     test_list_scroll: SmoothScrollHandle,
     show_test_list: Option<bool>,
     console_collapsed: bool,
@@ -317,6 +330,7 @@ impl SimulationPanel {
             canvas_interaction: Rc::new(RefCell::new(CanvasInteractionState::default())),
             bit_children_cache: RefCell::new(ExpandedBitsCache::default()),
             visible_rows_cache: RefCell::new(VisibleRowsCache::default()),
+            value_search_cache: RefCell::new(None),
             signal_scroll_y: 0.0,
             console_editor,
             console_smooth_scroll,
@@ -327,6 +341,7 @@ impl SimulationPanel {
             console_last_filter: ConsoleFilter::All,
             console_last_wrap: initial_wrap,
             console_last_test_key: None,
+            console_last_source_sig: None,
             test_list_scroll: SmoothScrollHandle::default(),
             show_test_list: None,
             console_collapsed: false,
@@ -649,17 +664,61 @@ impl SimulationPanel {
             return None;
         }
         let wave = sim.selected_waveform()?;
+        let cursor_ps = sim.viewport.cursor_ps;
+        let waveform_index_ptr = Arc::as_ptr(&sim.viewport.waveform_index) as usize;
+
+        // Fast path: reuse cached match timestamps when waveform, explicit selected signal,
+        // waveform index, and query match.
+        if sim.viewport.selected_signal_id.is_some() {
+            let cache = self.value_search_cache.borrow();
+            if let Some(entry) = cache.as_ref()
+                && entry.query_text == query_text
+                && entry.selected_signal_id == sim.viewport.selected_signal_id
+                && entry.waveform_index_ptr == waveform_index_ptr
+                && entry.wave.upgrade().is_some_and(|w| Arc::ptr_eq(&w, wave))
+            {
+                let current_1_based = cursor_ps
+                    .and_then(|cursor| entry.matches.binary_search(&cursor).ok().map(|i| i + 1));
+                return Some((entry.matches.len(), current_1_based));
+            }
+        }
+
         let (signal, is_bit_slice) = Self::resolve_target_signal(wave, &sim.viewport)?;
         let enum_table = (!is_bit_slice)
             .then(|| sim.viewport.enum_table_for(&signal))
             .flatten();
+        let enum_table_ptr = enum_table.as_ref().map_or(0, |t| Arc::as_ptr(t) as usize);
+
+        {
+            let cache = self.value_search_cache.borrow();
+            if let Some(entry) = cache.as_ref()
+                && entry.query_text == query_text
+                && entry.enum_table_ptr == enum_table_ptr
+                && entry.transitions_len == signal.transitions.len()
+                && signal.transitions.matches_weak(&entry.transitions)
+            {
+                let current_1_based = cursor_ps
+                    .and_then(|cursor| entry.matches.binary_search(&cursor).ok().map(|i| i + 1));
+                return Some((entry.matches.len(), current_1_based));
+            }
+        }
+
         let query = parse_value_query(query_text, enum_table.as_deref())?;
         let matches = signal.matching_transitions(&query);
-        let current_1_based = sim
-            .viewport
-            .cursor_ps
-            .and_then(|cursor| matches.iter().position(|&t| t == cursor).map(|idx| idx + 1));
-        Some((matches.len(), current_1_based))
+        let total = matches.len();
+        let current_1_based =
+            cursor_ps.and_then(|cursor| matches.binary_search(&cursor).ok().map(|idx| idx + 1));
+        *self.value_search_cache.borrow_mut() = Some(ValueSearchCacheEntry {
+            wave: Arc::downgrade(wave),
+            transitions: signal.transitions.downgrade(),
+            transitions_len: signal.transitions.len(),
+            selected_signal_id: sim.viewport.selected_signal_id.clone(),
+            waveform_index_ptr,
+            query_text: query_text.to_owned(),
+            enum_table_ptr,
+            matches,
+        });
+        Some((total, current_1_based))
     }
 
     pub(crate) fn jump_value_match(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
@@ -1404,84 +1463,99 @@ impl SimulationPanel {
 
     fn render_waveform_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let sim = self.shared.simulation.borrow();
-        let run_state = sim.run_state.clone();
-        let selected_entry = sim.selected_entry().cloned();
-        let viewport = sim.viewport.clone();
-        drop(sim);
-
-        let Some(entry) = selected_entry else {
-            let message = match run_state {
-                SimulationRunState::Running { title } => format!("{title}…"),
-                SimulationRunState::Failed(error) => format!("Simulation failed: {error}"),
-                SimulationRunState::Cancelled => "Simulation cancelled.".to_owned(),
-                _ => "Run a Python or SystemVerilog testbench to view signals and console output."
-                    .to_owned(),
+        let (wave, rows, inspect_ps, selected_signal_id, pinned_total, failure_time_ps) = {
+            let sim = self.shared.simulation.borrow();
+            let Some(entry) = sim.selected_entry() else {
+                let message = match &sim.run_state {
+                    SimulationRunState::Running { title } => format!("{title}…"),
+                    SimulationRunState::Failed(error) => format!("Simulation failed: {error}"),
+                    SimulationRunState::Cancelled => "Simulation cancelled.".to_owned(),
+                    _ => {
+                        "Run a Python or SystemVerilog testbench to view signals and console output."
+                            .to_owned()
+                    }
+                };
+                return div()
+                    .id("sim-empty-state")
+                    .test_support()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(message)
+                    .into_any_element();
             };
-            return div()
-                .id("sim-empty-state")
-                .test_support()
-                .flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(message)
-                .into_any_element();
+
+            let wave = match &entry.waveform {
+                WaveformLoadState::Loaded(wave) => Arc::clone(wave),
+                WaveformLoadState::Loading => {
+                    let test_name = entry.report.name.clone();
+                    return div()
+                        .flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Loading waveform for {test_name}…"))
+                        .into_any_element();
+                }
+                WaveformLoadState::Failed(error) => {
+                    let error = error.clone();
+                    return div()
+                        .flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(format!("Could not load waveform: {error}"))
+                        .into_any_element();
+                }
+                WaveformLoadState::Unavailable => {
+                    return div()
+                        .flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            "No waveform file was generated for this test. Check the Console Output below.",
+                        )
+                        .into_any_element();
+                }
+            };
+
+            let rows = self.visible_rows_cache.borrow_mut().get_or_build(
+                &wave,
+                &sim.viewport,
+                &mut self.bit_children_cache.borrow_mut(),
+            );
+            let failure_time_ps = matches!(
+                entry.report.status,
+                TestStatus::Failed | TestStatus::Errored
+            )
+            .then_some(entry.report.sim_time_ps);
+            (
+                wave,
+                rows,
+                sim.viewport.inspect_time_ps(),
+                sim.viewport.selected_signal_id.clone(),
+                sim.viewport.pinned_signals.len(),
+                failure_time_ps,
+            )
         };
 
-        let wave = match &entry.waveform {
-            WaveformLoadState::Loaded(wave) => wave.clone(),
-            WaveformLoadState::Loading => {
-                return div()
-                    .flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Loading waveform for {}…", entry.report.name))
-                    .into_any_element();
-            }
-            WaveformLoadState::Failed(error) => {
-                return div()
-                    .flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .p_4()
-                    .text_sm()
-                    .text_color(theme.danger)
-                    .child(format!("Could not load waveform: {error}"))
-                    .into_any_element();
-            }
-            WaveformLoadState::Unavailable => {
-                return div()
-                    .flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .p_4()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("No waveform file was generated for this test. Check the Console Output below.")
-                    .into_any_element();
-            }
-        };
-
-        let rows = self.visible_rows_cache.borrow_mut().get_or_build(
-            &wave,
-            &viewport,
-            &mut self.bit_children_cache.borrow_mut(),
-        );
         let total_content_h = rows.len() as f32 * ROW_HEIGHT_PX;
         let max_scroll = (total_content_h - 120.0).max(0.0);
         let scroll_y = self.signal_scroll_y.clamp(0.0, max_scroll);
-        let inspect_ps = viewport.inspect_time_ps();
         let view = cx.entity();
-        let pinned_total = viewport.pinned_signals.len();
         let visible_pinned_count = rows
             .iter()
             .filter(|row| {
@@ -1628,8 +1702,7 @@ impl SimulationPanel {
                     let row_expanded = *expanded;
                     let row_is_bit_expandable = *has_children && signal.children.is_empty();
                     let indent = (*depth as f32) * 12.0 + 6.0;
-                    let is_selected =
-                        viewport.selected_signal_id.as_deref() == Some(signal.id.as_str());
+                    let is_selected = selected_signal_id.as_deref() == Some(signal.id.as_str());
                     let is_being_dragged = active_pin_drag
                         .as_ref()
                         .zip(pinned_index)
@@ -1681,7 +1754,14 @@ impl SimulationPanel {
                         theme.foreground
                     };
                     let width_tag = (signal.bits > 1).then(|| format!("[{}]", signal.bits));
-                    let current_override = viewport.radix_overrides.get(&signal.id).copied();
+                    let current_override = self
+                        .shared
+                        .simulation
+                        .borrow()
+                        .viewport
+                        .radix_overrides
+                        .get(&signal.id)
+                        .copied();
                     let view_for_menu = view.clone();
 
                     let pin_bounds_observer = pinned_index.map(|pin_idx| {
@@ -2044,12 +2124,6 @@ impl SimulationPanel {
             );
         }
 
-        let failure_time_ps = matches!(
-            entry.report.status,
-            TestStatus::Failed | TestStatus::Errored
-        )
-        .then_some(entry.report.sim_time_ps);
-
         let panel_for_change = cx.entity().downgrade();
         let on_change = Rc::new(move |cx: &mut App| {
             let _ = panel_for_change.update(cx, |_, cx| cx.notify());
@@ -2232,20 +2306,43 @@ impl SimulationPanel {
     }
 
     fn synchronize_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let theme = cx.theme().clone();
-        let palette = (
-            theme.danger,
-            theme.warning,
-            theme.success,
-            theme.foreground,
-            theme.muted_foreground,
-        );
+        let palette = {
+            let theme = cx.theme();
+            (
+                theme.danger,
+                theme.warning,
+                theme.success,
+                theme.foreground,
+                theme.muted_foreground,
+            )
+        };
 
-        let (filter, line_wrap, test_key, text, decorations, line_meta) = {
+        let (filter, line_wrap, test_key, source_sig, text, decorations, line_meta) = {
             let sim = self.shared.simulation.borrow();
             let filter = sim.console_filter;
             let line_wrap = sim.console_line_wrap;
             let test_key = Some((sim.run_id, sim.selected_test));
+            let source_sig = if let Some(entry) = sim.selected_entry() {
+                let total_bytes = entry
+                    .console_lines
+                    .iter()
+                    .map(|l| l.text.len())
+                    .sum::<usize>();
+                (entry.console_lines.len(), total_bytes)
+            } else {
+                let total_bytes = sim.run_log.iter().map(String::len).sum::<usize>();
+                (sim.run_log.len(), total_bytes)
+            };
+
+            if self.console_last_wrap == line_wrap
+                && self.console_last_test_key == test_key
+                && self.console_last_filter == filter
+                && self.console_last_palette == Some(palette)
+                && self.console_last_source_sig == Some(source_sig)
+            {
+                return;
+            }
+
             let mut text = String::new();
             let mut decorations = Vec::new();
             let mut line_meta: Vec<ConsoleLineMeta> = Vec::new();
@@ -2326,7 +2423,15 @@ impl SimulationPanel {
                 line_meta.push((None, None));
             }
 
-            (filter, line_wrap, test_key, text, decorations, line_meta)
+            (
+                filter,
+                line_wrap,
+                test_key,
+                source_sig,
+                text,
+                decorations,
+                line_meta,
+            )
         };
 
         if self.console_last_wrap != line_wrap {
@@ -2379,6 +2484,7 @@ impl SimulationPanel {
             self.console_decorations.set(decorations, cx);
             self.console_last_palette = Some(palette);
         }
+        self.console_last_source_sig = Some(source_sig);
     }
 
     fn render_console_section(

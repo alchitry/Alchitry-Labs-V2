@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
+    sync::Arc,
 };
 
 use lucid_sv::{NameMap, SignalName};
@@ -288,62 +289,227 @@ impl BitState {
 }
 
 /// Decoded value of a signal at a point in time.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum SignalValueKind {
     Bit(BitState),
+    /// Compact inline two-state bit-vector (`width` in `1..=64`, upper bits zeroed).
+    /// Eliminates per-transition heap `String` allocations for `<= 64`-bit 2-state buses.
+    U64 {
+        value: u64,
+        width: u8,
+    },
     /// MSB-first lowercase bit string (`0`, `1`, `x`, `z`).
     Bits(String),
     Real(f64),
     Text(String),
 }
 
+#[inline]
+fn mask_u64_width(width: u8) -> u64 {
+    if width == 0 {
+        0
+    } else if width >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << width) - 1
+    }
+}
+
+#[inline]
+fn sign_extend_u64(value: u64, width: u8) -> i64 {
+    if width == 0 || width >= 64 {
+        value as i64
+    } else {
+        let shift = 64 - width;
+        ((value << shift) as i64) >> shift
+    }
+}
+
+#[inline]
+fn parse_u64_two_state(bits: &str) -> Option<u64> {
+    if bits.is_empty() || bits.len() > 64 {
+        return None;
+    }
+    let mut acc = 0u64;
+    for b in bits.bytes() {
+        match b {
+            b'0' => acc <<= 1,
+            b'1' => acc = (acc << 1) | 1,
+            _ => return None,
+        }
+    }
+    Some(acc)
+}
+
+impl PartialEq for SignalValueKind {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Bit(a), Self::Bit(b)) => a == b,
+            (
+                Self::U64 {
+                    value: va,
+                    width: wa,
+                },
+                Self::U64 {
+                    value: vb,
+                    width: wb,
+                },
+            ) => va == vb && wa == wb,
+            (Self::Bits(a), Self::Bits(b)) => a == b,
+            (Self::U64 { value, width }, Self::Bits(bits))
+            | (Self::Bits(bits), Self::U64 { value, width }) => {
+                bits.len() == usize::from(*width) && parse_u64_two_state(bits) == Some(*value)
+            }
+            (Self::Real(a), Self::Real(b)) => a == b,
+            (Self::Text(a), Self::Text(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
 impl SignalValueKind {
+    /// Creates the most compact representation for a two-state value of `width` bits.
+    #[inline]
+    pub fn from_u64(value: u64, width: u32) -> Self {
+        if width <= 1 {
+            Self::Bit(if (value & 1) != 0 {
+                BitState::One
+            } else {
+                BitState::Zero
+            })
+        } else if width <= 64 {
+            let w = width as u8;
+            Self::U64 {
+                value: value & mask_u64_width(w),
+                width: w,
+            }
+        } else {
+            let mut s = String::with_capacity(width as usize);
+            for bit_i in (0..width as usize).rev() {
+                let ch = if bit_i < 64 && ((value >> bit_i) & 1) != 0 {
+                    '1'
+                } else {
+                    '0'
+                };
+                s.push(ch);
+            }
+            Self::Bits(s)
+        }
+    }
+
+    /// Creates the most compact representation from a lowercase bit string normalized to `target_width`.
+    pub fn from_bit_str(raw: &str, target_width: u32) -> Self {
+        let width = target_width.max(1) as usize;
+        if width == 1 {
+            let ch = raw.bytes().last().map(|b| b as char).unwrap_or('0');
+            return Self::Bit(BitState::from_char(ch));
+        }
+        if width <= 64 {
+            let slice = if raw.len() > width {
+                &raw[raw.len() - width..]
+            } else {
+                raw
+            };
+            if let Some(val) = parse_u64_two_state(slice) {
+                return Self::U64 {
+                    value: val,
+                    width: width as u8,
+                };
+            }
+        }
+        Self::Bits(normalize_bit_width(raw, width))
+    }
+
+    /// Extracts a single bit at `bit_pos` (`0` = LSB) without heap allocations.
+    #[inline]
+    pub fn bit_at(&self, bit_pos: usize) -> Option<BitState> {
+        match self {
+            Self::Bit(b) => (bit_pos == 0).then_some(*b),
+            Self::U64 { value, width } => {
+                if bit_pos < usize::from(*width) {
+                    Some(if ((value >> bit_pos) & 1) != 0 {
+                        BitState::One
+                    } else {
+                        BitState::Zero
+                    })
+                } else {
+                    Some(BitState::Zero)
+                }
+            }
+            Self::Bits(bits) => {
+                let bytes = bits.as_bytes();
+                if bit_pos < bytes.len() {
+                    Some(BitState::from_char(
+                        bytes[bytes.len() - 1 - bit_pos] as char,
+                    ))
+                } else {
+                    Some(BitState::Zero)
+                }
+            }
+            Self::Real(_) | Self::Text(_) => None,
+        }
+    }
+
+    #[inline]
     pub fn has_x(&self) -> bool {
         match self {
             Self::Bit(BitState::X) => true,
+            Self::U64 { .. } => false,
             Self::Bits(bits) => bits.bytes().any(|b| !matches!(b, b'0' | b'1' | b'z')),
             _ => false,
         }
     }
 
+    #[inline]
     pub fn is_all_z(&self) -> bool {
         match self {
             Self::Bit(BitState::Z) => true,
+            Self::U64 { .. } => false,
             Self::Bits(bits) => !bits.is_empty() && bits.bytes().all(|b| b == b'z'),
             _ => false,
         }
     }
 
+    #[inline]
     pub fn has_z(&self) -> bool {
         match self {
             Self::Bit(BitState::Z) => true,
+            Self::U64 { .. } => false,
             Self::Bits(bits) => bits.bytes().any(|b| b == b'z'),
             _ => false,
         }
     }
 
+    #[inline]
     pub fn is_two_state(&self) -> bool {
         match self {
-            Self::Bit(BitState::Zero | BitState::One) => true,
+            Self::Bit(BitState::Zero | BitState::One) | Self::U64 { .. } | Self::Real(_) => true,
             Self::Bits(bits) => bits.bytes().all(|b| matches!(b, b'0' | b'1')),
-            Self::Real(_) => true,
             _ => false,
         }
     }
 
+    #[inline]
     pub fn to_u64(&self) -> Option<u64> {
         match self {
             Self::Bit(BitState::Zero) => Some(0),
             Self::Bit(BitState::One) => Some(1),
+            Self::U64 { value, .. } => Some(*value),
             Self::Bits(bits) => {
-                if bits.is_empty() || !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
+                if bits.is_empty() {
+                    return None;
+                }
+                if bits.len() <= 64 {
+                    return parse_u64_two_state(bits);
+                }
+                if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
                     return None;
                 }
                 let trimmed = bits.trim_start_matches('0');
                 if trimmed.is_empty() {
                     Some(0)
                 } else if trimmed.len() <= 64 {
-                    u64::from_str_radix(trimmed, 2).ok()
+                    parse_u64_two_state(trimmed)
                 } else {
                     None
                 }
@@ -352,13 +518,32 @@ impl SignalValueKind {
         }
     }
 
+    #[inline]
     pub fn to_f64(&self, signed: bool) -> Option<f64> {
         match self {
             Self::Bit(BitState::Zero) => Some(0.0),
             Self::Bit(BitState::One) => Some(if signed { -1.0 } else { 1.0 }),
+            Self::U64 { value, width } => {
+                if signed {
+                    Some(sign_extend_u64(*value, *width) as f64)
+                } else {
+                    Some(*value as f64)
+                }
+            }
             Self::Real(v) => Some(*v),
             Self::Bits(bits) => {
-                if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) || bits.is_empty() {
+                if bits.is_empty() {
+                    return None;
+                }
+                if bits.len() <= 64 {
+                    let raw = parse_u64_two_state(bits)?;
+                    return if signed {
+                        Some(sign_extend_u64(raw, bits.len() as u8) as f64)
+                    } else {
+                        Some(raw as f64)
+                    };
+                }
+                if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
                     return None;
                 }
                 if signed {
@@ -377,6 +562,7 @@ impl SignalValueKind {
     pub fn format(&self, radix: ValueRadix, signed: bool) -> String {
         match self {
             Self::Bit(bit) => bit.as_str().to_owned(),
+            Self::U64 { value, width } => format_u64(*value, *width, radix, signed),
             Self::Real(value) => format!("{value:.4}"),
             Self::Text(text) => text.clone(),
             Self::Bits(bits) => format_bits(bits, radix, signed),
@@ -406,9 +592,14 @@ impl SignalValueKind {
             ValueSearchQuery::Unsigned(target) => match self {
                 Self::Bit(BitState::Zero) => *target == BigUint::from(0u8),
                 Self::Bit(BitState::One) => *target == BigUint::from(1u8),
+                Self::U64 { value, .. } => u64::try_from(target).is_ok_and(|t| t == *value),
                 Self::Bits(bits) => {
                     if bits.is_empty() || !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
                         return false;
+                    }
+                    if bits.len() <= 64 {
+                        return parse_u64_two_state(bits)
+                            .is_some_and(|v| u64::try_from(target).is_ok_and(|t| t == v));
                     }
                     BigUint::parse_bytes(bits.as_bytes(), 2).as_ref() == Some(target)
                 }
@@ -424,13 +615,29 @@ impl SignalValueKind {
                         *target == BigInt::from(1)
                     }
                 }
-                Self::Bits(bits) => parse_signed_bigint(bits).as_ref() == Some(target),
+                Self::U64 { value, width } => {
+                    i64::try_from(target).is_ok_and(|t| t == sign_extend_u64(*value, *width))
+                }
+                Self::Bits(bits) => {
+                    if bits.len() <= 64 {
+                        return parse_u64_two_state(bits).is_some_and(|v| {
+                            i64::try_from(target)
+                                .is_ok_and(|t| t == sign_extend_u64(v, bits.len() as u8))
+                        });
+                    }
+                    parse_signed_bigint(bits).as_ref() == Some(target)
+                }
                 Self::Real(v) => target.to_string().parse::<f64>().ok() == Some(*v),
                 Self::Bit(_) | Self::Text(_) => false,
             },
             ValueSearchQuery::FourState(bit) => {
                 match self {
                     Self::Bit(actual) => actual == bit,
+                    Self::U64 { value, .. } => match bit {
+                        BitState::X | BitState::Z => false,
+                        BitState::Zero => *value == 0,
+                        BitState::One => *value == 1,
+                    },
                     Self::Bits(_) => match bit {
                         BitState::X => self.has_x(),
                         BitState::Z => self.is_all_z(),
@@ -449,6 +656,15 @@ impl SignalValueKind {
                             .chars()
                             .next()
                             .is_some_and(|ch| BitState::from_char(ch) == *actual)
+                }
+                Self::U64 { value, width } => {
+                    let w = usize::from(*width).max(pattern.len());
+                    if w <= 64 {
+                        parse_u64_two_state(pattern).is_some_and(|p| p == *value)
+                    } else {
+                        let own = format_u64_bin(*value, *width);
+                        normalize_bit_width(&own, w) == normalize_bit_width(pattern, w)
+                    }
                 }
                 Self::Bits(bits) => {
                     let width = bits.len().max(pattern.len());
@@ -471,6 +687,738 @@ pub struct Transition {
     pub value: SignalValueKind,
 }
 
+/// Number of transitions stored per immutable structural-sharing block (power of 2).
+pub const TRANSITION_BLOCK_SIZE: usize = 1024;
+const TRANSITION_BLOCK_SHIFT: usize = 10;
+const TRANSITION_BLOCK_MASK: usize = TRANSITION_BLOCK_SIZE - 1;
+/// Number of transitions summarized per fine-grained subchunk within a block.
+pub const TRANSITION_SUBCHUNK_SIZE: usize = 64;
+const TRANSITION_SUBCHUNK_SHIFT: usize = 6;
+/// Number of blocks summarized per top-level super-block (`32 * 1024 = 32,768` transitions).
+const SUPER_BLOCK_STRIDE: usize = 32;
+
+/// Precomputed exact summary over a contiguous range of transitions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionRangeSummary {
+    pub start_time_ps: u64,
+    pub end_time_ps: u64,
+    pub min_unsigned: f64,
+    pub max_unsigned: f64,
+    pub min_signed: f64,
+    pub max_signed: f64,
+    /// Maximum time gap (`t[i+1].time_ps - t[i].time_ps`) between consecutive
+    /// transitions inside this summarized range.
+    pub max_gap_ps: u64,
+    pub bits_or: u64,
+    pub bits_and: u64,
+    pub has_exact_u64_bits: bool,
+    pub has_numeric: bool,
+    pub has_x: bool,
+    pub has_z: bool,
+    pub has_invalid_numeric: bool,
+}
+
+impl TransitionRangeSummary {
+    #[inline]
+    pub fn from_transition(t: &Transition) -> Self {
+        let u = t.value.to_f64(false).filter(|v| v.is_finite());
+        let s = t.value.to_f64(true).filter(|v| v.is_finite());
+        let has_numeric = u.is_some() && s.is_some();
+        let u64_val = t.value.to_u64();
+        Self {
+            start_time_ps: t.time_ps,
+            end_time_ps: t.time_ps,
+            min_unsigned: u.unwrap_or(f64::INFINITY),
+            max_unsigned: u.unwrap_or(f64::NEG_INFINITY),
+            min_signed: s.unwrap_or(f64::INFINITY),
+            max_signed: s.unwrap_or(f64::NEG_INFINITY),
+            max_gap_ps: 0,
+            bits_or: u64_val.unwrap_or(0),
+            bits_and: u64_val.unwrap_or(u64::MAX),
+            has_exact_u64_bits: u64_val.is_some(),
+            has_numeric,
+            has_x: t.value.has_x(),
+            has_z: t.value.has_z(),
+            has_invalid_numeric: !has_numeric,
+        }
+    }
+
+    #[inline]
+    pub fn merge_transition(&mut self, t: &Transition) {
+        if t.time_ps >= self.end_time_ps {
+            self.max_gap_ps = self.max_gap_ps.max(t.time_ps - self.end_time_ps);
+            self.end_time_ps = t.time_ps;
+        } else if t.time_ps < self.start_time_ps {
+            self.start_time_ps = t.time_ps;
+        }
+        if let (Some(u), Some(s)) = (
+            t.value.to_f64(false).filter(|v| v.is_finite()),
+            t.value.to_f64(true).filter(|v| v.is_finite()),
+        ) {
+            self.min_unsigned = self.min_unsigned.min(u);
+            self.max_unsigned = self.max_unsigned.max(u);
+            self.min_signed = self.min_signed.min(s);
+            self.max_signed = self.max_signed.max(s);
+            self.has_numeric = true;
+        } else {
+            self.has_invalid_numeric = true;
+        }
+        if let Some(v) = t.value.to_u64() {
+            self.bits_or |= v;
+            self.bits_and &= v;
+        } else {
+            self.has_exact_u64_bits = false;
+        }
+        if t.value.has_x() {
+            self.has_x = true;
+        }
+        if t.value.has_z() {
+            self.has_z = true;
+        }
+    }
+
+    #[inline]
+    pub fn merge(&mut self, other: &Self) {
+        if other.start_time_ps >= self.end_time_ps {
+            self.max_gap_ps = self.max_gap_ps.max(other.start_time_ps - self.end_time_ps);
+        }
+        self.max_gap_ps = self.max_gap_ps.max(other.max_gap_ps);
+        if other.start_time_ps < self.start_time_ps {
+            self.start_time_ps = other.start_time_ps;
+        }
+        if other.end_time_ps > self.end_time_ps {
+            self.end_time_ps = other.end_time_ps;
+        }
+        if other.has_numeric {
+            self.min_unsigned = self.min_unsigned.min(other.min_unsigned);
+            self.max_unsigned = self.max_unsigned.max(other.max_unsigned);
+            self.min_signed = self.min_signed.min(other.min_signed);
+            self.max_signed = self.max_signed.max(other.max_signed);
+            self.has_numeric = true;
+        }
+        if self.has_exact_u64_bits && other.has_exact_u64_bits {
+            self.bits_or |= other.bits_or;
+            self.bits_and &= other.bits_and;
+        } else {
+            self.has_exact_u64_bits = false;
+        }
+        self.has_x |= other.has_x;
+        self.has_z |= other.has_z;
+        self.has_invalid_numeric |= other.has_invalid_numeric;
+    }
+
+    #[inline]
+    pub fn numeric_range(&self, signed: bool) -> Option<(f64, f64)> {
+        if !self.has_numeric {
+            return None;
+        }
+        if signed {
+            Some((self.min_signed, self.max_signed))
+        } else {
+            Some((self.min_unsigned, self.max_unsigned))
+        }
+    }
+
+    /// Summarizes bit `bit_pos` (`0..64`) across the transition range in O(1).
+    /// - `Some(Some(BitState::Zero | One))`: constant across the entire range.
+    /// - `Some(None)`: toggled between 0 and 1 within the range.
+    /// - `None`: range has non-2-state or `> 64`-bit values (caller should inspect transitions).
+    #[inline]
+    pub fn summarize_bit(&self, bit_pos: u32) -> Option<Option<BitState>> {
+        if !self.has_exact_u64_bits || bit_pos >= 64 {
+            return None;
+        }
+        let mask = 1u64 << bit_pos;
+        let ever_one = (self.bits_or & mask) != 0;
+        let always_one = (self.bits_and & mask) != 0;
+        match (ever_one, always_one) {
+            (false, _) => Some(Some(BitState::Zero)),
+            (true, true) => Some(Some(BitState::One)),
+            (true, false) => Some(None),
+        }
+    }
+}
+
+/// Immutable block of up to [`TRANSITION_BLOCK_SIZE`] (1024) transitions with
+/// precomputed block-level and 64-transition subchunk summaries.
+#[derive(Clone, Debug)]
+pub struct TransitionBlock {
+    transitions: Vec<Transition>,
+    summary: TransitionRangeSummary,
+    subchunks: Vec<TransitionRangeSummary>,
+}
+
+impl TransitionBlock {
+    fn from_vec(transitions: Vec<Transition>) -> Option<Self> {
+        let first = transitions.first()?;
+        let mut block_summary = TransitionRangeSummary::from_transition(first);
+        let subchunk_count = transitions.len().div_ceil(TRANSITION_SUBCHUNK_SIZE);
+        let mut subchunks = Vec::with_capacity(subchunk_count);
+        for chunk in transitions.chunks(TRANSITION_SUBCHUNK_SIZE) {
+            let mut sub = TransitionRangeSummary::from_transition(&chunk[0]);
+            for t in &chunk[1..] {
+                sub.merge_transition(t);
+            }
+            block_summary.merge(&sub);
+            subchunks.push(sub);
+        }
+        Some(Self {
+            transitions,
+            summary: block_summary,
+            subchunks,
+        })
+    }
+
+    fn summarize_local_range(&self, start: usize, end: usize) -> Option<TransitionRangeSummary> {
+        let start = start.min(self.transitions.len());
+        let end = end.min(self.transitions.len());
+        if start >= end {
+            return None;
+        }
+        if start == 0 && end == self.transitions.len() {
+            return Some(self.summary);
+        }
+        if end - start <= TRANSITION_SUBCHUNK_SIZE {
+            let mut acc = TransitionRangeSummary::from_transition(&self.transitions[start]);
+            for t in &self.transitions[start + 1..end] {
+                acc.merge_transition(t);
+            }
+            return Some(acc);
+        }
+
+        let mut acc: Option<TransitionRangeSummary> = None;
+        let mut merge_into = |s: TransitionRangeSummary| {
+            if let Some(ref mut cur) = acc {
+                cur.merge(&s);
+            } else {
+                acc = Some(s);
+            }
+        };
+
+        let first_sub = start >> TRANSITION_SUBCHUNK_SHIFT;
+        let last_sub = (end - 1) >> TRANSITION_SUBCHUNK_SHIFT;
+        let first_sub_end = ((first_sub + 1) << TRANSITION_SUBCHUNK_SHIFT).min(end);
+
+        if start == (first_sub << TRANSITION_SUBCHUNK_SHIFT)
+            && first_sub_end == ((first_sub + 1) << TRANSITION_SUBCHUNK_SHIFT)
+        {
+            merge_into(self.subchunks[first_sub]);
+        } else {
+            let mut partial = TransitionRangeSummary::from_transition(&self.transitions[start]);
+            for t in &self.transitions[start + 1..first_sub_end] {
+                partial.merge_transition(t);
+            }
+            merge_into(partial);
+        }
+
+        for sub in &self.subchunks[first_sub + 1..last_sub] {
+            merge_into(*sub);
+        }
+
+        if last_sub > first_sub {
+            let last_sub_start = last_sub << TRANSITION_SUBCHUNK_SHIFT;
+            let last_sub_full_end =
+                ((last_sub + 1) << TRANSITION_SUBCHUNK_SHIFT).min(self.transitions.len());
+            if end == last_sub_full_end {
+                merge_into(self.subchunks[last_sub]);
+            } else {
+                let mut partial =
+                    TransitionRangeSummary::from_transition(&self.transitions[last_sub_start]);
+                for t in &self.transitions[last_sub_start + 1..end] {
+                    partial.merge_transition(t);
+                }
+                merge_into(partial);
+            }
+        }
+        acc
+    }
+}
+
+/// Weak identity handle to a [`WaveTransitions`] block list for ABA-safe render caches.
+pub type WaveTransitionsWeak = std::sync::Weak<[Arc<TransitionBlock>]>;
+
+/// O(1)-clonable, block-chunked transition series with hierarchical LOD summaries.
+///
+/// Provides O(1) random access, O(log N) timestamp lookup, O(1) global signed/unsigned
+/// numeric range, exact O(1)-per-pixel column summaries for huge waveforms (1M+ transitions),
+/// and O(1) structural sharing of frozen blocks during live oscilloscope streaming.
+#[derive(Clone, Debug, Default)]
+pub struct WaveTransitions {
+    blocks: Arc<[Arc<TransitionBlock>]>,
+    super_blocks: Arc<[TransitionRangeSummary]>,
+    len: usize,
+    summary: Option<TransitionRangeSummary>,
+}
+
+impl WaveTransitions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_vec(transitions: Vec<Transition>) -> Self {
+        if transitions.is_empty() {
+            return Self::default();
+        }
+        if transitions.len() <= TRANSITION_BLOCK_SIZE {
+            let Some(block) = TransitionBlock::from_vec(transitions) else {
+                return Self::default();
+            };
+            let len = block.transitions.len();
+            let summary = block.summary;
+            return Self {
+                blocks: Arc::from([Arc::new(block)]),
+                super_blocks: Arc::from([]),
+                len,
+                summary: Some(summary),
+            };
+        }
+        let block_count = transitions.len().div_ceil(TRANSITION_BLOCK_SIZE);
+        let mut blocks = Vec::with_capacity(block_count);
+        let mut iter = transitions.into_iter();
+        loop {
+            let chunk: Vec<Transition> = iter.by_ref().take(TRANSITION_BLOCK_SIZE).collect();
+            if chunk.is_empty() {
+                break;
+            }
+            if let Some(block) = TransitionBlock::from_vec(chunk) {
+                blocks.push(Arc::new(block));
+            }
+        }
+        Self::from_blocks(blocks)
+    }
+
+    fn from_blocks(blocks: Vec<Arc<TransitionBlock>>) -> Self {
+        if blocks.is_empty() {
+            return Self::default();
+        }
+        let mut len = 0usize;
+        let mut summary = blocks[0].summary;
+        for (idx, block) in blocks.iter().enumerate() {
+            len += block.transitions.len();
+            if idx > 0 {
+                summary.merge(&block.summary);
+            }
+        }
+        let super_blocks: Arc<[TransitionRangeSummary]> = if blocks.len() >= SUPER_BLOCK_STRIDE {
+            blocks
+                .chunks(SUPER_BLOCK_STRIDE)
+                .map(|chunk| {
+                    let mut s = chunk[0].summary;
+                    for b in &chunk[1..] {
+                        s.merge(&b.summary);
+                    }
+                    s
+                })
+                .collect::<Vec<_>>()
+                .into()
+        } else {
+            Arc::from([])
+        };
+        Self {
+            blocks: blocks.into(),
+            super_blocks,
+            len,
+            summary: Some(summary),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Stable pointer identity of the underlying immutable block list for render caches.
+    #[inline]
+    pub fn identity_ptr(&self) -> usize {
+        Arc::as_ptr(&self.blocks) as *const () as usize
+    }
+
+    /// Weak handle to the underlying block list for ABA-safe cache validation.
+    #[inline]
+    pub fn downgrade(&self) -> std::sync::Weak<[Arc<TransitionBlock>]> {
+        Arc::downgrade(&self.blocks)
+    }
+
+    #[inline]
+    pub fn matches_weak(&self, weak: &std::sync::Weak<[Arc<TransitionBlock>]>) -> bool {
+        weak.upgrade()
+            .is_some_and(|cached| Arc::ptr_eq(&cached, &self.blocks))
+    }
+
+    #[inline]
+    pub fn global_summary(&self) -> Option<TransitionRangeSummary> {
+        self.summary
+    }
+
+    #[inline]
+    pub fn get(&self, idx: usize) -> Option<&Transition> {
+        let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
+        let local_idx = idx & TRANSITION_BLOCK_MASK;
+        self.blocks.get(block_idx)?.transitions.get(local_idx)
+    }
+
+    #[inline]
+    pub fn first(&self) -> Option<&Transition> {
+        self.blocks.first()?.transitions.first()
+    }
+
+    #[inline]
+    pub fn last(&self) -> Option<&Transition> {
+        self.blocks.last()?.transitions.last()
+    }
+
+    /// Returns the first index `i` where `self[i].time_ps > time_ps` (matching
+    /// `slice.partition_point(|t| t.time_ps <= time_ps)`).
+    #[inline]
+    pub fn partition_point_time_le(&self, time_ps: u64) -> usize {
+        self.partition_point_time_from(0, time_ps, true)
+    }
+
+    /// Returns the first index `i` where `self[i].time_ps >= time_ps` (matching
+    /// `slice.partition_point(|t| t.time_ps < time_ps)`).
+    #[inline]
+    pub fn partition_point_time_lt(&self, time_ps: u64) -> usize {
+        self.partition_point_time_from(0, time_ps, false)
+    }
+
+    /// Same as [`Self::partition_point_time_le`] (`inclusive == true`) or
+    /// [`Self::partition_point_time_lt`] (`inclusive == false`), starting at `start_idx`.
+    pub fn partition_point_time_from(
+        &self,
+        start_idx: usize,
+        time_ps: u64,
+        inclusive: bool,
+    ) -> usize {
+        if start_idx >= self.len {
+            return self.len;
+        }
+        let start_block = start_idx >> TRANSITION_BLOCK_SHIFT;
+        let start_local = start_idx & TRANSITION_BLOCK_MASK;
+
+        // Fast path for sequential column/bucket scans: check the current block
+        // and immediate next block before binary-searching all remaining blocks.
+        let block_idx = {
+            let b0 = &self.blocks[start_block];
+            let past_b0 = if inclusive {
+                b0.summary.end_time_ps <= time_ps
+            } else {
+                b0.summary.end_time_ps < time_ps
+            };
+            if !past_b0 {
+                start_block
+            } else if start_block + 1 < self.blocks.len() {
+                let b1 = &self.blocks[start_block + 1];
+                let past_b1 = if inclusive {
+                    b1.summary.end_time_ps <= time_ps
+                } else {
+                    b1.summary.end_time_ps < time_ps
+                };
+                if !past_b1 {
+                    start_block + 1
+                } else {
+                    let rest = &self.blocks[start_block + 2..];
+                    let rel = if inclusive {
+                        rest.partition_point(|b| b.summary.end_time_ps <= time_ps)
+                    } else {
+                        rest.partition_point(|b| b.summary.end_time_ps < time_ps)
+                    };
+                    start_block + 2 + rel
+                }
+            } else {
+                self.blocks.len()
+            }
+        };
+        if block_idx >= self.blocks.len() {
+            return self.len;
+        }
+        let block = &self.blocks[block_idx];
+        let local_offset = if block_idx == start_block {
+            start_local
+        } else {
+            0
+        };
+        let slice = &block.transitions[local_offset..];
+        let local_rel = if inclusive {
+            if slice.first().is_some_and(|t| t.time_ps > time_ps) {
+                0
+            } else {
+                slice.partition_point(|t| t.time_ps <= time_ps)
+            }
+        } else if slice.first().is_some_and(|t| t.time_ps >= time_ps) {
+            0
+        } else {
+            slice.partition_point(|t| t.time_ps < time_ps)
+        };
+        (block_idx << TRANSITION_BLOCK_SHIFT) + local_offset + local_rel
+    }
+
+    /// Advances `idx` from `start_idx` (staying `< end_idx`) across contiguous dense
+    /// regions where every transition's duration `t[i+1].time_ps - t[i].time_ps < max_gap_ps`,
+    /// leaping across 32,768-transition super-blocks, 1,024-transition blocks, and
+    /// 64-transition subchunks in O(log N) / O(1) time.
+    pub fn advance_dense_index(&self, start_idx: usize, end_idx: usize, max_gap_ps: u64) -> usize {
+        let end_idx = end_idx.min(self.len);
+        if max_gap_ps == 0 || start_idx + 1 >= end_idx {
+            return start_idx.min(end_idx);
+        }
+        let mut idx = start_idx;
+        let sb_size = SUPER_BLOCK_STRIDE * TRANSITION_BLOCK_SIZE;
+        let sb_mask = sb_size - 1;
+        let sub_mask = TRANSITION_SUBCHUNK_SIZE - 1;
+
+        while idx + 1 < end_idx {
+            // 1. Try skipping an entire 32,768-transition super-block.
+            if (idx & sb_mask) == 0 && idx + sb_size < end_idx {
+                let sb_idx = (idx >> TRANSITION_BLOCK_SHIFT) / SUPER_BLOCK_STRIDE;
+                if let Some(sb) = self.super_blocks.get(sb_idx)
+                    && sb.max_gap_ps < max_gap_ps
+                    && let Some(next_t) = self.get(idx + sb_size)
+                    && next_t.time_ps.saturating_sub(sb.end_time_ps) < max_gap_ps
+                {
+                    idx += sb_size;
+                    continue;
+                }
+            }
+
+            // 2. Try skipping an entire 1,024-transition block.
+            if (idx & TRANSITION_BLOCK_MASK) == 0 && idx + TRANSITION_BLOCK_SIZE < end_idx {
+                let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
+                let block = &self.blocks[block_idx];
+                if block.summary.max_gap_ps < max_gap_ps
+                    && let Some(next_t) = self.get(idx + TRANSITION_BLOCK_SIZE)
+                    && next_t.time_ps.saturating_sub(block.summary.end_time_ps) < max_gap_ps
+                {
+                    idx += TRANSITION_BLOCK_SIZE;
+                    continue;
+                }
+            }
+
+            // 3. Try skipping a 64-transition subchunk.
+            if (idx & sub_mask) == 0 && idx + TRANSITION_SUBCHUNK_SIZE < end_idx {
+                let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
+                let sub_idx = (idx & TRANSITION_BLOCK_MASK) / TRANSITION_SUBCHUNK_SIZE;
+                let block = &self.blocks[block_idx];
+                if let Some(sub) = block.subchunks.get(sub_idx)
+                    && sub.max_gap_ps < max_gap_ps
+                    && let Some(next_t) = self.get(idx + TRANSITION_SUBCHUNK_SIZE)
+                    && next_t.time_ps.saturating_sub(sub.end_time_ps) < max_gap_ps
+                {
+                    idx += TRANSITION_SUBCHUNK_SIZE;
+                    continue;
+                }
+            }
+
+            // 4. Step one transition at a time until we either hit a wide transition
+            //    or reach the next aligned subchunk boundary.
+            let Some(cur) = self.get(idx) else {
+                break;
+            };
+            let Some(next) = self.get(idx + 1) else {
+                break;
+            };
+            if next.time_ps.saturating_sub(cur.time_ps) >= max_gap_ps {
+                break;
+            }
+            idx += 1;
+        }
+        idx
+    }
+
+    /// Generic binary search over monotonically partitioned transitions.
+    pub fn partition_point<F>(&self, mut pred: F) -> usize
+    where
+        F: FnMut(&Transition) -> bool,
+    {
+        let mut lo = 0usize;
+        let mut hi = self.len;
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            if pred(&self[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Computes an exact [`TransitionRangeSummary`] for `[start_idx..end_idx)` in
+    /// bounded O(1)/O(log N) time using precomputed subchunk, block, and super-block summaries.
+    pub fn summarize_index_range(
+        &self,
+        start_idx: usize,
+        end_idx: usize,
+    ) -> Option<TransitionRangeSummary> {
+        let start = start_idx.min(self.len);
+        let end = end_idx.min(self.len);
+        if start >= end {
+            return None;
+        }
+        if start == 0 && end == self.len {
+            return self.summary;
+        }
+        let first_block = start >> TRANSITION_BLOCK_SHIFT;
+        let last_block = (end - 1) >> TRANSITION_BLOCK_SHIFT;
+        if first_block == last_block {
+            let local_start = start & TRANSITION_BLOCK_MASK;
+            let local_end = end - (first_block << TRANSITION_BLOCK_SHIFT);
+            return self.blocks[first_block].summarize_local_range(local_start, local_end);
+        }
+
+        let mut acc: Option<TransitionRangeSummary> = None;
+        let mut merge_opt = |opt: Option<TransitionRangeSummary>| {
+            if let Some(s) = opt {
+                if let Some(ref mut cur) = acc {
+                    cur.merge(&s);
+                } else {
+                    acc = Some(s);
+                }
+            }
+        };
+
+        // Partial leading block
+        let first_local = start & TRANSITION_BLOCK_MASK;
+        merge_opt(
+            self.blocks[first_block]
+                .summarize_local_range(first_local, self.blocks[first_block].transitions.len()),
+        );
+
+        // Full middle blocks (using super-blocks when spanning >= 32 blocks)
+        let mut b = first_block + 1;
+        let mid_end = last_block;
+        if !self.super_blocks.is_empty() && mid_end > b {
+            while b < mid_end && !b.is_multiple_of(SUPER_BLOCK_STRIDE) {
+                merge_opt(Some(self.blocks[b].summary));
+                b += 1;
+            }
+            while b + SUPER_BLOCK_STRIDE <= mid_end {
+                merge_opt(Some(self.super_blocks[b / SUPER_BLOCK_STRIDE]));
+                b += SUPER_BLOCK_STRIDE;
+            }
+        }
+        while b < mid_end {
+            merge_opt(Some(self.blocks[b].summary));
+            b += 1;
+        }
+
+        // Partial trailing block
+        let last_local_end = end - (last_block << TRANSITION_BLOCK_SHIFT);
+        merge_opt(self.blocks[last_block].summarize_local_range(0, last_local_end));
+        acc
+    }
+
+    #[inline]
+    pub fn iter(&self) -> WaveTransitionsIter<'_> {
+        self.iter_range(0..self.len)
+    }
+
+    #[inline]
+    pub fn iter_range(&self, range: std::ops::Range<usize>) -> WaveTransitionsIter<'_> {
+        let start = range.start.min(self.len);
+        let end = range.end.min(self.len).max(start);
+        WaveTransitionsIter {
+            series: self,
+            front: start,
+            back: end,
+        }
+    }
+}
+
+pub struct WaveTransitionsIter<'a> {
+    series: &'a WaveTransitions,
+    front: usize,
+    back: usize,
+}
+
+impl<'a> Iterator for WaveTransitionsIter<'a> {
+    type Item = &'a Transition;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let item = &self.series[self.front];
+        self.front += 1;
+        Some(item)
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.back.saturating_sub(self.front);
+        (rem, Some(rem))
+    }
+}
+
+impl DoubleEndedIterator for WaveTransitionsIter<'_> {
+    #[inline]
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(&self.series[self.back])
+    }
+}
+
+impl ExactSizeIterator for WaveTransitionsIter<'_> {}
+
+impl<'a> IntoIterator for &'a WaveTransitions {
+    type Item = &'a Transition;
+    type IntoIter = WaveTransitionsIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl std::ops::Index<usize> for WaveTransitions {
+    type Output = Transition;
+
+    #[inline]
+    fn index(&self, idx: usize) -> &Self::Output {
+        let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
+        let local_idx = idx & TRANSITION_BLOCK_MASK;
+        &self.blocks[block_idx].transitions[local_idx]
+    }
+}
+
+impl From<Vec<Transition>> for WaveTransitions {
+    fn from(transitions: Vec<Transition>) -> Self {
+        Self::from_vec(transitions)
+    }
+}
+
+impl PartialEq for WaveTransitions {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len != other.len {
+            return false;
+        }
+        if Arc::ptr_eq(&self.blocks, &other.blocks) {
+            return true;
+        }
+        self.iter().eq(other.iter())
+    }
+}
+
+impl PartialEq<Vec<Transition>> for WaveTransitions {
+    fn eq(&self, other: &Vec<Transition>) -> bool {
+        self.len == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl PartialEq<[Transition]> for WaveTransitions {
+    fn eq(&self, other: &[Transition]) -> bool {
+        self.len == other.len() && self.iter().eq(other.iter())
+    }
+}
+
 /// Maximum bit width of a multi-bit vector that can be expanded into individual 1-bit traces.
 pub const MAX_EXPANDABLE_BIT_CHILDREN: u32 = 256;
 
@@ -486,33 +1434,67 @@ pub struct WaveSignal {
     pub is_clock: bool,
     pub is_static: bool,
     pub default_radix: ValueRadix,
-    pub transitions: Vec<Transition>,
+    pub transitions: WaveTransitions,
     pub children: Vec<WaveSignal>,
 }
 
 impl WaveSignal {
     /// Returns the value active at `time_ps`, if any transition occurred at or before it.
     pub fn value_at(&self, time_ps: u64) -> Option<&SignalValueKind> {
-        let idx = self
-            .transitions
-            .partition_point(|transition| transition.time_ps <= time_ps);
+        let idx = self.transitions.partition_point_time_le(time_ps);
         idx.checked_sub(1).map(|i| &self.transitions[i].value)
     }
 
     /// Returns the previous transition strictly before `time_ps`.
     pub fn prev_edge(&self, time_ps: u64) -> Option<u64> {
-        let idx = self
-            .transitions
-            .partition_point(|transition| transition.time_ps < time_ps);
+        let idx = self.transitions.partition_point_time_lt(time_ps);
         idx.checked_sub(1).map(|i| self.transitions[i].time_ps)
     }
 
     /// Returns the next transition strictly after `time_ps`.
     pub fn next_edge(&self, time_ps: u64) -> Option<u64> {
-        let idx = self
-            .transitions
-            .partition_point(|transition| transition.time_ps <= time_ps);
+        let idx = self.transitions.partition_point_time_le(time_ps);
         self.transitions.get(idx).map(|t| t.time_ps)
+    }
+
+    /// Returns the previous transition strictly before `time_ps` where bit `bit_index` changed value,
+    /// without materializing an expanded 1-bit signal.
+    pub fn prev_bit_edge(&self, time_ps: u64, bit_index: u32) -> Option<u64> {
+        let bit_pos = bit_index as usize;
+        let idx = self.transitions.partition_point_time_lt(time_ps);
+        if idx == 0 {
+            return None;
+        }
+        // Scan backward to find a transition where bit `bit_pos` differs from its immediate predecessor.
+        for i in (0..idx).rev() {
+            let cur_bit = self.transitions[i].value.bit_at(bit_pos)?;
+            if i == 0 {
+                return Some(self.transitions[0].time_ps);
+            }
+            let prev_bit = self.transitions[i - 1].value.bit_at(bit_pos)?;
+            if cur_bit != prev_bit {
+                return Some(self.transitions[i].time_ps);
+            }
+        }
+        None
+    }
+
+    /// Returns the next transition strictly after `time_ps` where bit `bit_index` changed value,
+    /// without materializing an expanded 1-bit signal.
+    pub fn next_bit_edge(&self, time_ps: u64, bit_index: u32) -> Option<u64> {
+        let bit_pos = bit_index as usize;
+        let idx = self.transitions.partition_point_time_le(time_ps);
+        let mut prev_bit = idx
+            .checked_sub(1)
+            .and_then(|i| self.transitions[i].value.bit_at(bit_pos));
+        for i in idx..self.transitions.len() {
+            let cur_bit = self.transitions[i].value.bit_at(bit_pos)?;
+            if prev_bit != Some(cur_bit) {
+                return Some(self.transitions[i].time_ps);
+            }
+            prev_bit = Some(cur_bit);
+        }
+        None
     }
 
     /// Returns timestamps of all transitions where this signal matches `query`.
@@ -526,11 +1508,9 @@ impl WaveSignal {
 
     /// Returns the previous transition strictly before `time_ps` matching `query`.
     pub fn prev_value_match(&self, time_ps: u64, query: &ValueSearchQuery) -> Option<u64> {
-        let idx = self
-            .transitions
-            .partition_point(|transition| transition.time_ps < time_ps);
-        self.transitions[..idx]
-            .iter()
+        let idx = self.transitions.partition_point_time_lt(time_ps);
+        self.transitions
+            .iter_range(0..idx)
             .rev()
             .find(|transition| transition.value.matches_query(query, self.signed))
             .map(|transition| transition.time_ps)
@@ -538,32 +1518,26 @@ impl WaveSignal {
 
     /// Returns the next transition strictly after `time_ps` matching `query`.
     pub fn next_value_match(&self, time_ps: u64, query: &ValueSearchQuery) -> Option<u64> {
-        let idx = self
-            .transitions
-            .partition_point(|transition| transition.time_ps <= time_ps);
-        self.transitions[idx..]
-            .iter()
+        let idx = self.transitions.partition_point_time_le(time_ps);
+        self.transitions
+            .iter_range(idx..self.transitions.len())
             .find(|transition| transition.value.matches_query(query, self.signed))
             .map(|transition| transition.time_ps)
     }
 
-    /// Returns `(min, max)` numeric range across all resolvable transitions (for Analog view).
+    /// Returns `(min, max)` numeric range across all resolvable transitions in O(1)
+    /// using precomputed summaries, interpreting values as `signed` or unsigned.
+    #[inline]
+    pub fn numeric_range_signed(&self, signed: bool) -> Option<(f64, f64)> {
+        self.transitions
+            .global_summary()
+            .and_then(|s| s.numeric_range(signed))
+    }
+
+    /// Returns `(min, max)` numeric range across all resolvable transitions (for Analog view) in O(1).
+    #[inline]
     pub fn numeric_range(&self) -> Option<(f64, f64)> {
-        let mut min = f64::INFINITY;
-        let mut max = f64::NEG_INFINITY;
-        for transition in &self.transitions {
-            if let Some(value) = transition.value.to_f64(self.signed)
-                && value.is_finite()
-            {
-                min = min.min(value);
-                max = max.max(value);
-            }
-        }
-        if min.is_finite() && max.is_finite() {
-            Some((min, max))
-        } else {
-            None
-        }
+        self.numeric_range_signed(self.signed)
     }
 
     /// Returns `true` if this signal is a plain multi-bit vector (no structural
@@ -585,16 +1559,10 @@ impl WaveSignal {
         let bit_pos = bit_index as usize;
         let mut transitions = Vec::new();
         for transition in &self.transitions {
-            let SignalValueKind::Bits(bits) = &transition.value else {
+            let Some(bit) = transition.value.bit_at(bit_pos) else {
                 continue;
             };
-            let bytes = bits.as_bytes();
-            let ch = if bit_pos < bytes.len() {
-                bytes[bytes.len() - 1 - bit_pos] as char
-            } else {
-                '0'
-            };
-            let val = SignalValueKind::Bit(BitState::from_char(ch));
+            let val = SignalValueKind::Bit(bit);
             if transitions
                 .last()
                 .is_some_and(|prev: &Transition| prev.value == val)
@@ -617,7 +1585,7 @@ impl WaveSignal {
             is_clock: false,
             is_static,
             default_radix: ValueRadix::Binary,
-            transitions,
+            transitions: WaveTransitions::from_vec(transitions),
             children: Vec::new(),
         })
     }
@@ -631,25 +1599,44 @@ impl WaveSignal {
         let width = self.bits as usize;
         let mut per_bit: Vec<Vec<Transition>> = vec![Vec::new(); width];
         for transition in &self.transitions {
-            let SignalValueKind::Bits(bits) = &transition.value else {
-                continue;
-            };
-            let bytes = bits.as_bytes();
-            let len = bytes.len();
-            for (bit_pos, out) in per_bit.iter_mut().enumerate() {
-                let ch = if bit_pos < len {
-                    bytes[len - 1 - bit_pos] as char
-                } else {
-                    '0'
-                };
-                let val = SignalValueKind::Bit(BitState::from_char(ch));
-                if out.last().is_some_and(|prev| prev.value == val) {
-                    continue;
+            match &transition.value {
+                SignalValueKind::U64 { value, .. } => {
+                    for (bit_pos, out) in per_bit.iter_mut().enumerate() {
+                        let bit = if bit_pos < 64 && ((value >> bit_pos) & 1) != 0 {
+                            BitState::One
+                        } else {
+                            BitState::Zero
+                        };
+                        let val = SignalValueKind::Bit(bit);
+                        if out.last().is_some_and(|prev| prev.value == val) {
+                            continue;
+                        }
+                        out.push(Transition {
+                            time_ps: transition.time_ps,
+                            value: val,
+                        });
+                    }
                 }
-                out.push(Transition {
-                    time_ps: transition.time_ps,
-                    value: val,
-                });
+                SignalValueKind::Bits(bits) => {
+                    let bytes = bits.as_bytes();
+                    let len = bytes.len();
+                    for (bit_pos, out) in per_bit.iter_mut().enumerate() {
+                        let ch = if bit_pos < len {
+                            bytes[len - 1 - bit_pos] as char
+                        } else {
+                            '0'
+                        };
+                        let val = SignalValueKind::Bit(BitState::from_char(ch));
+                        if out.last().is_some_and(|prev| prev.value == val) {
+                            continue;
+                        }
+                        out.push(Transition {
+                            time_ps: transition.time_ps,
+                            value: val,
+                        });
+                    }
+                }
+                _ => continue,
             }
         }
         per_bit
@@ -667,7 +1654,7 @@ impl WaveSignal {
                     is_clock: false,
                     is_static,
                     default_radix: ValueRadix::Binary,
-                    transitions,
+                    transitions: WaveTransitions::from_vec(transitions),
                     children: Vec::new(),
                 }
             })
@@ -711,9 +1698,58 @@ pub struct HardwareSignalSpec {
     pub default_radix: ValueRadix,
 }
 
+/// Extracts a signal value `[lsb .. lsb + width)` from packed little-endian `u32` probe words
+/// without allocating for all `<= 64`-bit signals.
+#[inline]
+pub fn extract_hardware_signal_value(words: &[u32], lsb: usize, width: u32) -> SignalValueKind {
+    let width_usize = width.max(1) as usize;
+    if width_usize <= 1 {
+        let bit = words
+            .get(lsb / 32)
+            .is_some_and(|w| ((w >> (lsb % 32)) & 1) != 0);
+        return SignalValueKind::Bit(if bit { BitState::One } else { BitState::Zero });
+    }
+    if width_usize <= 64 {
+        let mut val = 0u64;
+        let mut remaining = width_usize;
+        let mut src_bit = lsb;
+        let mut dst_bit = 0usize;
+        while remaining > 0 {
+            let word_idx = src_bit / 32;
+            let bit_off = src_bit % 32;
+            let take = remaining.min(32 - bit_off);
+            let word = words.get(word_idx).copied().unwrap_or(0);
+            let chunk = if take == 32 {
+                u64::from(word)
+            } else {
+                u64::from((word >> bit_off) & ((1u32 << take) - 1))
+            };
+            val |= chunk << dst_bit;
+            src_bit += take;
+            dst_bit += take;
+            remaining -= take;
+        }
+        return SignalValueKind::U64 {
+            value: val,
+            width: width_usize as u8,
+        };
+    }
+
+    let mut bit_str = String::with_capacity(width_usize);
+    for bit_i in (0..width_usize).rev() {
+        let abs_bit = lsb + bit_i;
+        let bit = words
+            .get(abs_bit / 32)
+            .is_some_and(|w| ((w >> (abs_bit % 32)) & 1) != 0);
+        bit_str.push(if bit { '1' } else { '0' });
+    }
+    SignalValueKind::Bits(bit_str)
+}
+
 /// Parsed, Lucid-mapped waveform ready for GUI rendering (from simulation traces or hardware captures).
 #[derive(Clone, Debug)]
 pub struct LoadedWaveform {
+    pub start_time_ps: u64,
     pub duration_ps: u64,
     pub clock_period_ps: Option<u64>,
     pub clock_rising_edges_ps: Vec<u64>,
@@ -734,6 +1770,7 @@ impl LoadedWaveform {
         }
         groups.retain(|group| !group_is_empty(group));
         Self {
+            start_time_ps: 0,
             duration_ps: duration_ps.max(1),
             clock_period_ps,
             clock_rising_edges_ps,
@@ -755,6 +1792,7 @@ impl LoadedWaveform {
         let period = clock_period_ps.max(1);
         if samples.is_empty() || signals.is_empty() {
             return Self {
+                start_time_ps: 0,
                 duration_ps: period,
                 clock_period_ps: Some(period),
                 clock_rising_edges_ps: Vec::new(),
@@ -787,22 +1825,7 @@ impl LoadedWaveform {
             let mut transitions: Vec<Transition> = Vec::new();
             for &(cycle, words) in ordered {
                 let time_ps = cycle.saturating_sub(first_cycle).saturating_mul(period);
-                let value = if spec.width <= 1 {
-                    let bit = words
-                        .get(spec.lsb / 32)
-                        .is_some_and(|w| ((w >> (spec.lsb % 32)) & 1) != 0);
-                    SignalValueKind::Bit(if bit { BitState::One } else { BitState::Zero })
-                } else {
-                    let mut bit_str = String::with_capacity(spec.width as usize);
-                    for bit_i in (0..spec.width as usize).rev() {
-                        let abs_bit = spec.lsb + bit_i;
-                        let bit = words
-                            .get(abs_bit / 32)
-                            .is_some_and(|w| ((w >> (abs_bit % 32)) & 1) != 0);
-                        bit_str.push(if bit { '1' } else { '0' });
-                    }
-                    SignalValueKind::Bits(bit_str)
-                };
+                let value = extract_hardware_signal_value(words, spec.lsb, spec.width);
                 if let Some(last) = transitions.last_mut()
                     && last.time_ps == time_ps
                 {
@@ -828,7 +1851,7 @@ impl LoadedWaveform {
                 is_clock: false,
                 is_static,
                 default_radix: spec.default_radix,
-                transitions,
+                transitions: WaveTransitions::from_vec(transitions),
                 children: Vec::new(),
             });
         }
@@ -857,11 +1880,332 @@ impl LoadedWaveform {
         let mut groups = vec![group];
         groups.retain(|g| !group_is_empty(g));
         Self {
+            start_time_ps: 0,
             duration_ps,
             clock_period_ps: Some(period),
             clock_rising_edges_ps: rising_edges,
             groups,
             trigger_marker,
+            overflow_gaps,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct StreamingSignalTrack {
+    spec: HardwareSignalSpec,
+    id: String,
+    frozen_blocks: std::collections::VecDeque<Arc<TransitionBlock>>,
+    tail: Vec<Transition>,
+    evicted_any: bool,
+    cached_transitions: Option<WaveTransitions>,
+}
+
+impl StreamingSignalTrack {
+    fn new(spec: HardwareSignalSpec) -> Self {
+        let id = format!("hw_{}_{}", spec.lsb, spec.full_path);
+        Self {
+            spec,
+            id,
+            frozen_blocks: std::collections::VecDeque::new(),
+            tail: Vec::new(),
+            evicted_any: false,
+            cached_transitions: None,
+        }
+    }
+
+    #[inline]
+    fn first_time_ps(&self) -> Option<u64> {
+        self.frozen_blocks
+            .front()
+            .map(|b| b.summary.start_time_ps)
+            .or_else(|| self.tail.first().map(|t| t.time_ps))
+    }
+
+    fn push_value(&mut self, time_ps: u64, value: SignalValueKind, max_transitions: usize) {
+        if let Some(last) = self.tail.last_mut() {
+            if last.time_ps == time_ps {
+                if last.value == value {
+                    return;
+                }
+                last.value = value;
+                let prev_same = if self.tail.len() >= 2 {
+                    self.tail[self.tail.len() - 2].value == self.tail[self.tail.len() - 1].value
+                } else {
+                    self.frozen_blocks
+                        .back()
+                        .and_then(|b| b.transitions.last())
+                        .is_some_and(|prev| prev.value == self.tail[0].value)
+                };
+                if prev_same {
+                    self.tail.pop();
+                }
+                self.cached_transitions = None;
+                return;
+            }
+            if last.value == value {
+                return;
+            }
+        } else if let Some(prev) = self.frozen_blocks.back().and_then(|b| b.transitions.last())
+            && prev.value == value
+        {
+            return;
+        }
+
+        self.tail.push(Transition { time_ps, value });
+        self.cached_transitions = None;
+
+        if self.tail.len() >= TRANSITION_BLOCK_SIZE {
+            let chunk = std::mem::replace(&mut self.tail, Vec::with_capacity(64));
+            if let Some(block) = TransitionBlock::from_vec(chunk) {
+                self.frozen_blocks.push_back(Arc::new(block));
+            }
+            let max_blocks = max_transitions.div_ceil(TRANSITION_BLOCK_SIZE).max(1);
+            while self.frozen_blocks.len() > max_blocks {
+                self.frozen_blocks.pop_front();
+                self.evicted_any = true;
+            }
+        }
+    }
+
+    fn snapshot_transitions(
+        &mut self,
+        origin_cycle: u64,
+        period_ps: u64,
+        pending_tail: &[(u64, &[u32])],
+    ) -> WaveTransitions {
+        if pending_tail.is_empty() {
+            if let Some(ref cached) = self.cached_transitions {
+                return cached.clone();
+            }
+            let mut blocks =
+                Vec::with_capacity(self.frozen_blocks.len() + usize::from(!self.tail.is_empty()));
+            blocks.extend(self.frozen_blocks.iter().cloned());
+            if let Some(tail_block) = TransitionBlock::from_vec(self.tail.clone()) {
+                blocks.push(Arc::new(tail_block));
+            }
+            let built = WaveTransitions::from_blocks(blocks);
+            self.cached_transitions = Some(built.clone());
+            return built;
+        }
+
+        // Overlay transient partial-page samples onto a clone of the small tail block
+        // without mutating committed streaming state.
+        let mut combined_tail = self.tail.clone();
+        for &(cycle, words) in pending_tail {
+            let time_ps = cycle.saturating_sub(origin_cycle).saturating_mul(period_ps);
+            let value = extract_hardware_signal_value(words, self.spec.lsb, self.spec.width);
+            if let Some(last) = combined_tail.last_mut() {
+                if last.time_ps == time_ps {
+                    last.value = value;
+                    let prev_same = if combined_tail.len() >= 2 {
+                        combined_tail[combined_tail.len() - 2].value
+                            == combined_tail[combined_tail.len() - 1].value
+                    } else {
+                        self.frozen_blocks
+                            .back()
+                            .and_then(|b| b.transitions.last())
+                            .is_some_and(|prev| prev.value == combined_tail[0].value)
+                    };
+                    if prev_same {
+                        combined_tail.pop();
+                    }
+                    continue;
+                }
+                if last.value == value {
+                    continue;
+                }
+            } else if self
+                .frozen_blocks
+                .back()
+                .and_then(|b| b.transitions.last())
+                .is_some_and(|prev| prev.value == value)
+            {
+                continue;
+            }
+            combined_tail.push(Transition { time_ps, value });
+        }
+
+        let mut blocks = Vec::with_capacity(self.frozen_blocks.len() + 2);
+        blocks.extend(self.frozen_blocks.iter().cloned());
+        if combined_tail.len() <= TRANSITION_BLOCK_SIZE {
+            if let Some(tail_block) = TransitionBlock::from_vec(combined_tail) {
+                blocks.push(Arc::new(tail_block));
+            }
+        } else {
+            let mut rest = combined_tail;
+            while !rest.is_empty() {
+                let next = if rest.len() > TRANSITION_BLOCK_SIZE {
+                    rest.split_off(TRANSITION_BLOCK_SIZE)
+                } else {
+                    Vec::new()
+                };
+                if let Some(block) = TransitionBlock::from_vec(rest) {
+                    blocks.push(Arc::new(block));
+                }
+                rest = next;
+            }
+        }
+        WaveTransitions::from_blocks(blocks)
+    }
+}
+
+/// Incremental, bounded-memory hardware waveform builder for background streaming workers.
+///
+/// Appends decoded `(cycle, words)` samples incrementally into per-signal immutable
+/// [`TransitionBlock`] chains so publishing 144 Hz oscilloscope frames shares all
+/// completed blocks via `Arc` without cloning transition history or doing any work
+/// on the UI thread.
+pub struct StreamingWaveformBuilder {
+    clock_period_ps: u64,
+    max_transitions_per_signal: usize,
+    tracks: Vec<StreamingSignalTrack>,
+    origin_cycle: Option<u64>,
+    last_cycle: Option<u64>,
+}
+
+impl StreamingWaveformBuilder {
+    pub fn new(
+        specs: Vec<HardwareSignalSpec>,
+        clock_period_ps: u64,
+        max_transitions_per_signal: usize,
+    ) -> Self {
+        let tracks = specs.into_iter().map(StreamingSignalTrack::new).collect();
+        Self {
+            clock_period_ps: clock_period_ps.max(1),
+            max_transitions_per_signal: max_transitions_per_signal.max(TRANSITION_BLOCK_SIZE),
+            tracks,
+            origin_cycle: None,
+            last_cycle: None,
+        }
+    }
+
+    #[inline]
+    pub fn has_samples(&self) -> bool {
+        self.origin_cycle.is_some()
+    }
+
+    #[inline]
+    pub fn cycle_span(&self) -> u64 {
+        match (self.origin_cycle, self.last_cycle) {
+            (Some(first), Some(last)) => last.saturating_sub(first).saturating_add(1),
+            _ => 0,
+        }
+    }
+
+    /// Appends one decoded hardware sample incrementally across all active probe signals.
+    pub fn push_sample(&mut self, cycle: u64, words: &[u32]) {
+        let origin = *self.origin_cycle.get_or_insert(cycle);
+        self.last_cycle = Some(self.last_cycle.map_or(cycle, |prev| prev.max(cycle)));
+        let time_ps = cycle
+            .saturating_sub(origin)
+            .saturating_mul(self.clock_period_ps);
+        let cap = self.max_transitions_per_signal;
+        for track in &mut self.tracks {
+            let value = extract_hardware_signal_value(words, track.spec.lsb, track.spec.width);
+            track.push_value(time_ps, value, cap);
+        }
+    }
+
+    /// Advances the timeline end cycle in O(1) (for hardware RLE repeats of unchanged state).
+    #[inline]
+    pub fn advance_to_cycle(&mut self, cycle: u64) {
+        if self.origin_cycle.is_some() {
+            self.last_cycle = Some(self.last_cycle.map_or(cycle, |prev| prev.max(cycle)));
+        }
+    }
+
+    /// Publishes an immutable [`LoadedWaveform`] snapshot sharing all frozen [`TransitionBlock`]s.
+    pub fn snapshot(
+        &mut self,
+        pending_tail: &[(u64, &[u32])],
+        pending_end_cycle: Option<u64>,
+        overflow_gaps: Vec<OverflowGap>,
+    ) -> LoadedWaveform {
+        let period = self.clock_period_ps;
+        let origin = self
+            .origin_cycle
+            .or_else(|| pending_tail.first().map(|&(c, _)| c));
+        let Some(origin_cycle) = origin else {
+            return LoadedWaveform {
+                start_time_ps: 0,
+                duration_ps: period,
+                clock_period_ps: Some(period),
+                clock_rising_edges_ps: Vec::new(),
+                groups: Vec::new(),
+                trigger_marker: None,
+                overflow_gaps,
+            };
+        };
+
+        let mut last_cycle = self.last_cycle.unwrap_or(origin_cycle);
+        if let Some(&(tail_last, _)) = pending_tail.last() {
+            last_cycle = last_cycle.max(tail_last);
+        }
+        if let Some(end_c) = pending_end_cycle {
+            last_cycle = last_cycle.max(end_c);
+        }
+        let cycle_span = last_cycle.saturating_sub(origin_cycle);
+        let duration_ps = cycle_span
+            .saturating_add(1)
+            .saturating_mul(period)
+            .max(period);
+
+        let mut start_time_ps = 0u64;
+        let mut any_evicted = false;
+        let mut wave_signals = Vec::with_capacity(self.tracks.len());
+        for track in &mut self.tracks {
+            let transitions = track.snapshot_transitions(origin_cycle, period, pending_tail);
+            if track.evicted_any {
+                any_evicted = true;
+                if let Some(first_t) = transitions
+                    .first()
+                    .map(|t| t.time_ps)
+                    .or_else(|| track.first_time_ps())
+                {
+                    start_time_ps = start_time_ps.max(first_t);
+                }
+            }
+            let is_static = transitions.len() <= 1;
+            wave_signals.push(WaveSignal {
+                id: track.id.clone(),
+                name: track.spec.name.clone(),
+                full_path: track.spec.full_path.clone(),
+                bits: track.spec.width.max(1),
+                signed: track.spec.signed,
+                role: SignalRole::Internal,
+                is_clock: false,
+                is_static,
+                default_radix: track.spec.default_radix,
+                transitions,
+                children: Vec::new(),
+            });
+        }
+        start_time_ps = start_time_ps.min(duration_ps.saturating_sub(period));
+
+        let rising_edges = if !any_evicted && cycle_span <= 65_535 {
+            (0..=cycle_span).map(|c| c.saturating_mul(period)).collect()
+        } else {
+            Vec::new()
+        };
+
+        let group = WaveGroup {
+            id: "hw_debugger".to_owned(),
+            label: "Hardware Probes".to_owned(),
+            default_expanded: true,
+            signals: wave_signals,
+            subgroups: Vec::new(),
+        };
+        let mut groups = vec![group];
+        groups.retain(|g| !group_is_empty(g));
+
+        LoadedWaveform {
+            start_time_ps,
+            duration_ps,
+            clock_period_ps: Some(period),
+            clock_rising_edges_ps: rising_edges,
+            groups,
+            trigger_marker: None,
             overflow_gaps,
         }
     }
@@ -1736,7 +3080,7 @@ fn expand_layout_children(
     total_bits: u32,
     signed: bool,
     role: SignalRole,
-    parent_transitions: &[Transition],
+    parent_transitions: &WaveTransitions,
 ) -> Vec<WaveSignal> {
     match layout {
         Layout::Bits => Vec::new(),
@@ -1831,11 +3175,11 @@ fn expand_layout_children(
 }
 
 fn slice_transitions(
-    parent: &[Transition],
+    parent: &WaveTransitions,
     total_bits: u32,
     lsb: u32,
     width: u32,
-) -> Vec<Transition> {
+) -> WaveTransitions {
     let mut out: Vec<Transition> = Vec::new();
     let total = total_bits as usize;
     let width_usize = width as usize;
@@ -1845,21 +3189,25 @@ fn slice_transitions(
             .checked_add(width_usize)
             .is_none_or(|end| end > total)
     {
-        return out;
+        return WaveTransitions::default();
     }
     let start = total - lsb_usize - width_usize;
     let end = total - lsb_usize;
 
     for transition in parent {
         let sliced = match &transition.value {
+            SignalValueKind::U64 { value, .. } => {
+                let shifted = if lsb_usize >= 64 {
+                    0
+                } else {
+                    value >> lsb_usize
+                };
+                SignalValueKind::from_u64(shifted, width)
+            }
             SignalValueKind::Bits(bits) => {
                 let padded = normalize_bit_width(bits, total);
                 let slice = &padded[start..end];
-                if width == 1 {
-                    SignalValueKind::Bit(BitState::from_char(slice.chars().next().unwrap_or('x')))
-                } else {
-                    SignalValueKind::Bits(slice.to_owned())
-                }
+                SignalValueKind::from_bit_str(slice, width)
             }
             SignalValueKind::Bit(bit) if width == 1 => SignalValueKind::Bit(*bit),
             _ => continue,
@@ -1872,7 +3220,7 @@ fn slice_transitions(
             value: sliced,
         });
     }
-    out
+    WaveTransitions::from_vec(out)
 }
 
 fn normalize_bit_width(bits: &str, width: usize) -> String {
@@ -1896,28 +3244,84 @@ fn decode_signal(
     signal_ref: SignalRef,
     bits: u32,
     time_table_ps: &[u64],
-) -> Vec<Transition> {
+) -> WaveTransitions {
     let Some(signal) = wave.get_signal(signal_ref) else {
-        return Vec::new();
+        return WaveTransitions::default();
     };
     decode_wellen_signal(signal, bits, time_table_ps)
 }
 
-fn decode_wellen_signal(signal: &Signal, bits: u32, time_table_ps: &[u64]) -> Vec<Transition> {
+fn decode_wellen_bitvec(bv: wellen::BitVecRef<'_>, bits: u32) -> SignalValueKind {
+    let target_bits = bits.max(1);
+    if target_bits == 1 && bv.width() == 1 {
+        return SignalValueKind::Bit(BitState::from_char(bv.get_bit(0).as_ascii()));
+    }
+    if target_bits <= 64 {
+        if let Some(bytes) = bv.be_bytes() {
+            let mut val = 0u64;
+            let start = bytes.len().saturating_sub(8);
+            for &b in &bytes[start..] {
+                val = (val << 8) | u64::from(b);
+            }
+            let mask = mask_u64_width(target_bits as u8);
+            val &= mask;
+            if target_bits == 1 {
+                return SignalValueKind::Bit(if (val & 1) != 0 {
+                    BitState::One
+                } else {
+                    BitState::Zero
+                });
+            }
+            return SignalValueKind::U64 {
+                value: val,
+                width: target_bits as u8,
+            };
+        }
+        // Check if a 4-state/9-state BitVec actually contains only 0/1 bits so we can
+        // still avoid per-transition String allocation.
+        let bv_w = bv.width().min(target_bits);
+        let mut val = 0u64;
+        let mut all_two_state = true;
+        for bit_i in 0..bv_w {
+            match bv.get_bit(bit_i).as_ascii() {
+                '0' => {}
+                '1' => val |= 1u64 << bit_i,
+                _ => {
+                    all_two_state = false;
+                    break;
+                }
+            }
+        }
+        if all_two_state {
+            if target_bits == 1 {
+                return SignalValueKind::Bit(if (val & 1) != 0 {
+                    BitState::One
+                } else {
+                    BitState::Zero
+                });
+            }
+            return SignalValueKind::U64 {
+                value: val,
+                width: target_bits as u8,
+            };
+        }
+    }
+    let raw = bv.bit_string().to_ascii_lowercase();
+    if target_bits == 1 && raw.len() == 1 {
+        SignalValueKind::Bit(BitState::from_char(raw.chars().next().unwrap_or('x')))
+    } else {
+        SignalValueKind::Bits(normalize_bit_width(&raw, target_bits as usize))
+    }
+}
+
+fn decode_wellen_signal(signal: &Signal, bits: u32, time_table_ps: &[u64]) -> WaveTransitions {
     let mut transitions: Vec<Transition> = Vec::new();
     for (time_idx, value_ref) in signal.iter_changes() {
         let Some(&time_ps) = time_table_ps.get(time_idx as usize) else {
             continue;
         };
         let value = match value_ref {
-            SignalValueRef::BitVec(bv) => {
-                let raw = bv.bit_string().to_ascii_lowercase();
-                if bits <= 1 && raw.len() == 1 {
-                    SignalValueKind::Bit(BitState::from_char(raw.chars().next().unwrap_or('x')))
-                } else {
-                    SignalValueKind::Bits(normalize_bit_width(&raw, bits.max(1) as usize))
-                }
-            }
+            SignalValueRef::BitVec(bv) => decode_wellen_bitvec(bv, bits),
             SignalValueRef::Real(r) => SignalValueKind::Real(r),
             SignalValueRef::String(s) => SignalValueKind::Text(s.to_owned()),
             SignalValueRef::Event => SignalValueKind::Bit(BitState::One),
@@ -1941,7 +3345,7 @@ fn decode_wellen_signal(signal: &Signal, bits: u32, time_table_ps: &[u64]) -> Ve
         }
         transitions.push(Transition { time_ps, value });
     }
-    transitions
+    WaveTransitions::from_vec(transitions)
 }
 
 fn default_radix_for(bits: u32, signed: bool) -> ValueRadix {
@@ -1954,7 +3358,7 @@ fn default_radix_for(bits: u32, signed: bool) -> ValueRadix {
     }
 }
 
-fn is_clock_signal(name: &str, transitions: &[Transition]) -> bool {
+fn is_clock_signal(name: &str, transitions: &WaveTransitions) -> bool {
     if transitions.len() < 4 {
         return false;
     }
@@ -1978,6 +3382,9 @@ fn is_clock_signal(name: &str, transitions: &[Transition]) -> bool {
         {
             alternating_count += 1;
             half_periods.push(t.time_ps - prev_t);
+            if looks_like_clk_name && alternating_count >= 3 {
+                return true;
+            }
         }
         prev = Some((t.time_ps, state));
     }
@@ -2002,7 +3409,7 @@ fn is_clock_signal(name: &str, transitions: &[Transition]) -> bool {
     matching * 100 >= half_periods.len() * 85
 }
 
-fn detect_clock_period_ps(transitions: &[Transition]) -> Option<u64> {
+fn detect_clock_period_ps(transitions: &WaveTransitions) -> Option<u64> {
     let edges = extract_rising_edges(transitions);
     if edges.len() < 2 {
         return None;
@@ -2018,7 +3425,7 @@ fn detect_clock_period_ps(transitions: &[Transition]) -> Option<u64> {
     Some(periods[periods.len() / 2])
 }
 
-fn extract_rising_edges(transitions: &[Transition]) -> Vec<u64> {
+fn extract_rising_edges(transitions: &WaveTransitions) -> Vec<u64> {
     let mut edges = Vec::new();
     let mut prev_state: Option<BitState> = None;
     for t in transitions {
@@ -2063,9 +3470,95 @@ fn parse_signed_bigint(bits: &str) -> Option<BigInt> {
     }
 }
 
+fn format_u64_bin(value: u64, width: u8) -> String {
+    let w = usize::from(width.max(1));
+    let mut out = String::with_capacity(w);
+    for bit_i in (0..w).rev() {
+        out.push(if ((value >> bit_i) & 1) != 0 {
+            '1'
+        } else {
+            '0'
+        });
+    }
+    out
+}
+
+fn format_u64_hex(value: u64, width: u8) -> String {
+    let nibbles = usize::from(width.max(1)).div_ceil(4);
+    let mut out = String::with_capacity(nibbles + 2);
+    out.push_str("0x");
+    for nib in (0..nibbles).rev() {
+        let digit = ((value >> (nib * 4)) & 0xF) as u8;
+        let ch = match digit {
+            0..=9 => (b'0' + digit) as char,
+            _ => (b'A' + (digit - 10)) as char,
+        };
+        out.push(ch);
+    }
+    out
+}
+
+fn format_u64(value: u64, width: u8, radix: ValueRadix, default_signed: bool) -> String {
+    match radix {
+        ValueRadix::Binary => {
+            let w = usize::from(width.max(1));
+            let mut out = String::with_capacity(w + 2);
+            out.push_str("0b");
+            for bit_i in (0..w).rev() {
+                out.push(if ((value >> bit_i) & 1) != 0 {
+                    '1'
+                } else {
+                    '0'
+                });
+            }
+            out
+        }
+        ValueRadix::Hex => format_u64_hex(value, width),
+        ValueRadix::UnsignedDec => value.to_string(),
+        ValueRadix::SignedDec => sign_extend_u64(value, width).to_string(),
+        ValueRadix::Analog => {
+            if default_signed {
+                sign_extend_u64(value, width).to_string()
+            } else {
+                value.to_string()
+            }
+        }
+        ValueRadix::Ascii => {
+            if width < 8 {
+                return format_u64_hex(value, width);
+            }
+            let byte_count = usize::from(width).div_ceil(8);
+            let mut out = String::with_capacity(byte_count + 2);
+            out.push('"');
+            for byte_i in (0..byte_count).rev() {
+                let byte = ((value >> (byte_i * 8)) & 0xFF) as u8;
+                if byte.is_ascii_graphic() || byte == b' ' {
+                    out.push(byte as char);
+                } else {
+                    out.push('.');
+                }
+            }
+            out.push('"');
+            out
+        }
+        ValueRadix::Enum => {
+            if width <= 4 {
+                value.to_string()
+            } else {
+                format_u64_hex(value, width)
+            }
+        }
+    }
+}
+
 fn format_bits(bits: &str, radix: ValueRadix, default_signed: bool) -> String {
     if bits.is_empty() {
         return String::new();
+    }
+    if bits.len() <= 64
+        && let Some(val) = parse_u64_two_state(bits)
+    {
+        return format_u64(val, bits.len() as u8, radix, default_signed);
     }
     let all_zero_one = bits.bytes().all(|b| matches!(b, b'0' | b'1'));
     match radix {
@@ -2319,8 +3812,9 @@ b0011 %
         bits: u32,
         signed: bool,
         is_clock: bool,
-        transitions: Vec<Transition>,
+        transitions: impl Into<WaveTransitions>,
     ) -> WaveSignal {
+        let transitions = transitions.into();
         WaveSignal {
             id: format!("sig/{name}"),
             name: name.to_owned(),
@@ -2625,7 +4119,7 @@ b0011 %
 
         // Struct with 1-bit flag (lsb 0), zero-width field (skipped), 4-bit signed field (lsb 1),
         // and nested 2x2-bit array (lsb 5). Total = 9 bits.
-        let parent_transitions = vec![
+        let parent_transitions = WaveTransitions::from_vec(vec![
             Transition {
                 time_ps: 0,
                 value: SignalValueKind::Bits("100111101".to_owned()),
@@ -2635,7 +4129,7 @@ b0011 %
                 time_ps: 10,
                 value: SignalValueKind::Bits("100111100".to_owned()),
             },
-        ];
+        ]);
         let layout = Layout::Struct {
             members: vec![
                 ("flag".to_owned(), 0, 1, false, Layout::Bits),
@@ -2739,6 +4233,10 @@ b0011 %
             stride: 1,
             elem: Box::new(Layout::Bits),
         };
+        let single_parent = WaveTransitions::from_vec(vec![Transition {
+            time_ps: 0,
+            value: SignalValueKind::Bits("10".to_owned()),
+        }]);
         let bit_children = expand_layout_children(
             "p",
             "top.p",
@@ -2748,10 +4246,7 @@ b0011 %
             2,
             true,
             SignalRole::Input,
-            &[Transition {
-                time_ps: 0,
-                value: SignalValueKind::Bits("10".to_owned()),
-            }],
+            &single_parent,
         );
         assert_eq!(bit_children.len(), 2);
         assert!(bit_children[0].signed);
@@ -2845,32 +4340,38 @@ b0011 %
                 }),
             })
             .collect();
+        let periodic_wt = WaveTransitions::from_vec(periodic.clone());
+        let periodic_short = WaveTransitions::from_vec(periodic[..3].to_vec());
         // Periodic signal with non-clock name is still detected as a clock.
-        assert!(is_clock_signal("osc_out", &periodic));
+        assert!(is_clock_signal("osc_out", &periodic_wt));
         // Too few edges -> not a clock.
-        assert!(!is_clock_signal("clk", &periodic[..3]));
+        assert!(!is_clock_signal("clk", &periodic_short));
         // Multi-bit transitions -> not a clock.
-        let multibit: Vec<Transition> = (0..8)
-            .map(|i| Transition {
-                time_ps: i * 5,
-                value: SignalValueKind::Bits(format!("{:02b}", i % 2)),
-            })
-            .collect();
+        let multibit = WaveTransitions::from_vec(
+            (0..8)
+                .map(|i| Transition {
+                    time_ps: i * 5,
+                    value: SignalValueKind::Bits(format!("{:02b}", i % 2)),
+                })
+                .collect(),
+        );
         assert!(!is_clock_signal("clk", &multibit));
 
         // Non-periodic toggles on non-clock-named signal are rejected.
-        let aperiodic = [0, 2, 10, 11, 50, 55, 120, 130]
-            .into_iter()
-            .enumerate()
-            .map(|(i, time_ps)| Transition {
-                time_ps,
-                value: SignalValueKind::Bit(if i % 2 == 0 {
-                    BitState::Zero
-                } else {
-                    BitState::One
-                }),
-            })
-            .collect::<Vec<_>>();
+        let aperiodic = WaveTransitions::from_vec(
+            [0, 2, 10, 11, 50, 55, 120, 130]
+                .into_iter()
+                .enumerate()
+                .map(|(i, time_ps)| Transition {
+                    time_ps,
+                    value: SignalValueKind::Bit(if i % 2 == 0 {
+                        BitState::Zero
+                    } else {
+                        BitState::One
+                    }),
+                })
+                .collect(),
+        );
         assert!(!is_clock_signal("data_valid", &aperiodic));
 
         // extract_rising_edges ignores X -> 1 and counts only 0 -> 1.
@@ -2916,11 +4417,13 @@ b0011 %
                 value: SignalValueKind::Bit(BitState::One),
             },
         ];
-        assert_eq!(extract_rising_edges(&with_x), vec![15, 25, 55, 65]);
+        let with_x_wt = WaveTransitions::from_vec(with_x.clone());
+        let with_x_short = WaveTransitions::from_vec(with_x[..4].to_vec());
+        assert_eq!(extract_rising_edges(&with_x_wt), vec![15, 25, 55, 65]);
         // Periods between rising edges: [10, 30, 10] -> median is 10.
-        assert_eq!(detect_clock_period_ps(&with_x), Some(10));
+        assert_eq!(detect_clock_period_ps(&with_x_wt), Some(10));
         // Fewer than 2 rising edges -> None.
-        assert_eq!(detect_clock_period_ps(&with_x[..4]), None);
+        assert_eq!(detect_clock_period_ps(&with_x_short), None);
     }
 
     #[test]
@@ -3596,7 +5099,7 @@ b0101 !
             LoadedWaveform::from_hardware_capture(&specs, &unsorted, 10_000, None, vec![]);
         let tr = &sorted_wf.groups[0].signals[0].transitions;
         assert!(
-            tr.windows(2).all(|w| w[0].time_ps < w[1].time_ps),
+            (1..tr.len()).all(|i| tr[i - 1].time_ps < tr[i].time_ps),
             "transitions must have strictly increasing time_ps: {tr:?}"
         );
     }
@@ -3626,7 +5129,8 @@ b0101 !
                     time_ps: 20,
                     value: SignalValueKind::Bits("10".to_owned()), // narrow -> "0010"
                 },
-            ],
+            ]
+            .into(),
             children: Vec::new(),
         };
 
@@ -3722,11 +5226,275 @@ b0101 !
         real_sig.transitions = vec![Transition {
             time_ps: 0,
             value: SignalValueKind::Real(1.25),
-        }];
+        }]
+        .into();
         assert!(!real_sig.can_expand_bits());
 
         let mut huge_sig = bus.clone();
         huge_sig.bits = MAX_EXPANDABLE_BIT_CHILDREN + 1;
         assert!(!huge_sig.can_expand_bits());
+    }
+
+    #[test]
+    fn compact_u64_values_match_bits_formatting_numeric_and_bit_ops() {
+        let u = SignalValueKind::from_u64(0xFB, 8);
+        let b = SignalValueKind::Bits("11111011".to_owned());
+        assert_eq!(u, b);
+        assert_eq!(b, u);
+        assert_eq!(u.to_u64(), Some(0xFB));
+        assert_eq!(u.to_f64(false), Some(251.0));
+        assert_eq!(u.to_f64(true), Some(-5.0));
+        assert_eq!(u.format(ValueRadix::Hex, false), "0xFB");
+        assert_eq!(u.format(ValueRadix::UnsignedDec, false), "251");
+        assert_eq!(u.format(ValueRadix::SignedDec, true), "-5");
+        assert_eq!(u.format(ValueRadix::Binary, false), "0b11111011");
+        assert_eq!(u.bit_at(0), Some(BitState::One));
+        assert_eq!(u.bit_at(2), Some(BitState::Zero));
+        assert_eq!(u.bit_at(7), Some(BitState::One));
+
+        let ascii = SignalValueKind::from_u64(0x4869, 16);
+        assert_eq!(ascii.format(ValueRadix::Ascii, false), "\"Hi\"");
+    }
+
+    #[test]
+    fn wave_transitions_hierarchical_summaries_are_exact_across_super_blocks() {
+        // 40,000 transitions spans 40 blocks and >1 super-block (32 blocks).
+        let n = 40_000usize;
+        let mut raw = Vec::with_capacity(n);
+        for i in 0..n {
+            let value = if i == 17_777 {
+                SignalValueKind::Bits("0000xxxx".to_owned())
+            } else if i == 35_123 {
+                SignalValueKind::from_u64(250, 8) // unsigned max 250, signed -6
+            } else if i == 12_345 {
+                SignalValueKind::from_u64(128, 8) // signed min -128
+            } else {
+                SignalValueKind::from_u64((i % 100) as u64, 8)
+            };
+            raw.push(Transition {
+                time_ps: (i as u64) * 10,
+                value,
+            });
+        }
+        let series = WaveTransitions::from_vec(raw);
+        assert_eq!(series.len(), n);
+        assert_eq!(series.partition_point_time_le(17_777 * 10), 17_778);
+        assert_eq!(series.partition_point_time_lt(17_777 * 10), 17_777);
+
+        let global = series.global_summary().unwrap();
+        assert_eq!(global.numeric_range(false), Some((0.0, 250.0)));
+        assert_eq!(global.numeric_range(true), Some((-128.0, 99.0)));
+        assert!(global.has_x);
+        assert!(global.has_invalid_numeric);
+
+        // Range covering the single X glitch in the middle of multiple blocks must detect it exactly.
+        let glitch_range = series.summarize_index_range(500, 39_000).unwrap();
+        assert!(glitch_range.has_x);
+        assert_eq!(glitch_range.numeric_range(false), Some((0.0, 250.0)));
+        assert_eq!(glitch_range.numeric_range(true), Some((-128.0, 99.0)));
+
+        // Range before the glitch must report no X.
+        let clean_range = series.summarize_index_range(100, 12_000).unwrap();
+        assert!(!clean_range.has_x);
+        assert!(!clean_range.has_invalid_numeric);
+        assert_eq!(clean_range.numeric_range(false), Some((0.0, 99.0)));
+    }
+
+    #[test]
+    fn streaming_waveform_builder_matches_batch_and_shares_unchanged_tracks() {
+        let specs = vec![
+            HardwareSignalSpec {
+                name: "flag".to_owned(),
+                full_path: "top.flag".to_owned(),
+                lsb: 0,
+                width: 1,
+                signed: false,
+                default_radix: ValueRadix::Binary,
+            },
+            HardwareSignalSpec {
+                name: "counter".to_owned(),
+                full_path: "top.counter".to_owned(),
+                lsb: 1,
+                width: 8,
+                signed: false,
+                default_radix: ValueRadix::Hex,
+            },
+        ];
+
+        let mut builder = StreamingWaveformBuilder::new(specs.clone(), 10_000, 2_048);
+        let mut samples_owned = Vec::new();
+        for c in 0..1_500u64 {
+            let flag = u32::from(c == 0); // changes only at cycle 0 -> stays static after cycle 1
+            let ctr = ((c & 0xFF) as u32) << 1;
+            let words = vec![flag | ctr];
+            builder.push_sample(c, &words);
+            samples_owned.push((c, words));
+        }
+
+        let snap1 = builder.snapshot(&[], None, Vec::new());
+        let slices: Vec<(u64, &[u32])> = samples_owned
+            .iter()
+            .map(|(c, w)| (*c, w.as_slice()))
+            .collect();
+        let batch =
+            LoadedWaveform::from_hardware_capture(&specs, &slices, 10_000, None, Vec::new());
+
+        assert_eq!(snap1.duration_ps, batch.duration_ps);
+        assert_eq!(
+            snap1.groups[0].signals[0].transitions,
+            batch.groups[0].signals[0].transitions
+        );
+        assert_eq!(
+            snap1.groups[0].signals[1].transitions,
+            batch.groups[0].signals[1].transitions
+        );
+
+        // Push more cycles where only `counter` changes: `flag` must structurally share its block Arc.
+        let flag_ptr_before = snap1.groups[0].signals[0].transitions.identity_ptr();
+        builder.push_sample(1_500, &[0xAA << 1]);
+        builder.advance_to_cycle(2_000);
+        let snap2 = builder.snapshot(&[], None, Vec::new());
+        assert_eq!(
+            snap2.groups[0].signals[0].transitions.identity_ptr(),
+            flag_ptr_before,
+            "unchanged signal should reuse its immutable transition Arc across streaming frames"
+        );
+        assert_eq!(snap2.duration_ps, 2_001 * 10_000);
+
+        // Trigger rolling eviction (> 2_048 transitions) and verify start_time_ps advances cleanly.
+        for c in 2_001..5_500u64 {
+            builder.push_sample(c, &[((c & 0xFF) as u32) << 1]);
+        }
+        let snap3 = builder.snapshot(&[], None, Vec::new());
+        assert!(
+            snap3.start_time_ps > 0,
+            "evicted rolling stream should advance start_time_ps"
+        );
+        assert_eq!(snap3.duration_ps, 5_500 * 10_000);
+    }
+
+    #[test]
+    fn transition_range_summary_summarize_bit_handles_constant_toggling_and_non_2state() {
+        // Bit 0 always 0, bit 1 always 1, bit 2 toggles 0/1, bit 3 always 1 then 0.
+        let values = [0b1010u64, 0b1110, 0b0010, 0b0110];
+        let transitions: Vec<Transition> = values
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| Transition {
+                time_ps: (i as u64) * 10,
+                value: SignalValueKind::from_u64(v, 4),
+            })
+            .collect();
+        let series = WaveTransitions::from_vec(transitions);
+        let summary = series.global_summary().unwrap();
+
+        assert_eq!(summary.summarize_bit(0), Some(Some(BitState::Zero)));
+        assert_eq!(summary.summarize_bit(1), Some(Some(BitState::One)));
+        assert_eq!(summary.summarize_bit(2), Some(None));
+        assert_eq!(summary.summarize_bit(3), Some(None));
+        assert_eq!(summary.summarize_bit(64), None);
+
+        // Subrange [0..2] has bit 3 constant 1, bit 2 toggling.
+        let head = series.summarize_index_range(0, 2).unwrap();
+        assert_eq!(head.summarize_bit(3), Some(Some(BitState::One)));
+        assert_eq!(head.summarize_bit(2), Some(None));
+
+        // 4-state X/Z disables O(1) 2-state bit summary and returns None so caller inspects transitions.
+        let with_x = WaveTransitions::from_vec(vec![
+            Transition {
+                time_ps: 0,
+                value: SignalValueKind::from_u64(0b0010, 4),
+            },
+            Transition {
+                time_ps: 10,
+                value: SignalValueKind::Bits("00x0".to_owned()),
+            },
+        ]);
+        assert_eq!(with_x.global_summary().unwrap().summarize_bit(1), None);
+    }
+
+    #[test]
+    fn wave_transitions_advance_dense_index_leaps_super_blocks_and_stops_at_wide_gap() {
+        // Build 40,000 transitions (> 1 super-block of 32,768) with 10 ps spacing everywhere
+        // EXCEPT a wide 500 ps gap between transition 34_123 and 34_124.
+        let n = 40_000usize;
+        let gap_idx = 34_123usize;
+        let mut raw = Vec::with_capacity(n);
+        let mut t = 0u64;
+        for i in 0..n {
+            raw.push(Transition {
+                time_ps: t,
+                value: SignalValueKind::from_u64((i & 0xFF) as u64, 8),
+            });
+            t += if i == gap_idx { 500 } else { 10 };
+        }
+        let series = WaveTransitions::from_vec(raw);
+
+        // max_gap_ps = 100 ps should leap straight across the first super-block, then stop
+        // cleanly at `gap_idx` without skipping over the 500 ps gap.
+        assert_eq!(series.advance_dense_index(0, n, 100), gap_idx);
+
+        // Starting right after the wide gap should advance all the way to the end of the dense run.
+        assert_eq!(series.advance_dense_index(gap_idx + 1, n, 100), n - 1);
+
+        // With a threshold larger than 500 ps, the entire series is skipped in O(log N).
+        assert_eq!(series.advance_dense_index(0, n, 1_000), n - 1);
+
+        // Respects end_idx bound even when transitions after end_idx are dense.
+        assert_eq!(series.advance_dense_index(5, 33_000, 100), 32_999);
+    }
+
+    #[test]
+    fn loads_four_state_multibit_vcd_transitioning_to_asymmetric_two_state_values() {
+        // Multi-bit VCD signal with x/z forces wellen 4-state storage (be_bytes() == None),
+        // exercising the BitVecRef::get_bit(bit_i) two-state fast path on asymmetric values.
+        let vcd = TempVcd::write(
+            "four_state_bus.vcd",
+            "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 4 ! bus [3:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+bxxxx !
+#10
+b0001 !
+#20
+b1000 !
+#30
+b10z0 !
+#40
+b0101 !
+",
+        );
+        let wave = load_waveform(vcd.path(), &WaveformLoadOptions::default()).unwrap();
+        let bus = &wave.groups[0].signals[0];
+        assert_eq!(bus.name, "bus");
+        assert_eq!(bus.bits, 4);
+
+        assert_eq!(
+            bus.value_at(0),
+            Some(&SignalValueKind::Bits("xxxx".to_owned()))
+        );
+        assert_eq!(
+            bus.value_at(10_000),
+            Some(&SignalValueKind::from_u64(0b0001, 4))
+        );
+        assert_eq!(bus.value_at(10_000).and_then(|v| v.to_u64()), Some(1));
+        assert_eq!(
+            bus.value_at(20_000),
+            Some(&SignalValueKind::from_u64(0b1000, 4))
+        );
+        assert_eq!(bus.value_at(20_000).and_then(|v| v.to_u64()), Some(8));
+        assert_eq!(
+            bus.value_at(30_000),
+            Some(&SignalValueKind::Bits("10z0".to_owned()))
+        );
+        assert_eq!(
+            bus.value_at(40_000),
+            Some(&SignalValueKind::from_u64(0b0101, 4))
+        );
+        assert_eq!(bus.value_at(40_000).and_then(|v| v.to_u64()), Some(5));
     }
 }

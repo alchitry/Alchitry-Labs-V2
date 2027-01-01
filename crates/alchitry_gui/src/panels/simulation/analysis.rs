@@ -1162,7 +1162,7 @@ mod tests {
             is_clock: false,
             is_static: false,
             default_radix: ValueRadix::UnsignedDec,
-            transitions: Vec::new(),
+            transitions: Default::default(),
             children: Vec::new(),
         }
     }
