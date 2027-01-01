@@ -72,11 +72,15 @@ impl LazyWaveSource {
         if tracks.is_empty() {
             return 0;
         }
-        let mut refs: Vec<SignalRef> = tracks
-            .iter()
-            .filter(|t| !t.is_loaded())
-            .map(|t| t.signal_ref)
-            .collect();
+        let mut unique_tracks: Vec<&Arc<LazySignalTrack>> = Vec::with_capacity(tracks.len());
+        let mut seen_tracks = std::collections::HashSet::with_capacity(tracks.len());
+        let mut refs: Vec<SignalRef> = Vec::with_capacity(tracks.len());
+        for track in tracks {
+            if !track.is_loaded() && seen_tracks.insert(Arc::as_ptr(track) as usize) {
+                unique_tracks.push(track);
+                refs.push(track.signal_ref);
+            }
+        }
         if refs.is_empty() {
             return 0;
         }
@@ -89,8 +93,8 @@ impl LazyWaveSource {
                 return 0;
             };
             wave.load_signals_multi_threaded(&refs);
-            let mut out = Vec::with_capacity(tracks.len());
-            for track in tracks {
+            let mut out = Vec::with_capacity(unique_tracks.len());
+            for track in unique_tracks {
                 if track.is_loaded() {
                     continue;
                 }
@@ -188,10 +192,12 @@ impl LazySignalTrack {
 
     #[inline]
     fn loaded_entry(&self) -> &LazyLoadedTrack {
-        self.loaded.get_or_init(|| {
+        let mut initialized_here = false;
+        let entry = self.loaded.get_or_init(|| {
+            initialized_here = true;
             // OnceLock guarantees this initializer runs at most once on success;
-            // clearing the Arc after decoding releases the shared wellen backend
-            // once all lazy signals load while staying retry-safe on unwind.
+            // clearing the source Arc only after `get_or_init` publishes `loaded`
+            // prevents concurrent preloaders from observing a transient empty source.
             let source = self
                 .source
                 .lock()
@@ -200,11 +206,13 @@ impl LazySignalTrack {
             let decoded = source
                 .map(|src| src.decode_one(self.signal_ref, self.bits))
                 .unwrap_or_default();
-            let built = self.build_loaded(decoded);
+            self.build_loaded(decoded)
+        });
+        if initialized_here {
             self.loading.store(false, Ordering::Release);
             *self.source.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            built
-        })
+        }
+        entry
     }
 
     #[inline]

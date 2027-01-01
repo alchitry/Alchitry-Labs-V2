@@ -992,24 +992,25 @@ fn find_signal_with_kind_cached(
         && parent.can_expand_bits()
         && bit_idx < parent.bits
     {
+        if !parent.is_loaded() {
+            // Keep bit slices of unloaded lazy signals non-blocking via a zero-copy
+            // lazy BitSlice so callers (value search, pinned rows, etc.) never
+            // synchronously decode `wellen` on the UI paint thread.
+            let slice_sig = WaveSignal {
+                id: format!("{}/[{bit_idx}]", parent.id),
+                name: format!("{}[{bit_idx}]", parent.name),
+                full_path: format!("{}[{bit_idx}]", parent.full_path),
+                bits: 1,
+                signed: false,
+                role: parent.role,
+                is_clock: false,
+                default_radix: ValueRadix::Binary,
+                transitions: parent.transitions.slice_bits(parent.bits, bit_idx, 1),
+                children: Vec::new(),
+            };
+            return Some((Arc::new(slice_sig), true));
+        }
         if let Some((wave_arc, cache)) = bit_cache {
-            if !parent.is_loaded() {
-                // Keep pinned bit slices of unloaded lazy signals non-blocking via a zero-copy
-                // lazy BitSlice so the background preloader decodes the parent off the UI thread.
-                let slice_sig = WaveSignal {
-                    id: format!("{}/[{bit_idx}]", parent.id),
-                    name: format!("{}[{bit_idx}]", parent.name),
-                    full_path: format!("{}[{bit_idx}]", parent.full_path),
-                    bits: 1,
-                    signed: false,
-                    role: parent.role,
-                    is_clock: false,
-                    default_radix: ValueRadix::Binary,
-                    transitions: parent.transitions.slice_bits(parent.bits, bit_idx, 1),
-                    children: Vec::new(),
-                };
-                return Some((Arc::new(slice_sig), true));
-            }
             return cache
                 .bits_for(wave_arc, parent)
                 .get(bit_idx as usize)
@@ -1029,6 +1030,7 @@ pub(crate) fn find_signal_by_id(wave: &LoadedWaveform, signal_id: &str) -> Optio
 }
 
 /// Flattens a `LoadedWaveform` into visible rows according to pinning, expansion, scope, static toggle, and filter text.
+#[cfg(test)]
 pub(crate) fn flatten_visible_rows(
     wave: &LoadedWaveform,
     viewport: &WaveformViewport,
@@ -1121,7 +1123,7 @@ fn collect_bit_child_rows(
     bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
-    if bit_cache.is_some() && !parent.is_loaded() {
+    if !parent.is_loaded() {
         // Wait for background preload of `parent` before expanding its bit rows.
         return;
     }
@@ -2587,6 +2589,17 @@ b00010001 $
         // the UI thread on wellen decode (`alpha` shows a loading placeholder until preloaded).
         vp.expanded_groups
             .insert(subs_group.subgroups[0].id.clone());
+        // Even if `alpha` is already in `expanded_signals` (e.g. restored layout) or a bit child
+        // `alpha/[0]` is queried via `find_signal_with_kind` (with `bit_cache = None`, as used by
+        // value search), neither path may synchronously decode `alpha` on the UI thread.
+        vp.expanded_signals.insert(alpha.id.clone());
+        let bit0_id = format!("{}/[0]", alpha.id);
+        let (bit0_sig, is_bit_slice) =
+            find_signal_with_kind(&wave, &bit0_id).expect("lazy bit child lookup");
+        assert!(is_bit_slice);
+        assert!(!bit0_sig.is_loaded());
+        assert!(!alpha.transitions.is_loaded());
+
         let rows_with_sub_a = flatten_visible_rows(&wave, &vp);
         assert!(rows_with_sub_a.iter().any(|r| matches!(
             r,
@@ -2598,7 +2611,7 @@ b00010001 $
 
         // Background preloading only the visible `alpha` track decodes `alpha` while keeping
         // collapsed `beta` and `internal_sig` unloaded; `alpha` toggles so it stays visible
-        // under `hide_static = true`.
+        // under `hide_static = true` and its expanded bit rows now appear cleanly.
         let loaded = alchitry_waveform::WaveTransitions::preload_many(std::slice::from_ref(
             &alpha.transitions,
         ));
@@ -2610,6 +2623,10 @@ b00010001 $
         assert!(rows_after_alpha_load.iter().any(|r| matches!(
             r,
             VisibleRow::Signal { signal, .. } if signal.id == alpha.id
+        )));
+        assert!(rows_after_alpha_load.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal { signal, is_bit_slice: true, .. } if signal.id == bit0_id
         )));
 
         // Expanding and preloading constant `internal_sig` then hides it under `hide_static = true`.

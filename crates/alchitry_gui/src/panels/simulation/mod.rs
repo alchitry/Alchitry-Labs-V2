@@ -52,13 +52,13 @@ use crate::{
 
 use analysis::{ProjectWaveformIndex, SignalSourceLocation};
 use canvas::{CanvasInteractionState, ROW_HEIGHT_PX, RULER_HEIGHT_PX, WaveformCanvas};
-#[cfg(test)]
-pub(crate) use state::find_signal_by_id;
 pub(crate) use state::{
     ConsoleFilter, ConsoleSeverity, ExpandedBitsCache, SignalScopeFilter, SimulationModel,
     SimulationRunState, VisibleRow, VisibleRowsCache, WaveformLoadState,
-    extract_python_test_functions, find_signal_with_kind, flatten_visible_rows,
+    extract_python_test_functions, find_signal_with_kind,
 };
+#[cfg(test)]
+pub(crate) use state::{find_signal_by_id, flatten_visible_rows};
 
 pub(crate) const SIMULATION_PANEL_CONTEXT: &str = "SimulationPanel";
 
@@ -627,7 +627,8 @@ impl SimulationPanel {
     }
 
     fn resolve_target_signal(
-        wave: &LoadedWaveform,
+        &self,
+        wave: &Arc<LoadedWaveform>,
         viewport: &state::WaveformViewport,
     ) -> Option<(Arc<WaveSignal>, bool)> {
         if let Some(id) = viewport.selected_signal_id.as_deref()
@@ -635,7 +636,11 @@ impl SimulationPanel {
         {
             return Some(found);
         }
-        let rows = flatten_visible_rows(wave, viewport);
+        let rows = self.visible_rows_cache.borrow_mut().get_or_build(
+            wave,
+            viewport,
+            &mut self.bit_children_cache.borrow_mut(),
+        );
         rows.iter()
             .find_map(|row| match row {
                 VisibleRow::Signal {
@@ -737,7 +742,7 @@ impl SimulationPanel {
             }
         }
 
-        let (signal, is_bit_slice) = Self::resolve_target_signal(wave, &sim.viewport)?;
+        let (signal, is_bit_slice) = self.resolve_target_signal(wave, &sim.viewport)?;
         if !signal.is_loaded() {
             return None;
         }
@@ -797,7 +802,7 @@ impl SimulationPanel {
         let Some(wave) = sim.selected_waveform().cloned() else {
             return false;
         };
-        let Some((signal, is_bit_slice)) = Self::resolve_target_signal(&wave, &sim.viewport) else {
+        let Some((signal, is_bit_slice)) = self.resolve_target_signal(&wave, &sim.viewport) else {
             return false;
         };
         if sim.viewport.selected_signal_id.is_none() {
@@ -872,7 +877,7 @@ impl SimulationPanel {
         let Some(wave) = sim.selected_waveform().cloned() else {
             return;
         };
-        let Some((signal, _)) = Self::resolve_target_signal(&wave, &sim.viewport) else {
+        let Some((signal, _)) = self.resolve_target_signal(&wave, &sim.viewport) else {
             return;
         };
         let now = sim.viewport.cursor_ps.unwrap_or(0);

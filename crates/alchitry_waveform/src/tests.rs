@@ -3011,3 +3011,107 @@ fn partition_point_time_from_and_unaligned_super_block_summaries() {
         assert_eq!(got.max_gap_ps, expected.max_gap_ps, "range {s}..{e}");
     }
 }
+
+#[test]
+fn bit_slice_slow_cached_is_static_large_summary_and_deduped_preload_many() {
+    // 1. B4 slow path: parent contains an X in upper nibble (disabling `has_exact_u64_bits`),
+    // while lower nibble stays constant 0xA (`is_static() == true`) and middle nibble toggles (`false`).
+    let mut transitions = Vec::with_capacity(5_000);
+    for i in 0..5_000u64 {
+        let mut s = String::from("0000");
+        // Upper nibble [11:8]: X at transition 0 so parent is 4-state (`has_exact_u64_bits == false`).
+        if i == 0 {
+            s = "xxxx".to_owned();
+        }
+        // Middle nibble [7:4]: constant 0 for first 3 blocks (0..3072), then ramps in block 3..4.
+        let mid = if i < 3_072 {
+            0u8
+        } else {
+            ((i - 3_072) & 0xF) as u8
+        };
+        // Lower nibble [3:0]: always 0xA (static).
+        let full = format!("{s}{mid:04b}1010");
+        transitions.push(Transition {
+            time_ps: i * 10,
+            value: SignalValueKind::from_bit_str(&full, 12),
+        });
+    }
+    let parent = WaveTransitions::from_vec(transitions);
+    assert!(!parent.global_summary().unwrap().has_exact_u64_bits);
+
+    let static_slice = parent.slice_bits(12, 0, 4);
+    let toggling_slice = parent.slice_bits(12, 4, 4);
+    assert!(static_slice.is_static_series());
+    assert!(static_slice.is_static_series()); // cached hit
+    assert!(!toggling_slice.is_static_series());
+    assert!(!toggling_slice.is_static_series()); // cached hit
+
+    // 2. B9: Large slice summary (>4096 transitions) with mixed constant and changing blocks.
+    let summary = toggling_slice.summarize_index_range(0, 5_000).unwrap();
+    assert_eq!(summary.start_time_ps, 0);
+    assert_eq!(summary.end_time_ps, 49_990);
+    assert!(summary.has_numeric);
+    assert_eq!(summary.min_unsigned, 0.0);
+    assert!(
+        (1.0..=15.0).contains(&summary.max_unsigned),
+        "mixed constant/changing slice summary must observe non-zero peak (got {})",
+        summary.max_unsigned
+    );
+
+    // 3. Duplicate parent + sibling slice handles passed to `preload_many` load once cleanly.
+    let vcd = concat!(
+        "$timescale 1ns $end\n",
+        "$scope module TOP $end\n",
+        "$scope module dut $end\n",
+        "$var wire 1 ! clk $end\n",
+        "$var wire 8 \" secret $end\n",
+        "$upscope $end\n",
+        "$upscope $end\n",
+        "$enddefinitions $end\n",
+        "#0\n0!\nb00010010 \"\n",
+        "#10\n1!\nb00110100 \"\n",
+    );
+    let temp = TempVcd::write("dedup_preload_many", vcd);
+    let ports = vec![PortShape {
+        lucid_name: "clk".to_owned(),
+        sv_name: "clk".to_owned(),
+        direction: "input".to_owned(),
+        signed: false,
+        bits: 1,
+        layout: Layout::Bits,
+    }];
+    let wave = load_waveform(
+        &temp.path,
+        &WaveformLoadOptions {
+            style: ScopeStyle::Dut,
+            target_module: Some("dut"),
+            ports: &ports,
+            name_map: None,
+            sim_time_ps_hint: 0,
+        },
+    )
+    .unwrap();
+    let secret = &wave
+        .groups
+        .iter()
+        .find(|g| g.id == "internal")
+        .unwrap()
+        .signals[0];
+    assert!(!secret.is_loaded());
+    let lo = secret.transitions.slice_bits(8, 0, 4);
+    let hi = secret.transitions.slice_bits(8, 4, 4);
+    let loaded =
+        WaveTransitions::preload_many(&[secret.transitions.clone(), lo.clone(), hi.clone()]);
+    assert_eq!(loaded, 1);
+    assert!(secret.is_loaded());
+    assert!(lo.is_loaded());
+    assert!(hi.is_loaded());
+    assert_eq!(
+        lo.value_at_index(1),
+        Some(SignalValueKind::from_u64(0x4, 4))
+    );
+    assert_eq!(
+        hi.value_at_index(1),
+        Some(SignalValueKind::from_u64(0x3, 4))
+    );
+}
