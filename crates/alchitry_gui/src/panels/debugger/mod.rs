@@ -59,7 +59,7 @@ use worker::{
 };
 
 use crate::{
-    panels::simulation::state::{ExpandedBitsCache, WaveformViewport},
+    panels::simulation::state::{ExpandedBitsCache, VIEWPORT_FULL_SPAN_END_TOL, WaveformViewport},
     services::board_connections::{BoardConnections, BoardSnapshot},
     ui::{
         BoardConnectionControls, BoardConnectionState, BoundsObserver, LabsButtonExt,
@@ -1125,17 +1125,11 @@ impl HardwareDebuggerPanel {
             return;
         };
         let mut vp = self.waveform_viewport.borrow_mut();
-        let prev_start = vp.start_time_ps as f64;
-        let prev_duration = vp.duration_ps.max(vp.start_time_ps.saturating_add(1)) as f64;
-        let prev_total = (prev_duration - prev_start).max(1.0);
-        let was_showing_full_span = vp.view_start_ps <= prev_start + prev_total * 0.02
-            && vp.view_end_ps >= prev_start + prev_total * 0.95;
+        let (_, prev_end, _) = vp.time_bounds();
+        let was_showing_full_span = vp.is_showing_full_span();
 
         let new_start = wave.start_time_ps;
         let new_duration = wave.duration_ps.max(new_start.saturating_add(1));
-        let new_start_f = new_start as f64;
-        let new_duration_f = new_duration as f64;
-        let new_total = (new_duration_f - new_start_f).max(1.0);
         vp.start_time_ps = new_start;
         vp.duration_ps = new_duration;
 
@@ -1152,29 +1146,13 @@ impl HardwareDebuggerPanel {
             // Live streaming auto-follows the growing trace while the user is
             // viewing the full timeline.
             vp.fit_to_duration();
-        } else if self.live_follow && new_duration_f > prev_duration {
+        } else if self.live_follow && (new_duration as f64) > prev_end {
             // Oscilloscope roll mode: keep the user's chosen timebase span pinned
             // to the live leading edge as new samples stream in.
-            let span = (vp.view_end_ps - vp.view_start_ps)
-                .max(1.0)
-                .min(new_total * 1.15);
-            let pad = (span * 0.03).max(1.0);
-            let end = new_duration_f + pad;
-            let start = (end - span).max(new_start_f);
-            vp.view_start_ps = start;
-            vp.view_end_ps = (start + span).max(end);
+            let span = vp.visible_span_ps();
+            vp.roll_to_end(span);
         } else {
-            let max_end = new_duration_f + new_total * 0.08;
-            if vp.view_end_ps > max_end {
-                let span = (vp.view_end_ps - vp.view_start_ps).min(max_end - new_start_f);
-                vp.view_end_ps = max_end;
-                vp.view_start_ps = (max_end - span).max(new_start_f);
-            }
-            if vp.view_start_ps < new_start_f {
-                let span = (vp.view_end_ps - vp.view_start_ps).max(1.0);
-                vp.view_start_ps = new_start_f;
-                vp.view_end_ps = (new_start_f + span).min(max_end).max(new_start_f + 1.0);
-            }
+            vp.clamp_to_bounds();
         }
     }
 
@@ -1214,18 +1192,14 @@ impl HardwareDebuggerPanel {
             return;
         };
         let mut vp = self.waveform_viewport.borrow_mut();
-        let start_f = wave.start_time_ps as f64;
-        let dur_f = wave.duration_ps.max(wave.start_time_ps.saturating_add(1)) as f64;
-        let total = (dur_f - start_f).max(1.0);
-        let span = (vp.view_end_ps - vp.view_start_ps).max(1.0);
-        if span >= total * 0.95 {
+        vp.start_time_ps = wave.start_time_ps;
+        vp.duration_ps = wave.duration_ps.max(wave.start_time_ps.saturating_add(1));
+        let (_, _, total) = vp.time_bounds();
+        let span = vp.visible_span_ps();
+        if span >= total * VIEWPORT_FULL_SPAN_END_TOL {
             vp.fit_to_duration();
         } else {
-            let pad = (span * 0.03).max(1.0);
-            let end = dur_f + pad;
-            let start = (end - span).max(start_f);
-            vp.view_start_ps = start;
-            vp.view_end_ps = (start + span).max(end);
+            vp.roll_to_end(span);
         }
     }
 

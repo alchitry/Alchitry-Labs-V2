@@ -318,6 +318,17 @@ impl Default for WaveformViewport {
     }
 }
 
+/// Right-side breathing room added by `fit_to_duration` and `roll_to_end` as a fraction of visible span.
+pub(crate) const VIEWPORT_FIT_PAD_RATIO: f64 = 0.03;
+/// Maximum zoom-out span as a fraction of the total waveform span.
+pub(crate) const VIEWPORT_MAX_SPAN_RATIO: f64 = 1.15;
+/// Extra over-pan margin allowed past the waveform end as a fraction of total span.
+pub(crate) const VIEWPORT_RIGHT_OVERPAN_RATIO: f64 = 0.08;
+/// Left-edge tolerance (fraction of total span) for considering the viewport to show the full timeline.
+pub(crate) const VIEWPORT_FULL_SPAN_START_TOL: f64 = 0.02;
+/// Right-edge / span tolerance (fraction of total span) for considering the viewport to show the full timeline.
+pub(crate) const VIEWPORT_FULL_SPAN_END_TOL: f64 = 0.95;
+
 impl WaveformViewport {
     #[inline]
     pub(crate) fn time_window(&self) -> WaveformTimeWindow {
@@ -330,6 +341,24 @@ impl WaveformViewport {
             ref_cursor_ps: self.ref_cursor_ps,
             hover_ps: self.hover_ps,
         }
+    }
+
+    /// Returns `(start_ps, end_ps, total_span_ps)` as `f64`, ensuring `end_ps >= start_ps + 1`
+    /// and `total_span_ps >= 1.0`.
+    #[inline]
+    pub(crate) fn time_bounds(&self) -> (f64, f64, f64) {
+        let start = self.start_time_ps as f64;
+        let end = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
+        let total = (end - start).max(1.0);
+        (start, end, total)
+    }
+
+    /// Returns `true` when the current visible window spans virtually the entire waveform timeline.
+    #[inline]
+    pub(crate) fn is_showing_full_span(&self) -> bool {
+        let (start, _, total) = self.time_bounds();
+        self.view_start_ps <= start + total * VIEWPORT_FULL_SPAN_START_TOL
+            && self.view_end_ps >= start + total * VIEWPORT_FULL_SPAN_END_TOL
     }
 
     #[cfg(test)]
@@ -508,16 +537,42 @@ impl WaveformViewport {
     }
 
     pub(crate) fn fit_to_duration(&mut self) {
-        let start = self.start_time_ps as f64;
-        let end = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
-        let span = (end - start).max(1.0);
-        let pad = (span * 0.03).max(1.0);
+        let (start, end, total) = self.time_bounds();
+        let pad = (total * VIEWPORT_FIT_PAD_RATIO).max(1.0);
         self.view_start_ps = start;
         self.view_end_ps = end + pad;
     }
 
+    /// Pins a window of `desired_span` picoseconds to the live leading edge with standard right pad.
+    pub(crate) fn roll_to_end(&mut self, desired_span: f64) {
+        let (start_f, end_f, total) = self.time_bounds();
+        let span = desired_span.max(1.0).min(total * VIEWPORT_MAX_SPAN_RATIO);
+        let pad = (span * VIEWPORT_FIT_PAD_RATIO).max(1.0);
+        let end = end_f + pad;
+        let start = (end - span).max(start_f);
+        self.view_start_ps = start;
+        self.view_end_ps = (start + span).max(end);
+    }
+
+    /// Clamps the current visible window into `[start_time_ps, end_ps + overpan]`.
+    pub(crate) fn clamp_to_bounds(&mut self) {
+        let (start_f, end_f, total) = self.time_bounds();
+        let max_end = end_f + total * VIEWPORT_RIGHT_OVERPAN_RATIO;
+        if self.view_end_ps > max_end {
+            let span = (self.view_end_ps - self.view_start_ps).min(max_end - start_f);
+            self.view_end_ps = max_end;
+            self.view_start_ps = (max_end - span).max(start_f);
+        }
+        if self.view_start_ps < start_f {
+            let span = (self.view_end_ps - self.view_start_ps).max(1.0);
+            self.view_start_ps = start_f;
+            self.view_end_ps = (start_f + span).min(max_end).max(start_f + 1.0);
+        }
+    }
+
+    #[inline]
     pub(crate) fn visible_span_ps(&self) -> f64 {
-        (self.view_end_ps - self.view_start_ps).max(1.0)
+        self.time_window().visible_span_ps()
     }
 
     #[cfg(test)]
@@ -525,31 +580,23 @@ impl WaveformViewport {
         self.time_window().time_to_x(time_ps, width_px)
     }
 
+    #[inline]
     pub(crate) fn x_to_time_ps(&self, x: f32, width_px: f32) -> u64 {
-        if width_px <= 0.0 {
-            return self.start_time_ps;
-        }
-        let frac = (f64::from(x) / f64::from(width_px)).clamp(0.0, 1.0);
-        let t = self.view_start_ps + frac * self.visible_span_ps();
-        let lo = self.start_time_ps as f64;
-        let hi = self.duration_ps.max(self.start_time_ps) as f64;
-        t.round().clamp(lo, hi) as u64
+        self.time_window().x_to_time_ps(x, width_px)
     }
 
     /// Zooms by `factor` (< 1.0 zooms in, > 1.0 zooms out) keeping `anchor_fraction` (0..=1) fixed.
     pub(crate) fn zoom_around(&mut self, anchor_fraction: f64, factor: f64) {
         let anchor_fraction = anchor_fraction.clamp(0.0, 1.0);
         let old_span = self.visible_span_ps();
-        let min_start = self.start_time_ps as f64;
-        let end_ps = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
-        let total_span = (end_ps - min_start).max(1.0);
-        let max_span = total_span * 1.15;
+        let (min_start, end_ps, total_span) = self.time_bounds();
+        let max_span = total_span * VIEWPORT_MAX_SPAN_RATIO;
         let min_span = 10.0_f64.min(max_span);
         let new_span = (old_span * factor).clamp(min_span, max_span);
         let anchor_time = self.view_start_ps + anchor_fraction * old_span;
         let mut start = anchor_time - anchor_fraction * new_span;
         let mut end = start + new_span;
-        let max_end = end_ps + total_span * 0.08;
+        let max_end = end_ps + total_span * VIEWPORT_RIGHT_OVERPAN_RATIO;
         if start < min_start {
             end += min_start - start;
             start = min_start;
@@ -569,10 +616,8 @@ impl WaveformViewport {
         }
         let span = self.visible_span_ps();
         let delta_ps = -(f64::from(dx_px) / f64::from(width_px)) * span;
-        let min_start = self.start_time_ps as f64;
-        let end_ps = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
-        let total_span = (end_ps - min_start).max(1.0);
-        let max_end = end_ps + total_span * 0.08;
+        let (min_start, end_ps, total_span) = self.time_bounds();
+        let max_end = end_ps + total_span * VIEWPORT_RIGHT_OVERPAN_RATIO;
         let mut start = self.view_start_ps + delta_ps;
         let mut end = self.view_end_ps + delta_ps;
         if start < min_start {
@@ -595,10 +640,8 @@ impl WaveformViewport {
         let t = clamped as f64;
         if t < self.view_start_ps || t > self.view_end_ps {
             let span = self.visible_span_ps();
-            let min_start = self.start_time_ps as f64;
-            let end_ps = self.duration_ps.max(self.start_time_ps.saturating_add(1)) as f64;
-            let total_span = (end_ps - min_start).max(1.0);
-            let max_end = end_ps + total_span * 0.08;
+            let (min_start, end_ps, total_span) = self.time_bounds();
+            let max_end = end_ps + total_span * VIEWPORT_RIGHT_OVERPAN_RATIO;
             let mut start = (t - span * 0.5).max(min_start);
             let mut end = start + span;
             if end > max_end {
@@ -2086,6 +2129,27 @@ def helper():
         assert_eq!(vp.delta_label(None).as_deref(), Some("Δt 15 ns"));
         vp.ref_cursor_ps = None;
         assert_eq!(vp.delta_label(Some(10_000)), None);
+
+        // Rolling non-zero start window: time_bounds, is_showing_full_span, roll_to_end, clamp_to_bounds.
+        let mut rolling = WaveformViewport {
+            start_time_ps: 50_000,
+            duration_ps: 150_000,
+            ..Default::default()
+        };
+        assert_eq!(rolling.time_bounds(), (50_000.0, 150_000.0, 100_000.0));
+        rolling.fit_to_duration();
+        assert!(rolling.is_showing_full_span());
+        rolling.roll_to_end(20_000.0);
+        assert!(!rolling.is_showing_full_span());
+        assert!((rolling.visible_span_ps() - 20_000.0).abs() < 1e-3);
+        assert!(rolling.view_end_ps > 150_000.0);
+
+        // Clamping brings out-of-range left/right windows back inside valid bounds.
+        rolling.view_start_ps = 0.0;
+        rolling.view_end_ps = 20_000.0;
+        rolling.clamp_to_bounds();
+        assert_eq!(rolling.view_start_ps, 50_000.0);
+        assert_eq!(rolling.view_end_ps, 70_000.0);
     }
 
     #[test]
