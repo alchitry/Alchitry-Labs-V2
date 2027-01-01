@@ -898,7 +898,7 @@ fn bit_child_matches_filter(signal: &WaveSignal, filter: &str, hide_static: bool
     if (!filter.contains('[') && !filter.contains(']')) || !signal.can_expand_bits() {
         return false;
     }
-    if hide_static && signal.is_static && !signal.is_clock {
+    if hide_static && signal.is_static() && !signal.is_clock {
         return false;
     }
     let name_lower = signal.name.to_ascii_lowercase();
@@ -1199,11 +1199,13 @@ fn collect_group_rows(
     mut bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
-    let matching_count = count_matching_signals(group, filter, viewport.hide_static);
+    let expanded = filtering || viewport.expanded_groups.contains(&group.id);
+    let expanded_groups = (!filtering).then_some(&viewport.expanded_groups);
+    let matching_count =
+        count_matching_signals(group, filter, viewport.hide_static, expanded_groups);
     if filtering && matching_count == 0 {
         return;
     }
-    let expanded = filtering || viewport.expanded_groups.contains(&group.id);
     out.push(VisibleRow::GroupHeader {
         id: group.id.clone(),
         label: group.label.clone(),
@@ -1315,14 +1317,16 @@ fn collect_signal_rows(
 }
 
 fn signal_matches(signal: &WaveSignal, filter: &str, hide_static: bool) -> bool {
-    if hide_static && signal.is_static && !signal.is_clock {
+    if !filter.is_empty()
+        && !signal.name.to_ascii_lowercase().contains(filter)
+        && !signal.full_path.to_ascii_lowercase().contains(filter)
+    {
         return false;
     }
-    if filter.is_empty() {
-        return true;
+    if hide_static && !signal.is_clock && signal.is_static() {
+        return false;
     }
-    signal.name.to_ascii_lowercase().contains(filter)
-        || signal.full_path.to_ascii_lowercase().contains(filter)
+    true
 }
 
 fn subtree_signal_matches(signal: &WaveSignal, filter: &str, hide_static: bool) -> bool {
@@ -1334,16 +1338,29 @@ fn subtree_signal_matches(signal: &WaveSignal, filter: &str, hide_static: bool) 
         || (!filter.is_empty() && bit_child_matches_filter(signal, filter, hide_static))
 }
 
-fn count_matching_signals(group: &WaveGroup, filter: &str, hide_static: bool) -> usize {
+fn count_matching_signals(
+    group: &WaveGroup,
+    filter: &str,
+    hide_static: bool,
+    expanded_groups: Option<&HashSet<String>>,
+) -> usize {
+    let check_lazy_static =
+        !filter.is_empty() || expanded_groups.is_none_or(|set| set.contains(&group.id));
     let direct = group
         .signals
         .iter()
-        .filter(|sig| subtree_signal_matches(sig, filter, hide_static))
+        .filter(|sig| {
+            if !check_lazy_static && !sig.transitions.is_loaded() {
+                true
+            } else {
+                subtree_signal_matches(sig, filter, hide_static)
+            }
+        })
         .count();
     let nested: usize = group
         .subgroups
         .iter()
-        .map(|sub| count_matching_signals(sub, filter, hide_static))
+        .map(|sub| count_matching_signals(sub, filter, hide_static, expanded_groups))
         .sum();
     direct + nested
 }
@@ -2392,5 +2409,120 @@ def helper():
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn flatten_visible_rows_keeps_collapsed_lazy_signals_unloaded_with_hide_static() {
+        use alchitry_waveform::{
+            Layout, PortShape, ScopeStyle, WaveformLoadOptions, load_waveform,
+        };
+
+        let vcd = r#"$timescale 1ns $end
+$scope module TOP $end
+$scope module top $end
+$var wire 1 ! clk $end
+$var wire 8 " led $end
+$var wire 8 # hidden_internal $end
+$scope module sub_a $end
+$var wire 8 $ alpha $end
+$upscope $end
+$scope module sub_b $end
+$var wire 8 % beta $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b00000000 "
+b00000001 #
+b00010000 $
+b00100000 %
+#5
+1!
+b00000001 "
+#10
+0!
+b00000010 "
+b00010001 $
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "alchitry-gui-lazy-hide-static-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("lazy_hide_static.vcd");
+        std::fs::write(&path, vcd).unwrap();
+
+        let ports = vec![
+            PortShape {
+                lucid_name: "clk".to_owned(),
+                sv_name: "clk".to_owned(),
+                direction: "input".to_owned(),
+                signed: false,
+                bits: 1,
+                layout: Layout::Bits,
+            },
+            PortShape {
+                lucid_name: "led".to_owned(),
+                sv_name: "led".to_owned(),
+                direction: "output".to_owned(),
+                signed: false,
+                bits: 8,
+                layout: Layout::Bits,
+            },
+        ];
+        let wave = load_waveform(
+            &path,
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("top"),
+                ports: &ports,
+                name_map: None,
+                sim_time_ps_hint: 0,
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut vp = WaveformViewport::default();
+        vp.sync_for_waveform(&wave, None);
+        vp.scope_filter = SignalScopeFilter::All;
+        vp.hide_static = true;
+
+        // With `internal` and `submodules` collapsed, flattening rows must NOT decode
+        // any lazy signal even when `hide_static = true`.
+        let rows = flatten_visible_rows(&wave, &vp);
+        assert!(!rows.is_empty());
+
+        let internal_sig = &wave
+            .groups
+            .iter()
+            .find(|g| g.id == "internal")
+            .unwrap()
+            .signals[0];
+        let subs_group = wave.groups.iter().find(|g| g.id == "submodules").unwrap();
+        let alpha = &subs_group.subgroups[0].signals[0];
+        let beta = &subs_group.subgroups[1].signals[0];
+
+        assert!(!internal_sig.transitions.is_loaded());
+        assert_eq!(internal_sig.transitions.memory_bytes(), 0);
+        assert!(!alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+
+        // Expanding `submodules` (leaving `sub_a` and `sub_b` collapsed) still must NOT
+        // decode `alpha` or `beta`.
+        vp.expanded_groups.insert("submodules".to_owned());
+        let _ = flatten_visible_rows(&wave, &vp);
+        assert!(!alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+
+        // Expanding `sub_a` decodes only `alpha`, leaving `beta` and `internal_sig` unloaded.
+        vp.expanded_groups
+            .insert(subs_group.subgroups[0].id.clone());
+        let _ = flatten_visible_rows(&wave, &vp);
+        assert!(alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+        assert!(!internal_sig.transitions.is_loaded());
     }
 }

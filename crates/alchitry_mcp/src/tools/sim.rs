@@ -638,7 +638,7 @@ fn visit_signal(
                 "signed": signal.signed,
                 "role": signal_role_str(signal.role),
                 "isClock": signal.is_clock,
-                "isStatic": signal.is_static,
+                "isStatic": signal.is_static(),
                 "defaultRadix": signal.default_radix.label(),
                 "transitionCount": signal.transitions.len(),
                 "childCount": signal.children.len(),

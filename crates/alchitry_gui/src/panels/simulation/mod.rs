@@ -1744,12 +1744,12 @@ impl SimulationPanel {
                         theme.danger
                     } else if decoded_enum.is_some() {
                         theme.primary
-                    } else if signal.is_static && !signal.is_clock {
+                    } else if signal.is_static() && !signal.is_clock {
                         theme.muted_foreground
                     } else {
                         theme.foreground
                     };
-                    let name_color = if signal.is_static && !signal.is_clock {
+                    let name_color = if signal.is_static() && !signal.is_clock {
                         theme.muted_foreground
                     } else {
                         theme.foreground

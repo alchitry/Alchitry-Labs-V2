@@ -420,7 +420,7 @@ impl Element for WaveformCanvas {
                         size(body_bounds.size.width, px(ROW_HEIGHT_PX)),
                     );
                     let base_color = signal_color_palette(signal, theme);
-                    let stroke_color = if signal.is_static && !signal.is_clock {
+                    let stroke_color = if signal.is_static() && !signal.is_clock {
                         base_color.alpha(0.58)
                     } else {
                         base_color

@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use lucid_sv::{NameMap, SignalName};
@@ -9,7 +9,7 @@ use num_bigint::{BigInt, BigUint, Sign};
 use serde::{Deserialize, Serialize};
 use wellen::{
     Hierarchy, Scope, ScopeRef, Signal, SignalRef, SignalValueRef, TimescaleUnit, VarDirection,
-    VarRef,
+    VarRef, VarType,
 };
 
 /// Structural shape of a top-level or captured port, used to expand packed arrays and structs.
@@ -1483,29 +1483,87 @@ impl TransitionBlock {
     }
 }
 
-/// Weak identity handle to a [`WaveTransitions`] block list for ABA-safe render caches.
-pub type WaveTransitionsWeak = std::sync::Weak<[Arc<TransitionBlock>]>;
+/// Shared compressed `wellen` backend kept alive only while lazy signals remain unloaded.
+struct LazyWaveSource {
+    wave: Mutex<wellen::simple::Waveform>,
+    time_table_ps: Arc<[u64]>,
+}
 
-/// O(1)-clonable, columnar block-chunked transition series with hierarchical LOD summaries.
-///
-/// Stores timestamps and values in separate typed columns (`DeltaU32`/`AbsoluteU64` ×
-/// `Bit2`/`Bit4`/`U8`/`U16`/`U32`/`U64`/`Real`/`Generic`), providing 4×–10× lower RAM usage
-/// alongside O(1) random access, L1-cache-hot O(log N) timestamp lookup, O(1) global
-/// signed/unsigned numeric range, and O(1) structural sharing during live streaming.
+impl LazyWaveSource {
+    fn decode_one(&self, signal_ref: SignalRef, bits: u32) -> WaveTransitionsData {
+        let mut wave = self.wave.lock().unwrap_or_else(|e| e.into_inner());
+        wave.load_signals(&[signal_ref]);
+        let decoded = wave
+            .get_signal(signal_ref)
+            .map(|signal| decode_wellen_signal_data(signal, bits, &self.time_table_ps))
+            .unwrap_or_default();
+        // Immediately release wellen's copy so we never hold duplicate decoded buffers in RAM.
+        wave.unload_signals(&[signal_ref]);
+        decoded
+    }
+}
+
+struct LazySignalTrack {
+    source: Mutex<Option<Arc<LazyWaveSource>>>,
+    signal_ref: SignalRef,
+    bits: u32,
+    is_bit_vector: bool,
+    loaded: OnceLock<WaveTransitionsData>,
+}
+
+impl LazySignalTrack {
+    fn new(
+        source: Arc<LazyWaveSource>,
+        signal_ref: SignalRef,
+        bits: u32,
+        is_bit_vector: bool,
+    ) -> Self {
+        Self {
+            source: Mutex::new(Some(source)),
+            signal_ref,
+            bits,
+            is_bit_vector,
+            loaded: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn is_loaded(&self) -> bool {
+        self.loaded.get().is_some()
+    }
+
+    #[inline]
+    fn data(&self) -> &WaveTransitionsData {
+        self.loaded.get_or_init(|| {
+            // OnceLock guarantees this initializer runs at most once; taking the
+            // Arc releases the shared wellen backend once all lazy signals load.
+            let source = self.source.lock().unwrap_or_else(|e| e.into_inner()).take();
+            source
+                .map(|src| src.decode_one(self.signal_ref, self.bits))
+                .unwrap_or_default()
+        })
+    }
+}
+
+impl std::fmt::Debug for LazySignalTrack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazySignalTrack")
+            .field("bits", &self.bits)
+            .field("loaded", &self.is_loaded())
+            .finish()
+    }
+}
+
 #[derive(Clone, Debug, Default)]
-pub struct WaveTransitions {
+struct WaveTransitionsData {
     blocks: Arc<[Arc<TransitionBlock>]>,
     super_blocks: Arc<[TransitionRangeSummary]>,
     len: usize,
     summary: Option<TransitionRangeSummary>,
 }
 
-impl WaveTransitions {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn from_vec(transitions: Vec<Transition>) -> Self {
+impl WaveTransitionsData {
+    fn from_vec(transitions: Vec<Transition>) -> Self {
         if transitions.is_empty() {
             return Self::default();
         }
@@ -1572,18 +1630,7 @@ impl WaveTransitions {
         }
     }
 
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// Total heap memory in bytes occupied by this transition series' blocks and summaries.
-    pub fn memory_bytes(&self) -> usize {
+    fn memory_bytes(&self) -> usize {
         let blocks_table = self.blocks.len() * std::mem::size_of::<Arc<TransitionBlock>>();
         let super_table = self.super_blocks.len() * std::mem::size_of::<TransitionRangeSummary>();
         let per_block: usize = self
@@ -1593,28 +1640,147 @@ impl WaveTransitions {
             .sum();
         blocks_table + super_table + per_block
     }
+}
+
+#[derive(Clone, Debug)]
+enum WaveTransitionsStorage {
+    Loaded(WaveTransitionsData),
+    Lazy(Arc<LazySignalTrack>),
+}
+
+impl Default for WaveTransitionsStorage {
+    fn default() -> Self {
+        Self::Loaded(WaveTransitionsData::default())
+    }
+}
+
+/// Weak identity handle to a [`WaveTransitions`] block list for ABA-safe render caches.
+pub type WaveTransitionsWeak = std::sync::Weak<[Arc<TransitionBlock>]>;
+
+/// O(1)-clonable, columnar block-chunked transition series with hierarchical LOD summaries
+/// and optional lazy on-demand decoding from `wellen` FST/VCD files.
+///
+/// Stores timestamps and values in separate typed columns (`DeltaU32`/`AbsoluteU64` ×
+/// `Bit2`/`Bit4`/`U8`/`U16`/`U32`/`U64`/`Real`/`Generic`), providing 4×–10× lower RAM usage
+/// alongside O(1) random access, L1-cache-hot O(log N) timestamp lookup, O(1) global
+/// signed/unsigned numeric range, and O(1) structural sharing during live streaming.
+#[derive(Clone, Debug, Default)]
+pub struct WaveTransitions {
+    storage: WaveTransitionsStorage,
+}
+
+impl WaveTransitions {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn from_data(data: WaveTransitionsData) -> Self {
+        Self {
+            storage: WaveTransitionsStorage::Loaded(data),
+        }
+    }
+
+    fn lazy(
+        source: Arc<LazyWaveSource>,
+        signal_ref: SignalRef,
+        bits: u32,
+        is_bit_vector: bool,
+    ) -> Self {
+        Self {
+            storage: WaveTransitionsStorage::Lazy(Arc::new(LazySignalTrack::new(
+                source,
+                signal_ref,
+                bits,
+                is_bit_vector,
+            ))),
+        }
+    }
+
+    #[inline]
+    fn data(&self) -> &WaveTransitionsData {
+        match &self.storage {
+            WaveTransitionsStorage::Loaded(data) => data,
+            WaveTransitionsStorage::Lazy(track) => track.data(),
+        }
+    }
+
+    pub fn from_vec(transitions: Vec<Transition>) -> Self {
+        Self::from_data(WaveTransitionsData::from_vec(transitions))
+    }
+
+    fn from_blocks(blocks: Vec<Arc<TransitionBlock>>) -> Self {
+        Self::from_data(WaveTransitionsData::from_blocks(blocks))
+    }
+
+    /// Returns `true` if this series is backed by a lazy waveform reader (whether or not
+    /// it has been materialized yet).
+    #[inline]
+    pub fn is_lazy(&self) -> bool {
+        matches!(self.storage, WaveTransitionsStorage::Lazy(_))
+    }
+
+    /// Returns `true` if transitions are currently materialized in memory (does not trigger loading).
+    #[inline]
+    pub fn is_loaded(&self) -> bool {
+        match &self.storage {
+            WaveTransitionsStorage::Loaded(_) => true,
+            WaveTransitionsStorage::Lazy(track) => track.is_loaded(),
+        }
+    }
+
+    /// If backed by an unloaded lazy track, returns whether its variable type is known to be
+    /// a non-bit-vector (`Real`/`String`) without triggering signal decoding.
+    #[inline]
+    fn is_non_bit_vector_without_loading(&self) -> Option<bool> {
+        match &self.storage {
+            WaveTransitionsStorage::Lazy(track) if !track.is_loaded() => Some(!track.is_bit_vector),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.data().len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.data().len == 0
+    }
+
+    /// Total heap memory in bytes currently occupied by this transition series' blocks and
+    /// summaries. Returns `0` for unloaded lazy signals without triggering decoding.
+    pub fn memory_bytes(&self) -> usize {
+        match &self.storage {
+            WaveTransitionsStorage::Loaded(data) => data.memory_bytes(),
+            WaveTransitionsStorage::Lazy(track) => track
+                .loaded
+                .get()
+                .map_or(0, WaveTransitionsData::memory_bytes),
+        }
+    }
 
     /// Stable pointer identity of the underlying immutable block list for render caches.
     #[inline]
     pub fn identity_ptr(&self) -> usize {
-        Arc::as_ptr(&self.blocks) as *const () as usize
+        Arc::as_ptr(&self.data().blocks) as *const () as usize
     }
 
     /// Weak handle to the underlying block list for ABA-safe cache validation.
     #[inline]
     pub fn downgrade(&self) -> std::sync::Weak<[Arc<TransitionBlock>]> {
-        Arc::downgrade(&self.blocks)
+        Arc::downgrade(&self.data().blocks)
     }
 
     #[inline]
     pub fn matches_weak(&self, weak: &std::sync::Weak<[Arc<TransitionBlock>]>) -> bool {
         weak.upgrade()
-            .is_some_and(|cached| Arc::ptr_eq(&cached, &self.blocks))
+            .is_some_and(|cached| Arc::ptr_eq(&cached, &self.data().blocks))
     }
 
     #[inline]
     pub fn global_summary(&self) -> Option<TransitionRangeSummary> {
-        self.summary
+        self.data().summary
     }
 
     /// Returns the timestamp at `idx` in O(1) without decoding the value column.
@@ -1622,7 +1788,7 @@ impl WaveTransitions {
     pub fn time_at(&self, idx: usize) -> Option<u64> {
         let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
         let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.blocks.get(block_idx)?.time_at(local_idx)
+        self.data().blocks.get(block_idx)?.time_at(local_idx)
     }
 
     /// Returns the value at `idx` in O(1) without allocating for compact/numeric types.
@@ -1630,7 +1796,7 @@ impl WaveTransitions {
     pub fn value_at_index(&self, idx: usize) -> Option<SignalValueKind> {
         let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
         let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.blocks.get(block_idx)?.value_at(local_idx)
+        self.data().blocks.get(block_idx)?.value_at(local_idx)
     }
 
     /// Extracts bit `bit_pos` (LSB = 0) at `idx` directly from the typed value column.
@@ -1638,7 +1804,8 @@ impl WaveTransitions {
     pub fn bit_at(&self, idx: usize, bit_pos: usize) -> Option<BitState> {
         let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
         let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.blocks
+        self.data()
+            .blocks
             .get(block_idx)?
             .values
             .bit_at(local_idx, bit_pos)
@@ -1649,24 +1816,28 @@ impl WaveTransitions {
     pub fn to_f64_at(&self, idx: usize, signed: bool) -> Option<f64> {
         let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
         let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.blocks.get(block_idx)?.values.to_f64(local_idx, signed)
+        self.data()
+            .blocks
+            .get(block_idx)?
+            .values
+            .to_f64(local_idx, signed)
     }
 
     #[inline]
     pub fn get(&self, idx: usize) -> Option<Transition> {
         let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
         let local_idx = idx & TRANSITION_BLOCK_MASK;
-        self.blocks.get(block_idx)?.get(local_idx)
+        self.data().blocks.get(block_idx)?.get(local_idx)
     }
 
     #[inline]
     pub fn first(&self) -> Option<Transition> {
-        self.blocks.first()?.first()
+        self.data().blocks.first()?.first()
     }
 
     #[inline]
     pub fn last(&self) -> Option<Transition> {
-        self.blocks.last()?.last()
+        self.data().blocks.last()?.last()
     }
 
     /// Returns the first index `i` where `time_at(i) > time_ps` (matching
@@ -1691,8 +1862,9 @@ impl WaveTransitions {
         time_ps: u64,
         inclusive: bool,
     ) -> usize {
-        if start_idx >= self.len {
-            return self.len;
+        let data = self.data();
+        if start_idx >= data.len {
+            return data.len;
         }
         let start_block = start_idx >> TRANSITION_BLOCK_SHIFT;
         let start_local = start_idx & TRANSITION_BLOCK_MASK;
@@ -1700,7 +1872,7 @@ impl WaveTransitions {
         // Fast path for sequential column/bucket scans: check the current block
         // and immediate next block before binary-searching all remaining blocks.
         let block_idx = {
-            let b0 = &self.blocks[start_block];
+            let b0 = &data.blocks[start_block];
             let past_b0 = if inclusive {
                 b0.summary.end_time_ps <= time_ps
             } else {
@@ -1708,8 +1880,8 @@ impl WaveTransitions {
             };
             if !past_b0 {
                 start_block
-            } else if start_block + 1 < self.blocks.len() {
-                let b1 = &self.blocks[start_block + 1];
+            } else if start_block + 1 < data.blocks.len() {
+                let b1 = &data.blocks[start_block + 1];
                 let past_b1 = if inclusive {
                     b1.summary.end_time_ps <= time_ps
                 } else {
@@ -1718,7 +1890,7 @@ impl WaveTransitions {
                 if !past_b1 {
                     start_block + 1
                 } else {
-                    let rest = &self.blocks[start_block + 2..];
+                    let rest = &data.blocks[start_block + 2..];
                     let rel = if inclusive {
                         rest.partition_point(|b| b.summary.end_time_ps <= time_ps)
                     } else {
@@ -1727,13 +1899,13 @@ impl WaveTransitions {
                     start_block + 2 + rel
                 }
             } else {
-                self.blocks.len()
+                data.blocks.len()
             }
         };
-        if block_idx >= self.blocks.len() {
-            return self.len;
+        if block_idx >= data.blocks.len() {
+            return data.len;
         }
-        let block = &self.blocks[block_idx];
+        let block = &data.blocks[block_idx];
         let local_offset = if block_idx == start_block {
             start_local
         } else {
@@ -1750,7 +1922,8 @@ impl WaveTransitions {
     /// leaping across 32,768-transition super-blocks, 1,024-transition blocks, and
     /// 64-transition subchunks in O(log N) / O(1) time.
     pub fn advance_dense_index(&self, start_idx: usize, end_idx: usize, max_gap_ps: u64) -> usize {
-        let end_idx = end_idx.min(self.len);
+        let data = self.data();
+        let end_idx = end_idx.min(data.len);
         if max_gap_ps == 0 || start_idx + 1 >= end_idx {
             return start_idx.min(end_idx);
         }
@@ -1763,7 +1936,7 @@ impl WaveTransitions {
             // 1. Try skipping an entire 32,768-transition super-block.
             if (idx & sb_mask) == 0 && idx + sb_size < end_idx {
                 let sb_idx = (idx >> TRANSITION_BLOCK_SHIFT) / SUPER_BLOCK_STRIDE;
-                if let Some(sb) = self.super_blocks.get(sb_idx)
+                if let Some(sb) = data.super_blocks.get(sb_idx)
                     && sb.max_gap_ps < max_gap_ps
                     && let Some(next_time) = self.time_at(idx + sb_size)
                     && next_time.saturating_sub(sb.end_time_ps) < max_gap_ps
@@ -1776,7 +1949,7 @@ impl WaveTransitions {
             // 2. Try skipping an entire 1,024-transition block.
             if (idx & TRANSITION_BLOCK_MASK) == 0 && idx + TRANSITION_BLOCK_SIZE < end_idx {
                 let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
-                let block = &self.blocks[block_idx];
+                let block = &data.blocks[block_idx];
                 if block.summary.max_gap_ps < max_gap_ps
                     && let Some(next_time) = self.time_at(idx + TRANSITION_BLOCK_SIZE)
                     && next_time.saturating_sub(block.summary.end_time_ps) < max_gap_ps
@@ -1790,7 +1963,7 @@ impl WaveTransitions {
             if (idx & sub_mask) == 0 && idx + TRANSITION_SUBCHUNK_SIZE < end_idx {
                 let block_idx = idx >> TRANSITION_BLOCK_SHIFT;
                 let sub_idx = (idx & TRANSITION_BLOCK_MASK) / TRANSITION_SUBCHUNK_SIZE;
-                let block = &self.blocks[block_idx];
+                let block = &data.blocks[block_idx];
                 if let Some(sub) = block.subchunks.get(sub_idx)
                     && sub.max_gap_ps < max_gap_ps
                     && let Some(next_time) = self.time_at(idx + TRANSITION_SUBCHUNK_SIZE)
@@ -1824,20 +1997,21 @@ impl WaveTransitions {
         start_idx: usize,
         end_idx: usize,
     ) -> Option<TransitionRangeSummary> {
-        let start = start_idx.min(self.len);
-        let end = end_idx.min(self.len);
+        let data = self.data();
+        let start = start_idx.min(data.len);
+        let end = end_idx.min(data.len);
         if start >= end {
             return None;
         }
-        if start == 0 && end == self.len {
-            return self.summary;
+        if start == 0 && end == data.len {
+            return data.summary;
         }
         let first_block = start >> TRANSITION_BLOCK_SHIFT;
         let last_block = (end - 1) >> TRANSITION_BLOCK_SHIFT;
         if first_block == last_block {
             let local_start = start & TRANSITION_BLOCK_MASK;
             let local_end = end - (first_block << TRANSITION_BLOCK_SHIFT);
-            return self.blocks[first_block].summarize_local_range(local_start, local_end);
+            return data.blocks[first_block].summarize_local_range(local_start, local_end);
         }
 
         let mut acc: Option<TransitionRangeSummary> = None;
@@ -1854,43 +2028,44 @@ impl WaveTransitions {
         // Partial leading block
         let first_local = start & TRANSITION_BLOCK_MASK;
         merge_opt(
-            self.blocks[first_block]
-                .summarize_local_range(first_local, self.blocks[first_block].len()),
+            data.blocks[first_block]
+                .summarize_local_range(first_local, data.blocks[first_block].len()),
         );
 
         // Full middle blocks (using super-blocks when spanning >= 32 blocks)
         let mut b = first_block + 1;
         let mid_end = last_block;
-        if !self.super_blocks.is_empty() && mid_end > b {
+        if !data.super_blocks.is_empty() && mid_end > b {
             while b < mid_end && !b.is_multiple_of(SUPER_BLOCK_STRIDE) {
-                merge_opt(Some(self.blocks[b].summary));
+                merge_opt(Some(data.blocks[b].summary));
                 b += 1;
             }
             while b + SUPER_BLOCK_STRIDE <= mid_end {
-                merge_opt(Some(self.super_blocks[b / SUPER_BLOCK_STRIDE]));
+                merge_opt(Some(data.super_blocks[b / SUPER_BLOCK_STRIDE]));
                 b += SUPER_BLOCK_STRIDE;
             }
         }
         while b < mid_end {
-            merge_opt(Some(self.blocks[b].summary));
+            merge_opt(Some(data.blocks[b].summary));
             b += 1;
         }
 
         // Partial trailing block
         let last_local_end = end - (last_block << TRANSITION_BLOCK_SHIFT);
-        merge_opt(self.blocks[last_block].summarize_local_range(0, last_local_end));
+        merge_opt(data.blocks[last_block].summarize_local_range(0, last_local_end));
         acc
     }
 
     #[inline]
     pub fn iter(&self) -> WaveTransitionsIter<'_> {
-        self.iter_range(0..self.len)
+        self.iter_range(0..self.len())
     }
 
     #[inline]
     pub fn iter_range(&self, range: std::ops::Range<usize>) -> WaveTransitionsIter<'_> {
-        let start = range.start.min(self.len);
-        let end = range.end.min(self.len).max(start);
+        let len = self.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len).max(start);
         WaveTransitionsIter {
             series: self,
             front: start,
@@ -1956,10 +2131,12 @@ impl From<Vec<Transition>> for WaveTransitions {
 
 impl PartialEq for WaveTransitions {
     fn eq(&self, other: &Self) -> bool {
-        if self.len != other.len {
+        let a = self.data();
+        let b = other.data();
+        if a.len != b.len {
             return false;
         }
-        if Arc::ptr_eq(&self.blocks, &other.blocks) {
+        if Arc::ptr_eq(&a.blocks, &b.blocks) {
             return true;
         }
         self.iter().eq(other.iter())
@@ -1968,13 +2145,13 @@ impl PartialEq for WaveTransitions {
 
 impl PartialEq<Vec<Transition>> for WaveTransitions {
     fn eq(&self, other: &Vec<Transition>) -> bool {
-        self.len == other.len() && self.iter().eq(other.iter().cloned())
+        self.len() == other.len() && self.iter().eq(other.iter().cloned())
     }
 }
 
 impl PartialEq<[Transition]> for WaveTransitions {
     fn eq(&self, other: &[Transition]) -> bool {
-        self.len == other.len() && self.iter().eq(other.iter().cloned())
+        self.len() == other.len() && self.iter().eq(other.iter().cloned())
     }
 }
 
@@ -2100,16 +2277,30 @@ impl WaveSignal {
         self.numeric_range_signed(self.signed)
     }
 
+    /// Returns `true` if this signal never changes value (0 or 1 transitions).
+    ///
+    /// For lazily loaded signals, computes exact staticness on demand.
+    #[inline]
+    pub fn is_static(&self) -> bool {
+        if self.transitions.is_lazy() {
+            self.transitions.len() <= 1
+        } else {
+            self.is_static
+        }
+    }
+
     /// Returns `true` if this signal is a plain multi-bit vector (no structural
     /// array/struct/DFF children) that can be lazily expanded into individual 1-bit traces.
     pub fn can_expand_bits(&self) -> bool {
-        self.bits > 1
-            && self.bits <= MAX_EXPANDABLE_BIT_CHILDREN
-            && self.children.is_empty()
-            && self
-                .transitions
-                .value_at_index(0)
-                .is_none_or(|v| !matches!(v, SignalValueKind::Real(_) | SignalValueKind::Text(_)))
+        if self.bits <= 1 || self.bits > MAX_EXPANDABLE_BIT_CHILDREN || !self.children.is_empty() {
+            return false;
+        }
+        if let Some(non_bv) = self.transitions.is_non_bit_vector_without_loading() {
+            return !non_bv;
+        }
+        self.transitions
+            .value_at_index(0)
+            .is_none_or(|v| !matches!(v, SignalValueKind::Real(_) | SignalValueKind::Text(_)))
     }
 
     /// Extracts a single bit (`bit_index` in `0..self.bits`, LSB = 0) as a 1-bit `WaveSignal`.
@@ -2786,6 +2977,9 @@ pub struct WaveformLoadOptions<'a> {
 const MAX_EXPANDED_ARRAY_ELEMS: u32 = 32;
 
 /// Loads an FST or VCD waveform from disk and maps signals to Lucid names and structured layouts.
+///
+/// Only the initially expanded root signals are decoded up front (and immediately unloaded from
+/// `wellen`); collapsed internal signals and submodules are decoded lazily on first access.
 pub fn load_waveform(
     path: &Path,
     options: &WaveformLoadOptions<'_>,
@@ -2798,37 +2992,53 @@ pub fn load_waveform(
         wellen::simple::read(path).map_err(|error| format!("failed to read waveform: {error}"))?;
 
     let timescale = wave.hierarchy().timescale();
-    let time_table_ps: Vec<u64> = wave
+    let time_table_ps: Arc<[u64]> = wave
         .time_table()
         .iter()
         .map(|&t| convert_to_ps(t, timescale))
-        .collect();
+        .collect::<Vec<_>>()
+        .into();
     let table_end_ps = time_table_ps.last().copied().unwrap_or(0);
     let duration_ps = table_end_ps.max(options.sim_time_ps_hint).max(1);
 
     let root_scope = select_root_scope(wave.hierarchy(), options.target_module)
         .ok_or_else(|| "waveform contains no signal scopes".to_owned())?;
 
-    // Collect all SignalRefs we actually need from the root scope tree and load them in one pass.
-    let mut needed_refs = Vec::new();
-    let mut seen_refs = HashSet::new();
-    collect_scope_signal_refs(
-        wave.hierarchy(),
-        root_scope,
-        &mut needed_refs,
-        &mut seen_refs,
-    );
-    wave.load_signals_multi_threaded(&needed_refs);
-
     let name_lookup = options.name_map.map(build_name_lookup);
 
-    let groups = build_root_groups(
-        &wave,
-        root_scope,
-        &time_table_ps,
-        options,
-        name_lookup.as_ref(),
-    );
+    // Only eagerly batch-load the root default-expanded signals; collapsed internal/submodule
+    // signals stay unloaded in wellen's compressed store until expanded or queried.
+    let eager_refs =
+        collect_eager_root_signal_refs(wave.hierarchy(), root_scope, options, name_lookup.as_ref());
+    if !eager_refs.is_empty() {
+        wave.load_signals_multi_threaded(&eager_refs);
+    }
+
+    let source = Arc::new(LazyWaveSource {
+        wave: Mutex::new(wave),
+        time_table_ps: Arc::clone(&time_table_ps),
+    });
+
+    let mut groups = {
+        let mut wave_guard = source.wave.lock().unwrap_or_else(|e| e.into_inner());
+        let built = build_root_groups(
+            &wave_guard,
+            &source,
+            root_scope,
+            &time_table_ps,
+            options,
+            name_lookup.as_ref(),
+        );
+        // Release wellen's copies of eagerly decoded signals immediately so RAM is never doubled.
+        if !eager_refs.is_empty() {
+            wave_guard.unload_signals(&eager_refs);
+        }
+        built
+    };
+
+    if find_primary_clock(&groups).is_none() {
+        promote_fallback_clock(&mut groups);
+    }
 
     Ok(LoadedWaveform::from_groups(duration_ps, groups))
 }
@@ -2960,26 +3170,114 @@ fn unwrap_synthetic_scope(
     scope_ref
 }
 
-fn collect_scope_signal_refs(
+fn collect_eager_root_signal_refs(
     hierarchy: &Hierarchy,
-    scope_ref: ScopeRef,
-    out: &mut Vec<SignalRef>,
-    seen: &mut HashSet<SignalRef>,
-) {
-    let scope = &hierarchy[scope_ref];
-    for var_ref in scope.vars(hierarchy) {
-        let var = &hierarchy[var_ref];
-        if is_internal_simulator_var(var.name(hierarchy)) {
-            continue;
-        }
-        let sig_ref = var.signal_ref();
+    root_scope_ref: ScopeRef,
+    options: &WaveformLoadOptions<'_>,
+    name_lookup: Option<&DesignNameLookup<'_>>,
+) -> Vec<SignalRef> {
+    let root_scope = &hierarchy[root_scope_ref];
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_var = |var_ref: VarRef| {
+        let sig_ref = hierarchy[var_ref].signal_ref();
         if seen.insert(sig_ref) {
             out.push(sig_ref);
         }
+    };
+
+    if options.style == ScopeStyle::Dut && !options.ports.is_empty() {
+        let mut var_by_name: HashMap<&str, VarRef> = HashMap::new();
+        for var_ref in root_scope.vars(hierarchy) {
+            let name = hierarchy[var_ref].name(hierarchy);
+            if !is_internal_simulator_var(name) {
+                var_by_name.entry(name).or_insert(var_ref);
+            }
+        }
+        for port in options.ports {
+            if let Some(&var_ref) = var_by_name
+                .get(port.sv_name.as_str())
+                .or_else(|| var_by_name.get(port.lucid_name.as_str()))
+            {
+                push_var(var_ref);
+            }
+        }
+        return out;
     }
-    for child in scope.scopes(hierarchy) {
-        collect_scope_signal_refs(hierarchy, child, out, seen);
+
+    // Testbench / Flat mode: root scope signals are expanded by default.
+    let module_lookup = name_lookup.and_then(|lookup| lookup.for_scope(hierarchy, root_scope));
+    for var_ref in root_scope.vars(hierarchy) {
+        let name = hierarchy[var_ref].name(hierarchy);
+        if is_internal_simulator_var(name) {
+            continue;
+        }
+        push_var(var_ref);
     }
+    if let Some(lookup) = module_lookup
+        && lookup.is_hls
+    {
+        for child_ref in root_scope.scopes(hierarchy) {
+            let child = &hierarchy[child_ref];
+            let is_core = child.name(hierarchy) == "u_core"
+                || child
+                    .component(hierarchy)
+                    .is_some_and(|c| c.ends_with("__core"));
+            if !is_core {
+                continue;
+            }
+            for var_ref in child.vars(hierarchy) {
+                let sv_name = hierarchy[var_ref].name(hierarchy);
+                if lookup
+                    .by_sv_name
+                    .get(sv_name)
+                    .is_some_and(|mapped| mapped.kind == "Var")
+                {
+                    push_var(var_ref);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[inline]
+fn var_type_is_bit_vector(var_type: VarType) -> bool {
+    !matches!(
+        var_type,
+        VarType::Real
+            | VarType::RealTime
+            | VarType::RealParameter
+            | VarType::ShortReal
+            | VarType::String
+    )
+}
+
+#[inline]
+fn looks_like_clock_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower == "clk" || lower == "clock" || lower.ends_with("_clk") || lower.starts_with("clk_")
+}
+
+fn promote_fallback_clock(groups: &mut [WaveGroup]) -> bool {
+    for group in groups.iter_mut() {
+        for sig in &mut group.signals {
+            if sig.bits == 1
+                && looks_like_clock_name(&sig.name)
+                && is_clock_signal(&sig.name, &sig.transitions)
+            {
+                sig.is_clock = true;
+                sig.role = SignalRole::Clock;
+                return true;
+            }
+        }
+    }
+    for group in groups.iter_mut() {
+        if promote_fallback_clock(&mut group.subgroups) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_internal_simulator_var(name: &str) -> bool {
@@ -3153,6 +3451,7 @@ impl<'a> DesignNameLookup<'a> {
 
 fn build_root_groups(
     wave: &wellen::simple::Waveform,
+    lazy_source: &Arc<LazyWaveSource>,
     root_scope_ref: ScopeRef,
     time_table_ps: &[u64],
     options: &WaveformLoadOptions<'_>,
@@ -3253,6 +3552,7 @@ fn build_root_groups(
 
         let mut internal_signals = build_scope_signals(
             wave,
+            Some(lazy_source),
             &root_vars,
             &consumed_vars,
             &root_name,
@@ -3264,6 +3564,7 @@ fn build_root_groups(
         if module_lookup.is_some_and(|l| l.is_hls) {
             append_hls_core_vars(
                 wave,
+                Some(lazy_source),
                 root_scope,
                 &root_name,
                 "internal",
@@ -3285,6 +3586,7 @@ fn build_root_groups(
         // SystemVerilog testbench (or Python without PortShapes): show top-level signals expanded.
         let mut top_signals = build_scope_signals(
             wave,
+            None,
             &root_vars,
             &consumed_vars,
             &root_name,
@@ -3296,6 +3598,7 @@ fn build_root_groups(
         if module_lookup.is_some_and(|l| l.is_hls) {
             append_hls_core_vars(
                 wave,
+                None,
                 root_scope,
                 &root_name,
                 "top",
@@ -3318,7 +3621,7 @@ fn build_root_groups(
         });
     }
 
-    // Submodules under root scope.
+    // Submodules under root scope (collapsed by default -> decoded lazily on first access).
     let parent_is_hls = module_lookup.is_some_and(|l| l.is_hls);
     let mut submodules = Vec::new();
     for child_scope_ref in root_scope.scopes(hierarchy) {
@@ -3327,6 +3630,7 @@ fn build_root_groups(
         }
         let child_group = build_submodule_group(
             wave,
+            lazy_source,
             child_scope_ref,
             &root_name,
             "sub",
@@ -3395,8 +3699,10 @@ fn should_skip_hls_child_scope(
 /// Promotes mapped user `var` signals from a Calyx-backed `hls pipeline`'s
 /// synthetic `u_core` child scope directly into the parent pipeline's signal
 /// list so users see their `var`s cleanly without an extra `u_core` wrapper level.
+#[allow(clippy::too_many_arguments)]
 fn append_hls_core_vars(
     wave: &wellen::simple::Waveform,
+    lazy_source: Option<&Arc<LazyWaveSource>>,
     parent_scope: &Scope,
     scope_path: &str,
     id_prefix: &str,
@@ -3432,6 +3738,7 @@ fn append_hls_core_vars(
             let empty = HashSet::new();
             out.extend(build_scope_signals(
                 wave,
+                lazy_source,
                 &core_vars,
                 &empty,
                 scope_path,
@@ -3446,6 +3753,7 @@ fn append_hls_core_vars(
 
 fn build_submodule_group(
     wave: &wellen::simple::Waveform,
+    lazy_source: &Arc<LazyWaveSource>,
     scope_ref: ScopeRef,
     parent_path: &str,
     id_prefix: &str,
@@ -3477,6 +3785,7 @@ fn build_submodule_group(
     let empty = HashSet::new();
     let mut signals = build_scope_signals(
         wave,
+        Some(lazy_source),
         &vars,
         &empty,
         &full_scope_path,
@@ -3489,6 +3798,7 @@ fn build_submodule_group(
     if is_hls {
         append_hls_core_vars(
             wave,
+            Some(lazy_source),
             scope,
             &full_scope_path,
             &group_id,
@@ -3505,6 +3815,7 @@ fn build_submodule_group(
         }
         let sub = build_submodule_group(
             wave,
+            lazy_source,
             child,
             &full_scope_path,
             &group_id,
@@ -3528,6 +3839,7 @@ fn build_submodule_group(
 #[allow(clippy::too_many_arguments)]
 fn build_scope_signals(
     wave: &wellen::simple::Waveform,
+    lazy_source: Option<&Arc<LazyWaveSource>>,
     vars: &[VarRef],
     consumed: &HashSet<VarRef>,
     scope_path: &str,
@@ -3555,14 +3867,25 @@ fn build_scope_signals(
             .map(|sig| sig.lucid_name.clone())
             .unwrap_or_else(|| sv_name.to_owned());
         let bits = var.length(hierarchy).unwrap_or(1);
-        let transitions = decode_signal(wave, var.signal_ref(), bits, time_table_ps);
-        let is_clock = bits == 1 && is_clock_signal(&display_name, &transitions);
+        let (transitions, is_clock, is_static) = if let Some(source) = lazy_source {
+            let transitions = WaveTransitions::lazy(
+                Arc::clone(source),
+                var.signal_ref(),
+                bits,
+                var_type_is_bit_vector(var.var_type()),
+            );
+            (transitions, false, false)
+        } else {
+            let transitions = decode_signal(wave, var.signal_ref(), bits, time_table_ps);
+            let is_clock = bits == 1 && is_clock_signal(&display_name, &transitions);
+            let is_static = transitions.len() <= 1;
+            (transitions, is_clock, is_static)
+        };
         let role = if is_clock {
             SignalRole::Clock
         } else {
             role_from_var_and_map(var.direction(), mapped)
         };
-        let is_static = transitions.len() <= 1;
         let signed = false;
         let default_radix = default_radix_for(bits, signed);
 
@@ -3877,6 +4200,14 @@ fn decode_wellen_bitvec(bv: wellen::BitVecRef<'_>, bits: u32) -> SignalValueKind
 }
 
 fn decode_wellen_signal(signal: &Signal, bits: u32, time_table_ps: &[u64]) -> WaveTransitions {
+    WaveTransitions::from_data(decode_wellen_signal_data(signal, bits, time_table_ps))
+}
+
+fn decode_wellen_signal_data(
+    signal: &Signal,
+    bits: u32,
+    time_table_ps: &[u64],
+) -> WaveTransitionsData {
     let mut transitions: Vec<Transition> = Vec::new();
     for (time_idx, value_ref) in signal.iter_changes() {
         let Some(&time_ps) = time_table_ps.get(time_idx as usize) else {
@@ -3907,7 +4238,7 @@ fn decode_wellen_signal(signal: &Signal, bits: u32, time_table_ps: &[u64]) -> Wa
         }
         transitions.push(Transition { time_ps, value });
     }
-    WaveTransitions::from_vec(transitions)
+    WaveTransitionsData::from_vec(transitions)
 }
 
 fn default_radix_for(bits: u32, signed: bool) -> ValueRadix {
@@ -6185,5 +6516,128 @@ b0101 !
         let real_series = WaveTransitions::from_vec(real_raw.clone());
         assert_eq!(real_series, real_raw);
         assert_eq!(real_series.to_f64_at(1, false), Some(3.5));
+    }
+
+    #[test]
+    fn load_waveform_lazily_decodes_collapsed_submodules_on_demand() {
+        let vcd = TempVcd::write(
+            "lazy_submodules.vcd",
+            "\
+$timescale 1ns $end
+$scope module top $end
+  $var wire 1 ! clk $end
+  $var wire 8 \" led [7:0] $end
+  $var reg 8 # internal_cnt [7:0] $end
+  $scope module sub_a $end
+    $var wire 8 $ alpha [7:0] $end
+    $var wire 8 % beta [7:0] $end
+  $upscope $end
+  $scope module sub_b $end
+    $var wire 8 & gamma [7:0] $end
+  $upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b00000000 \"
+b00000001 #
+b00010000 $
+b00100000 %
+b00110000 &
+#5
+1!
+#10
+0!
+b00000001 \"
+b00000010 #
+b00010001 $
+b00100001 %
+#15
+1!
+#20
+0!
+#25
+1!
+#30
+0!
+",
+        );
+        let ports = vec![
+            PortShape {
+                lucid_name: "clk".to_owned(),
+                sv_name: "clk".to_owned(),
+                direction: "input".to_owned(),
+                signed: false,
+                bits: 1,
+                layout: Layout::Bits,
+            },
+            PortShape {
+                lucid_name: "led".to_owned(),
+                sv_name: "led".to_owned(),
+                direction: "output".to_owned(),
+                signed: false,
+                bits: 8,
+                layout: Layout::Bits,
+            },
+        ];
+        let wave = load_waveform(
+            vcd.path(),
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("top"),
+                ports: &ports,
+                name_map: None,
+                sim_time_ps_hint: 0,
+            },
+        )
+        .unwrap();
+
+        // Root ports are eagerly loaded and clock period is detected immediately.
+        assert_eq!(wave.clock_period_ps, Some(10_000));
+        let ports_group = wave.groups.iter().find(|g| g.id == "ports").unwrap();
+        assert!(
+            ports_group
+                .signals
+                .iter()
+                .all(|s| s.transitions.is_loaded())
+        );
+
+        // Collapsed internal group and all submodule signals must stay unloaded (0 transition bytes).
+        let internal_group = wave.groups.iter().find(|g| g.id == "internal").unwrap();
+        let internal_cnt = &internal_group.signals[0];
+        assert!(internal_cnt.transitions.is_lazy());
+        assert!(!internal_cnt.transitions.is_loaded());
+        assert_eq!(internal_cnt.transitions.memory_bytes(), 0);
+        // Checking can_expand_bits() must not force lazy decoding.
+        assert!(internal_cnt.can_expand_bits());
+        assert!(!internal_cnt.transitions.is_loaded());
+
+        let subs_group = wave.groups.iter().find(|g| g.id == "submodules").unwrap();
+        let sub_a = &subs_group.subgroups[0];
+        let sub_b = &subs_group.subgroups[1];
+        let alpha = &sub_a.signals[0];
+        let beta = &sub_a.signals[1];
+        let gamma = &sub_b.signals[0];
+        assert!(!alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+        assert!(!gamma.transitions.is_loaded());
+        assert_eq!(alpha.transitions.memory_bytes(), 0);
+
+        // Accessing `alpha` decodes ONLY `alpha`, leaving `beta`, `gamma`, and `internal_cnt` unloaded.
+        assert_eq!(
+            alpha.value_at(10_000),
+            Some(SignalValueKind::from_u64(0x11, 8))
+        );
+        assert!(!alpha.is_static());
+        assert!(alpha.transitions.is_loaded());
+        assert!(alpha.transitions.memory_bytes() > 0);
+        assert!(!beta.transitions.is_loaded());
+        assert!(!gamma.transitions.is_loaded());
+        assert!(!internal_cnt.transitions.is_loaded());
+
+        // `gamma` only ever had 1 value -> lazy `is_static()` returns true on demand.
+        assert!(gamma.is_static());
+        assert!(gamma.transitions.is_loaded());
+        assert_eq!(gamma.value_at(0), Some(SignalValueKind::from_u64(0x30, 8)));
     }
 }
