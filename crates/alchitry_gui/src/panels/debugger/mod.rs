@@ -64,7 +64,7 @@ use crate::{
     ui::{
         BoardConnectionControls, BoardConnectionState, BoundsObserver, LabsButtonExt,
         LabsCheckbox as Checkbox, LabsDropdownMenu, MultiSlider, MultiSliderOption,
-        SmoothScrollExt, SmoothScrollHandle, danger_button, dropdown_button,
+        SmoothScrollExt, SmoothScrollHandle, compact_toggle_button, danger_button, dropdown_button,
         fading_tab_close_button, ghost_button, icon_button, labs_tooltip, multi_slider,
         popup_shadow, primary_button, sash_handle_appearance, secondary_button, tab_close_button,
         text_input, toggle_button, waveform_graph::DragPanInteraction,
@@ -103,55 +103,6 @@ enum DropState {
 fn debugger_toolbar_height(window: &Window) -> Pixels {
     let rem = window.rem_size();
     (rem * 2.0).max(px(30.0)) + (rem * 0.75).max(px(12.0)) + px(1.0)
-}
-
-/// Compact single-element toggle pill for dense repeating rows in the Capture
-/// signal table, avoiding per-row `Button` layout/shadow overhead at 144 FPS
-/// while preserving hover feedback, theme colors, tooltips, and test IDs.
-fn inline_table_toggle(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    active: bool,
-    tooltip: impl Into<SharedString>,
-    theme: &gpui_kit::component::Theme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let bg = if active {
-        theme.primary
-    } else {
-        theme.secondary
-    };
-    let fg = if active {
-        theme.primary_foreground
-    } else {
-        theme.secondary_foreground
-    };
-    let hover_bg = if active {
-        theme.primary.opacity(0.9)
-    } else {
-        theme.secondary_hover
-    };
-    let tip = tooltip.into();
-    div()
-        .id(id)
-        .test_support()
-        .h(px(20.0))
-        .min_w(px(22.0))
-        .px_1p5()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_sm()
-        .bg(bg)
-        .text_color(fg)
-        .text_xs()
-        .font_semibold()
-        .cursor_pointer()
-        .hover(move |el| el.bg(hover_bg))
-        .tooltip(move |window, cx| labs_tooltip(tip.clone(), window, cx))
-        .on_click(on_click)
-        .child(label.into())
-        .into_any_element()
 }
 
 const RADIX_CHOICES: &[(ValueRadix, &str)] = &[
@@ -3637,30 +3588,24 @@ impl HardwareDebuggerPanel {
                                     menu
                                 }),
                         )
-                        .child(inline_table_toggle(
-                            ("dbg-signed", idx),
-                            "±",
-                            row_signed,
-                            "Interpret as signed (two's complement)",
-                            &theme,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.toggle_signal_signed(idx);
-                                cx.notify();
-                            }),
-                        ))
-                        .child(inline_table_toggle(
-                            ("dbg-analog", idx),
-                            "∿",
-                            row_analog,
-                            "Display as analog waveform",
-                            &theme,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.state.toggle_signal_analog(idx);
-                                cx.notify();
-                            }),
-                        ))
+                        .child(
+                            compact_toggle_button(("dbg-signed", idx), "±", row_signed)
+                                .tooltip("Interpret as signed (two's complement)")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.toggle_signal_signed(idx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            compact_toggle_button(("dbg-analog", idx), "∿", row_analog)
+                                .tooltip("Display as analog waveform")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.state.toggle_signal_analog(idx);
+                                    cx.notify();
+                                })),
+                        )
                         .into_any_element()
                 } else {
                     div()
@@ -3672,34 +3617,26 @@ impl HardwareDebuggerPanel {
 
                 let trig_cell: AnyElement = if row.width <= 1 {
                     let trig_label = trigger_rule_badge(row.bit_trigger(0));
-                    inline_table_toggle(
-                        ("dbg-trig", idx),
-                        trig_label,
-                        trig_active,
-                        "Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)",
-                        &theme,
-                        cx.listener(move |this, _, _, cx| {
+                    compact_toggle_button(("dbg-trig", idx), trig_label, trig_active)
+                        .tooltip("Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)")
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.state.cycle_trigger_rule(idx);
                             cx.notify();
-                        }),
-                    )
+                        }))
+                        .into_any_element()
                 } else {
                     let (summary_label, summary_tip) = multibit_trigger_summary(row);
                     let expand_for_trig = row.lucid_path.clone();
-                    inline_table_toggle(
-                        ("dbg-trig", idx),
-                        summary_label,
-                        trig_active,
-                        summary_tip,
-                        &theme,
-                        cx.listener(move |this, _, _, cx| {
+                    compact_toggle_button(("dbg-trig", idx), summary_label, trig_active)
+                        .tooltip(summary_tip)
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             cx.stop_propagation();
                             this.expanded_capture_signals
                                 .insert(expand_for_trig.clone());
                             cx.notify();
-                        }),
-                    )
+                        }))
+                        .into_any_element()
                 };
 
                 let row_bg = if is_selected {
@@ -3964,18 +3901,22 @@ impl HardwareDebuggerPanel {
                                     .flex()
                                     .justify_center()
                                     .flex_shrink_0()
-                                    .child(inline_table_toggle(
-                                        ("dbg-bit-trig", bit_elem_id),
-                                        bit_trig_label,
-                                        bit_trig_active,
-                                        "Cycle per-bit trigger rule (—, 0, 1, ↑, ↓, ↕)",
-                                        &theme,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.state.cycle_bit_trigger_rule(idx, bit as usize);
-                                            cx.notify();
-                                        }),
-                                    )),
+                                    .child(
+                                        compact_toggle_button(
+                                            ("dbg-bit-trig", bit_elem_id),
+                                            bit_trig_label,
+                                            bit_trig_active,
+                                        )
+                                        .tooltip("Cycle per-bit trigger rule (—, 0, 1, ↑, ↓, ↕)")
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.state
+                                                    .cycle_bit_trigger_rule(idx, bit as usize);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    ),
                             )
                             .child(
                                 div()
