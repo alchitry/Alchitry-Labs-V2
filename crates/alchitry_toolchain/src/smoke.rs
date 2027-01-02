@@ -481,7 +481,7 @@ fn run_check(name: &str, command: &mut Command, stdin: Option<&[u8]>) -> SmokeRe
     if stdin.is_some() {
         command.stdin(Stdio::piped());
     }
-    let mut child = match command.spawn() {
+    let mut child = match crate::process::retry_executable_file_busy(|| command.spawn()) {
         Ok(child) => child,
         Err(error) => {
             return failed(name, format!("could not start process: {error}"));

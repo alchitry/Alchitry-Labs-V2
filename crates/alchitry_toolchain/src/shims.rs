@@ -386,13 +386,27 @@ mod tests {
 
         let bin_dir = root.join("bin");
         let path_with_self = format!("{}:/usr/bin:/bin", bin_dir.display());
-        let output = Command::new(bin_dir.join("make"))
-            .args(["-j4", "all"])
-            .env("PATH", path_with_self)
-            .env("LD_LIBRARY_PATH", "/bundled/lib")
-            .env("ALCHITRY_MAKE_REAL", &fake_real)
-            .output()
-            .unwrap();
+        let output = crate::process::retry_executable_file_busy(|| {
+            let output = Command::new(bin_dir.join("make"))
+                .args(["-j4", "all"])
+                .env("LC_ALL", "C")
+                .env("PATH", &path_with_self)
+                .env("LD_LIBRARY_PATH", "/bundled/lib")
+                .env("ALCHITRY_MAKE_REAL", &fake_real)
+                .output()?;
+            // A sibling test thread's `fork()` can also briefly hold the write fd
+            // for `fake_real`, causing `/bin/sh`'s `exec "$REAL"` inside the shim
+            // to fail transiently with ETXTBSY ("Text file busy").
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if !output.status.success() && stderr.to_ascii_lowercase().contains("text file busy") {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::ExecutableFileBusy,
+                    format!("shim exec failed ({}): {stderr}", output.status),
+                ));
+            }
+            Ok(output)
+        })
+        .unwrap();
 
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);

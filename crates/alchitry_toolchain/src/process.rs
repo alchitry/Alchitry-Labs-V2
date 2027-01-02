@@ -2,7 +2,7 @@ use std::{
     error::Error,
     fmt,
     fs::File,
-    io::{BufRead, BufReader},
+    io::{self, BufRead, BufReader},
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
     sync::{
@@ -10,8 +10,54 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const ETXTBSY_RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+const ETXTBSY_INITIAL_BACKOFF: Duration = Duration::from_millis(5);
+const ETXTBSY_MAX_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Retries a process launch when Linux/Unix transiently returns `ETXTBSY`
+/// (`ExecutableFileBusy`). In multi-threaded processes (including parallel test
+/// suites), another thread's `fork()` can momentarily inherit an open writable
+/// descriptor to a freshly written script or binary before `execve()` closes
+/// `O_CLOEXEC` descriptors, causing a concurrent `execve()` on that file to
+/// fail with `ETXTBSY` until the forked child finishes `execve()`.
+pub(crate) fn retry_executable_file_busy<T>(op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    retry_executable_file_busy_with(
+        ETXTBSY_RETRY_TIMEOUT,
+        ETXTBSY_INITIAL_BACKOFF,
+        ETXTBSY_MAX_BACKOFF,
+        op,
+    )
+}
+
+fn retry_executable_file_busy_with<T>(
+    timeout: Duration,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let deadline = Instant::now() + timeout;
+    let mut backoff = initial_backoff;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error)
+                if error.kind() == io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(error);
+                }
+                thread::sleep(backoff.min(remaining));
+                backoff = (backoff * 2).min(max_backoff);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutputStream {
@@ -70,10 +116,8 @@ pub fn run_split(
         use std::os::unix::process::CommandExt as _;
         command.process_group(0);
     }
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = retry_executable_file_busy(|| command.spawn())?;
     #[cfg(windows)]
     let job = WindowsJob::assign(&child).ok();
     let (sender, receiver) = mpsc::channel::<(OutputStream, String)>();
@@ -139,10 +183,8 @@ pub fn run_to_file(
         command.process_group(0);
     }
     let stdout = File::create(stdout_path)?;
-    let mut child = command
-        .stdout(Stdio::from(stdout))
-        .stderr(Stdio::piped())
-        .spawn()?;
+    command.stdout(Stdio::from(stdout)).stderr(Stdio::piped());
+    let mut child = retry_executable_file_busy(|| command.spawn())?;
     #[cfg(windows)]
     let job = WindowsJob::assign(&child).ok();
     let (sender, receiver) = mpsc::channel::<(OutputStream, String)>();
@@ -321,9 +363,11 @@ impl Drop for WindowsJob {
 
 #[cfg(test)]
 mod tests {
+    use std::{io, time::Duration};
     #[cfg(any(unix, windows))]
     use std::{process::Command, sync::atomic::AtomicBool};
 
+    use super::retry_executable_file_busy_with;
     #[cfg(unix)]
     use super::{OutputStream, run_split, run_to_file};
     #[cfg(any(unix, windows))]
@@ -505,5 +549,60 @@ mod tests {
 
         assert!(matches!(result, Err(ProcessError::Cancelled)));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn retry_executable_file_busy_retries_until_success() {
+        let mut attempts = 0usize;
+        let value = retry_executable_file_busy_with(
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                if attempts < 3 {
+                    Err(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(42)
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(value, 42);
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn retry_executable_file_busy_does_not_retry_other_errors() {
+        let mut attempts = 0usize;
+        let err = retry_executable_file_busy_with(
+            Duration::from_secs(1),
+            Duration::from_millis(1),
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                Err::<(), _>(io::Error::from(io::ErrorKind::NotFound))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn retry_executable_file_busy_stops_after_timeout() {
+        let mut attempts = 0usize;
+        let err = retry_executable_file_busy_with(
+            Duration::from_millis(100),
+            Duration::from_millis(2),
+            Duration::from_millis(5),
+            || {
+                attempts += 1;
+                Err::<(), _>(io::Error::from(io::ErrorKind::ExecutableFileBusy))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ExecutableFileBusy);
+        assert!(attempts >= 2, "expected at least one retry, got {attempts}");
     }
 }

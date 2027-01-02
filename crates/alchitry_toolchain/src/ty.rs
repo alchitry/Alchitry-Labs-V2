@@ -281,7 +281,9 @@ pub fn install_ty_to(
 }
 
 pub fn ty_version_of(path: &Path) -> Option<String> {
-    let output = Command::new(path).arg("--version").output().ok()?;
+    let output =
+        crate::process::retry_executable_file_busy(|| Command::new(path).arg("--version").output())
+            .ok()?;
     if !output.status.success() {
         return None;
     }

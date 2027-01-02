@@ -545,17 +545,14 @@ jobs:
           MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
           MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
         run: |
-          if [ "${{ steps.config.outputs.action }}" = "site" ]; then
-            SITE_DIR="output"
-          else
-            SITE_DIR="dist/conveyor-site"
+          SITE_DIR="output"
+          if [ "${{ steps.config.outputs.action }}" != "site" ]; then
             rm -rf "$SITE_DIR"
             PASS_ARGS=()
             if [ -n "$CONVEYOR_PASSPHRASE" ]; then
               PASS_ARGS+=(--passphrase=env:CONVEYOR_PASSPHRASE)
             fi
             conveyor --cache-dir=".conveyor/cache" \
-              --output-dir="$SITE_DIR" \
               "${PASS_ARGS[@]}" \
               -f "${{ steps.config.outputs.config_file }}" \
               -Kapp.version="${{ steps.config.outputs.version }}" \
@@ -565,7 +562,7 @@ jobs:
             --site-dir "$SITE_DIR" \
             --stage-dir dist/stage \
             --out-dir dist/vscode-binaries
-          if [ "$SITE_DIR" = "dist/conveyor-site" ]; then
+          if [ "${{ steps.config.outputs.action }}" != "site" ]; then
             rm -rf "$SITE_DIR"
           fi
 
