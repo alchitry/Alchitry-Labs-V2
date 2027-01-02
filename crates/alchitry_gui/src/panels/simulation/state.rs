@@ -653,6 +653,13 @@ impl WaveformViewport {
         }
     }
 
+    pub(crate) fn is_signal_signed(&self, signal: &WaveSignal) -> bool {
+        signal.signed
+            || self
+                .waveform_index
+                .is_signal_signed(signal, self.target_module.as_deref())
+    }
+
     pub(crate) fn enum_table_for(&self, signal: &WaveSignal) -> Option<Arc<EnumStateTable>> {
         self.waveform_index
             .resolve_fsm_table(signal, self.target_module.as_deref())
@@ -668,6 +675,9 @@ impl WaveformViewport {
         if self.enum_table_for(signal).is_some() {
             return ValueRadix::Enum;
         }
+        if signal.bits > 1 && self.is_signal_signed(signal) {
+            return ValueRadix::SignedDec;
+        }
         signal.default_radix
     }
 
@@ -679,7 +689,8 @@ impl WaveformViewport {
         radix: ValueRadix,
     ) -> String {
         let table = self.enum_table_for(signal);
-        value.format_with_enum(radix, signal.signed, table.as_deref())
+        let signed = self.is_signal_signed(signal);
+        value.format_with_enum(radix, signed, table.as_deref())
     }
 
     pub(crate) fn inspect_time_ps(&self) -> u64 {
@@ -717,7 +728,10 @@ impl WaveformViewport {
             match scope {
                 SignalScopeFilter::Ports => {
                     for group in &wave.groups {
-                        if group.id == "ports" || group.id == "top" {
+                        if group.id == "ports"
+                            || group.id == "top"
+                            || (group.id.starts_with("sub/") && group.default_expanded)
+                        {
                             self.expanded_groups.insert(group.id.clone());
                         } else {
                             self.expanded_groups.remove(&group.id);
@@ -726,7 +740,11 @@ impl WaveformViewport {
                 }
                 SignalScopeFilter::WithInternal => {
                     for group in &wave.groups {
-                        if group.id == "ports" || group.id == "top" || group.id == "internal" {
+                        if group.id == "ports"
+                            || group.id == "top"
+                            || group.id == "internal"
+                            || group.id.starts_with("sub/")
+                        {
                             self.expanded_groups.insert(group.id.clone());
                         } else {
                             self.expanded_groups.remove(&group.id);
@@ -771,6 +789,7 @@ pub(crate) enum VisibleRow {
         has_children: bool,
         expanded: bool,
         radix: ValueRadix,
+        signed: bool,
         pinned_index: Option<usize>,
         is_pinned: bool,
         is_bit_slice: bool,
@@ -1188,6 +1207,7 @@ fn collect_bit_child_rows(
             has_children: false,
             expanded: false,
             radix: ValueRadix::Binary,
+            signed: false,
             pinned_index: None,
             is_pinned: viewport.is_pinned(&bit_sig.id),
             is_bit_slice: true,
@@ -1228,13 +1248,14 @@ fn collect_pinned_signal_rows(
     } else {
         viewport.enum_table_for(signal)
     };
+    let signed = !is_bit_slice && viewport.is_signal_signed(signal);
     let radix = if is_bit_slice {
         ValueRadix::Binary
     } else {
         viewport.effective_radix(signal)
     };
     let numeric_range = (radix == ValueRadix::Analog)
-        .then(|| signal.numeric_range_if_loaded().flatten())
+        .then(|| signal.numeric_range_signed_if_loaded(signed).flatten())
         .flatten();
     out.push(VisibleRow::Signal {
         signal: Arc::clone(signal),
@@ -1242,6 +1263,7 @@ fn collect_pinned_signal_rows(
         has_children,
         expanded,
         radix,
+        signed,
         pinned_index: Some(pin_idx),
         is_pinned: true,
         is_bit_slice,
@@ -1270,13 +1292,17 @@ fn collect_pinned_signal_rows(
 fn group_visible_for_scope(group: &WaveGroup, scope: SignalScopeFilter) -> bool {
     match scope {
         SignalScopeFilter::Ports => {
-            group.id == "ports" || group.id == "top" || group.id == "hw_debugger"
+            group.id == "ports"
+                || group.id == "top"
+                || group.id == "hw_debugger"
+                || group.id.starts_with("sub/")
         }
         SignalScopeFilter::WithInternal => {
             group.id == "ports"
                 || group.id == "top"
                 || group.id == "internal"
                 || group.id == "hw_debugger"
+                || group.id.starts_with("sub/")
         }
         SignalScopeFilter::All => true,
     }
@@ -1360,6 +1386,7 @@ fn collect_signal_rows(
         && ((filtering && (structural_child_matches || bit_filter_matches))
             || viewport.expanded_signals.contains(&signal.id));
     let enum_table = viewport.enum_table_for(signal);
+    let signed = viewport.is_signal_signed(signal);
     let radix = viewport.effective_radix(signal);
     let signal_arc = if let Some((wave_arc, cache)) = bit_cache.as_deref_mut() {
         cache.arc_for(wave_arc, signal)
@@ -1367,7 +1394,7 @@ fn collect_signal_rows(
         Arc::new(signal.clone())
     };
     let numeric_range = (radix == ValueRadix::Analog)
-        .then(|| signal_arc.numeric_range_if_loaded().flatten())
+        .then(|| signal_arc.numeric_range_signed_if_loaded(signed).flatten())
         .flatten();
     out.push(VisibleRow::Signal {
         signal: signal_arc,
@@ -1375,6 +1402,7 @@ fn collect_signal_rows(
         has_children,
         expanded,
         radix,
+        signed,
         pinned_index: None,
         is_pinned: viewport.is_pinned(&signal.id),
         is_bit_slice: false,
@@ -1475,6 +1503,7 @@ pub(crate) struct SimulationModel {
     pub(crate) saved_layouts: HashMap<String, SavedWaveformLayout>,
     pub(crate) layouts_loaded_for_root: Option<PathBuf>,
     pub(crate) waveform_index_sig: Option<(usize, u64)>,
+    pub(crate) waveform_index_inflight_sig: Option<(usize, u64)>,
     pub(crate) console_filter: ConsoleFilter,
     pub(crate) console_line_wrap: bool,
     pub(crate) run_log: Vec<String>,
@@ -2048,6 +2077,62 @@ def helper():
             })
             .collect();
         assert_eq!(child_ids, vec![("ports", 0), ("bus", 1), ("bus_0", 2)]);
+    }
+
+    #[test]
+    fn testbench_promoted_dut_group_visible_under_default_ports_filter() {
+        let wave = LoadedWaveform {
+            start_time_ps: 0,
+            end_time_ps: 100,
+            clock_period_ps: None,
+            clock_rising_edges_ps: Vec::new(),
+            groups: vec![
+                WaveGroup {
+                    id: "top".to_owned(),
+                    label: "Testbench (tb)".to_owned(),
+                    default_expanded: true,
+                    signals: vec![make_signal(
+                        "tb_clk",
+                        "clk",
+                        "tb.clk",
+                        true,
+                        false,
+                        Vec::new(),
+                    )],
+                    subgroups: Vec::new(),
+                },
+                WaveGroup {
+                    id: "sub/dut".to_owned(),
+                    label: "dut".to_owned(),
+                    default_expanded: true,
+                    signals: vec![make_signal(
+                        "dut_led",
+                        "led",
+                        "tb.dut.led",
+                        false,
+                        false,
+                        Vec::new(),
+                    )],
+                    subgroups: Vec::new(),
+                },
+            ],
+            trigger_marker: None,
+            overflow_gaps: Vec::new(),
+        };
+        let mut vp = WaveformViewport::default();
+        vp.sync_for_waveform_with_layout(&wave, None, Some("tb".to_owned()), None);
+        assert_eq!(vp.scope_filter, SignalScopeFilter::Ports);
+        let rows = flatten_visible_rows(&wave, &vp);
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, VisibleRow::GroupHeader { id, .. } if id == "sub/dut")),
+            "promoted DUT group should be visible by default"
+        );
+        assert!(
+            rows.iter()
+                .any(|r| matches!(r, VisibleRow::Signal { signal, .. } if signal.id == "dut_led")),
+            "promoted DUT signals should be expanded when default_expanded is true"
+        );
     }
 
     #[test]

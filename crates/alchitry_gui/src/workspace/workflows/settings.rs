@@ -172,6 +172,7 @@ impl WorkspaceShell {
         let build_log_line_wrap = updated.build_log_line_wrap;
         let editor_scrollbar = updated.editor_scrollbar;
         let build_log_scrollbar = updated.build_log_scrollbar;
+        let sv_indent_spaces = updated.sv_indent_spaces;
         let keymap = updated.keymap;
         let shortcuts = updated.shortcuts.clone();
         let previous_user_library =
@@ -199,6 +200,7 @@ impl WorkspaceShell {
         self.apply_line_wrap(LineWrapTarget::BuildLog, build_log_line_wrap, window, cx);
         self.shared.editor_scrollbar.set(editor_scrollbar);
         self.shared.build_log_scrollbar.set(build_log_scrollbar);
+        self.shared.sv_indent_spaces.set(sv_indent_spaces);
         self.prune_closed_editor_panels(cx);
         for entry in &self.editor_panels {
             entry

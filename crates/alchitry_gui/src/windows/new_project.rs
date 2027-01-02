@@ -1,7 +1,7 @@
 use std::{fs, path::PathBuf};
 
 use alchitry_boards::{BOARD_DISPLAY_ORDER, Board};
-use alchitry_library::Template;
+use alchitry_library::{Template, TemplateLanguage};
 use gpui_kit::{
     base::{Disableable, StyledExt, TestSupportExt},
     component::{
@@ -15,9 +15,9 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 
 use crate::ui::{
-    LabsButtonExt, LabsCheckbox as Checkbox, PathField, SmoothScrollExt, SmoothScrollHandle,
-    ValidatedInput, dialog_footer, primary_button, secondary_button, selectable_card,
-    smooth_vertical_scroll_region, toggle_button,
+    LabsButtonExt, LabsCheckbox as Checkbox, MultiSliderOption, PathField, SmoothScrollExt,
+    SmoothScrollHandle, ValidatedInput, dialog_footer, multi_slider, primary_button,
+    secondary_button, selectable_card, smooth_vertical_scroll_region, toggle_button,
 };
 
 use crate::workspace::WorkspaceShell;
@@ -45,6 +45,7 @@ pub(crate) struct NewProjectDialog {
     shell: WeakEntity<WorkspaceShell>,
     main_window: AnyWindowHandle,
     templates: Vec<Template>,
+    selected_language: TemplateLanguage,
     selected_template: Option<usize>,
     selected_board: Board,
     git_available: bool,
@@ -71,17 +72,37 @@ impl NewProjectDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let selected_language = if templates
+            .iter()
+            .any(|template| template.language == TemplateLanguage::Lucid)
+        {
+            TemplateLanguage::Lucid
+        } else {
+            templates
+                .first()
+                .map(|template| template.language)
+                .unwrap_or(TemplateLanguage::Lucid)
+        };
         let selected_board = BOARD_DISPLAY_ORDER
             .into_iter()
             .find(|board| {
-                templates
-                    .iter()
-                    .any(|template| template.compatible_boards.contains(board))
+                templates.iter().any(|template| {
+                    template.language == selected_language
+                        && template.compatible_boards.contains(board)
+                })
+            })
+            .or_else(|| {
+                BOARD_DISPLAY_ORDER.into_iter().find(|board| {
+                    templates
+                        .iter()
+                        .any(|template| template.compatible_boards.contains(board))
+                })
             })
             .unwrap_or(BOARD_DISPLAY_ORDER[0]);
-        let selected_template = templates
-            .iter()
-            .position(|template| template.compatible_boards.contains(&selected_board));
+        let selected_template = templates.iter().position(|template| {
+            template.language == selected_language
+                && template.compatible_boards.contains(&selected_board)
+        });
         let auto_name = selected_template
             .and_then(|index| templates.get(index))
             .map(|template| template.name.clone())
@@ -125,6 +146,7 @@ impl NewProjectDialog {
             shell,
             main_window,
             templates,
+            selected_language,
             selected_template,
             selected_board,
             git_available,
@@ -145,6 +167,10 @@ impl NewProjectDialog {
             let _ = dialog_entity.update(cx, |dialog, cx| dialog.validate_name(cx));
         });
         dialog
+    }
+
+    fn template_matches(&self, template: &Template, board: Board) -> bool {
+        template.language == self.selected_language && template.compatible_boards.contains(&board)
     }
 
     fn validate_name(&mut self, cx: &mut Context<Self>) {
@@ -173,11 +199,45 @@ impl NewProjectDialog {
         self.auto_name = next_name;
     }
 
+    fn select_language(
+        &mut self,
+        language: TemplateLanguage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.selected_language == language {
+            return;
+        }
+        let previous_name = self
+            .selected_template
+            .and_then(|index| self.templates.get(index))
+            .map(|template| template.name.clone());
+        self.selected_language = language;
+        let board = self.selected_board;
+        self.selected_template = previous_name
+            .as_deref()
+            .and_then(|name| {
+                self.templates.iter().position(|template| {
+                    template.language == language
+                        && template.compatible_boards.contains(&board)
+                        && template.name == name
+                })
+            })
+            .or_else(|| {
+                self.templates.iter().position(|template| {
+                    template.language == language && template.compatible_boards.contains(&board)
+                })
+            });
+        self.update_auto_name(window, cx);
+        self.error = None;
+        cx.notify();
+    }
+
     fn select_template(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self
             .templates
             .get(index)
-            .is_none_or(|template| !template.compatible_boards.contains(&self.selected_board))
+            .is_none_or(|template| !self.template_matches(template, self.selected_board))
         {
             return;
         }
@@ -192,12 +252,12 @@ impl NewProjectDialog {
         if self
             .selected_template
             .and_then(|index| self.templates.get(index))
-            .is_none_or(|template| !template.compatible_boards.contains(&board))
+            .is_none_or(|template| !self.template_matches(template, board))
         {
             self.selected_template = self
                 .templates
                 .iter()
-                .position(|template| template.compatible_boards.contains(&board));
+                .position(|template| self.template_matches(template, board));
             self.update_auto_name(window, cx);
         }
         self.error = None;
@@ -253,7 +313,7 @@ impl NewProjectDialog {
         let Some(template) = self
             .selected_template
             .and_then(|index| self.templates.get(index))
-            .filter(|template| template.compatible_boards.contains(&self.selected_board))
+            .filter(|template| self.template_matches(template, self.selected_board))
             .cloned()
         else {
             self.error = Some("Select a compatible project template.".to_owned());
@@ -287,7 +347,7 @@ impl NewProjectDialog {
 }
 
 impl Render for NewProjectDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut board_rows = div().flex().flex_col().gap_2();
         for (row_index, row_boards) in BOARD_DISPLAY_ORDER.chunks(4).enumerate() {
             // Rows wrap so narrow windows stack the board buttons instead of clipping them.
@@ -308,6 +368,53 @@ impl Render for NewProjectDialog {
             board_rows = board_rows.child(row);
         }
 
+        let has_both_languages = self
+            .templates
+            .iter()
+            .any(|t| t.language == TemplateLanguage::Lucid)
+            && self
+                .templates
+                .iter()
+                .any(|t| t.language == TemplateLanguage::SystemVerilog);
+        let template_header = if has_both_languages {
+            let dialog = cx.weak_entity();
+            let options = vec![
+                MultiSliderOption::new(
+                    TemplateLanguage::Lucid,
+                    "Lucid",
+                    "new-project-language-lucid",
+                )
+                .tooltip("Show Lucid starter templates"),
+                MultiSliderOption::new(
+                    TemplateLanguage::SystemVerilog,
+                    "SystemVerilog",
+                    "new-project-language-sv",
+                )
+                .tooltip("Show SystemVerilog starter templates"),
+            ];
+            let slider = multi_slider(
+                "new-project-language-selector",
+                options,
+                self.selected_language,
+                window,
+                cx,
+                move |language, window, cx| {
+                    let _ = dialog.update(cx, |this, cx| {
+                        this.select_language(language, window, cx);
+                    });
+                },
+            );
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().text_sm().child("Template"))
+                .child(slider)
+        } else {
+            div().text_sm().child("Template")
+        };
+
         let mut template_list = div()
             .id("new-project-templates")
             .flex()
@@ -325,7 +432,7 @@ impl Render for NewProjectDialog {
             .restrict_scroll_to_axis();
         let mut template_count = 0;
         for (index, template) in self.templates.iter().enumerate() {
-            if !template.compatible_boards.contains(&self.selected_board) {
+            if !self.template_matches(template, self.selected_board) {
                 continue;
             }
             template_count += 1;
@@ -406,7 +513,7 @@ impl Render for NewProjectDialog {
             .child(workspace_field)
             .child(div().text_sm().child("Board"))
             .child(board_rows)
-            .child(div().text_sm().child("Template"))
+            .child(template_header)
             .child(template_list)
             .child(git_checkbox);
         let mut footer_message = div().flex_1().min_w_0();
@@ -460,7 +567,7 @@ mod tests {
     };
 
     use alchitry_boards::Board;
-    use alchitry_library::Template;
+    use alchitry_library::{Template, TemplateLanguage};
     use gpui_kit::{TestAppContext, WeakEntity};
 
     use super::{NewProjectDialog, project_name_error};
@@ -512,6 +619,7 @@ mod tests {
                 id: "t1".to_owned(),
                 name: "Base Project".to_owned(),
                 description: String::new(),
+                language: TemplateLanguage::Lucid,
                 compatible_boards: vec![Board::AuV2T35],
                 priority: 0,
                 requires_mig: false,
@@ -520,8 +628,18 @@ mod tests {
                 id: "t2".to_owned(),
                 name: "LED Blinker".to_owned(),
                 description: String::new(),
+                language: TemplateLanguage::Lucid,
                 compatible_boards: vec![Board::AuV2T35],
                 priority: 1,
+                requires_mig: false,
+            },
+            Template {
+                id: "sv1".to_owned(),
+                name: "SV Base".to_owned(),
+                description: String::new(),
+                language: TemplateLanguage::SystemVerilog,
+                compatible_boards: vec![Board::AuV2T35],
+                priority: 0,
                 requires_mig: false,
             },
         ];
@@ -545,10 +663,17 @@ mod tests {
                 assert_eq!(dialog.name_input.read(cx).value().as_ref(), "LED Blinker");
                 assert_eq!(dialog.auto_name, "LED Blinker");
 
-                // Typing a custom name prevents subsequent template changes from overwriting it.
+                // Switching to SystemVerilog selects the SV template and updates auto-name.
+                dialog.select_language(TemplateLanguage::SystemVerilog, window, cx);
+                assert_eq!(dialog.selected_language, TemplateLanguage::SystemVerilog);
+                assert_eq!(dialog.selected_template, Some(2));
+                assert_eq!(dialog.name_input.read(cx).value().as_ref(), "SV Base");
+
+                // Typing a custom name prevents subsequent language/template changes from overwriting it.
                 dialog.name_input.update(cx, |input, cx| {
                     input.set_value("My Custom Synth", window, cx);
                 });
+                dialog.select_language(TemplateLanguage::Lucid, window, cx);
                 dialog.select_template(0, window, cx);
                 assert_eq!(
                     dialog.name_input.read(cx).value().as_ref(),

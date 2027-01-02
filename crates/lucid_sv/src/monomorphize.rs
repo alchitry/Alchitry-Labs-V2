@@ -58,6 +58,7 @@ pub(crate) struct Specialization<'db> {
     pub(crate) monomorphized: bool,
     pub(crate) child_specs: HashMap<(u32, usize), String>,
     pub(crate) child_envs: HashMap<(u32, usize), ParamEnv<'db>>,
+    pub(crate) external_sv_params: HashMap<u32, Vec<Vec<(String, String)>>>,
 }
 
 pub(crate) struct MonomorphizationPlan<'db> {
@@ -193,6 +194,7 @@ pub(crate) fn build_plan<'db>(
             param_values: param_values.clone(),
             child_specs: HashMap::new(),
             child_envs: HashMap::new(),
+            external_sv_params: HashMap::new(),
         });
         queue.push_back((name.to_owned(), module_id, env, param_values));
         idx
@@ -341,26 +343,23 @@ pub(crate) fn build_plan<'db>(
                         } else {
                             inst.instance_params.clone()
                         };
+                        let mut elem_sv_params = Vec::with_capacity(elem_envs.len());
                         for elem_values in elem_envs {
-                            let mut sv_params = Vec::new();
-                            for (pname, pinfo) in &elem_values {
-                                if pinfo.constness.is_known()
-                                    && let Some(lit) = constant_literal(&pinfo.value)
-                                {
-                                    sv_params.push((pname.clone(), lit));
-                                }
-                            }
+                            let sv_params = external_sv_call_params(&elem_values);
                             if !sv_params.is_empty() {
-                                sv_params.sort_by(|a, b| a.0.cmp(&b.0));
                                 let call = ExternalSvCall {
                                     module: inst.module_name.clone(),
-                                    params: sv_params,
+                                    params: sv_params.clone(),
                                 };
                                 if seen_sv_calls.insert(call.clone()) {
                                     external_sv_calls.push(call);
                                 }
                             }
+                            elem_sv_params.push(sv_params);
                         }
+                        raw_specs[parent_idx]
+                            .external_sv_params
+                            .insert(inst.start, elem_sv_params);
                     }
                 }
             }
@@ -490,6 +489,7 @@ pub(crate) fn build_plan<'db>(
             monomorphized: kind == ModuleTranslationKind::Monomorphized,
             child_specs,
             child_envs: raw.child_envs,
+            external_sv_params: raw.external_sv_params,
         });
     }
 
@@ -644,6 +644,7 @@ pub(crate) fn build_preview_plan<'db>(
             param_values: param_values.clone(),
             child_specs: HashMap::new(),
             child_envs: HashMap::new(),
+            external_sv_params: HashMap::new(),
         });
         queue.push_back((name.to_owned(), module_id, env, param_values));
         idx
@@ -827,6 +828,7 @@ pub(crate) fn build_preview_plan<'db>(
             monomorphized: kind == ModuleTranslationKind::Monomorphized,
             child_specs,
             child_envs: raw.child_envs,
+            external_sv_params: raw.external_sv_params,
         });
     }
 
@@ -1011,6 +1013,7 @@ struct RawSpec<'db> {
     param_values: Vec<(String, Value)>,
     child_specs: HashMap<(u32, usize), usize>,
     child_envs: HashMap<(u32, usize), ParamEnv<'db>>,
+    external_sv_params: HashMap<u32, Vec<Vec<(String, String)>>>,
 }
 
 /// Classifies every Lucid module in the project as `Single`, `Generic`, or `Monomorphized`.
@@ -1093,18 +1096,36 @@ fn classify_modules<'db>(
         }
     }
 
+    let index = project_index(db, project);
+    let external_needs_mono: HashSet<String> = index
+        .modules
+        .iter()
+        .filter_map(|(name, module_ref)| {
+            let ModuleRef::External(ext) = *module_ref else {
+                return None;
+            };
+            ext.interface(db)
+                .ports
+                .iter()
+                .any(|port| port.sv_dims_default_only)
+                .then(|| name.clone())
+        })
+        .collect();
+
     // Fixed-point transitive propagation: if a Generic module passes one of its
-    // parameters into a Monomorphized child, it must be Monomorphized too.
+    // parameters into a Monomorphized child (or into an external SV module whose
+    // port widths depend on module localparams / parameter-dependent typedefs),
+    // it must be Monomorphized too.
     loop {
         let mut changed = false;
         for (parent, children) in &param_edges {
             if kinds.get(parent) == Some(&ModuleTranslationKind::Monomorphized) {
                 continue;
             }
-            if children
-                .iter()
-                .any(|child| kinds.get(child) == Some(&ModuleTranslationKind::Monomorphized))
-            {
+            if children.iter().any(|child| {
+                kinds.get(child) == Some(&ModuleTranslationKind::Monomorphized)
+                    || external_needs_mono.contains(child)
+            }) {
                 kinds.insert(parent.clone(), ModuleTranslationKind::Monomorphized);
                 changed = true;
             }
@@ -1115,6 +1136,19 @@ fn classify_modules<'db>(
     }
 
     kinds
+}
+
+pub(crate) fn external_sv_call_params(values: &[(String, ExprInfo)]) -> Vec<(String, String)> {
+    let mut sv_params = Vec::new();
+    for (pname, pinfo) in values {
+        if pinfo.constness.is_known()
+            && let Some(lit) = constant_literal(&pinfo.value)
+        {
+            sv_params.push((pname.clone(), lit));
+        }
+    }
+    sv_params.sort_by(|a, b| a.0.cmp(&b.0));
+    sv_params
 }
 
 fn is_non_trivial_rtl_module(

@@ -1,7 +1,7 @@
 use std::{fs, path::Path};
 
 use alchitry_boards::{BOARD_DISPLAY_ORDER, Board};
-use alchitry_library::list_templates;
+use alchitry_library::{TemplateLanguage, list_templates};
 use alchitry_project::{
     ImportFileCategory, Language, NewFileKind, create_project_file, set_project_board,
 };
@@ -437,6 +437,132 @@ fn new_lucid_file_dialog_supports_module_hls_module_and_hls_pipeline_templates(
     cx.update_window(sv_dialog, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.try_find("new-lucid-template-selector").is_none());
+        assert!(window.try_find("new-sv-template-selector").is_some());
+        fast_click(window, "cancel-create-file", cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_file_dialog_supports_sv_templates_headers_and_duplicate_module_validation(
+    cx: &mut TestAppContext,
+) {
+    let (_directory, path) = project();
+    create_project_file(
+        &path,
+        "source/existing_sv.sv",
+        NewFileKind::SystemVerilog,
+        "module taken_sv_mod (input logic clk); endmodule\n",
+    )
+    .unwrap();
+    let (window_handle, shell) = workspace(cx);
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, path.clone(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let source_dir = path.parent().unwrap().join("source");
+
+    // Verify all 4 SV templates (Module, Package, Interface, Header -> .svh).
+    let cases = [
+        (
+            "new-sv-template-module",
+            "sv_mod",
+            "sv_mod.sv",
+            "module sv_mod (\n    input  logic clk,\n    input  logic rst\n);\n\nendmodule\n",
+        ),
+        (
+            "new-sv-template-package",
+            "bus_pkg",
+            "bus_pkg.sv",
+            "package bus_pkg;\n\nendpackage\n",
+        ),
+        (
+            "new-sv-template-interface",
+            "bus_if",
+            "bus_if.sv",
+            "interface bus_if;\n\nendinterface\n",
+        ),
+        (
+            "new-sv-template-header",
+            "common_defs",
+            "common_defs.svh",
+            "`ifndef COMMON_DEFS_SVH\n`define COMMON_DEFS_SVH\n\n`endif // COMMON_DEFS_SVH\n",
+        ),
+    ];
+
+    for (option_id, name, expected_file, expected_contents) in cases {
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                shell.create_new_file(NewFileKind::SystemVerilog, window, cx);
+            });
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let dialog = cx
+            .update(|cx| shell.read(cx).dialog_window)
+            .expect("new sv dialog should open");
+        fit_dialog_window(cx, dialog);
+        cx.update_window(dialog, |_, window, cx| {
+            window.render_frame(cx);
+            fast_click(window, option_id, cx);
+            fast_click(window, "new-file-name-input", cx);
+            fast_press(window, &mod_key("a"), cx);
+            fast_input(window, name, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(dialog, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("new-file-error").is_none());
+            fast_click(window, "create-project-file", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let created = source_dir.join(expected_file);
+        assert!(
+            created.is_file(),
+            "expected {} to be created",
+            created.display()
+        );
+        assert_eq!(fs::read_to_string(&created).unwrap(), expected_contents);
+    }
+
+    // Duplicate SV module names are rejected in Module mode, but allowed for Header mode.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.create_new_file(NewFileKind::SystemVerilog, window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let dialog = cx
+        .update(|cx| shell.read(cx).dialog_window)
+        .expect("new sv dialog should open");
+    fit_dialog_window(cx, dialog);
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        fast_click(window, "new-file-name-input", cx);
+        fast_press(window, &mod_key("a"), cx);
+        fast_input(window, "taken_sv_mod", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-file-error").is_some());
+        // Switching to Header (.svh) clears the duplicate-module error.
+        fast_click(window, "new-sv-template-header", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(dialog, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("new-file-error").is_none());
+        fast_click(window, "cancel-create-file", cx);
     })
     .unwrap();
 }
@@ -575,19 +701,28 @@ fn new_project_dialog_fits_content_and_filters_templates_by_board(cx: &mut TestA
         assert!(board_positions[4].0 > board_positions[0].0);
 
         let templates = shell.read(cx).templates.clone();
-        for (board_index, board) in BOARD_DISPLAY_ORDER.into_iter().enumerate() {
-            fast_click(window, format!("new-project-board-{board_index}"), cx);
-            for (template_index, template) in templates.iter().enumerate() {
-                assert_eq!(
-                    window
-                        .try_find(format!("new-project-template-{template_index}"))
-                        .is_some(),
-                    template.compatible_boards.contains(&board),
-                    "template filtering did not match {board} for {}",
-                    template.id
-                );
+        assert!(window.try_find("new-project-language-selector").is_some());
+        for (lang_button, expected_lang) in [
+            ("new-project-language-lucid", TemplateLanguage::Lucid),
+            ("new-project-language-sv", TemplateLanguage::SystemVerilog),
+        ] {
+            fast_click(window, lang_button, cx);
+            for (board_index, board) in BOARD_DISPLAY_ORDER.into_iter().enumerate() {
+                fast_click(window, format!("new-project-board-{board_index}"), cx);
+                for (template_index, template) in templates.iter().enumerate() {
+                    assert_eq!(
+                        window
+                            .try_find(format!("new-project-template-{template_index}"))
+                            .is_some(),
+                        template.language == expected_lang
+                            && template.compatible_boards.contains(&board),
+                        "template filtering did not match ({expected_lang}, {board}) for {}",
+                        template.id
+                    );
+                }
             }
         }
+        fast_click(window, "new-project-language-lucid", cx);
         // Changing the selected board must not change button widths and reflow the rows.
         let first_row_top = window.find("new-project-board-0").bounds().top();
         for index in 1..4 {

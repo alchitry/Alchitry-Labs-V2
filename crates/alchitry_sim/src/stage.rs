@@ -16,6 +16,7 @@ pub struct StagedDesign {
     pub source_directory: PathBuf,
     pub sources: Vec<PathBuf>,
     pub includes: Vec<PathBuf>,
+    pub defines: Vec<(String, String)>,
     pub extra_toplevels: Vec<String>,
     pub translation: Translation,
 }
@@ -70,7 +71,7 @@ pub(crate) fn stage_with_benches_and_instances(
                 .map(|text| (path.clone(), text))
         })
         .collect();
-    let translation = workspace.translate_with_extra_sv(
+    let mut translation = workspace.translate_with_extra_sv(
         &TranslateOptions {
             simulation: true,
             external_instances: external_instances.to_vec(),
@@ -89,9 +90,23 @@ pub(crate) fn stage_with_benches_and_instances(
         )));
     }
 
+    let mut seen_sv_modules: HashSet<String> = translation
+        .name_map
+        .all_modules()
+        .map(|module| module.sv_module.clone())
+        .collect();
+    for sv_module in workspace.sv_timing_name_map_modules() {
+        if seen_sv_modules.insert(sv_module.sv_module.clone()) {
+            translation.name_map.sv_modules.push(sv_module);
+        }
+    }
+
     let directory = out.into();
     let source_directory = directory.join(SOURCE_DIR);
     reset_directory(&source_directory)?;
+    let project_root = workspace
+        .project_info()
+        .and_then(|info| info.path.parent().map(Path::to_path_buf));
     let mut sources = Vec::new();
     let mut includes = vec![source_directory.clone()];
     let mut include_seen = HashSet::from([source_directory.clone()]);
@@ -105,18 +120,32 @@ pub(crate) fn stage_with_benches_and_instances(
             .extension()
             .and_then(|extension| extension.to_str())
             .unwrap_or("sv");
-        if is_header_extension(extension) {
-            let file_name = file
-                .path
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("header.svh"));
-            let destination = source_directory.join(file_name);
+        if file.language == Language::SystemVerilogHeader || is_header_extension(extension) {
+            let rel = staged_header_relative_path(&file.path, project_root.as_deref());
+            let destination = source_directory.join(rel);
+            if let Some(parent) = destination.parent() {
+                fs::create_dir_all(parent)?;
+                if include_seen.insert(parent.to_path_buf()) {
+                    includes.push(parent.to_path_buf());
+                }
+            }
             fs::write(&destination, &file.text)?;
             continue;
         }
         let destination = source_directory.join(staged_name(file.id.0, &file.path, extension));
         fs::write(&destination, &file.text)?;
         sources.push(destination);
+    }
+
+    for dir in &inputs.sv_include_dirs {
+        let resolved = if dir.is_relative() {
+            std::path::absolute(dir).unwrap_or_else(|_| dir.clone())
+        } else {
+            dir.clone()
+        };
+        if include_seen.insert(resolved.clone()) {
+            includes.push(resolved);
+        }
     }
 
     let instances = workspace.instantiated_modules();
@@ -221,6 +250,7 @@ pub(crate) fn stage_with_benches_and_instances(
         fs::write(&destination, &generated.text)?;
         sources.push(destination);
     }
+    sources = sv_adapter::order_sv_source_paths(&sources);
     let name_map = translation.name_map_json()?;
     fs::write(source_directory.join("name_map.json"), name_map)?;
 
@@ -228,6 +258,7 @@ pub(crate) fn stage_with_benches_and_instances(
         source_directory,
         sources,
         includes,
+        defines: inputs.sv_defines,
         extra_toplevels,
         translation,
     })
@@ -343,6 +374,41 @@ fn staged_name(id: u32, path: &Path, fallback_extension: &str) -> String {
         })
         .collect::<String>();
     format!("{id}_{safe_stem}.{extension}")
+}
+
+fn staged_header_relative_path(path: &Path, project_root: Option<&Path>) -> PathBuf {
+    if let Some(root) = project_root {
+        let source_root = root.join(SOURCE_DIR);
+        if let Ok(rel) = path.strip_prefix(&source_root)
+            && !rel.as_os_str().is_empty()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return rel.to_path_buf();
+        }
+        if let Ok(rel) = path.strip_prefix(root)
+            && !rel.as_os_str().is_empty()
+            && rel
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return rel.to_path_buf();
+        }
+    }
+    if path.is_relative() {
+        let stripped = path.strip_prefix(SOURCE_DIR).unwrap_or(path);
+        if !stripped.as_os_str().is_empty()
+            && stripped
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            return stripped.to_path_buf();
+        }
+    }
+    path.file_name()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("header.svh"))
 }
 
 #[cfg(test)]
@@ -719,6 +785,115 @@ mod tests {
                 .is_some_and(|n| n.to_string_lossy().ends_with(".svh")
                     || n.to_string_lossy().ends_with(".vh")))
         );
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    #[test]
+    fn stage_orders_lucid_globals_before_user_sv_sources() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "globals.luc",
+                "global Shared { const VAL = 8hAA }\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "helper.sv",
+                "module helper(output logic [7:0] y); assign y = 8'hAA; endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "top.luc",
+                "module top (output a[8], output b[8]) {\n    helper h(.y(a))\n    always { b = Shared.VAL }\n}\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+
+        let out = temp_dir("globals-order");
+        let staged = stage(&mut workspace, &out).unwrap();
+        assert_eq!(
+            staged
+                .sources
+                .first()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str()),
+            Some("lucid_globals.sv"),
+            "expected lucid_globals.sv first in {:?}",
+            staged.sources
+        );
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    #[test]
+    fn stage_preserves_header_subdirectories_without_collisions_and_orders_packages() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "source/a/defs.svh",
+                "`define A_VAL 1'b1\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "source/b/defs.svh",
+                "`define B_VAL 1'b0\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "source/z_base_pkg.sv",
+                "package base_pkg; localparam int W = 8; endpackage\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "source/a_mid_pkg.sv",
+                "package mid_pkg; import base_pkg::*; localparam int W2 = W; endpackage\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace
+            .upsert_file(
+                "source/00_top.sv",
+                "`include \"a/defs.svh\"\n`include \"b/defs.svh\"\nimport mid_pkg::*;\nmodule top(output logic y); assign y = `A_VAL ^ `B_VAL; endmodule\n",
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_top(Some("top".to_owned()));
+
+        let out = temp_dir("subdir-headers-and-pkgs");
+        let staged = stage(&mut workspace, &out).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(staged.source_directory.join("a/defs.svh")).unwrap(),
+            "`define A_VAL 1'b1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(staged.source_directory.join("b/defs.svh")).unwrap(),
+            "`define B_VAL 1'b0\n"
+        );
+        assert!(staged.includes.contains(&staged.source_directory.join("a")));
+        assert!(staged.includes.contains(&staged.source_directory.join("b")));
+
+        let pos = |needle: &str| {
+            staged
+                .sources
+                .iter()
+                .position(|p| {
+                    p.file_name()
+                        .is_some_and(|name| name.to_string_lossy().contains(needle))
+                })
+                .unwrap_or_else(|| panic!("missing {needle} in {:?}", staged.sources))
+        };
+        assert!(pos("z_base_pkg") < pos("a_mid_pkg"));
+        assert!(pos("a_mid_pkg") < pos("00_top"));
         let _ = std::fs::remove_dir_all(out);
     }
 }

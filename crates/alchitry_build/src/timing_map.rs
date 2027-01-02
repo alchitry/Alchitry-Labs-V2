@@ -9,21 +9,35 @@ use crate::timing_model::{
 
 pub struct NameMapResolver<'a> {
     modules_by_sv: HashMap<&'a str, &'a ModuleName>,
+    modules_by_lucid: HashMap<&'a str, &'a ModuleName>,
     top_sv_module: Option<&'a str>,
 }
 
 impl<'a> NameMapResolver<'a> {
     pub fn new(name_map: &'a NameMap, top_sv_module: Option<&'a str>) -> Self {
         let mut modules_by_sv = HashMap::new();
-        for module in &name_map.modules {
-            modules_by_sv.insert(module.sv_module.as_str(), module);
-            modules_by_sv.insert(module.lucid_module.as_str(), module);
+        let mut modules_by_lucid = HashMap::new();
+        for module in name_map.all_modules() {
+            modules_by_sv
+                .entry(module.sv_module.as_str())
+                .or_insert(module);
+            modules_by_lucid
+                .entry(module.lucid_module.as_str())
+                .or_insert(module);
         }
         let top_sv_module = top_sv_module.or_else(|| infer_top_sv_module(name_map));
         Self {
             modules_by_sv,
+            modules_by_lucid,
             top_sv_module,
         }
+    }
+
+    fn lookup_module(&self, name: &str) -> Option<&'a ModuleName> {
+        self.modules_by_sv
+            .get(name)
+            .or_else(|| self.modules_by_lucid.get(name))
+            .copied()
     }
 
     pub fn resolve(&self, raw: &str) -> Option<ResolvedLucidLocation> {
@@ -31,9 +45,7 @@ impl<'a> NameMapResolver<'a> {
         if trimmed.is_empty() {
             return None;
         }
-        let top_module = self
-            .top_sv_module
-            .and_then(|top| self.modules_by_sv.get(top).copied())?;
+        let top_module = self.top_sv_module.and_then(|top| self.lookup_module(top))?;
 
         let segments = tokenize_netlist_path(trimmed);
         if segments.is_empty() {
@@ -86,7 +98,7 @@ impl<'a> NameMapResolver<'a> {
                     pending_indices.clear();
                     instance_path.push(display_inst);
                     last_inst = Some((inst, current_module));
-                    if let Some(child) = self.modules_by_sv.get(inst.sv_module.as_str()).copied() {
+                    if let Some(child) = self.lookup_module(inst.sv_module.as_str()) {
                         current_module = child;
                         idx += 1;
                         continue;
@@ -98,23 +110,28 @@ impl<'a> NameMapResolver<'a> {
                 continue;
             }
 
-            let is_last = idx + 1 == segments.len();
-            let (base, bracket) = strip_brackets(seg);
-
-            if !is_last && let Some(inst) = find_instance(current_module, base) {
-                if let Some(bracket) = bracket {
-                    pending_indices.push(bracket.to_owned());
-                }
-                let display_inst = format_instance_with_indices(&inst.lucid_name, &pending_indices);
-                pending_indices.clear();
-                instance_path.push(display_inst);
-                last_inst = Some((inst, current_module));
-                if let Some(child) = self.modules_by_sv.get(inst.sv_module.as_str()).copied() {
-                    current_module = child;
-                    idx += 1;
-                    continue;
-                } else {
-                    return Some(build_ip_core_location(&instance_path, inst, current_module));
+            if let Some((inst, consumed, matched_display)) =
+                match_instance_at(current_module, &segments, idx)
+            {
+                let is_leaf_instance = idx + consumed == segments.len();
+                let transparent = is_transparent_dispatch_wrapper(current_module, inst);
+                if !is_leaf_instance {
+                    if !transparent {
+                        let display_inst =
+                            format_instance_with_indices(&matched_display, &pending_indices);
+                        pending_indices.clear();
+                        instance_path.push(display_inst);
+                        last_inst = Some((inst, current_module));
+                    } else {
+                        pending_indices.clear();
+                    }
+                    if let Some(child) = self.lookup_module(inst.sv_module.as_str()) {
+                        current_module = child;
+                        idx += consumed;
+                        continue;
+                    } else {
+                        return Some(build_ip_core_location(&instance_path, inst, current_module));
+                    }
                 }
             }
 
@@ -138,13 +155,16 @@ impl<'a> NameMapResolver<'a> {
             }
 
             // Handle Synplify/nextpnr flattened `inst_signal` or trailing pin tokens when we're at the leaf.
-            if is_last && let Some(inst) = find_instance(current_module, base) {
-                if let Some(bracket) = bracket {
-                    pending_indices.push(bracket.to_owned());
+            if let Some((inst, consumed, matched_display)) =
+                match_instance_at(current_module, &segments, idx)
+                && idx + consumed == segments.len()
+            {
+                if !is_transparent_dispatch_wrapper(current_module, inst) {
+                    let display_inst =
+                        format_instance_with_indices(&matched_display, &pending_indices);
+                    instance_path.push(display_inst);
                 }
-                let display_inst = format_instance_with_indices(&inst.lucid_name, &pending_indices);
-                instance_path.push(display_inst);
-                let is_lucid = self.modules_by_sv.contains_key(inst.sv_module.as_str());
+                let is_known_module = self.lookup_module(inst.sv_module.as_str()).is_some();
                 return Some(ResolvedLucidLocation {
                     display: instance_path.join("."),
                     module: Some(inst.lucid_module.clone()),
@@ -154,7 +174,7 @@ impl<'a> NameMapResolver<'a> {
                     file: Some(current_module.lucid_file.clone()),
                     start: Some(inst.start),
                     end: Some(inst.end),
-                    confidence: if is_lucid {
+                    confidence: if is_known_module {
                         ResolvedEndpointConfidence::ModuleOnly
                     } else {
                         ResolvedEndpointConfidence::IpCore
@@ -192,7 +212,7 @@ impl<'a> NameMapResolver<'a> {
             });
         }
 
-        // We walked into at least one Lucid submodule instance, even if the leaf cell was a synthesized LUT/carry.
+        // We walked into at least one user submodule instance (Lucid or SV), even if the leaf cell was a synthesized LUT/carry.
         if !instance_path.is_empty() {
             let (file, start, end) = if !current_module.lucid_file.is_empty() {
                 (Some(current_module.lucid_file.clone()), None, None)
@@ -224,15 +244,14 @@ impl<'a> NameMapResolver<'a> {
 
 fn infer_top_sv_module(name_map: &NameMap) -> Option<&str> {
     let mut instantiated = HashSet::new();
-    for module in &name_map.modules {
+    for module in name_map.all_modules() {
         for inst in &module.instances {
             instantiated.insert(inst.sv_module.as_str());
             instantiated.insert(inst.lucid_module.as_str());
         }
     }
     let roots: Vec<&ModuleName> = name_map
-        .modules
-        .iter()
+        .all_modules()
         .filter(|m| {
             !instantiated.contains(m.sv_module.as_str())
                 && !instantiated.contains(m.lucid_module.as_str())
@@ -243,7 +262,7 @@ fn infer_top_sv_module(name_map: &NameMap) -> Option<&str> {
         .copied()
         .find(|m| matches!(m.lucid_module.as_str(), "alchitry_top" | "top"))
         .or_else(|| roots.first().copied())
-        .or_else(|| name_map.modules.first())
+        .or_else(|| name_map.all_modules().next())
         .map(|m| m.sv_module.as_str())
 }
 
@@ -427,9 +446,78 @@ fn find_instance<'a>(module: &'a ModuleName, name: &str) -> Option<&'a InstanceN
         .find(|inst| inst.sv_name == name || inst.lucid_name == name)
 }
 
+fn is_transparent_dispatch_wrapper(module: &ModuleName, inst: &InstanceName) -> bool {
+    module.signals.is_empty()
+        && inst.sv_name.starts_with(sv_adapter::LUCID_MONO_GEN_PREFIX)
+        && inst
+            .sv_name
+            .strip_suffix(sv_adapter::LUCID_MONO_INSTANCE_NAME)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+/// Matches an instance in `module` starting at `segments[idx]`, supporting both plain
+/// instances (`u_alu`) and multi-segment generate-block-prefixed instances
+/// (`gen_lane[2]/u_work` matching `sv_name = "gen_lane.u_work"`).
+///
+/// Returns `(instance, segments_consumed, display_name_with_brackets)`.
+fn match_instance_at<'a>(
+    module: &'a ModuleName,
+    segments: &[String],
+    idx: usize,
+) -> Option<(&'a InstanceName, usize, String)> {
+    let mut best: Option<(&'a InstanceName, usize, String)> = None;
+    for inst in &module.instances {
+        let sv_parts: Vec<&str> = inst.sv_name.split('.').collect();
+        if sv_parts.len() > 1 {
+            if idx + sv_parts.len() <= segments.len() {
+                let mut formatted = Vec::with_capacity(sv_parts.len());
+                let mut matched = true;
+                for (offset, expected) in sv_parts.iter().enumerate() {
+                    let (base, bracket) = strip_brackets(&segments[idx + offset]);
+                    if base != *expected {
+                        matched = false;
+                        break;
+                    }
+                    if let Some(bracket) = bracket {
+                        formatted.push(format!("{base}{bracket}"));
+                    } else {
+                        formatted.push(base.to_owned());
+                    }
+                }
+                if matched
+                    && best
+                        .as_ref()
+                        .is_none_or(|(_, best_len, _)| sv_parts.len() > *best_len)
+                {
+                    best = Some((inst, sv_parts.len(), formatted.join(".")));
+                }
+            }
+            continue;
+        }
+        let (base, bracket) = strip_brackets(&segments[idx]);
+        if base == inst.sv_name || base == inst.lucid_name {
+            let display = match bracket {
+                Some(b) => format!("{}{b}", inst.lucid_name),
+                None => inst.lucid_name.clone(),
+            };
+            if best.as_ref().is_none_or(|(_, best_len, _)| 1 > *best_len) {
+                best = Some((inst, 1, display));
+            }
+        }
+    }
+    best
+}
+
 fn format_instance_with_indices(name: &str, indices: &[String]) -> String {
     if indices.is_empty() {
         name.to_owned()
+    } else if let Some(first_bracket) = name.find('[') {
+        format!(
+            "{}{}{}",
+            &name[..first_bracket],
+            indices.join(""),
+            &name[first_bracket..]
+        )
     } else {
         format!("{name}{}", indices.join(""))
     }
@@ -1057,6 +1145,7 @@ mod tests {
                             end: 23,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "cnt.q".to_owned(),
@@ -1066,6 +1155,7 @@ mod tests {
                             end: 53,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: vec![
@@ -1113,6 +1203,7 @@ mod tests {
                             end: 33,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "res.q".to_owned(),
@@ -1122,12 +1213,14 @@ mod tests {
                             end: 48,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: Vec::new(),
                     timing_constraints: Vec::new(),
                 },
             ],
+            sv_modules: Vec::new(),
         }
     }
 
@@ -1222,6 +1315,7 @@ mod tests {
                         end: 48,
                         shape: None,
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: Vec::new(),
                     timing_constraints: Vec::new(),
@@ -1240,6 +1334,7 @@ mod tests {
                             end: 14,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "out".to_owned(),
@@ -1249,6 +1344,7 @@ mod tests {
                             end: 23,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: Vec::new(),
@@ -1268,6 +1364,7 @@ mod tests {
                             end: 55,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "out".to_owned(),
@@ -1277,6 +1374,7 @@ mod tests {
                             end: 63,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: vec![
@@ -1311,6 +1409,7 @@ mod tests {
                     timing_constraints: Vec::new(),
                 },
             ],
+            sv_modules: Vec::new(),
         };
 
         // `top_sv_module = None` (as used by `read_build_reports`) must infer `alchitry_top`, not `adder_leaf`.
@@ -1436,6 +1535,7 @@ mod tests {
                             end: 34,
                             shape: Some(nested_array_shape),
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "pmin.q".to_owned(),
@@ -1445,12 +1545,14 @@ mod tests {
                             end: 44,
                             shape: Some(p2d_shape),
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: Vec::new(),
                     timing_constraints: Vec::new(),
                 },
             ],
+            sv_modules: Vec::new(),
         };
 
         let resolver = NameMapResolver::new(&map, Some("alchitry_top"));
@@ -1621,6 +1723,7 @@ mod tests {
                             end: 4,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "y".to_owned(),
@@ -1630,6 +1733,7 @@ mod tests {
                             end: 6,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: vec![],
@@ -1648,6 +1752,7 @@ mod tests {
                         end: 54,
                         shape: Some(SignalShape::Bits { width: 1 }),
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: vec![
                         InstanceName {
@@ -1694,6 +1799,7 @@ mod tests {
                             end: 179,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                         SignalName {
                             lucid_name: "acc".to_owned(),
@@ -1703,6 +1809,7 @@ mod tests {
                             end: 143,
                             shape: None,
                             dims: Vec::new(),
+                            signed: false,
                         },
                     ],
                     instances: vec![],
@@ -1721,6 +1828,7 @@ mod tests {
                         end: 243,
                         shape: None,
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: vec![],
                     timing_constraints: vec![],
@@ -1738,11 +1846,13 @@ mod tests {
                         end: 89,
                         shape: None,
                         dims: Vec::new(),
+                        signed: false,
                     }],
                     instances: vec![],
                     timing_constraints: vec![],
                 },
             ],
+            sv_modules: Vec::new(),
         };
 
         // Leave `worst_path: None` to verify `finalize()` propagates mapped HLS endpoints,
@@ -1826,5 +1936,223 @@ mod tests {
         let comb_worst = comb_summary.worst_path.as_ref().unwrap();
         assert_eq!(comb_worst.lucid_source, None);
         assert_eq!(comb_worst.lucid_destination, None);
+    }
+
+    #[test]
+    fn resolves_pure_sv_top_generate_blocks_structs_sv_to_lucid_and_ip_cores() {
+        let pkt_shape = SignalShape::Struct {
+            fields: vec![
+                StructFieldShape {
+                    name: "hdr".to_owned(),
+                    shape: SignalShape::Bits { width: 4 },
+                },
+                StructFieldShape {
+                    name: "data".to_owned(),
+                    shape: SignalShape::Bits { width: 8 },
+                },
+            ],
+        };
+        let map = NameMap {
+            modules: vec![ModuleName {
+                lucid_module: "counter".to_owned(),
+                lucid_file: "source/counter.luc".to_owned(),
+                sv_module: "counter__WIDTH_16".to_owned(),
+                sv_file: "counter__WIDTH_16.sv".to_owned(),
+                signals: vec![SignalName {
+                    lucid_name: "cnt.q".to_owned(),
+                    sv_name: "D_cnt_q".to_owned(),
+                    kind: "DffQ".to_owned(),
+                    start: 110,
+                    end: 113,
+                    shape: Some(SignalShape::Bits { width: 16 }),
+                    dims: vec![16],
+                    signed: false,
+                }],
+                instances: Vec::new(),
+                timing_constraints: Vec::new(),
+            }],
+            sv_modules: vec![
+                // Synthetic dispatch wrapper emitted by lucid_sv for parameterized Lucid child
+                ModuleName {
+                    lucid_module: "counter".to_owned(),
+                    lucid_file: "source/counter.luc".to_owned(),
+                    sv_module: "counter".to_owned(),
+                    sv_file: "counter.sv".to_owned(),
+                    signals: Vec::new(),
+                    instances: vec![InstanceName {
+                        lucid_name: "gen_m0.u_mono".to_owned(),
+                        sv_name: "gen_m0.u_mono".to_owned(),
+                        lucid_module: "counter".to_owned(),
+                        sv_module: "counter__WIDTH_16".to_owned(),
+                        array_dims: 0,
+                        start: 0,
+                        end: 0,
+                    }],
+                    timing_constraints: Vec::new(),
+                },
+                ModuleName {
+                    lucid_module: "worker".to_owned(),
+                    lucid_file: "source/worker.sv".to_owned(),
+                    sv_module: "worker".to_owned(),
+                    sv_file: "source/worker.sv".to_owned(),
+                    signals: vec![SignalName {
+                        lucid_name: "pkt".to_owned(),
+                        sv_name: "pkt".to_owned(),
+                        kind: "Signal".to_owned(),
+                        start: 42,
+                        end: 45,
+                        shape: Some(pkt_shape),
+                        dims: vec![12],
+                        signed: false,
+                    }],
+                    instances: Vec::new(),
+                    timing_constraints: Vec::new(),
+                },
+                ModuleName {
+                    lucid_module: "sv_top".to_owned(),
+                    lucid_file: "source/sv_top.sv".to_owned(),
+                    sv_module: "sv_top".to_owned(),
+                    sv_file: "source/sv_top.sv".to_owned(),
+                    signals: vec![SignalName {
+                        lucid_name: "accum".to_owned(),
+                        sv_name: "accum".to_owned(),
+                        kind: "Signal".to_owned(),
+                        start: 24,
+                        end: 29,
+                        shape: Some(SignalShape::Bits { width: 8 }),
+                        dims: vec![8],
+                        signed: false,
+                    }],
+                    instances: vec![
+                        InstanceName {
+                            lucid_name: "gen_lane.u_work".to_owned(),
+                            sv_name: "gen_lane.u_work".to_owned(),
+                            lucid_module: "worker".to_owned(),
+                            sv_module: "worker".to_owned(),
+                            array_dims: 0,
+                            start: 60,
+                            end: 75,
+                        },
+                        InstanceName {
+                            lucid_name: "u_cnt".to_owned(),
+                            sv_name: "u_cnt".to_owned(),
+                            lucid_module: "counter".to_owned(),
+                            sv_module: "counter".to_owned(),
+                            array_dims: 0,
+                            start: 80,
+                            end: 95,
+                        },
+                        InstanceName {
+                            lucid_name: "u_clk_wiz".to_owned(),
+                            sv_name: "u_clk_wiz".to_owned(),
+                            lucid_module: "clk_wiz_0".to_owned(),
+                            sv_module: "clk_wiz_0".to_owned(),
+                            array_dims: 0,
+                            start: 100,
+                            end: 120,
+                        },
+                    ],
+                    timing_constraints: Vec::new(),
+                },
+            ],
+        };
+
+        // `infer_top_sv_module` must discover `sv_top` even when `modules` has only Lucid children.
+        let resolver = NameMapResolver::new(&map, None);
+
+        // 1. Direct register in SV top
+        let top_reg = resolver.resolve("accum_reg[3]/C").expect("sv_top reg");
+        assert_eq!(top_reg.display, "accum[3]");
+        assert_eq!(top_reg.file.as_deref(), Some("source/sv_top.sv"));
+        assert_eq!(top_reg.start, Some(24));
+        assert_eq!(top_reg.confidence, ResolvedEndpointConfidence::Exact);
+
+        // 2. SV generate block -> SV submodule packed struct flat bit decoding
+        let gen_sig = resolver
+            .resolve("gen_lane[2]/u_work/pkt_reg[9]/D")
+            .expect("generate SV submodule signal");
+        assert_eq!(gen_sig.display, "gen_lane[2].u_work.pkt.hdr[1]");
+        assert_eq!(gen_sig.instance_path, vec!["gen_lane[2].u_work".to_owned()]);
+        assert_eq!(gen_sig.file.as_deref(), Some("source/worker.sv"));
+        assert_eq!(gen_sig.start, Some(42));
+        assert_eq!(gen_sig.confidence, ResolvedEndpointConfidence::Exact);
+
+        // 3. SV top -> monomorphized Lucid submodule via transparent dispatch wrapper
+        let lucid_child = resolver
+            .resolve("u_cnt/gen_m0.u_mono/D_cnt_q_reg[15]/C")
+            .expect("monomorphized Lucid child under SV top");
+        assert_eq!(lucid_child.display, "u_cnt.cnt.q[15]");
+        assert_eq!(lucid_child.instance_path, vec!["u_cnt".to_owned()]);
+        assert_eq!(lucid_child.module.as_deref(), Some("counter"));
+        assert_eq!(lucid_child.file.as_deref(), Some("source/counter.luc"));
+        assert_eq!(lucid_child.start, Some(110));
+        assert_eq!(lucid_child.confidence, ResolvedEndpointConfidence::Exact);
+
+        // 4. Combinational cell inside user SV submodule -> ModuleOnly (NOT IpCore!)
+        let sv_comb = resolver
+            .resolve("gen_lane[0]/u_work/comb_lut_i_1/O")
+            .expect("user SV submodule comb cell");
+        assert_eq!(sv_comb.confidence, ResolvedEndpointConfidence::ModuleOnly);
+        assert_eq!(sv_comb.file.as_deref(), Some("source/worker.sv"));
+
+        // 5. Opaque IP core under SV top -> IpCore pointing to instantiation site in sv_top.sv
+        let ip = resolver
+            .resolve("u_clk_wiz/inst/mmcm_adv_inst/CLKOUT0")
+            .expect("opaque IP core under SV top");
+        assert_eq!(ip.confidence, ResolvedEndpointConfidence::IpCore);
+        assert_eq!(ip.file.as_deref(), Some("source/sv_top.sv"));
+        assert_eq!(ip.start, Some(100));
+    }
+
+    #[test]
+    fn resolves_lucid_top_instantiating_user_sv_submodule() {
+        let map = NameMap {
+            modules: vec![ModuleName {
+                lucid_module: "alchitry_top".to_owned(),
+                lucid_file: "source/alchitry_top.luc".to_owned(),
+                sv_module: "alchitry_top".to_owned(),
+                sv_file: "alchitry_top.sv".to_owned(),
+                signals: Vec::new(),
+                instances: vec![InstanceName {
+                    lucid_name: "u_sv_alu".to_owned(),
+                    sv_name: "M_u_sv_alu".to_owned(),
+                    lucid_module: "sv_alu".to_owned(),
+                    sv_module: "sv_alu".to_owned(),
+                    array_dims: 0,
+                    start: 55,
+                    end: 70,
+                }],
+                timing_constraints: Vec::new(),
+            }],
+            sv_modules: vec![ModuleName {
+                lucid_module: "sv_alu".to_owned(),
+                lucid_file: "source/sv_alu.sv".to_owned(),
+                sv_module: "sv_alu".to_owned(),
+                sv_file: "sv_alu.sv".to_owned(),
+                signals: vec![SignalName {
+                    lucid_name: "result".to_owned(),
+                    sv_name: "result".to_owned(),
+                    kind: "Signal".to_owned(),
+                    start: 88,
+                    end: 94,
+                    shape: Some(SignalShape::Bits { width: 16 }),
+                    dims: vec![16],
+                    signed: false,
+                }],
+                instances: Vec::new(),
+                timing_constraints: Vec::new(),
+            }],
+        };
+
+        let resolver = NameMapResolver::new(&map, Some("alchitry_top"));
+        let loc = resolver
+            .resolve("M_u_sv_alu/result_reg[7]/Q")
+            .expect("SV child under Lucid top");
+        assert_eq!(loc.display, "u_sv_alu.result[7]");
+        assert_eq!(loc.instance_path, vec!["u_sv_alu".to_owned()]);
+        assert_eq!(loc.module.as_deref(), Some("sv_alu"));
+        assert_eq!(loc.file.as_deref(), Some("source/sv_alu.sv"));
+        assert_eq!(loc.start, Some(88));
+        assert_eq!(loc.confidence, ResolvedEndpointConfidence::Exact);
     }
 }

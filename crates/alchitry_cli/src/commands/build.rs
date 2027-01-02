@@ -21,11 +21,13 @@ use crate::cli::{
 pub(crate) struct TranslateArgs {
     pub(crate) path: PathBuf,
     pub(crate) output_directory: Option<PathBuf>,
+    pub(crate) component_paths: Vec<PathBuf>,
 }
 
 pub(crate) struct BuildArgs {
     pub(crate) path: PathBuf,
     pub(crate) config: BuildConfig,
+    pub(crate) component_paths: Vec<PathBuf>,
     pub(crate) fail_on_timing: bool,
 }
 
@@ -40,12 +42,19 @@ pub(crate) struct TimingArgs {
 pub(crate) fn parse_translate_args(args: &[OsString]) -> Result<TranslateArgs, Box<dyn Error>> {
     let path = PathBuf::from(args.first().ok_or_else(usage_error)?);
     let mut output_directory = None;
+    let mut component_paths = Vec::new();
     let mut index = 1;
     while index < args.len() {
-        if args[index] == "--out" {
-            output_directory = Some(next_arg_path(args, &mut index, usage_error)?);
-        } else {
-            return Err(usage_error().into());
+        match args[index].to_str() {
+            Some("--out") => {
+                output_directory = Some(next_arg_path(args, &mut index, usage_error)?);
+            }
+            Some("--components") => {
+                component_paths.push(next_arg_path(args, &mut index, usage_error)?);
+            }
+            _ => {
+                return Err(usage_error().into());
+            }
         }
         index += 1;
     }
@@ -53,6 +62,7 @@ pub(crate) fn parse_translate_args(args: &[OsString]) -> Result<TranslateArgs, B
     Ok(TranslateArgs {
         path,
         output_directory,
+        component_paths,
     })
 }
 
@@ -60,10 +70,14 @@ pub(crate) fn parse_build_args(args: &[OsString]) -> Result<BuildArgs, Box<dyn E
     let path = PathBuf::from(args.first().ok_or_else(usage_error)?);
     require_alp_path(&path, "build expects a .alp project file")?;
     let mut config = BuildConfig::default();
+    let mut component_paths = Vec::new();
     let mut fail_on_timing = false;
     let mut index = 1;
     while index < args.len() {
         match args[index].to_str() {
+            Some("--components") => {
+                component_paths.push(next_arg_path(args, &mut index, usage_error)?);
+            }
             Some("--vivado") => {
                 config.vivado_path = Some(next_arg_path(args, &mut index, usage_error)?);
             }
@@ -107,6 +121,7 @@ pub(crate) fn parse_build_args(args: &[OsString]) -> Result<BuildArgs, Box<dyn E
     Ok(BuildArgs {
         path,
         config,
+        component_paths,
         fail_on_timing,
     })
 }
@@ -145,7 +160,8 @@ pub(crate) fn parse_timing_args(args: &[OsString]) -> Result<TimingArgs, Box<dyn
 pub(crate) fn run_translate(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let parsed = parse_translate_args(args)?;
     let mut workspace = Workspace::new();
-    load_project_workspace(&mut workspace, &parsed.path, &ComponentLibrary::default())?;
+    let library = ComponentLibrary::new(parsed.component_paths);
+    load_project_workspace(&mut workspace, &parsed.path, &library)?;
     let diagnostics = workspace.diagnostics();
     print_project_diagnostics(&workspace, &diagnostics);
     if has_error_diagnostics(&diagnostics) {
@@ -179,7 +195,8 @@ pub(crate) fn run_translate(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
 pub(crate) fn run_build(args: &[OsString]) -> Result<i32, Box<dyn Error>> {
     let parsed = parse_build_args(args)?;
     let mut workspace = Workspace::new();
-    load_project_workspace(&mut workspace, &parsed.path, &ComponentLibrary::default())?;
+    let library = ComponentLibrary::new(parsed.component_paths);
+    load_project_workspace(&mut workspace, &parsed.path, &library)?;
     let directory = parsed
         .path
         .parent()

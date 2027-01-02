@@ -176,6 +176,7 @@ pub(super) fn module_signals(
                 end: declaration.end,
                 shape,
                 dims,
+                signed: declaration.signed,
             }
         })
         .collect::<Vec<_>>();
@@ -571,6 +572,14 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         }
         output.push_str(&sections.declarations);
         output.push_str(&sections.instance_declarations);
+        let mut written_inouts: Vec<_> =
+            self.state.written_external_inouts.iter().cloned().collect();
+        written_inouts.sort();
+        for net in written_inouts {
+            if let Some(driver_decl) = self.state.external_inout_nets.get(&net) {
+                output.push_str(driver_decl);
+            }
+        }
         output.push_str(&sections.instances);
         output.push_str(&sections.assigns);
         output.push_str(&sections.always);

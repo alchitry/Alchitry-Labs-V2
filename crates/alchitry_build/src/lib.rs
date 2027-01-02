@@ -1,4 +1,5 @@
 mod cdc_constraints;
+mod compile_spec;
 mod debug_build;
 mod freshness;
 mod icecube;
@@ -32,8 +33,8 @@ use serde::{Deserialize, Serialize};
 
 pub use debug_build::{
     DEBUG_MANIFEST_FILE, DEBUG_XDC_FILE, StagedDebugArtifacts, load_debug_manifest,
-    resolve_clock_freq_from_constraints, resolve_clock_freq_from_timing,
-    stage_debug_instrumentation,
+    resolve_clock_freq_from_constraints, resolve_clock_freq_from_constraints_and_native,
+    resolve_clock_freq_from_timing, stage_debug_instrumentation,
 };
 pub use freshness::{
     BitstreamStatus, BuildTimingMeta, bitstream_status, is_bitstream_stale, read_build_timing_meta,
@@ -45,8 +46,8 @@ pub use ip::{
 };
 pub use lucid_sv::NameMap;
 pub use runner::{
-    BuildReports, board_bin_path, board_bitstream_path, build_name_map_needs_shapes,
-    read_build_reports, read_build_reports_with_live_name_map,
+    BuildReports, board_bin_path, board_bitstream_path, build_name_map_needs_refresh,
+    build_name_map_needs_shapes, read_build_reports, read_build_reports_with_live_name_map,
 };
 pub use stage::stage_sources;
 pub use timing::{
@@ -144,18 +145,24 @@ pub struct PreparedBuild {
     pub directory: PathBuf,
     pub source_directory: PathBuf,
     pub constraint_directory: PathBuf,
+    pub sources: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub defines: Vec<(String, String)>,
     pub board: Board,
     pub top: String,
     pub sv_top: String,
     pub script: PathBuf,
     pub translation: Translation,
     pub started_at: SystemTime,
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct StagedSources {
     pub source_directory: PathBuf,
     pub sources: Vec<PathBuf>,
+    pub include_dirs: Vec<PathBuf>,
+    pub defines: Vec<(String, String)>,
     pub translation: Translation,
 }
 

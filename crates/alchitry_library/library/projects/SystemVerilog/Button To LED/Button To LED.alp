@@ -1,0 +1,37 @@
+{
+    "template": {
+        "name": "Button To LED",
+        "description": "Connects the reset button to the first LED in SystemVerilog",
+        "boards": ["All"],
+        "priority": 1
+    },
+    "project": {
+        "type": "V1.4",
+        "projectName": "Button To LED",
+        "board": "Alchitry Au V2",
+        "sourceFiles": [
+            {
+                "file": {
+                    "type": "DiskFile",
+                    "path": "source/alchitry_top.sv"
+                },
+                "top": true
+            },
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Conditioning/reset_conditioner.luc"
+                }
+            }
+        ],
+        "constraintFiles": [
+            {
+                "file": {
+                    "type": "Component",
+                    "path": "Constraints/alchitry.acf"
+                }
+            }
+        ],
+        "ipCores": []
+    }
+}

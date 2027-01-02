@@ -23,6 +23,7 @@ fn top_port(name: &str, direction: PortDirection, width: PortType) -> TopPort {
         name: name.to_owned(),
         direction,
         width,
+        sv_shape: None,
         file: FileId(9),
         range: TextRange::new(TextSize::from(0), TextSize::from(10)),
     }
@@ -1133,4 +1134,236 @@ clock_group async { clk, ft_clk }
         Some(&top),
     );
     assert_eq!(codes(&diagnostics), vec!["C0101", "C0101"]);
+}
+
+#[test]
+fn native_sv_bounds_coverage_and_packed_struct_checking() {
+    use alchitry_constraints::NativePortType;
+
+    let sv_port = |name: &str, dir: PortDirection, shape: NativePortType| TopPort {
+        name: name.to_owned(),
+        direction: dir,
+        width: shape.to_port_type(),
+        sv_shape: Some(shape),
+        file: FileId(9),
+        range: TextRange::new(TextSize::from(0), TextSize::from(10)),
+    };
+
+    let top = TopPorts {
+        ports: vec![
+            sv_port(
+                "bus",
+                PortDirection::Output,
+                NativePortType::Bits {
+                    width: 4,
+                    range: Some((7, 4)),
+                },
+            ),
+            sv_port(
+                "asc",
+                PortDirection::Input,
+                NativePortType::Bits {
+                    width: 2,
+                    range: Some((0, 1)),
+                },
+            ),
+            sv_port(
+                "pkt",
+                PortDirection::Output,
+                NativePortType::Struct(vec![
+                    (
+                        "en".to_owned(),
+                        NativePortType::Bits {
+                            width: 1,
+                            range: Some((0, 0)),
+                        },
+                    ),
+                    (
+                        "data".to_owned(),
+                        NativePortType::Bits {
+                            width: 2,
+                            range: Some((1, 0)),
+                        },
+                    ),
+                ]),
+            ),
+        ],
+    };
+
+    // Valid indices within [7:4], [0:1], and struct members; omit bus[6] to verify coverage.
+    let acf = "\
+        STANDARD(LVCMOS33) {\n\
+            pin bus[4] A2\n\
+            pin bus[5] A3\n\
+            pin bus[7] A12\n\
+            pin asc[0] A5\n\
+            pin asc[1] A6\n\
+            pin pkt.en A8\n\
+            pin pkt.data[0] A9\n\
+            pin pkt.data[1] A11\n\
+        }\n";
+    let (constraints, diagnostics) = check_acf(&[file(acf, 1)], Some(Board::Au), Some(&top));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    let coverage = check_coverage(&constraints, &top, false);
+    assert_eq!(codes(&coverage), vec!["C0502"]);
+    assert!(
+        coverage[0].message.contains("bus[6]"),
+        "expected missing native index bus[6], got: {}",
+        coverage[0].message
+    );
+
+    // Out-of-bounds below lower bound (bus[0]) and above upper bound (bus[8], asc[2]).
+    let bad_acf = "\
+        STANDARD(LVCMOS33) {\n\
+            pin bus[0] A2\n\
+            pin bus[8] A3\n\
+            pin asc[2] A5\n\
+        }\n";
+    let (_, bad_diags) = check_acf(&[file(bad_acf, 1)], Some(Board::Au), Some(&top));
+    assert_eq!(codes(&bad_diags), vec!["C0301", "C0301", "C0301"]);
+    assert!(bad_diags[0].message.contains("4..=7"), "{bad_diags:#?}");
+
+    // Constraining both pkt.en and pkt.en[0] must be detected as a duplicate port (C0303).
+    let dup_acf = "\
+        STANDARD(LVCMOS33) {\n\
+            pin pkt.en A2\n\
+            pin pkt.en[0] A3\n\
+        }\n";
+    let (_, dup_diags) = check_acf(&[file(dup_acf, 1)], Some(Board::Au), Some(&top));
+    assert_eq!(codes(&dup_diags), vec!["C0303"]);
+
+    // Extra trailing index after 1-bit scalar/vector field must fail selection (C0301).
+    let extra_idx_acf = "STANDARD(LVCMOS33) {\n    pin pkt.en[0][0] A2\n}\n";
+    let (_, extra_diags) = check_acf(&[file(extra_idx_acf, 1)], Some(Board::Au), Some(&top));
+    assert_eq!(codes(&extra_diags), vec!["C0301"]);
+}
+
+#[test]
+fn native_sv_single_element_arrays_and_struct_arrays_check_cover_and_export() {
+    use alchitry_constraints::{NativePortType, to_xdc};
+
+    let sv_port = |name: &str, dir: PortDirection, shape: NativePortType| TopPort {
+        name: name.to_owned(),
+        direction: dir,
+        width: shape.to_port_type(),
+        sv_shape: Some(shape),
+        file: FileId(9),
+        range: TextRange::new(TextSize::from(0), TextSize::from(10)),
+    };
+    let pair_struct = NativePortType::Struct(vec![
+        (
+            "a".to_owned(),
+            NativePortType::Bits {
+                width: 2,
+                range: Some((1, 0)),
+            },
+        ),
+        (
+            "b".to_owned(),
+            NativePortType::Bits {
+                width: 1,
+                range: None,
+            },
+        ),
+    ]);
+
+    let top = TopPorts {
+        ports: vec![
+            sv_port(
+                "led",
+                PortDirection::Output,
+                NativePortType::Array {
+                    left: 2,
+                    right: 2,
+                    packed: false,
+                    element: Box::new(NativePortType::Bits {
+                        width: 1,
+                        range: None,
+                    }),
+                },
+            ),
+            sv_port(
+                "zero_arr",
+                PortDirection::Output,
+                NativePortType::Array {
+                    left: 0,
+                    right: 0,
+                    packed: false,
+                    element: Box::new(NativePortType::Bits {
+                        width: 1,
+                        range: None,
+                    }),
+                },
+            ),
+            sv_port(
+                "pkts",
+                PortDirection::Output,
+                NativePortType::Array {
+                    left: 1,
+                    right: 0,
+                    packed: true,
+                    element: Box::new(pair_struct.clone()),
+                },
+            ),
+            sv_port(
+                "upkts",
+                PortDirection::Output,
+                NativePortType::Array {
+                    left: 1,
+                    right: 0,
+                    packed: false,
+                    element: Box::new(pair_struct),
+                },
+            ),
+        ],
+    };
+
+    assert_eq!(top.ports[0].leaf_paths(64), Some(vec!["led[2]".to_owned()]));
+    assert_eq!(
+        top.ports[1].leaf_paths(64),
+        Some(vec!["zero_arr[0]".to_owned()])
+    );
+
+    // Unindexed single-element SV arrays must be rejected with C0301.
+    let unindexed = "STANDARD(LVCMOS33) {\n    pin led A2\n    pin zero_arr A3\n}\n";
+    let (_, unindexed_diags) = check_acf(&[file(unindexed, 1)], Some(Board::Au), Some(&top));
+    assert_eq!(codes(&unindexed_diags), vec!["C0301", "C0301"]);
+
+    // Properly indexed single-element arrays + packed & unpacked arrays of structs export cleanly.
+    let valid = "\
+        STANDARD(LVCMOS33) {\n\
+            pin led[2] A2\n\
+            pin zero_arr[0] A3\n\
+            pin pkts[1].a[1] A5\n\
+            pin pkts[1].a[0] A6\n\
+            pin pkts[1].b A8\n\
+            pin pkts[0].a[1] A9\n\
+            pin pkts[0].a[0] A11\n\
+            pin pkts[0].b A12\n\
+            pin upkts[1].a[1] A14\n\
+            pin upkts[1].a[0] A15\n\
+            pin upkts[1].b A17\n\
+            pin upkts[0].a[1] A18\n\
+            pin upkts[0].a[0] A20\n\
+            pin upkts[0].b A21\n\
+        }\n";
+    let (constraints, diagnostics) = check_acf(&[file(valid, 1)], Some(Board::Au), Some(&top));
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+    assert_eq!(constraints.pins[0].resolved_port.as_deref(), Some("led[2]"));
+    assert_eq!(
+        constraints.pins[1].resolved_port.as_deref(),
+        Some("zero_arr[0]")
+    );
+    let coverage = check_coverage(&constraints, &top, false);
+    assert!(coverage.is_empty(), "{coverage:#?}");
+
+    let xdc = to_xdc(&constraints, &top, Board::Au.spi_bus_width());
+    assert!(xdc.contains("[get_ports {led[2]}]"), "{xdc}");
+    assert!(xdc.contains("[get_ports {zero_arr[0]}]"), "{xdc}");
+    // Packed array of packed structs flattens to 1D bit offsets [5:0].
+    assert!(xdc.contains("[get_ports {pkts[5]}]"), "{xdc}");
+    assert!(xdc.contains("[get_ports {pkts[0]}]"), "{xdc}");
+    // Unpacked array of packed structs keeps its unpacked index and flattens the element struct.
+    assert!(xdc.contains("[get_ports {upkts[1][2]}]"), "{xdc}");
+    assert!(xdc.contains("[get_ports {upkts[0][0]}]"), "{xdc}");
 }

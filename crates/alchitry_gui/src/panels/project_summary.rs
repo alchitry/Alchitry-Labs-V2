@@ -931,6 +931,8 @@ mod tests {
             ],
             candidates: Vec::new(),
             bitstream_xdc: None,
+            sv_defines: Vec::new(),
+            sv_include_dirs: Vec::new(),
         };
         let documents = DocumentStore::from_project(&workspace, &info);
         let diagnostics = vec![

@@ -27,6 +27,19 @@ pub fn default_board_bitstream_xdc(board: Board) -> String {
     default_bitstream_xdc(board.spi_bus_width())
 }
 
+/// Controls how native SystemVerilog top-level port paths are formatted for synthesis/PnR tools.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SvPortNaming {
+    /// Preserve multi-dimensional packed array indices (`io_led[2][0]`) for tools such as Vivado
+    /// and Synplify/iCEcube2, while flattening packed structs to 1D bit offsets.
+    #[default]
+    Vivado,
+    /// Flatten multi-dimensional packed arrays (`output logic [2:0][7:0] io_led` -> `io_led[16]`)
+    /// to 1D bit offsets to match `yosys-slang` / `nextpnr` netlist wire names, while preserving
+    /// declared 1D vector bounds (`bus[7:4]` -> `bus[4]`).
+    FlattenedPacked,
+}
+
 pub fn to_xdc(set: &ConstraintSet, top: &TopPorts, spi_bus_width: u8) -> String {
     to_xdc_with_bitstream_xdc(set, top, &default_bitstream_xdc(spi_bus_width))
 }
@@ -36,10 +49,19 @@ pub fn to_xdc_with_bitstream_xdc(
     top: &TopPorts,
     bitstream_xdc: &str,
 ) -> String {
+    to_xdc_with_bitstream_xdc_and_naming(set, top, bitstream_xdc, SvPortNaming::Vivado)
+}
+
+pub fn to_xdc_with_bitstream_xdc_and_naming(
+    set: &ConstraintSet,
+    top: &TopPorts,
+    bitstream_xdc: &str,
+    sv_naming: SvPortNaming,
+) -> String {
     let mut output = String::new();
     let mut clock_aliases = HashMap::new();
     for pin in &set.pins {
-        let Some(port) = exported_port(pin, top) else {
+        let Some(port) = exported_port_with_naming(pin, top, sv_naming) else {
             continue;
         };
         if let Some(fpga_pin) = pin.fpga_pin.as_deref() {
@@ -117,7 +139,7 @@ pub fn to_xdc_with_bitstream_xdc(
             register_clock_aliases(&mut clock_aliases, pin, &port, &clock_name);
         }
     }
-    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases);
+    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases, sv_naming);
     emit_clock_groups(&mut output, set, &clock_aliases);
     // Bitstream and configuration XDC snippet injected for `[current_design]`.
     if !bitstream_xdc.trim().is_empty() {
@@ -132,12 +154,16 @@ pub fn to_xdc_with_bitstream_xdc(
 }
 
 pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
+    to_pcf_with_naming(set, top, SvPortNaming::FlattenedPacked)
+}
+
+pub fn to_pcf_with_naming(set: &ConstraintSet, top: &TopPorts, sv_naming: SvPortNaming) -> String {
     let mut output = String::new();
     for pin in &set.pins {
         let Some(fpga_pin) = pin.fpga_pin.as_deref() else {
             continue;
         };
-        if let Some(port) = exported_port(pin, top) {
+        if let Some(port) = exported_port_with_naming(pin, top, sv_naming) {
             if pin
                 .attributes
                 .pull
@@ -167,11 +193,15 @@ pub fn to_pcf(set: &ConstraintSet, top: &TopPorts) -> String {
 }
 
 pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
+    to_sdc_with_naming(set, top, SvPortNaming::Vivado)
+}
+
+pub fn to_sdc_with_naming(set: &ConstraintSet, top: &TopPorts, sv_naming: SvPortNaming) -> String {
     let mut output = String::new();
     let mut clock_aliases = HashMap::new();
     for pin in &set.pins {
         let (Some(port), Some(frequency)) = (
-            exported_port(pin, top),
+            exported_port_with_naming(pin, top, sv_naming),
             pin.attributes.frequency_hz.as_ref(),
         ) else {
             continue;
@@ -191,7 +221,7 @@ pub fn to_sdc(set: &ConstraintSet, top: &TopPorts) -> String {
         .unwrap();
         register_clock_aliases(&mut clock_aliases, pin, &port, &clock_name);
     }
-    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases);
+    emit_pin_timing_constraints(&mut output, set, top, &clock_aliases, sv_naming);
     emit_clock_groups(&mut output, set, &clock_aliases);
     append_native(&mut output, set);
     output
@@ -222,9 +252,10 @@ fn emit_pin_timing_constraints(
     set: &ConstraintSet,
     top: &TopPorts,
     clock_aliases: &HashMap<String, String>,
+    sv_naming: SvPortNaming,
 ) {
     for pin in &set.pins {
-        let Some(port) = exported_port(pin, top) else {
+        let Some(port) = exported_port_with_naming(pin, top, sv_naming) else {
             continue;
         };
         let direction = top.get(&pin.port.name).map(|p| p.direction);
@@ -380,8 +411,177 @@ fn unique_clock_name(port: &PortPath, pins: &[PinConstraint]) -> String {
     name
 }
 
-fn exported_port(pin: &PinConstraint, top: &TopPorts) -> Option<String> {
-    flattened_port_path(&pin.port, top).or_else(|| pin.resolved_port.clone())
+fn exported_port_with_naming(
+    pin: &PinConstraint,
+    top: &TopPorts,
+    sv_naming: SvPortNaming,
+) -> Option<String> {
+    exported_port_path_with_naming(&pin.port, top, sv_naming).or_else(|| pin.resolved_port.clone())
+}
+
+pub(crate) fn exported_port_path(path: &PortPath, top: &TopPorts) -> Option<String> {
+    exported_port_path_with_naming(path, top, SvPortNaming::Vivado)
+}
+
+fn exported_port_path_with_naming(
+    path: &PortPath,
+    top: &TopPorts,
+    sv_naming: SvPortNaming,
+) -> Option<String> {
+    let port = top.get(&path.name)?;
+    if let Some(shape) = &port.sv_shape {
+        native_sv_port_path(path, shape, sv_naming)
+    } else {
+        flattened_port_path(path, top)
+    }
+}
+
+fn native_sv_contains_struct(shape: &crate::NativePortType) -> bool {
+    match shape {
+        crate::NativePortType::Struct(_) => true,
+        crate::NativePortType::Array {
+            packed: true,
+            element,
+            ..
+        } => native_sv_contains_struct(element),
+        _ => false,
+    }
+}
+
+fn native_sv_port_path(
+    path: &PortPath,
+    shape: &crate::NativePortType,
+    sv_naming: SvPortNaming,
+) -> Option<String> {
+    use crate::NativePortType;
+
+    let mut prefix = path.name.clone();
+    let mut current = shape;
+    let mut selectors = path.selectors.as_slice();
+    while let Some((selector, rest)) = selectors.split_first() {
+        let should_flatten = native_sv_contains_struct(current)
+            || (sv_naming == SvPortNaming::FlattenedPacked
+                && matches!(current, NativePortType::Array { packed: true, .. }));
+        if should_flatten {
+            let total_bits = current.bit_count()?;
+            let offset = packed_sv_bit_offset(current, selectors)?;
+            return if total_bits == 1 {
+                if let NativePortType::Array { left, right, .. } = current
+                    && left == right
+                {
+                    Some(format!("{prefix}[{left}]"))
+                } else {
+                    Some(prefix)
+                }
+            } else {
+                Some(format!("{prefix}[{offset}]"))
+            };
+        }
+        match (selector, current) {
+            (
+                Selector::Index(index),
+                NativePortType::Array {
+                    left,
+                    right,
+                    element,
+                    ..
+                },
+            ) if NativePortType::contains_index(*left, *right, *index) => {
+                let _ = write!(prefix, "[{index}]");
+                current = element;
+                selectors = rest;
+            }
+            (
+                Selector::Index(index),
+                NativePortType::Bits {
+                    range: Some((left, right)),
+                    ..
+                },
+            ) if rest.is_empty() && NativePortType::contains_index(*left, *right, *index) => {
+                let _ = write!(prefix, "[{index}]");
+                return Some(prefix);
+            }
+            (
+                Selector::Index(0),
+                NativePortType::Bits {
+                    width: 1,
+                    range: None,
+                },
+            ) if rest.is_empty() => {
+                return Some(prefix);
+            }
+            _ => return None,
+        }
+    }
+
+    match current {
+        NativePortType::Bits {
+            width: 1,
+            range: None,
+        } => Some(prefix),
+        NativePortType::Bits {
+            width: 1,
+            range: Some((left, right)),
+        } if left == right => Some(format!("{prefix}[{left}]")),
+        NativePortType::Struct(_) if current.bit_count() == Some(1) => Some(prefix),
+        _ => None,
+    }
+}
+
+fn packed_sv_bit_offset(shape: &crate::NativePortType, selectors: &[Selector]) -> Option<u64> {
+    use crate::NativePortType;
+
+    let mut offset = 0u64;
+    let mut current = shape;
+    let mut remaining = selectors;
+    while let Some((selector, rest)) = remaining.split_first() {
+        match (selector, current) {
+            (
+                Selector::Index(index),
+                NativePortType::Array {
+                    left,
+                    right,
+                    element,
+                    ..
+                },
+            ) if NativePortType::contains_index(*left, *right, *index) => {
+                let pos = i64::from(*index).abs_diff(*right);
+                offset = offset.checked_add(pos.checked_mul(element.bit_count()?)?)?;
+                current = element;
+                remaining = rest;
+            }
+            (
+                Selector::Index(index),
+                NativePortType::Bits {
+                    range: Some((left, right)),
+                    ..
+                },
+            ) if rest.is_empty() && NativePortType::contains_index(*left, *right, *index) => {
+                let pos = i64::from(*index).abs_diff(*right);
+                return offset.checked_add(pos);
+            }
+            (
+                Selector::Index(0),
+                NativePortType::Bits {
+                    width: 1,
+                    range: None,
+                },
+            ) if rest.is_empty() => {
+                return Some(offset);
+            }
+            (Selector::Member(member), NativePortType::Struct(members)) => {
+                let index = members.iter().position(|(name, _)| name == member)?;
+                for (_, lower_type) in &members[index + 1..] {
+                    offset = offset.checked_add(lower_type.bit_count()?)?;
+                }
+                current = &members[index].1;
+                remaining = rest;
+            }
+            _ => return None,
+        }
+    }
+    (!matches!(current, NativePortType::Array { .. }) && current.bit_count()? == 1)
+        .then_some(offset)
 }
 
 pub(crate) fn flattened_port_path(path: &PortPath, top: &TopPorts) -> Option<String> {
@@ -571,6 +771,7 @@ mod tests {
                 name: "data".to_owned(),
                 direction: PortDirection::Output,
                 width: PortType::Array(4, Box::new(PortType::Bits(8))),
+                sv_shape: None,
                 file: FileId(2),
                 range: TextRange::empty(TextSize::from(0)),
             }],
@@ -603,6 +804,200 @@ mod tests {
     }
 
     #[test]
+    fn exports_preserve_native_sv_multidim_bounds_and_packed_struct_offsets() {
+        use crate::NativePortType;
+
+        let make_pin = |name: &str, selectors: Vec<Selector>, fpga_pin: &str| PinConstraint {
+            port: PortPath {
+                name: name.to_owned(),
+                selectors,
+            },
+            resolved_port: None,
+            pin: fpga_pin.to_owned(),
+            fpga_pin: Some(fpga_pin.to_owned()),
+            bank: Some(14),
+            attributes: PinAttributes {
+                standard: Some(loc("LVCMOS33".to_owned())),
+                ..PinAttributes::default()
+            },
+            file: FileId(1),
+            range: TextRange::empty(TextSize::from(0)),
+        };
+
+        let io_led_shape = NativePortType::Array {
+            left: 2,
+            right: 0,
+            packed: true,
+            element: Box::new(NativePortType::Bits {
+                width: 8,
+                range: Some((7, 0)),
+            }),
+        };
+        let unpacked_shape = NativePortType::Array {
+            left: 0,
+            right: 2,
+            packed: false,
+            element: Box::new(NativePortType::Bits {
+                width: 8,
+                range: Some((7, 0)),
+            }),
+        };
+        let bus_shape = NativePortType::Bits {
+            width: 4,
+            range: Some((7, 4)),
+        };
+        let asc_shape = NativePortType::Bits {
+            width: 8,
+            range: Some((0, 7)),
+        };
+        let pkt_shape = NativePortType::Struct(vec![
+            (
+                "hi".to_owned(),
+                NativePortType::Bits {
+                    width: 4,
+                    range: Some((3, 0)),
+                },
+            ),
+            (
+                "lo".to_owned(),
+                NativePortType::Bits {
+                    width: 4,
+                    range: Some((0, 3)),
+                },
+            ),
+        ]);
+
+        let top = TopPorts {
+            ports: vec![
+                TopPort {
+                    name: "io_led".to_owned(),
+                    direction: PortDirection::Output,
+                    width: io_led_shape.to_port_type(),
+                    sv_shape: Some(io_led_shape),
+                    file: FileId(2),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                TopPort {
+                    name: "io_dip".to_owned(),
+                    direction: PortDirection::Input,
+                    width: unpacked_shape.to_port_type(),
+                    sv_shape: Some(unpacked_shape),
+                    file: FileId(2),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                TopPort {
+                    name: "bus".to_owned(),
+                    direction: PortDirection::Output,
+                    width: bus_shape.to_port_type(),
+                    sv_shape: Some(bus_shape),
+                    file: FileId(2),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                TopPort {
+                    name: "asc".to_owned(),
+                    direction: PortDirection::Output,
+                    width: asc_shape.to_port_type(),
+                    sv_shape: Some(asc_shape),
+                    file: FileId(2),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+                TopPort {
+                    name: "pkt".to_owned(),
+                    direction: PortDirection::Output,
+                    width: pkt_shape.to_port_type(),
+                    sv_shape: Some(pkt_shape),
+                    file: FileId(2),
+                    range: TextRange::empty(TextSize::from(0)),
+                },
+            ],
+        };
+
+        let constraints = ConstraintSet {
+            pins: vec![
+                make_pin("io_led", vec![Selector::Index(2), Selector::Index(0)], "A1"),
+                make_pin("io_dip", vec![Selector::Index(2), Selector::Index(5)], "A2"),
+                make_pin("bus", vec![Selector::Index(4)], "A3"),
+                make_pin("asc", vec![Selector::Index(0)], "A4"),
+                // pkt.hi[0] sits above 4-bit lo -> bit 4.
+                make_pin(
+                    "pkt",
+                    vec![Selector::Member("hi".to_owned()), Selector::Index(0)],
+                    "A5",
+                ),
+                // pkt.lo is ascending [0:3], so lo[0] is MSB of lo -> bit 3.
+                make_pin(
+                    "pkt",
+                    vec![Selector::Member("lo".to_owned()), Selector::Index(0)],
+                    "A6",
+                ),
+            ],
+            clock_groups: Vec::new(),
+            native: Vec::new(),
+        };
+
+        let xdc = to_xdc_with_bitstream_xdc(&constraints, &top, "");
+        assert!(
+            xdc.contains("PACKAGE_PIN {A1} [get_ports {io_led[2][0]}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("PACKAGE_PIN {A2} [get_ports {io_dip[2][5]}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("PACKAGE_PIN {A3} [get_ports {bus[4]}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("PACKAGE_PIN {A4} [get_ports {asc[0]}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("PACKAGE_PIN {A5} [get_ports {pkt[4]}]"),
+            "{xdc}"
+        );
+        assert!(
+            xdc.contains("PACKAGE_PIN {A6} [get_ports {pkt[3]}]"),
+            "{xdc}"
+        );
+
+        let pcf = to_pcf(&constraints, &top);
+        assert!(pcf.contains("set_io io_led[16] A1"), "{pcf}");
+        assert!(pcf.contains("set_io bus[4] A3"), "{pcf}");
+        assert!(pcf.contains("set_io asc[0] A4"), "{pcf}");
+        assert!(pcf.contains("set_io pkt[4] A5"), "{pcf}");
+
+        let pcf_vivado = super::to_pcf_with_naming(&constraints, &top, super::SvPortNaming::Vivado);
+        assert!(
+            pcf_vivado.contains("set_io io_led[2][0] A1"),
+            "{pcf_vivado}"
+        );
+
+        let xdc_oss = super::to_xdc_with_bitstream_xdc_and_naming(
+            &constraints,
+            &top,
+            "",
+            super::SvPortNaming::FlattenedPacked,
+        );
+        assert!(
+            xdc_oss.contains("PACKAGE_PIN {A1} [get_ports {io_led[16]}]"),
+            "{xdc_oss}"
+        );
+        assert!(
+            xdc_oss.contains("PACKAGE_PIN {A3} [get_ports {bus[4]}]"),
+            "{xdc_oss}"
+        );
+        assert!(
+            xdc_oss.contains("PACKAGE_PIN {A4} [get_ports {asc[0]}]"),
+            "{xdc_oss}"
+        );
+        assert!(
+            xdc_oss.contains("PACKAGE_PIN {A5} [get_ports {pkt[4]}]"),
+            "{xdc_oss}"
+        );
+    }
+
+    #[test]
     fn exports_flatten_packed_struct_ports_msb_first() {
         // Packed structs lay out earlier members in more significant bits, matching lucid_sv.
         let struct_top = TopPorts {
@@ -616,6 +1011,7 @@ mod tests {
                         ("low".to_owned(), PortType::Bits(2)),
                     ])),
                 ),
+                sv_shape: None,
                 file: FileId(2),
                 range: TextRange::empty(TextSize::from(0)),
             }],
@@ -650,6 +1046,7 @@ mod tests {
                 name: "flag".to_owned(),
                 direction: PortDirection::Output,
                 width: PortType::Struct(vec![("bit".to_owned(), PortType::Bits(1))]),
+                sv_shape: None,
                 file: FileId(2),
                 range: TextRange::empty(TextSize::from(0)),
             }],
@@ -730,6 +1127,7 @@ mod tests {
                     name: "ft_clk".to_owned(),
                     direction: PortDirection::Input,
                     width: PortType::Bits(1),
+                    sv_shape: None,
                     file: FileId(1),
                     range: TextRange::empty(TextSize::from(0)),
                 },
@@ -737,6 +1135,7 @@ mod tests {
                     name: "ft_reset".to_owned(),
                     direction: PortDirection::Output,
                     width: PortType::Bits(1),
+                    sv_shape: None,
                     file: FileId(1),
                     range: TextRange::empty(TextSize::from(0)),
                 },
@@ -744,6 +1143,7 @@ mod tests {
                     name: "rst_n".to_owned(),
                     direction: PortDirection::Input,
                     width: PortType::Bits(1),
+                    sv_shape: None,
                     file: FileId(1),
                     range: TextRange::empty(TextSize::from(0)),
                 },
@@ -751,6 +1151,7 @@ mod tests {
                     name: "ft_data".to_owned(),
                     direction: PortDirection::InOut,
                     width: PortType::Bits(2),
+                    sv_shape: None,
                     file: FileId(1),
                     range: TextRange::empty(TextSize::from(0)),
                 },

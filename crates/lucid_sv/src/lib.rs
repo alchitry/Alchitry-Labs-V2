@@ -4,6 +4,8 @@ mod names;
 mod translate;
 pub mod width;
 
+use std::collections::BTreeMap;
+
 use alchitry_diagnostics::Diagnostic;
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +15,10 @@ pub use debug_instrument::{
 };
 pub use lucid_calyx::{Bottleneck, BottleneckKind, ScheduleKind, ScheduleReport, TargetFamily};
 pub use monomorphize::{ExternalLucidInstance, ExternalSvCall, external_sv_instantiations};
-pub use translate::{translate, translate_file_detached, translate_file_preview, translate_with};
+pub use translate::{
+    SynthesizedSvStubs, synthesize_sv_stubs, translate, translate_file_detached,
+    translate_file_preview, translate_with,
+};
 
 pub fn sv_signal_name(lucid: &str) -> String {
     names::legal_name(lucid.to_owned())
@@ -26,6 +31,11 @@ pub struct TranslateOptions {
     /// sources or testbenches so monomorphized modules generate matching
     /// specializations and dispatch wrappers without modifying SV code.
     pub external_instances: Vec<ExternalLucidInstance>,
+    /// Concretely elaborated interfaces for external SystemVerilog modules
+    /// instantiated with parameter overrides, keyed by
+    /// `(module_name, sorted (param_name, sv_literal))`.
+    pub external_sv_overrides:
+        BTreeMap<(String, Vec<(String, String)>), lucid_analysis::ModuleInterface>,
     /// Target FPGA family for HLS primitive selection and timing-driven
     /// scheduling (Artix-7 DSP multipliers vs. iCE40 shift-add multipliers).
     pub target_family: TargetFamily,
@@ -113,6 +123,12 @@ pub struct SignalName {
     /// `arr[4][8]` -> `[4, 8]`, scalar -> `[1]`), derived directly from `lucid_analysis::Width`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dims: Vec<u32>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub signed: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,6 +182,10 @@ pub enum ModuleTimingConstraint {
         from: TimingEndpoint,
         to: TimingEndpoint,
     },
+    /// Single-endpoint false path (e.g. SV `(* alchitry_false_path *)` directly on a port, register, or instance).
+    FalsePathEndpoint {
+        endpoint: TimingEndpoint,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,9 +204,19 @@ pub struct ModuleName {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NameMap {
     pub modules: Vec<ModuleName>,
+    /// Native SystemVerilog / Verilog modules (and generated Lucid dispatch wrappers)
+    /// indexed for timing source mapping and CDC constraint propagation while keeping
+    /// `modules` strictly Lucid/HLS-only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sv_modules: Vec<ModuleName>,
 }
 
 impl NameMap {
+    /// Iterates over all translated Lucid/HLS modules followed by native SystemVerilog modules.
+    pub fn all_modules(&self) -> impl Iterator<Item = &ModuleName> {
+        self.modules.iter().chain(self.sv_modules.iter())
+    }
+
     /// Infers the bit width of a Lucid signal path (supporting multi-hop child instances,
     /// DFF base shorthand, array indexing, and explicit constant bit-slices such as
     /// `wide[7:0]` or `bus[0 +: 4]`) directly from semantic `SignalName.dims` and
@@ -202,7 +232,7 @@ impl NameMap {
             if inst_cand.contains('[') {
                 break;
             }
-            let module = self.modules.iter().find(|m| m.sv_module == curr_mod)?;
+            let module = self.all_modules().find(|m| m.sv_module == curr_mod)?;
             let Some(child) = module
                 .instances
                 .iter()
@@ -210,7 +240,7 @@ impl NameMap {
             else {
                 break;
             };
-            if self.modules.iter().any(|m| m.sv_module == child.sv_module) {
+            if self.all_modules().any(|m| m.sv_module == child.sv_module) {
                 curr_mod = child.sv_module.as_str();
                 rem = rest;
             } else {
@@ -253,7 +283,7 @@ impl NameMap {
             }
         }
 
-        let module = self.modules.iter().find(|m| m.sv_module == curr_mod)?;
+        let module = self.all_modules().find(|m| m.sv_module == curr_mod)?;
         let with_q = format!("{base}.q");
         let signal = module
             .signals

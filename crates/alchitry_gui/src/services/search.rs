@@ -578,6 +578,8 @@ mod tests {
             ip_cores: Vec::new(),
             candidates: Vec::new(),
             bitstream_xdc: None,
+            sv_defines: Vec::new(),
+            sv_include_dirs: Vec::new(),
         };
         let store = DocumentStore::from_project(&workspace, &info);
         (root, store, vec![top_id, sub_id, comp_id])

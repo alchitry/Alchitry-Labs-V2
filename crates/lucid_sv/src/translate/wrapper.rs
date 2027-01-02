@@ -59,6 +59,69 @@ pub(super) fn emit_sv_wrapper<'a>(
     ))
 }
 
+/// Emits an empty SystemVerilog stub declaration (parameters + ports) for a Lucid
+/// RTL or HLS module so `astli` can statically validate SV -> Lucid instantiations.
+///
+/// Returns `None` if the module's parameter or port header contains syntax errors,
+/// in which case callers should fall back to treating the module name as known
+/// without emitting a broken stub.
+pub(super) fn emit_sv_stub<'a>(
+    ctx: &ProjectContext<'a>,
+    module_id: ModuleId<'a>,
+    lucid_name: &str,
+) -> Option<String> {
+    let source = module_id.file(ctx.db);
+    let sig = module_signature_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
+    if sig.kind.is_hls() {
+        let parsed = parse_file(ctx.db, source);
+        let hls_module = parsed.tree().items().find_map(|item| match item {
+            ast::Item::HlsModule(m) if m.name().is_some_and(|n| n.text() == lucid_name) => Some(m),
+            _ => None,
+        })?;
+        if header_has_errors(
+            hls_module.param_list().as_ref(),
+            hls_module.port_list().as_ref(),
+        ) {
+            return None;
+        }
+        let (mut output, _) = emit_hls_header(ctx, module_id, lucid_name, &hls_module, false);
+        output.push_str("endmodule\n");
+        return Some(output);
+    }
+
+    let ast_module = find_ast_module(ctx.db, source, lucid_name)?;
+    if header_has_errors(
+        ast_module.param_list().as_ref(),
+        ast_module.port_list().as_ref(),
+    ) {
+        return None;
+    }
+    let (mut output, _) = emit_rtl_header(ctx, module_id, lucid_name, &ast_module, false);
+    output.push_str("endmodule\n");
+    Some(output)
+}
+
+fn header_has_errors(
+    param_list: Option<&ast::ParamList>,
+    port_list: Option<&ast::PortList>,
+) -> bool {
+    let has_err = |node: &lucid_syntax::SyntaxNode| {
+        node.descendants_with_tokens()
+            .any(|el| el.kind() == lucid_syntax::SyntaxKind::ERROR)
+    };
+    if let Some(params) = param_list
+        && (has_err(params.syntax()) || params.params().any(|p| p.name().is_none()))
+    {
+        return true;
+    }
+    if let Some(ports) = port_list
+        && (has_err(ports.syntax()) || ports.ports().any(|p| p.name().is_none()))
+    {
+        return true;
+    }
+    false
+}
+
 fn emit_rtl_wrapper<'a>(
     ctx: &ProjectContext<'a>,
     module_id: ModuleId<'a>,
@@ -66,6 +129,19 @@ fn emit_rtl_wrapper<'a>(
     ast_module: &ast::Module,
     specs: &[&Specialization<'a>],
 ) -> String {
+    let (mut output, port_sv_names) = emit_rtl_header(ctx, module_id, lucid_name, ast_module, true);
+    emit_dispatch_body(&mut output, &ctx.struct_layouts, specs, &port_sv_names);
+    output.push_str("endmodule\n");
+    output
+}
+
+fn emit_rtl_header<'a>(
+    ctx: &ProjectContext<'a>,
+    module_id: ModuleId<'a>,
+    lucid_name: &str,
+    ast_module: &ast::Module,
+    fallback_missing_defaults: bool,
+) -> (String, Vec<String>) {
     let source = module_id.file(ctx.db);
     let facts = module_types_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
     let param_names: HashSet<String> = ast_module
@@ -87,6 +163,12 @@ fn emit_rtl_wrapper<'a>(
     state.param_map = param_map;
     state.struct_types = ctx.global_struct_types.clone();
     state.enum_widths = ctx.global_enum_widths.clone();
+    state.signal_widths = facts
+        .declarations
+        .iter()
+        .filter(|declaration| declaration.kind != lucid_analysis::SignalKind::Temporary)
+        .map(|declaration| (declaration.name.clone(), declaration.width.clone()))
+        .collect();
     let mut translator = Translator { ctx, state };
 
     let mut output = String::new();
@@ -99,25 +181,12 @@ fn emit_rtl_wrapper<'a>(
         .param_list()
         .map(|list| list.params().collect())
         .unwrap_or_default();
-    if !params.is_empty() {
-        output.push_str(" #(\n");
-        for (index, parameter) in params.iter().enumerate() {
-            let name = parameter
-                .name()
-                .map(|n| translator.param_sv(&n.text()))
-                .unwrap_or_else(|| "L_missing".to_owned());
-            let default = parameter
-                .default()
-                .and_then(|d| d.expr())
-                .map(|expr| wrapper_param_default_expr(&expr, &mut translator))
-                .unwrap_or_else(|| "0".to_owned());
-            output.push_str(&format!(
-                "    parameter {name} = {default}{}\n",
-                comma_suffix(index, params.len())
-            ));
-        }
-        output.push(')');
-    }
+    emit_header_params(
+        &mut output,
+        &params,
+        &mut translator,
+        fallback_missing_defaults,
+    );
 
     let ports: Vec<_> = ast_module
         .port_list()
@@ -146,10 +215,51 @@ fn emit_rtl_wrapper<'a>(
         port_sv_names.push(sv_port);
     }
     output.push_str(");\n");
+    (output, port_sv_names)
+}
 
-    emit_dispatch_body(&mut output, &ctx.struct_layouts, specs, &port_sv_names);
-    output.push_str("endmodule\n");
-    output
+fn emit_header_params(
+    output: &mut String,
+    params: &[ast::ParamDec],
+    translator: &mut Translator<'_, '_>,
+    fallback_missing_defaults: bool,
+) {
+    if params.is_empty() {
+        return;
+    }
+    output.push_str(" #(\n");
+    for (index, parameter) in params.iter().enumerate() {
+        let name = parameter
+            .name()
+            .map(|n| translator.param_sv(&n.text()))
+            .unwrap_or_else(|| "L_missing".to_owned());
+        let is_test_only = parameter.default().is_some_and(|d| {
+            d.syntax()
+                .children_with_tokens()
+                .any(|t| t.kind() == lucid_syntax::SyntaxKind::TILDE)
+        });
+        let default = if is_test_only && !fallback_missing_defaults {
+            None
+        } else {
+            parameter
+                .default()
+                .and_then(|d| d.expr())
+                .map(|expr| wrapper_param_default_expr(&expr, translator))
+                .or_else(|| fallback_missing_defaults.then(|| "0".to_owned()))
+        };
+        if let Some(default) = default {
+            output.push_str(&format!(
+                "    parameter {name} = {default}{}\n",
+                comma_suffix(index, params.len())
+            ));
+        } else {
+            output.push_str(&format!(
+                "    parameter {name}{}\n",
+                comma_suffix(index, params.len())
+            ));
+        }
+    }
+    output.push(')');
 }
 
 fn emit_hls_wrapper<'a>(
@@ -159,6 +269,19 @@ fn emit_hls_wrapper<'a>(
     hls_module: &ast::HlsModule,
     specs: &[&Specialization<'a>],
 ) -> String {
+    let (mut output, port_sv_names) = emit_hls_header(ctx, module_id, lucid_name, hls_module, true);
+    emit_dispatch_body(&mut output, &ctx.struct_layouts, specs, &port_sv_names);
+    output.push_str("endmodule\n");
+    output
+}
+
+fn emit_hls_header<'a>(
+    ctx: &ProjectContext<'a>,
+    module_id: ModuleId<'a>,
+    lucid_name: &str,
+    hls_module: &ast::HlsModule,
+    fallback_missing_defaults: bool,
+) -> (String, Vec<String>) {
     let source = module_id.file(ctx.db);
     let sig = module_signature_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
     let facts = module_types_with_sim(ctx.db, ctx.project, module_id, ctx.options.simulation);
@@ -173,6 +296,12 @@ fn emit_hls_wrapper<'a>(
     state.param_map = param_map;
     state.struct_types = ctx.global_struct_types.clone();
     state.enum_widths = ctx.global_enum_widths.clone();
+    state.signal_widths = facts
+        .declarations
+        .iter()
+        .filter(|declaration| declaration.kind != lucid_analysis::SignalKind::Temporary)
+        .map(|declaration| (declaration.name.clone(), declaration.width.clone()))
+        .collect();
     let mut translator = Translator { ctx, state };
 
     let mut output = String::new();
@@ -185,25 +314,12 @@ fn emit_hls_wrapper<'a>(
         .param_list()
         .map(|list| list.params().collect())
         .unwrap_or_default();
-    if !params.is_empty() {
-        output.push_str(" #(\n");
-        for (index, parameter) in params.iter().enumerate() {
-            let name = parameter
-                .name()
-                .map(|n| translator.param_sv(&n.text()))
-                .unwrap_or_else(|| "L_missing".to_owned());
-            let default = parameter
-                .default()
-                .and_then(|d| d.expr())
-                .map(|expr| wrapper_param_default_expr(&expr, &mut translator))
-                .unwrap_or_else(|| "0".to_owned());
-            output.push_str(&format!(
-                "    parameter {name} = {default}{}\n",
-                comma_suffix(index, params.len())
-            ));
-        }
-        output.push(')');
-    }
+    emit_header_params(
+        &mut output,
+        &params,
+        &mut translator,
+        fallback_missing_defaults,
+    );
 
     // Build synthesized HLS control ports + user ports (including expanded mem ports).
     let mut port_decls: Vec<(String, String, String)> = Vec::new();
@@ -357,10 +473,7 @@ fn emit_hls_wrapper<'a>(
         port_sv_names.push(sv_port.clone());
     }
     output.push_str(");\n");
-
-    emit_dispatch_body(&mut output, &ctx.struct_layouts, specs, &port_sv_names);
-    output.push_str("endmodule\n");
-    output
+    (output, port_sv_names)
 }
 
 fn emit_dispatch_body(
@@ -421,8 +534,15 @@ fn emit_dispatch_body(
     output.push_str("    generate\n");
     for (idx, (spec, cond)) in specs.iter().zip(&conditions).enumerate() {
         let keyword = if idx == 0 { "if" } else { "end else if" };
-        output.push_str(&format!("        {keyword} ({cond}) begin : gen_m{idx}\n"));
-        output.push_str(&format!("            {} u_mono (\n", spec.sv_name));
+        output.push_str(&format!(
+            "        {keyword} ({cond}) begin : {}{idx}\n",
+            alchitry_diagnostics::synthetic_files::LUCID_MONO_GEN_PREFIX
+        ));
+        output.push_str(&format!(
+            "            {} {} (\n",
+            spec.sv_name,
+            alchitry_diagnostics::synthetic_files::LUCID_MONO_INSTANCE_NAME
+        ));
         for (pidx, port) in port_sv_names.iter().enumerate() {
             output.push_str(&format!(
                 "                .{port}({port}){}\n",

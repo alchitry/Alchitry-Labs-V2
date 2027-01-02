@@ -31,8 +31,8 @@ const SERVER_NAME: &str = "alchitry-mcp";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const SERVER_INSTRUCTIONS: &str = "\
-Alchitry Labs MCP server for Lucid V2, Lucid HLS (`hls module` / `hls pipeline`), SystemVerilog, ACF constraints, simulation, waveform inspection, FPGA builds, and optional hardware interaction. \
-Call `get_docs` (or read `alchitry://docs/lucid-v2` / `alchitry://docs/lucid-hls`) before writing Lucid V2, Lucid HLS (`hls module` / `hls pipeline`), or cocotb tests, and use `get_docs` (or `alchitry://boards/{board}` / `alchitry://components`) for exact pinouts, IO standards, and built-in library modules. \
+Alchitry Labs MCP server for Lucid V2, Lucid HLS (`hls module` / `hls pipeline`), SystemVerilog, ACF/XDC/SDC constraints, simulation, waveform inspection, FPGA builds, and optional hardware interaction. \
+Call `get_docs` (with `topic: \"lucid-v2\"`, `\"lucid-hls\"`, `\"systemverilog\"`, or `\"mixed-hdl\"`, or read `alchitry://docs/...`) before writing Lucid V2, Lucid HLS, SystemVerilog, mixed-HDL, or testbench code, and use `get_docs` (or `alchitry://boards/{board}` / `alchitry://components` / `alchitry://templates`) for exact pinouts, IO standards, starter templates, and built-in library modules. \
 After editing HDL or constraints, run `check_project` and `run_sim`, then inspect failing signals with `waveform_signals` and `waveform_query`.";
 
 pub struct McpServer {

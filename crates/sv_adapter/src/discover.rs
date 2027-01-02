@@ -5,7 +5,6 @@ use std::{
     sync::Arc,
 };
 
-use alchitry_diagnostics::FileId;
 use astli::{
     parse::parse_expanded,
     preproc::{Build, Session},
@@ -15,14 +14,38 @@ use astli::{
 
 use crate::{OverlayReader, SvBits, SvSource, sv_bits};
 
+/// Parameter specification for a synthetic Lucid module stub.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LucidStubParam {
+    /// Original Lucid parameter name.
+    pub lucid_name: String,
+    /// SystemVerilog parameter name emitted by `lucid_sv` (mangled with `L_` if reserved).
+    pub sv_name: String,
+    /// SV default expression, or [`REQUIRED_PARAM_SENTINEL`] when required.
+    pub default_expr: String,
+}
+
+impl LucidStubParam {
+    pub fn same(name: impl Into<String>, default_expr: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            sv_name: name.clone(),
+            lucid_name: name,
+            default_expr: default_expr.into(),
+        }
+    }
+}
+
 /// Parameter-only stub specification for a Lucid module so `astli` can
 /// elaborate SystemVerilog instantiations of it without modifying any SV files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LucidStubSpec {
+    /// Original Lucid module name.
     pub name: String,
-    /// `(param_name, sv_default_expr)`. Parameters with no Lucid default use a
-    /// sentinel expression so explicit SV overrides (even `0`) are detected.
-    pub params: Vec<(String, String)>,
+    /// SystemVerilog module name emitted by `lucid_sv` (mangled with `L_` if reserved).
+    pub sv_name: String,
+    /// Parameters with Lucid + SV names and default expressions.
+    pub params: Vec<LucidStubParam>,
 }
 
 /// Concrete parameter override for an SV module instantiated from Lucid, used
@@ -52,11 +75,39 @@ pub fn discover_lucid_instantiations(
     lucid_stubs: &[LucidStubSpec],
     sv_root_overrides: &[SvRootOverride],
 ) -> Vec<SvLucidInstantiation> {
+    discover_lucid_instantiations_with_config(
+        sources,
+        headers,
+        lucid_stubs,
+        sv_root_overrides,
+        &[],
+        &[],
+        &[],
+    )
+}
+
+pub fn discover_lucid_instantiations_with_config(
+    sources: &[SvSource],
+    headers: &[SvSource],
+    lucid_stubs: &[LucidStubSpec],
+    sv_root_overrides: &[SvRootOverride],
+    defines: &[(String, String)],
+    extra_include_dirs: &[PathBuf],
+    extra_sources: &[SvSource],
+) -> Vec<SvLucidInstantiation> {
     if sources.is_empty() || lucid_stubs.is_empty() {
         return Vec::new();
     }
     catch_unwind(AssertUnwindSafe(|| {
-        discover_inner(sources, headers, lucid_stubs, sv_root_overrides)
+        discover_inner(
+            sources,
+            headers,
+            lucid_stubs,
+            sv_root_overrides,
+            defines,
+            extra_include_dirs,
+            extra_sources,
+        )
     }))
     .unwrap_or_default()
 }
@@ -66,8 +117,14 @@ fn discover_inner(
     headers: &[SvSource],
     lucid_stubs: &[LucidStubSpec],
     sv_root_overrides: &[SvRootOverride],
+    defines: &[(String, String)],
+    extra_include_dirs: &[PathBuf],
+    extra_sources: &[SvSource],
 ) -> Vec<SvLucidInstantiation> {
-    let stub_names: HashSet<&str> = lucid_stubs.iter().map(|s| s.name.as_str()).collect();
+    let stub_by_sv: std::collections::HashMap<&str, &LucidStubSpec> = lucid_stubs
+        .iter()
+        .map(|s| (s.sv_name.as_str(), s))
+        .collect();
     let overridden_sv_modules: HashSet<&str> = sv_root_overrides
         .iter()
         .map(|o| o.module.as_str())
@@ -76,12 +133,15 @@ fn discover_inner(
     let mut stub_text = String::new();
     for stub in lucid_stubs {
         stub_text.push_str("module ");
-        stub_text.push_str(&stub.name);
+        stub_text.push_str(&stub.sv_name);
         if !stub.params.is_empty() {
             stub_text.push_str(" #(\n");
-            for (idx, (pname, default_expr)) in stub.params.iter().enumerate() {
+            for (idx, param) in stub.params.iter().enumerate() {
                 let comma = if idx + 1 < stub.params.len() { "," } else { "" };
-                stub_text.push_str(&format!("    parameter {pname} = {default_expr}{comma}\n"));
+                stub_text.push_str(&format!(
+                    "    parameter {} = {}{comma}\n",
+                    param.sv_name, param.default_expr
+                ));
             }
             stub_text.push(')');
         }
@@ -107,18 +167,19 @@ fn discover_inner(
         probe_names.insert(probe_name);
     }
 
+    let user_source_count = sources.len();
     let mut all_sources = sources.to_vec();
-    let stub_file_index = all_sources.len();
+    all_sources.extend(extra_sources.iter().cloned());
     all_sources.push(SvSource {
-        file: FileId(u32::MAX - 2),
-        path: PathBuf::from("__alchitry_lucid_stubs.sv"),
+        file: alchitry_diagnostics::synthetic_files::SV_ADAPTER_LUCID_STUBS,
+        path: PathBuf::from(alchitry_diagnostics::synthetic_files::SV_LUCID_STUBS_PATH),
         text: stub_text,
     });
     let probe_file_index = if !probe_text.is_empty() {
         let idx = all_sources.len();
         all_sources.push(SvSource {
-            file: FileId(u32::MAX - 1),
-            path: PathBuf::from("__alchitry_sv_probes.sv"),
+            file: alchitry_diagnostics::synthetic_files::SV_PROBES,
+            path: PathBuf::from(alchitry_diagnostics::synthetic_files::SV_PROBES_PATH),
             text: probe_text,
         });
         Some(idx)
@@ -135,6 +196,12 @@ fn discover_inner(
             .collect::<Vec<_>>(),
     );
     let mut include_dirs = Vec::new();
+    for dir in extra_include_dirs {
+        let cleaned = clean(dir);
+        if !include_dirs.contains(&cleaned) {
+            include_dirs.push(cleaned);
+        }
+    }
     for source in all_sources.iter().chain(headers) {
         if let Some(parent) = source.path.parent()
             && !parent.as_os_str().is_empty()
@@ -147,6 +214,12 @@ fn discover_inner(
     }
     for include_dir in include_dirs {
         build = build.include_dir(include_dir);
+    }
+    for (name, value) in defines {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            build = build.define(trimmed, value.as_str());
+        }
     }
 
     let mut session = Session::reading(&reader).building(build);
@@ -169,7 +242,7 @@ fn discover_inner(
     // spurious default-parameter instantiations from inner parameterized SV helpers.
     let mut instantiated_in_sv = HashSet::<String>::new();
     for (file, hir) in design.files() {
-        if file.index() == stub_file_index || Some(file.index()) == probe_file_index {
+        if file.index() >= user_source_count {
             continue;
         }
         for (_, sym) in hir.symbols() {
@@ -181,12 +254,16 @@ fn discover_inner(
 
     let mut root_bodies = Vec::new();
     for (file, hir) in design.files() {
-        if file.index() == stub_file_index {
+        let is_probe_file = Some(file.index()) == probe_file_index;
+        if !is_probe_file && file.index() >= user_source_count {
             continue;
         }
-        let is_probe_file = Some(file.index()) == probe_file_index;
         for (_, scope) in hir.scopes() {
-            if scope.kind != ScopeKind::Definition {
+            if scope.kind != ScopeKind::Definition
+                || !scope
+                    .parent
+                    .is_some_and(|parent| hir[parent].kind == ScopeKind::File)
+            {
                 continue;
             }
             let Some(owner) = scope.owner else {
@@ -223,10 +300,11 @@ fn discover_inner(
         if definition.keyword != "module" {
             continue;
         }
-        let mod_name = definition.name.as_ref();
-        if !stub_names.contains(mod_name) {
+        let sv_mod_name = definition.name.as_ref();
+        let Some(stub) = stub_by_sv.get(sv_mod_name) else {
             continue;
-        }
+        };
+        let lucid_mod_name = &stub.name;
         let mut params = Vec::new();
         for param in &definition.parameters {
             if param.local || param.default {
@@ -235,7 +313,13 @@ fn discover_inner(
             if let ParameterValue::Value { value, .. } = &param.value
                 && let Some(bits) = sv_bits(value)
             {
-                params.push((param.name.to_string(), bits));
+                let lucid_param_name = stub
+                    .params
+                    .iter()
+                    .find(|p| p.sv_name == param.name.as_ref())
+                    .map(|p| p.lucid_name.clone())
+                    .unwrap_or_else(|| param.name.to_string());
+                params.push((lucid_param_name, bits));
             }
         }
         params.sort_by(|a, b| a.0.cmp(&b.0));
@@ -243,9 +327,9 @@ fn discover_inner(
             .iter()
             .map(|(k, v)| (k.clone(), v.bits.clone(), v.signed))
             .collect();
-        seen.entry((mod_name.to_owned(), key_params))
+        seen.entry((lucid_mod_name.clone(), key_params))
             .or_insert_with(|| SvLucidInstantiation {
-                module: mod_name.to_owned(),
+                module: lucid_mod_name.clone(),
                 params,
             });
     }
@@ -255,6 +339,8 @@ fn discover_inner(
 
 #[cfg(test)]
 mod tests {
+    use alchitry_diagnostics::FileId;
+
     use super::*;
 
     fn bits_to_u64(bits: &SvBits) -> u64 {
@@ -290,9 +376,10 @@ endmodule
         };
         let stubs = vec![LucidStubSpec {
             name: "counter".to_owned(),
+            sv_name: "counter".to_owned(),
             params: vec![
-                ("SIZE".to_owned(), "8".to_owned()),
-                ("DIV".to_owned(), "0".to_owned()),
+                LucidStubParam::same("SIZE", "8"),
+                LucidStubParam::same("DIV", "0"),
             ],
         }];
 
@@ -357,7 +444,8 @@ endmodule
         };
         let stubs = vec![LucidStubSpec {
             name: "lucid_leaf".to_owned(),
-            params: vec![("SIZE".to_owned(), "8".to_owned())],
+            sv_name: "lucid_leaf".to_owned(),
+            params: vec![LucidStubParam::same("SIZE", "8")],
         }];
         let probes = vec![SvRootOverride {
             module: "sv_mid".to_owned(),
@@ -370,5 +458,35 @@ endmodule
         assert_eq!(found[0].params.len(), 1);
         assert_eq!(found[0].params[0].0, "SIZE");
         assert_eq!(bits_to_u64(&found[0].params[0].1), 24);
+    }
+
+    #[test]
+    fn maps_l_mangled_sv_reserved_keyword_stubs_back_to_lucid_names() {
+        let sv_top = SvSource {
+            file: FileId(1),
+            path: PathBuf::from("top.sv"),
+            text: r#"
+module top (input logic clk);
+    L_byte #(.L_type(12)) u_b (.clk(clk));
+endmodule
+"#
+            .to_owned(),
+        };
+        let stubs = vec![LucidStubSpec {
+            name: "byte".to_owned(),
+            sv_name: "L_byte".to_owned(),
+            params: vec![LucidStubParam {
+                lucid_name: "type".to_owned(),
+                sv_name: "L_type".to_owned(),
+                default_expr: "8".to_owned(),
+            }],
+        }];
+
+        let found = discover_lucid_instantiations(&[sv_top], &[], &stubs, &[]);
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].module, "byte");
+        assert_eq!(found[0].params.len(), 1);
+        assert_eq!(found[0].params[0].0, "type");
+        assert_eq!(bits_to_u64(&found[0].params[0].1), 12);
     }
 }

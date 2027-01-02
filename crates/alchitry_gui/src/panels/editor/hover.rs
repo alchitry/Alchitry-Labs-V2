@@ -94,7 +94,15 @@ impl HoverProvider for PanelHoverProvider {
                         return None;
                     }
                     let doc = panel.shared.documents.borrow().get(panel.file).cloned()?;
-                    if doc.read_only || !matches!(doc.language, Language::Lucid | Language::Acf) {
+                    if doc.read_only
+                        || !matches!(
+                            doc.language,
+                            Language::Lucid
+                                | Language::Acf
+                                | Language::SystemVerilog
+                                | Language::SystemVerilogHeader
+                        )
+                    {
                         return None;
                     }
                     let has_diag = panel.shared.diagnostics.borrow().iter().any(|diag| {

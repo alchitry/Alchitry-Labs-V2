@@ -81,6 +81,26 @@ impl Workspace {
                 }),
             });
         }
+        if matches!(
+            file_data.language,
+            Language::SystemVerilog | Language::SystemVerilogHeader
+        ) && let Some((name, range)) =
+            sv_adapter::sv_attribute_at_offset(&file_data.text, usize::from(offset))
+            && let Some(info) = sv_attribute_info(&name)
+        {
+            return Some(WorkspaceHover {
+                range,
+                text: format!("attribute (* {name} *)"),
+                declaration: Some(HoverDeclaration {
+                    line: info.signature.to_owned(),
+                    language: file_data.language,
+                    detail: Some(format!(
+                        "{}\n\nValues: {}\n\nApplies to: {}",
+                        info.description, info.values, info.applies_to
+                    )),
+                }),
+            });
+        }
         if let Some(hls_hover) = self.hls_schedule_hover(file, offset) {
             return Some(hls_hover);
         }
@@ -91,6 +111,17 @@ impl Workspace {
             .clone();
         if occurrence.decl {
             return None;
+        }
+        if let SymbolKey::Include(target_file) = occurrence.key {
+            let label = self
+                .file(target_file)
+                .map(|file| file.path.display().to_string())
+                .unwrap_or_else(|| "header".to_owned());
+            return Some(WorkspaceHover {
+                range: occurrence.range,
+                text: format!("header {label}"),
+                declaration: None,
+            });
         }
         let name = symbol_key_name(&occurrence.key).or_else(|| {
             self.file(occurrence.file).and_then(|file| {
@@ -104,9 +135,16 @@ impl Workspace {
         })?;
         let kind = match occurrence.key {
             SymbolKey::Module(_) => "module",
+            SymbolKey::Package(_) => "package",
+            SymbolKey::Interface(_) => "interface",
+            SymbolKey::Class(_, _) => "class",
             SymbolKey::Port(_, _) => "port",
             SymbolKey::Param(_, _) => "parameter",
-            SymbolKey::LucidLocal(_, _) | SymbolKey::SvLocal(_, _) => "local symbol",
+            SymbolKey::LucidLocal(_, _) => "local symbol",
+            SymbolKey::SvLocal(_, _, local_kind) => local_kind.label(),
+            SymbolKey::SvField(_, _) => "struct member",
+            SymbolKey::SvMacro(_, _) => "macro",
+            SymbolKey::Include(_) => "header",
             SymbolKey::Global(_, _) => "global symbol",
             SymbolKey::GlobalEnumVariant(_, _, _) => "enum variant",
             SymbolKey::LocalStructMember(_, _) | SymbolKey::GlobalStructMember(_, _, _) => {
@@ -124,37 +162,69 @@ impl Workspace {
             ) {
                 return self.struct_member_hover(&decl);
             }
-            let decl_file = self.file(decl.file)?;
-            let mut line = match decl_file.language {
-                Language::Lucid => clean_lucid_declaration(&decl_file.text, decl.range)
-                    .or_else(|| line_containing_offset(&decl_file.text, decl.range.start())),
-                Language::SystemVerilog | Language::SystemVerilogHeader => {
-                    clean_sv_declaration(&decl_file.text, decl.range)
-                        .or_else(|| line_containing_offset(&decl_file.text, decl.range.start()))
-                }
-                _ => line_containing_offset(&decl_file.text, decl.range.start()),
-            }?;
-            if let SymbolKey::Port(module, port) = &occurrence.key
-                && matches!(
+            let (decl_path, decl_text, decl_language) = {
+                let decl_file = self.file(decl.file)?;
+                (
+                    decl_file.path.clone(),
+                    decl_file.text.clone(),
                     decl_file.language,
-                    Language::SystemVerilog | Language::SystemVerilogHeader
                 )
-                && !has_sv_port_direction(&line)
-                && let Some(direction) = sv_port_direction_declaration(
-                    &self.cached_sv_analysis.modules,
-                    decl.file,
-                    &decl_file.text,
-                    module,
-                    port,
-                )
-            {
-                line = direction;
+            };
+            match decl_language {
+                Language::Lucid => {
+                    let line = clean_lucid_declaration(&decl_text, decl.range)
+                        .or_else(|| line_containing_offset(&decl_text, decl.range.start()))?;
+                    Some(HoverDeclaration {
+                        line,
+                        language: decl_language,
+                        detail: None,
+                    })
+                }
+                Language::SystemVerilog | Language::SystemVerilogHeader => {
+                    if let Some(sv_key) = symbol_key_to_sv(&occurrence.key) {
+                        let needs_elab = matches!(
+                            sv_key,
+                            sv_adapter::SvSymbolKey::Local(
+                                _,
+                                _,
+                                sv_adapter::SvLocalKind::Net | sv_adapter::SvLocalKind::Variable
+                            )
+                        );
+                        if needs_elab {
+                            self.ensure_cached_sv_elab_session();
+                        }
+                        let session = needs_elab.then(|| self.sv.cached_elab_session()).flatten();
+                        if let Some(sv_decl) = sv_adapter::format_sv_declaration_hover_with_session(
+                            &decl_path,
+                            &decl_text,
+                            decl.range,
+                            &sv_key,
+                            &self.sv.analysis.modules,
+                            session,
+                        ) {
+                            return Some(HoverDeclaration {
+                                line: sv_decl.line,
+                                language: decl_language,
+                                detail: sv_decl.detail,
+                            });
+                        }
+                    }
+                    let line = line_containing_offset(&decl_text, decl.range.start())?;
+                    Some(HoverDeclaration {
+                        line,
+                        language: decl_language,
+                        detail: None,
+                    })
+                }
+                _ => {
+                    let line = line_containing_offset(&decl_text, decl.range.start())?;
+                    Some(HoverDeclaration {
+                        line,
+                        language: decl_language,
+                        detail: None,
+                    })
+                }
             }
-            Some(HoverDeclaration {
-                line,
-                language: decl_file.language,
-                detail: None,
-            })
         });
         if let SymbolKey::Module(module_name) = &occurrence.key
             && let Some(decl) = declaration.as_mut()
@@ -396,163 +466,22 @@ const LUCID_FUNCTIONS: &[FunctionInfo] = &[
     },
 ];
 
-const SYSTEMVERILOG_FUNCTIONS: &[FunctionInfo] = &[
-    FunctionInfo {
-        name: "$clog2",
-        signature: "$clog2(expr)",
-        description: "Returns the ceiling of the base-2 logarithm of expr.",
-        arguments: "expr — an integer expression.",
-    },
-    FunctionInfo {
-        name: "$bits",
-        signature: "$bits(expr)",
-        description: "Returns the number of bits required to store expr.",
-        arguments: "expr — a type or expression.",
-    },
-    FunctionInfo {
-        name: "$size",
-        signature: "$size(array, dimension)",
-        description: "Returns the number of elements in an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$signed",
-        signature: "$signed(expr)",
-        description: "Returns expr interpreted as a signed value.",
-        arguments: "expr — a packed value.",
-    },
-    FunctionInfo {
-        name: "$unsigned",
-        signature: "$unsigned(expr)",
-        description: "Returns expr interpreted as an unsigned value.",
-        arguments: "expr — a packed value.",
-    },
-    FunctionInfo {
-        name: "$isunknown",
-        signature: "$isunknown(expr)",
-        description: "Returns true if any bit of expr is X or Z.",
-        arguments: "expr — a packed expression.",
-    },
-    FunctionInfo {
-        name: "$countones",
-        signature: "$countones(expr)",
-        description: "Returns the number of bits set to 1 in expr.",
-        arguments: "expr — a packed expression.",
-    },
-    FunctionInfo {
-        name: "$onehot",
-        signature: "$onehot(expr)",
-        description: "Returns true if exactly one bit of expr is set to 1.",
-        arguments: "expr — a packed expression.",
-    },
-    FunctionInfo {
-        name: "$onehot0",
-        signature: "$onehot0(expr)",
-        description: "Returns true if at most one bit of expr is set to 1.",
-        arguments: "expr — a packed expression.",
-    },
-    FunctionInfo {
-        name: "$left",
-        signature: "$left(array, dimension)",
-        description: "Returns the left bound of an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$right",
-        signature: "$right(array, dimension)",
-        description: "Returns the right bound of an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$high",
-        signature: "$high(array, dimension)",
-        description: "Returns the highest index of an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$low",
-        signature: "$low(array, dimension)",
-        description: "Returns the lowest index of an array dimension.",
-        arguments: "array — an array; dimension — the dimension to query (default 1).",
-    },
-    FunctionInfo {
-        name: "$dimensions",
-        signature: "$dimensions(array)",
-        description: "Returns the number of dimensions in an array.",
-        arguments: "array — an array.",
-    },
-    FunctionInfo {
-        name: "$unpacked_dimensions",
-        signature: "$unpacked_dimensions(array)",
-        description: "Returns the number of unpacked dimensions in an array.",
-        arguments: "array — an array.",
-    },
-    FunctionInfo {
-        name: "$typename",
-        signature: "$typename(expr)",
-        description: "Returns a string describing the type of expr.",
-        arguments: "expr — a type or expression.",
-    },
-    FunctionInfo {
-        name: "$display",
-        signature: "$display(format, args...)",
-        description: "Writes formatted text to the simulator output and appends a newline.",
-        arguments: "format — a format string; args — values substituted into the format.",
-    },
-    FunctionInfo {
-        name: "$write",
-        signature: "$write(format, args...)",
-        description: "Writes formatted text to the simulator output without a newline.",
-        arguments: "format — a format string; args — values substituted into the format.",
-    },
-    FunctionInfo {
-        name: "$strobe",
-        signature: "$strobe(format, args...)",
-        description: "Schedules formatted output for the end of the current time step.",
-        arguments: "format — a format string; args — values substituted into the format.",
-    },
-    FunctionInfo {
-        name: "$monitor",
-        signature: "$monitor(format, args...)",
-        description: "Prints formatted output whenever one of its arguments changes.",
-        arguments: "format — a format string; args — values to monitor.",
-    },
-    FunctionInfo {
-        name: "$finish",
-        signature: "$finish([level])",
-        description: "Terminates the simulation.",
-        arguments: "level — optional amount of simulator information to print.",
-    },
-    FunctionInfo {
-        name: "$stop",
-        signature: "$stop([level])",
-        description: "Suspends the simulation and enters the interactive mode.",
-        arguments: "level — optional amount of simulator information to print.",
-    },
-    FunctionInfo {
-        name: "$time",
-        signature: "$time",
-        description: "Returns the current simulation time as an integer.",
-        arguments: "none.",
-    },
-    FunctionInfo {
-        name: "$realtime",
-        signature: "$realtime",
-        description: "Returns the current simulation time as a real value.",
-        arguments: "none.",
-    },
-];
-
 fn function_info(language: Language, name: &str) -> Option<FunctionInfo> {
-    let functions = match language {
-        Language::Lucid => LUCID_FUNCTIONS,
-        Language::SystemVerilog | Language::SystemVerilogHeader => SYSTEMVERILOG_FUNCTIONS,
-        _ => return None,
-    };
-    functions
-        .iter()
-        .find(|function| function.name == name)
-        .copied()
+    match language {
+        Language::Lucid => LUCID_FUNCTIONS
+            .iter()
+            .find(|function| function.name == name)
+            .copied(),
+        Language::SystemVerilog | Language::SystemVerilogHeader => {
+            sv_adapter::sv_system_function_doc(name).map(|doc| FunctionInfo {
+                name: doc.name,
+                signature: doc.signature,
+                description: doc.description,
+                arguments: doc.arguments,
+            })
+        }
+        _ => None,
+    }
 }
 
 fn function_token(text: &str, language: Language, offset: TextSize) -> Option<(String, TextRange)> {
@@ -636,6 +565,16 @@ fn attribute_info(name: &str) -> Option<AttributeInfo> {
         .iter()
         .find(|attr| attr.name == name)
         .copied()
+}
+
+fn sv_attribute_info(name: &str) -> Option<AttributeInfo> {
+    sv_adapter::sv_attribute_doc(name).map(|doc| AttributeInfo {
+        name: doc.name,
+        signature: doc.signature,
+        description: doc.description,
+        values: doc.values,
+        applies_to: doc.applies_to,
+    })
 }
 
 fn attribute_token(
@@ -739,43 +678,6 @@ fn sv_function_token(text: &str, offset: TextSize) -> Option<(String, TextRange)
         index += 1;
     }
     None
-}
-
-fn has_sv_port_direction(declaration: &str) -> bool {
-    matches!(
-        declaration.split_whitespace().next(),
-        Some("input" | "output" | "inout" | "ref")
-    )
-}
-
-fn sv_port_direction_declaration(
-    modules: &[sv_adapter::SvModule],
-    file: FileId,
-    text: &str,
-    module_name: &str,
-    port_name: &str,
-) -> Option<String> {
-    let module = modules
-        .iter()
-        .find(|module| module.file == file && module.name == module_name)?;
-    let start = usize::from(module.name_range.end());
-    let remainder = strip_c_comments(text.get(start..)?);
-    let header_end = remainder.find(';')?;
-    let body = &remainder[header_end + 1..];
-    let end = body.find("endmodule")?;
-
-    body[..end]
-        .split(';')
-        .map(str::trim)
-        .find(|statement| {
-            has_sv_port_direction(statement)
-                && statement
-                    .split(|character: char| {
-                        !character.is_ascii_alphanumeric() && !matches!(character, '_' | '$')
-                    })
-                    .any(|identifier| identifier == port_name)
-        })
-        .map(|statement| statement.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 fn clean_lucid_declaration(text: &str, decl_range: TextRange) -> Option<String> {
@@ -1142,104 +1044,31 @@ fn clean_lucid_node(node: &SyntaxNode) -> String {
     out
 }
 
-fn clean_sv_declaration(text: &str, decl_range: TextRange) -> Option<String> {
-    let offset = (u32::from(decl_range.start()) as usize).min(text.len());
-    let mut start = offset;
-    let mut paren_depth = 0usize;
-    let mut bracket_depth = 0usize;
-    let mut brace_depth = 0usize;
-    let bytes = text.as_bytes();
-
-    while start > 0 {
-        let prev = bytes[start - 1];
-        match prev {
-            b')' => paren_depth += 1,
-            b'(' => {
-                if paren_depth == 0 {
-                    break;
-                }
-                paren_depth -= 1;
-            }
-            b']' => bracket_depth += 1,
-            b'[' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'}' => brace_depth += 1,
-            b'{' => {
-                if brace_depth == 0 {
-                    break;
-                }
-                brace_depth -= 1;
-            }
-            b';' | b',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => break,
-            _ => {}
+fn symbol_key_to_sv(key: &SymbolKey) -> Option<sv_adapter::SvSymbolKey> {
+    match key {
+        SymbolKey::Module(name) => Some(sv_adapter::SvSymbolKey::Module(name.clone())),
+        SymbolKey::Package(name) => Some(sv_adapter::SvSymbolKey::Package(name.clone())),
+        SymbolKey::Interface(name) => Some(sv_adapter::SvSymbolKey::Interface(name.clone())),
+        SymbolKey::Class(file, range) => Some(sv_adapter::SvSymbolKey::Class(*file, *range)),
+        SymbolKey::Port(module, port) => {
+            Some(sv_adapter::SvSymbolKey::Port(module.clone(), port.clone()))
         }
-        start -= 1;
+        SymbolKey::Param(module, param) => Some(sv_adapter::SvSymbolKey::Param(
+            module.clone(),
+            param.clone(),
+        )),
+        SymbolKey::SvLocal(file, range, kind) => {
+            Some(sv_adapter::SvSymbolKey::Local(*file, *range, *kind))
+        }
+        SymbolKey::SvField(file, range) => Some(sv_adapter::SvSymbolKey::Field(*file, *range)),
+        SymbolKey::SvMacro(file, range) => Some(sv_adapter::SvSymbolKey::Macro(*file, *range)),
+        SymbolKey::Include(file) => Some(sv_adapter::SvSymbolKey::Include(*file)),
+        SymbolKey::LucidLocal(_, _)
+        | SymbolKey::Global(_, _)
+        | SymbolKey::GlobalEnumVariant(_, _, _)
+        | SymbolKey::LocalStructMember(_, _)
+        | SymbolKey::GlobalStructMember(_, _, _) => None,
     }
-
-    let mut end = (u32::from(decl_range.end()) as usize).min(text.len());
-    paren_depth = 0;
-    bracket_depth = 0;
-    brace_depth = 0;
-    while end < bytes.len() {
-        let ch = bytes[end];
-        match ch {
-            b'(' => paren_depth += 1,
-            b')' => {
-                if paren_depth == 0 {
-                    break;
-                }
-                paren_depth -= 1;
-            }
-            b'[' => bracket_depth += 1,
-            b']' => bracket_depth = bracket_depth.saturating_sub(1),
-            b'{' => brace_depth += 1,
-            b'}' => {
-                if brace_depth == 0 {
-                    break;
-                }
-                brace_depth -= 1;
-            }
-            b';' | b',' | b'\n' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
-                break;
-            }
-            _ => {}
-        }
-        end += 1;
-    }
-
-    let slice = text.get(start..end)?;
-    let stripped = strip_c_comments(slice);
-    let cleaned = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
-    (!cleaned.is_empty()).then_some(cleaned)
-}
-
-fn strip_c_comments(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut index = 0;
-    let bytes = text.as_bytes();
-    while index < bytes.len() {
-        if bytes[index..].starts_with(b"//") {
-            while index < bytes.len() && bytes[index] != b'\n' {
-                index += 1;
-            }
-            continue;
-        }
-        if bytes[index..].starts_with(b"/*") {
-            index += 2;
-            while index < bytes.len() && !bytes[index..].starts_with(b"*/") {
-                index += 1;
-            }
-            index = (index + 2).min(bytes.len());
-            out.push(' ');
-            continue;
-        }
-        let ch = text[index..]
-            .chars()
-            .next()
-            .expect("index is on a UTF-8 boundary");
-        out.push(ch);
-        index += ch.len_utf8();
-    }
-    out
 }
 
 fn line_containing_offset(text: &str, offset: TextSize) -> Option<String> {

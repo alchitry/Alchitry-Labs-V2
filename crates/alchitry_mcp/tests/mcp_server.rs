@@ -262,9 +262,40 @@ fn resources_and_prompts_expose_boards_components_templates_and_docs() {
     assert!(hls_text.contains("pipeline for"));
     assert!(hls_text.contains("bfloat16"));
 
+    let sv_docs = rpc(
+        &mut server,
+        13,
+        "resources/read",
+        json!({ "uri": "alchitry://docs/systemverilog" }),
+    );
+    let sv_text = sv_docs["result"]["contents"][0]["text"].as_str().unwrap();
+    assert!(sv_text.contains("register_interface_sv"));
+    assert!(sv_text.contains("alchitry_cdc_max_delay"));
+
+    let mixed_docs = rpc(
+        &mut server,
+        14,
+        "resources/read",
+        json!({ "uri": "alchitry://docs/mixed-hdl" }),
+    );
+    let mixed_text = mixed_docs["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(mixed_text.contains("lucid_globals"));
+    assert!(mixed_text.contains("set_top"));
+
+    // Templates expose language ("lucid" and "systemverilog")
+    let templates_arr = tpl_json["templates"].as_array().unwrap();
+    assert!(templates_arr.iter().any(|t| t["language"] == "lucid"));
+    assert!(
+        templates_arr
+            .iter()
+            .any(|t| t["language"] == "systemverilog")
+    );
+
     // Prompts
     let prompts = rpc(&mut server, 9, "prompts/list", json!({}))["result"]["prompts"].clone();
-    assert_eq!(prompts.as_array().unwrap().len(), 4);
+    assert_eq!(prompts.as_array().unwrap().len(), 6);
 
     let prompt = rpc(
         &mut server,
@@ -277,6 +308,32 @@ fn resources_and_prompts_expose_boards_components_templates_and_docs() {
             .as_str()
             .unwrap()
             .contains("counter")
+    );
+
+    let sv_prompt = rpc(
+        &mut server,
+        15,
+        "prompts/get",
+        json!({ "name": "write-sv-module", "arguments": { "module": "pwm_gen", "board": "AuV2-35T" } }),
+    );
+    assert!(
+        sv_prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pwm_gen")
+    );
+
+    let mixed_prompt = rpc(
+        &mut server,
+        16,
+        "prompts/get",
+        json!({ "name": "mix-lucid-and-sv", "arguments": {} }),
+    );
+    assert!(
+        mixed_prompt["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("mixed-hdl")
     );
 
     let missing_arg = rpc(
@@ -718,7 +775,7 @@ fn get_docs_tool_exposes_lucid_hls_and_catalogs() {
             .as_array()
             .unwrap()
             .len(),
-        5
+        7
     );
 
     let hls = call_tool(&mut server, 2, "get_docs", json!({ "topic": "lucid-hls" }));
@@ -726,6 +783,29 @@ fn get_docs_tool_exposes_lucid_hls_and_catalogs() {
     let hls_text = hls["structuredContent"]["content"].as_str().unwrap();
     assert!(hls_text.contains("hls module"));
     assert!(hls_text.contains("hls pipeline"));
+
+    let sv_doc = call_tool(
+        &mut server,
+        7,
+        "get_docs",
+        json!({ "topic": "systemverilog" }),
+    );
+    assert_eq!(sv_doc["isError"], false, "{sv_doc}");
+    assert!(
+        sv_doc["structuredContent"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("register_interface_sv")
+    );
+
+    let mixed_doc = call_tool(&mut server, 8, "get_docs", json!({ "topic": "mixed-hdl" }));
+    assert_eq!(mixed_doc["isError"], false, "{mixed_doc}");
+    assert!(
+        mixed_doc["structuredContent"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("lucid_globals")
+    );
 
     let board = call_tool(
         &mut server,
@@ -761,4 +841,158 @@ fn get_docs_tool_exposes_lucid_hls_and_catalogs() {
 
     let invalid = call_tool(&mut server, 6, "get_docs", json!({ "topic": "nope" }));
     assert_eq!(invalid["isError"], true);
+}
+
+#[test]
+fn sv_project_header_format_set_top_and_resolved_hierarchy_widths() {
+    let dir = TempDir::new("sv-mcp-e2e");
+    let mut server = McpServer::new(McpConfig::default());
+
+    // Find the SystemVerilog Base Project template.
+    let templates = call_tool(&mut server, 1, "get_docs", json!({ "topic": "templates" }));
+    assert_eq!(templates["isError"], false, "{templates}");
+    let sv_template = templates["structuredContent"]["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["language"] == "systemverilog" && t["name"] == "Base Project")
+        .expect("expected SystemVerilog Base Project template");
+    let template_id = sv_template["id"].as_str().unwrap().to_owned();
+
+    // Create a SystemVerilog project from template.
+    let project_dir = dir.0.join("sv_demo");
+    let created = call_tool(
+        &mut server,
+        2,
+        "manage_project",
+        json!({
+            "action": "create_project",
+            "template": template_id,
+            "name": "sv_demo",
+            "board": "AuV2-35T",
+            "destination": project_dir.display().to_string(),
+        }),
+    );
+    assert_eq!(created["isError"], false, "{created}");
+
+    // Create a .svh header file using kind="sv_header".
+    let header = call_tool(
+        &mut server,
+        3,
+        "manage_project",
+        json!({
+            "action": "create_file",
+            "path": "source/defs.svh",
+            "kind": "sv_header",
+            "contents": "`ifndef DEFS_SVH\n`define DEFS_SVH\n`define SUB_W 12\n`endif\n",
+        }),
+    );
+    assert_eq!(header["isError"], false, "{header}");
+    assert!(project_dir.join("source/defs.svh").is_file());
+
+    // Setting a header as top must fail cleanly.
+    let bad_top = call_tool(
+        &mut server,
+        4,
+        "manage_project",
+        json!({
+            "action": "set_top",
+            "path": "source/defs.svh",
+        }),
+    );
+    assert_eq!(bad_top["isError"], true);
+
+    // Create a parameterized SV submodule and an alternate SV top instantiating it.
+    let sub = call_tool(
+        &mut server,
+        5,
+        "manage_project",
+        json!({
+            "action": "create_file",
+            "path": "source/param_reg.sv",
+            "kind": "sv",
+            "contents": "module param_reg #(parameter int W = 4) (input logic clk, input logic [W-1:0] d, output logic [W-1:0] q);\nalways_ff @(posedge clk) q <= d;\nendmodule\n",
+        }),
+    );
+    assert_eq!(sub["isError"], false, "{sub}");
+
+    // Format the SV file via manage_project(action="format_file").
+    let formatted = call_tool(
+        &mut server,
+        6,
+        "manage_project",
+        json!({
+            "action": "format_file",
+            "path": "source/param_reg.sv",
+            "write": true,
+        }),
+    );
+    assert_eq!(formatted["isError"], false, "{formatted}");
+
+    let alt_top = call_tool(
+        &mut server,
+        7,
+        "manage_project",
+        json!({
+            "action": "create_file",
+            "path": "source/alt_top.sv",
+            "kind": "sv",
+            "contents": "\
+`include \"defs.svh\"
+module alt_top (
+    input  logic       clk,
+    input  logic       rst_n,
+    output logic [7:0] led,
+    input  logic       usb_rx,
+    output logic       usb_tx
+);
+    logic [`SUB_W-1:0] wide_q;
+    param_reg #(.W(`SUB_W)) u_reg (
+        .clk(clk),
+        .d  ({`SUB_W{rst_n}}),
+        .q  (wide_q)
+    );
+    assign led = wide_q[7:0];
+    assign usb_tx = usb_rx;
+endmodule
+",
+        }),
+    );
+    assert_eq!(alt_top["isError"], false, "{alt_top}");
+
+    // Switch top module to `alt_top` via manage_project(action="set_top").
+    let switched = call_tool(
+        &mut server,
+        8,
+        "manage_project",
+        json!({
+            "action": "set_top",
+            "module": "alt_top",
+        }),
+    );
+    assert_eq!(switched["isError"], false, "{switched}");
+    assert_eq!(
+        switched["structuredContent"]["topFile"],
+        "source/alt_top.sv"
+    );
+    assert_eq!(switched["structuredContent"]["topModule"], "alt_top");
+
+    // Verify clean project check and elaborated resolvedWidths in get_hierarchy.
+    let checked = call_tool(&mut server, 9, "check_project", json!({}));
+    assert_eq!(checked["isError"], false, "{checked}");
+    assert_eq!(checked["structuredContent"]["ok"], true, "{checked}");
+
+    let hierarchy = call_tool(&mut server, 10, "get_hierarchy", json!({}));
+    assert_eq!(hierarchy["isError"], false, "{hierarchy}");
+    assert_eq!(hierarchy["structuredContent"]["topModule"], "alt_top");
+    let root = &hierarchy["structuredContent"]["root"];
+    assert_eq!(root["resolvedWidths"]["wide_q"], "[12]");
+    let u_reg = root["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["instance"] == "u_reg")
+        .expect("expected u_reg child in elaborated SV hierarchy");
+    assert_eq!(u_reg["module"], "param_reg");
+    assert_eq!(u_reg["resolvedWidths"]["q"], "[12]");
 }

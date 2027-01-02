@@ -423,7 +423,7 @@ fn hosted_tcp_server_handles_requests_and_payload_limits() {
 fn hosted_get_docs_and_inline_hls_work() {
     let server = HostedMcpServer::default();
 
-    // 1. Omitted topic lists all available topics, including lucid-hls
+    // 1. Omitted topic lists all available topics, including lucid-hls, systemverilog, mixed-hdl
     let topics_resp = call_hosted_tool(&server, 1, "get_docs", json!({}));
     assert_eq!(topics_resp["isError"], false, "{topics_resp}");
     let topics: Vec<&str> = topics_resp["structuredContent"]["topics"]
@@ -434,10 +434,18 @@ fn hosted_get_docs_and_inline_hls_work() {
         .collect();
     assert_eq!(
         topics,
-        vec!["lucid-v2", "lucid-hls", "boards", "components", "templates"]
+        vec![
+            "lucid-v2",
+            "lucid-hls",
+            "systemverilog",
+            "mixed-hdl",
+            "boards",
+            "components",
+            "templates"
+        ]
     );
 
-    // 2. Fetch Lucid HLS docs via get_docs
+    // 2. Fetch Lucid HLS, SystemVerilog, and Mixed-HDL docs via get_docs
     let hls_resp = call_hosted_tool(&server, 2, "get_docs", json!({ "topic": "lucid-hls" }));
     assert_eq!(hls_resp["isError"], false, "{hls_resp}");
     let hls_text = hls_resp["structuredContent"]["content"].as_str().unwrap();
@@ -445,6 +453,24 @@ fn hosted_get_docs_and_inline_hls_work() {
     assert!(hls_text.contains("hls pipeline"));
     assert!(hls_text.contains("#[backpressure]"));
     assert!(hls_text.contains("float32"));
+
+    let sv_resp = call_hosted_tool(&server, 20, "get_docs", json!({ "topic": "systemverilog" }));
+    assert_eq!(sv_resp["isError"], false, "{sv_resp}");
+    assert!(
+        sv_resp["structuredContent"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("register_interface_sv")
+    );
+
+    let mixed_resp = call_hosted_tool(&server, 21, "get_docs", json!({ "topic": "mixed-hdl" }));
+    assert_eq!(mixed_resp["isError"], false, "{mixed_resp}");
+    assert!(
+        mixed_resp["structuredContent"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("lucid_globals")
+    );
 
     // 3. Fetch Lucid V2 docs via get_docs
     let v2_resp = call_hosted_tool(&server, 3, "get_docs", json!({ "topic": "lucid-v2" }));
@@ -591,4 +617,79 @@ hls pipeline mac_pipe (
     assert!(port_names.contains(&"rst"), "{port_names:?}");
     assert!(port_names.contains(&"in_valid"), "{port_names:?}");
     assert!(port_names.contains(&"out_valid"), "{port_names:?}");
+}
+
+#[test]
+fn hosted_inspect_sv_resolved_widths_and_sv_prompt() {
+    let server = HostedMcpServer::default();
+
+    let (prompt_status, prompt_resp) = post_mcp(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "prompts/get",
+            "params": {
+                "name": "check-sv-code",
+                "arguments": { "board": "AuV2-35T" }
+            }
+        }),
+    );
+    assert_eq!(prompt_status, 200);
+    assert!(
+        prompt_resp["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("systemverilog")
+    );
+
+    let inspected = call_hosted_tool(
+        &server,
+        2,
+        "inspect_code",
+        json!({
+            "top": "sv_top",
+            "files": [
+                {
+                    "name": "sv_top.sv",
+                    "text": "\
+module sv_top (
+    input  logic        clk,
+    input  logic [15:0] din,
+    output logic [15:0] dout
+);
+    sv_pipe #(.W(16)) u_pipe (
+        .clk(clk),
+        .d  (din),
+        .q  (dout)
+    );
+endmodule
+"
+                },
+                {
+                    "name": "sv_pipe.sv",
+                    "text": "\
+module sv_pipe #(
+    parameter int W = 8
+) (
+    input  logic         clk,
+    input  logic [W-1:0] d,
+    output logic [W-1:0] q
+);
+    always_ff @(posedge clk) q <= d;
+endmodule
+"
+                }
+            ]
+        }),
+    );
+    assert_eq!(inspected["isError"], false, "{inspected}");
+    assert_eq!(inspected["structuredContent"]["topModule"], "sv_top");
+    let u_pipe = inspected["structuredContent"]["root"]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["instance"] == "u_pipe")
+        .expect("expected u_pipe child");
+    assert_eq!(u_pipe["resolvedWidths"]["q"], "[16]");
 }

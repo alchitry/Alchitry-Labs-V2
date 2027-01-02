@@ -1,30 +1,30 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     io::{Error, ErrorKind},
-    ops::Range,
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex, OnceLock},
 };
 
-use alchitry_boards::{Board, FpgaFamily};
+use alchitry_boards::Board;
 use alchitry_constraints::{ConstraintFormat, TopPorts, default_board_bitstream_xdc};
 use alchitry_diagnostics::{Diagnostic, FileId};
 use alchitry_library::{Component, ComponentLibrary};
-use lucid_analysis::value::{Bit, BitList, Value, Width};
+use lucid_analysis::value::Value;
 use lucid_analysis::{
-    AnalysisDatabase, Direction, ExternalModule, ModuleInterface, ModuleRef, ParamInfo, PortInfo,
-    Project, SourceFile, TopInterface, module_signature_with_sim, parse_file, project_index,
-    top_interface,
+    AnalysisDatabase, Direction, ExternalModule, ModuleInterface, ModuleRef, Project, SourceFile,
+    TopInterface, module_signature_with_sim, parse_file, project_index, top_interface,
 };
 use lucid_syntax::format::format as format_lucid;
 use salsa::Setter as _;
 use sv_adapter::{
-    LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvAnalysis, SvBits, SvDirection, SvModule, SvOptions,
-    SvRootOverride, SvSource, SvSymbolKey, SvType, analyze, discover_lucid_instantiations,
+    LucidStubParam, LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvElaborationSession, SvFormatOptions,
+    SvRootOverride, SvSource,
 };
 use text_size::{TextRange, TextSize};
 
 use crate::alp::ProjectInfo;
+use crate::sv_state::{
+    SvSourceScope, SvState, lucid_value_to_sv_literal, module_interface, sv_bits_to_lucid_param,
+};
 use crate::symbols::{self, SymbolOccurrence};
 use crate::{
     diagnostics::ConstraintCache,
@@ -84,6 +84,8 @@ pub struct BuildInputs {
     pub source_files: Vec<WorkspaceFile>,
     pub constraint_files: Vec<WorkspaceFile>,
     pub ip_cores: Vec<IpCoreInfo>,
+    pub sv_defines: Vec<(String, String)>,
+    pub sv_include_dirs: Vec<PathBuf>,
 }
 
 use crate::alp::IpCoreInfo;
@@ -109,24 +111,18 @@ pub struct Workspace {
     pub(crate) project: Project,
     pub(crate) files: BTreeMap<PathBuf, WorkspaceFile>,
     file_paths_by_id: HashMap<FileId, PathBuf>,
-    external_modules: HashMap<String, ExternalModule>,
+    pub(crate) external_modules: HashMap<String, ExternalModule>,
     next_file_id: u32,
-    sv_input_revision: u64,
-    cached_sv_input_revision: Option<u64>,
-    lucid_input_revision: u64,
-    cached_lucid_primitives_revision: Option<u64>,
-    cached_loaded_primitives: HashSet<String>,
-    sv_analysis_revision: u64,
-    synced_externals_revision: Option<u64>,
-    cached_externals: Vec<ExternalModule>,
-    pub(crate) cached_sv_analysis: SvAnalysis,
+    pub(crate) lucid_input_revision: u64,
+    pub(crate) sv: SvState,
     pub(crate) cached_symbols: Option<Vec<SymbolOccurrence>>,
     cached_acf_parses: HashMap<FileId, acf_syntax::Parse>,
-    lint: bool,
+    pub(crate) lint: bool,
     pub(crate) board: Option<Board>,
     pub(crate) bitstream_xdc: Option<String>,
     pub(crate) project_default_top: Option<String>,
     pub(crate) top_override: Option<String>,
+    pub(crate) project_root: Option<PathBuf>,
     pub(crate) project_info: Option<ProjectInfo>,
     pub(crate) project_load_diagnostics: Vec<Diagnostic>,
     pub(crate) component_library: ComponentLibrary,
@@ -164,15 +160,8 @@ impl Workspace {
             file_paths_by_id: HashMap::new(),
             external_modules: HashMap::new(),
             next_file_id: 0,
-            sv_input_revision: 0,
-            cached_sv_input_revision: None,
             lucid_input_revision: 0,
-            cached_lucid_primitives_revision: None,
-            cached_loaded_primitives: HashSet::new(),
-            sv_analysis_revision: 0,
-            synced_externals_revision: None,
-            cached_externals: Vec::new(),
-            cached_sv_analysis: SvAnalysis::default(),
+            sv: SvState::default(),
             cached_symbols: None,
             cached_acf_parses: HashMap::new(),
             lint: true,
@@ -180,6 +169,7 @@ impl Workspace {
             bitstream_xdc: None,
             project_default_top: None,
             top_override: None,
+            project_root: None,
             project_info: None,
             project_load_diagnostics: Vec::new(),
             component_library: ComponentLibrary::default(),
@@ -226,7 +216,7 @@ impl Workspace {
                     self.lucid_input_revision = self.lucid_input_revision.wrapping_add(1);
                 }
                 if affects_sv {
-                    self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+                    self.sv.bump_revision();
                 }
             }
             return Ok(file_id);
@@ -258,7 +248,7 @@ impl Workspace {
             self.lucid_input_revision = self.lucid_input_revision.wrapping_add(1);
         }
         if is_sv_language(language) || role == FileRole::Test {
-            self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+            self.sv.bump_revision();
         }
         Ok(id)
     }
@@ -282,7 +272,7 @@ impl Workspace {
                 }
             }
             if is_sv_language(file.language) || file.role == FileRole::Test {
-                self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+                self.sv.bump_revision();
             }
             Some(file.id)
         } else {
@@ -342,24 +332,6 @@ impl Workspace {
                 .clone()
                 .unwrap_or_else(|| default_board_bitstream_xdc(board)),
         )
-    }
-
-    pub fn sv_module_names(&mut self, file: FileId) -> Vec<String> {
-        if let Some(entry) = self.file(file)
-            && entry.role == FileRole::Primitive
-        {
-            let cached = cached_primitive_stub_file(&entry.path, &entry.text);
-            let mut names: Vec<String> = cached.index.modules.keys().cloned().collect();
-            names.sort();
-            return names;
-        }
-        self.refresh_sv_analysis();
-        self.cached_sv_analysis
-            .modules
-            .iter()
-            .filter(|module| module.file == file)
-            .map(|module| module.name.clone())
-            .collect()
     }
 
     pub fn top_interface(&mut self) -> Option<TopInterface> {
@@ -440,7 +412,7 @@ impl Workspace {
     pub fn set_lint_enabled(&mut self, enabled: bool) {
         if self.lint != enabled {
             self.lint = enabled;
-            self.sv_input_revision = self.sv_input_revision.wrapping_add(1);
+            self.sv.bump_revision();
         }
     }
 
@@ -538,11 +510,64 @@ impl Workspace {
                 .as_ref()
                 .map(|info| info.ip_cores.clone())
                 .unwrap_or_default(),
+            sv_defines: self.sv.defines.clone(),
+            sv_include_dirs: self.sv.include_dirs.clone(),
         }
     }
 
     pub fn translate(&self) -> lucid_sv::Translation {
         self.translate_with(&lucid_sv::TranslateOptions::default())
+    }
+
+    /// Returns primary clock constraints parsed from native `.xdc` / `.sdc` files
+    /// compatible with the selected board (or all native XDC/SDC files when no board is set),
+    /// plus any `native { ... }` blocks declared in `.acf` files.
+    pub fn native_clock_constraints(&self) -> Vec<alchitry_constraints::NativeClockConstraint> {
+        let mut clocks = Vec::new();
+        for file in self.files.values() {
+            if let Language::NativeConstraint(format) = file.language
+                && matches!(
+                    format,
+                    alchitry_constraints::ConstraintFormat::Xdc
+                        | alchitry_constraints::ConstraintFormat::Sdc
+                )
+                && self
+                    .board
+                    .is_none_or(|board| format.supports_family(board.family()))
+            {
+                clocks.extend(alchitry_constraints::parse_native_clock_constraints(
+                    &file.text,
+                ));
+            }
+        }
+        if let Some(cache) = &self.constraint_cache {
+            for block in &cache.set.native {
+                clocks.extend(alchitry_constraints::parse_native_clock_constraints(
+                    &block.text,
+                ));
+            }
+        } else {
+            let acf_files: Vec<alchitry_constraints::ConstraintFile> = self
+                .files
+                .values()
+                .filter(|file| file.language == Language::Acf)
+                .map(|file| alchitry_constraints::ConstraintFile {
+                    file: file.id,
+                    path: file.path.clone(),
+                    text: file.text.clone(),
+                    library: file.role == FileRole::Library,
+                })
+                .collect();
+            if !acf_files.is_empty() {
+                let (set, _) = alchitry_constraints::check_acf(&acf_files, self.board, None);
+                for block in &set.native {
+                    clocks.extend(alchitry_constraints::parse_native_clock_constraints(
+                        &block.text,
+                    ));
+                }
+            }
+        }
+        clocks
     }
 
     /// Returns the HLS target FPGA family derived from the workspace's board.
@@ -555,16 +580,17 @@ impl Workspace {
     }
 
     /// Returns the fastest clock period (in nanoseconds) declared in the
-    /// project's parsed `.acf` constraints, if available.
+    /// project's parsed `.acf` constraints, falling back to native `.xdc` / `.sdc`
+    /// `create_clock -period <ns>` constraints when no `.acf` clock exists.
     pub fn hls_clock_period_ns(&self) -> Option<f64> {
-        let max_hz = if let Some(cache) = &self.constraint_cache {
+        let acf_max_hz = if let Some(cache) = &self.constraint_cache {
             cache
                 .set
                 .pins
                 .iter()
                 .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
                 .filter(|&hz| hz > 0)
-                .max()?
+                .max()
         } else {
             let acf_files: Vec<alchitry_constraints::ConstraintFile> = self
                 .files
@@ -578,16 +604,24 @@ impl Workspace {
                 })
                 .collect();
             if acf_files.is_empty() {
-                return None;
+                None
+            } else {
+                let (set, _) = alchitry_constraints::check_acf(&acf_files, self.board, None);
+                set.pins
+                    .iter()
+                    .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
+                    .filter(|&hz| hz > 0)
+                    .max()
             }
-            let (set, _) = alchitry_constraints::check_acf(&acf_files, self.board, None);
-            set.pins
-                .iter()
-                .filter_map(|pin| pin.attributes.frequency_hz.as_ref().map(|f| f.value))
-                .filter(|&hz| hz > 0)
-                .max()?
         };
-        Some(1_000_000_000.0 / (max_hz as f64))
+        if let Some(max_hz) = acf_max_hz {
+            return Some(1_000_000_000.0 / (max_hz as f64));
+        }
+        self.native_clock_constraints()
+            .into_iter()
+            .map(|c| c.period_ns)
+            .filter(|period| period.is_finite() && *period > 0.0)
+            .min_by(f64::total_cmp)
     }
 
     pub fn translate_with(&self, options: &lucid_sv::TranslateOptions) -> lucid_sv::Translation {
@@ -637,25 +671,18 @@ impl Workspace {
         if base_options.clock_period_ns.is_none() {
             base_options.clock_period_ns = self.hls_clock_period_ns();
         }
-        let mut sv_sources: Vec<SvSource> = self
-            .files
-            .values()
-            .filter(|file| {
-                file.language == Language::SystemVerilog
-                    && matches!(file.role, FileRole::Source | FileRole::Library)
-                    || (base_options.simulation
-                        && file.language == Language::SystemVerilog
-                        && file.role == FileRole::Test)
-            })
-            .map(|file| SvSource {
-                file: file.id,
-                path: file.path.clone(),
-                text: file.text.clone(),
-            })
-            .collect();
+        let (mut sv_sources, sv_headers) =
+            self.collect_sv_sources_and_headers(if base_options.simulation {
+                SvSourceScope::DesignAndTests
+            } else {
+                SvSourceScope::DesignOnly
+            });
         for (idx, (path, text)) in extra_sv_sources.iter().enumerate() {
             sv_sources.push(SvSource {
-                file: FileId(0xF000_0000u32.saturating_add(idx as u32)),
+                file: FileId(
+                    alchitry_diagnostics::synthetic_files::EXTRA_SV_SOURCE_BASE
+                        .saturating_add(idx as u32),
+                ),
                 path: path.clone(),
                 text: text.clone(),
             });
@@ -664,7 +691,6 @@ impl Workspace {
             return lucid_sv::translate_with(&self.db, self.project, &base_options);
         }
 
-        let sv_headers = self.sv_sources(Language::SystemVerilogHeader);
         let lucid_stubs = self.lucid_stub_specs_with_sim(base_options.simulation);
         if lucid_stubs.is_empty() {
             return lucid_sv::translate_with(&self.db, self.project, &base_options);
@@ -688,12 +714,17 @@ impl Workspace {
             }
         }
 
+        let extra_globals = self.synthetic_lucid_globals_source();
+        let include_dirs = self.resolved_sv_include_dirs();
         for _ in 0..8 {
-            let discovered = discover_lucid_instantiations(
+            let discovered = sv_adapter::discover_lucid_instantiations_with_config(
                 &sv_sources,
                 &sv_headers,
                 &lucid_stubs,
                 &sv_root_overrides,
+                &self.sv.defines,
+                &include_dirs,
+                extra_globals.as_slice(),
             );
             resolved_options.external_instances = options.external_instances.clone();
             for inst in discovered {
@@ -728,6 +759,45 @@ impl Workspace {
             }
         }
 
+        // Concretely elaborate any overridden SV module whose ports depend on
+        // module localparams or parameter-dependent typedefs so Lucid callers
+        // emit exact overridden port net widths instead of default widths.
+        let index = project_index(&self.db, self.project);
+        let overrides_needing_elab: Vec<&SvRootOverride> = sv_root_overrides
+            .iter()
+            .filter(|ov| {
+                let key = (ov.module.clone(), ov.params.clone());
+                if resolved_options.external_sv_overrides.contains_key(&key) {
+                    return false;
+                }
+                matches!(
+                    index.module(&ov.module),
+                    Some(ModuleRef::External(ext))
+                        if ext.interface(&self.db).ports.iter().any(|p| p.sv_dims_default_only)
+                )
+            })
+            .collect();
+        if !overrides_needing_elab.is_empty()
+            && let Some(session) = SvElaborationSession::new_with_config(
+                &sv_sources,
+                &sv_headers,
+                &lucid_stubs,
+                &self.sv.defines,
+                &include_dirs,
+                extra_globals.as_slice(),
+            )
+        {
+            for ov in overrides_needing_elab {
+                if let Some(elaborated) = session.elaborate_module_interface(&ov.module, &ov.params)
+                {
+                    resolved_options.external_sv_overrides.insert(
+                        (ov.module.clone(), ov.params.clone()),
+                        module_interface(&elaborated),
+                    );
+                }
+            }
+        }
+
         lucid_sv::translate_with(&self.db, self.project, &resolved_options)
     }
 
@@ -757,15 +827,28 @@ impl Workspace {
                         .filter(|info| info.constness.is_known())
                         .and_then(|info| lucid_value_to_sv_literal(&info.value))
                         .unwrap_or_else(|| REQUIRED_PARAM_SENTINEL.to_owned());
-                    (param.name.clone(), default_expr)
+                    LucidStubParam {
+                        lucid_name: param.name.clone(),
+                        sv_name: lucid_sv::sv_signal_name(&param.name),
+                        default_expr,
+                    }
                 })
                 .collect();
             specs.push(LucidStubSpec {
                 name: name.clone(),
+                sv_name: lucid_sv::sv_signal_name(name),
                 params,
             });
         }
         specs
+    }
+
+    pub fn is_lucid_module(&mut self, name: &str) -> bool {
+        self.sync_lucid_file_lists();
+        matches!(
+            project_index(&self.db, self.project).module(name),
+            Some(ModuleRef::Lucid(_))
+        )
     }
 
     pub fn test_files(&self) -> Vec<WorkspaceFile> {
@@ -774,6 +857,65 @@ impl Workspace {
             .filter(|file| file.role == FileRole::Test)
             .cloned()
             .collect()
+    }
+
+    pub fn module_declarations_in_file(&mut self, file: FileId) -> Vec<crate::ModuleDeclaration> {
+        let Some(workspace_file) = self.file(file).cloned() else {
+            return Vec::new();
+        };
+        match workspace_file.language {
+            Language::Lucid => crate::module_declarations(
+                workspace_file.language,
+                &workspace_file.path,
+                &workspace_file.text,
+            ),
+            Language::SystemVerilog => {
+                self.refresh_sv_analysis();
+                let decls: Vec<_> = self
+                    .sv
+                    .analysis
+                    .modules
+                    .iter()
+                    .filter(|module| module.file == file)
+                    .map(crate::module_declaration_from_sv)
+                    .collect();
+                if !decls.is_empty() || workspace_file.role != FileRole::Primitive {
+                    decls
+                } else {
+                    let (sv_sources, sv_headers) = self.sv_context_sources_and_headers();
+                    crate::module_declarations_with_sv_context(
+                        workspace_file.language,
+                        &workspace_file.path,
+                        &workspace_file.text,
+                        &sv_sources,
+                        &sv_headers,
+                    )
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn find_module_declaration(&mut self, name: &str) -> Option<crate::ModuleDeclaration> {
+        let file_ids: Vec<FileId> = self
+            .files
+            .values()
+            .filter(|file| {
+                !matches!(file.role, FileRole::Primitive | FileRole::Test)
+                    && matches!(file.language, Language::Lucid | Language::SystemVerilog)
+            })
+            .map(|file| file.id)
+            .collect();
+        for file_id in file_ids {
+            if let Some(decl) = self
+                .module_declarations_in_file(file_id)
+                .into_iter()
+                .find(|decl| decl.name == name)
+            {
+                return Some(decl);
+            }
+        }
+        None
     }
 
     pub fn instantiated_modules(&mut self) -> Vec<(String, FileId, TextRange)> {
@@ -798,7 +940,8 @@ impl Workspace {
                 }
                 Language::SystemVerilog | Language::SystemVerilogHeader => {
                     for occurrence in self
-                        .cached_sv_analysis
+                        .sv
+                        .analysis
                         .occurrences
                         .iter()
                         .filter(|occurrence| occurrence.file == file.id && !occurrence.decl)
@@ -830,6 +973,23 @@ impl Workspace {
         self.refresh_sv_analysis();
         let externals = self.sync_external_modules();
         self.sync_lucid_project_inputs(externals);
+
+        let is_external = matches!(
+            project_index(&self.db, self.project).module(module),
+            Some(ModuleRef::External(_))
+        );
+        if is_external
+            && let Some(sv_module) = self
+                .sv
+                .analysis
+                .modules
+                .iter()
+                .find(|candidate| candidate.name == module)
+                .cloned()
+        {
+            return self.elaborate_sv_sim_target(&sv_module, overrides);
+        }
+
         let (interface, structs) =
             lucid_analysis::target_interface(&self.db, self.project, module, overrides)?;
         Ok(SimInterface {
@@ -839,6 +999,44 @@ impl Workspace {
         })
     }
 
+    /// Returns overridable parameter names for `module` in declaration order
+    /// (for mapping positional `#(...)` overrides in SystemVerilog testbenches).
+    pub fn module_parameter_names(&mut self, module: &str) -> Vec<String> {
+        self.refresh_sv_analysis();
+        let externals = self.sync_external_modules();
+        self.sync_lucid_project_inputs(externals);
+
+        if let Some(sv_module) = self
+            .sv
+            .analysis
+            .modules
+            .iter()
+            .find(|candidate| candidate.name == module)
+        {
+            return sv_module
+                .params
+                .iter()
+                .filter(|param| !param.local)
+                .map(|param| param.name.clone())
+                .collect();
+        }
+        if let Some(ModuleRef::Lucid(module_id)) =
+            project_index(&self.db, self.project).module(module)
+        {
+            return lucid_analysis::module_signature_with_sim(
+                &self.db,
+                self.project,
+                module_id,
+                true,
+            )
+            .params
+            .iter()
+            .map(|param| param.name.clone())
+            .collect();
+        }
+        Vec::new()
+    }
+
     pub fn top_ports(&mut self) -> Option<TopPorts> {
         self.refresh_sv_analysis();
         let externals = self.sync_external_modules();
@@ -846,242 +1044,6 @@ impl Workspace {
         self.effective_top()?;
         let interface = top_interface(&self.db, self.project)?;
         Some(self.constraint_top_ports(&interface))
-    }
-
-    pub(crate) fn primitive_module_names(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        for file in self.files.values().filter(|file| {
-            file.language == Language::SystemVerilog && file.role == FileRole::Primitive
-        }) {
-            let cached = cached_primitive_stub_file(file.path.as_path(), file.text.as_str());
-            names.extend(cached.index.modules.keys().cloned());
-        }
-        names
-    }
-
-    fn collect_primitive_files(&self) -> Vec<(FileId, Arc<CachedPrimitiveStubFile>)> {
-        let mut primitive_files: Vec<(FileId, Arc<CachedPrimitiveStubFile>)> = self
-            .files
-            .values()
-            .filter(|file| {
-                file.language == Language::SystemVerilog && file.role == FileRole::Primitive
-            })
-            .map(|file| {
-                (
-                    file.id,
-                    cached_primitive_stub_file(file.path.as_path(), file.text.as_str()),
-                )
-            })
-            .collect();
-        primitive_files.sort_by(|left, right| left.1.path.cmp(&right.1.path));
-        primitive_files
-    }
-
-    fn referenced_lucid_primitives(
-        &self,
-        primitive_files: &[(FileId, Arc<CachedPrimitiveStubFile>)],
-    ) -> HashSet<String> {
-        let mut referenced = HashSet::new();
-        if primitive_files.is_empty() {
-            return referenced;
-        }
-        let has_primitive = |name: &str| {
-            primitive_files
-                .iter()
-                .any(|(_, stub)| stub.index.modules.contains_key(name))
-        };
-        if let Some(top) = self.effective_top()
-            && has_primitive(top)
-        {
-            referenced.insert(top.to_owned());
-        }
-        for file in self
-            .files
-            .values()
-            .filter(|file| file.language == Language::Lucid && file.role != FileRole::Primitive)
-        {
-            let parsed = parse_file(&self.db, file.source);
-            for instance in parsed
-                .syntax_node()
-                .descendants()
-                .filter_map(lucid_syntax::ast::ModuleInst::cast)
-            {
-                if let Some(name) = instance.module_name() {
-                    let text = name.text();
-                    if has_primitive(&text) {
-                        referenced.insert(text);
-                    }
-                }
-            }
-        }
-        referenced
-    }
-
-    pub(crate) fn refresh_sv_analysis(&mut self) {
-        let sv_up_to_date = self.cached_sv_input_revision == Some(self.sv_input_revision);
-        let lucid_up_to_date =
-            self.cached_lucid_primitives_revision == Some(self.lucid_input_revision);
-        if sv_up_to_date && lucid_up_to_date {
-            return;
-        }
-
-        let primitive_files = self.collect_primitive_files();
-        let lucid_refs = self.referenced_lucid_primitives(&primitive_files);
-
-        if sv_up_to_date {
-            let mut missing: Vec<String> = lucid_refs
-                .iter()
-                .filter(|name| !self.cached_loaded_primitives.contains(name.as_str()))
-                .cloned()
-                .collect();
-            self.cached_lucid_primitives_revision = Some(self.lucid_input_revision);
-            if missing.is_empty() {
-                return;
-            }
-            missing.sort();
-            append_referenced_primitives(&mut self.cached_sv_analysis, &primitive_files, &missing);
-            self.cached_loaded_primitives.extend(missing);
-            self.sv_analysis_revision = self.sv_analysis_revision.wrapping_add(1);
-            return;
-        }
-
-        let testbench_ids: HashSet<FileId> = self
-            .files
-            .values()
-            .filter(|file| file.role == FileRole::Test)
-            .map(|file| file.id)
-            .collect();
-        let headers = self.sv_sources(Language::SystemVerilogHeader);
-        let mut user_sources: Vec<SvSource> = Vec::new();
-        for file in self.files.values().filter(|file| {
-            file.language == Language::SystemVerilog && file.role != FileRole::Primitive
-        }) {
-            user_sources.push(SvSource {
-                file: file.id,
-                path: file.path.clone(),
-                text: file.text.clone(),
-            });
-        }
-        let primitive_ids: HashSet<FileId> = primitive_files.iter().map(|(id, _)| *id).collect();
-        let mut loaded_primitives = HashSet::new();
-
-        self.cached_sv_analysis = if primitive_files.is_empty() {
-            if user_sources.is_empty() && headers.is_empty() {
-                SvAnalysis::default()
-            } else {
-                analyze(
-                    &user_sources,
-                    &headers,
-                    &SvOptions {
-                        lint: self.lint,
-                        testbench_files: testbench_ids,
-                        ..SvOptions::default()
-                    },
-                )
-            }
-        } else if user_sources.is_empty() && headers.is_empty() {
-            let mut analysis = SvAnalysis::default();
-            let mut names: Vec<String> = lucid_refs.into_iter().collect();
-            names.sort();
-            append_referenced_primitives(&mut analysis, &primitive_files, &names);
-            append_unindexed_primitives(&mut analysis, &primitive_files);
-            loaded_primitives.extend(names);
-            analysis
-        } else {
-            let user_analysis = analyze(
-                &user_sources,
-                &headers,
-                &SvOptions {
-                    lint: self.lint,
-                    testbench_files: testbench_ids.clone(),
-                    ..SvOptions::default()
-                },
-            );
-            let sv_referenced: HashSet<String> = user_analysis
-                .occurrences
-                .iter()
-                .filter_map(|occurrence| match &occurrence.key {
-                    SvSymbolKey::Module(name)
-                        if primitive_files
-                            .iter()
-                            .any(|(_, stub)| stub.index.modules.contains_key(name.as_str())) =>
-                    {
-                        Some(name.clone())
-                    }
-                    _ => None,
-                })
-                .collect();
-            let mut all_names: Vec<String> = sv_referenced
-                .iter()
-                .chain(&lucid_refs)
-                .cloned()
-                .collect::<HashSet<_>>()
-                .into_iter()
-                .collect();
-            all_names.sort();
-
-            let has_unindexed = primitive_files
-                .iter()
-                .any(|(_, stub)| stub.index.modules.is_empty() && !stub.text.trim().is_empty());
-
-            let mut result = if sv_referenced.is_empty() && !has_unindexed {
-                user_analysis
-            } else if !has_unindexed {
-                let sv_ref_strs: HashSet<&str> = sv_referenced.iter().map(String::as_str).collect();
-                let sliced = slice_primitive_files(&primitive_files, &sv_ref_strs);
-                let mut combined_sources = user_sources;
-                combined_sources.extend(sliced);
-                let mut combined = analyze(
-                    &combined_sources,
-                    &headers,
-                    &SvOptions {
-                        lint: self.lint,
-                        known_modules: Vec::new(),
-                        skip_diagnostics_files: primitive_ids.clone(),
-                        testbench_files: testbench_ids,
-                    },
-                );
-                combined
-                    .modules
-                    .retain(|module| !primitive_ids.contains(&module.file));
-                combined
-                    .occurrences
-                    .retain(|occurrence| !primitive_ids.contains(&occurrence.file));
-                combined
-            } else {
-                let mut all_sources = user_sources;
-                all_sources.extend(primitive_files.iter().map(|(file, stub)| SvSource {
-                    file: *file,
-                    path: stub.path.clone(),
-                    text: stub.text.clone(),
-                }));
-                let mut combined = analyze(
-                    &all_sources,
-                    &headers,
-                    &SvOptions {
-                        lint: self.lint,
-                        known_modules: Vec::new(),
-                        skip_diagnostics_files: primitive_ids.clone(),
-                        testbench_files: testbench_ids,
-                    },
-                );
-                combined
-                    .modules
-                    .retain(|module| !primitive_ids.contains(&module.file));
-                combined
-                    .occurrences
-                    .retain(|occurrence| !primitive_ids.contains(&occurrence.file));
-                append_unindexed_primitives(&mut combined, &primitive_files);
-                combined
-            };
-            append_referenced_primitives(&mut result, &primitive_files, &all_names);
-            loaded_primitives.extend(all_names);
-            result
-        };
-        self.cached_loaded_primitives = loaded_primitives;
-        self.cached_sv_input_revision = Some(self.sv_input_revision);
-        self.cached_lucid_primitives_revision = Some(self.lucid_input_revision);
-        self.sv_analysis_revision = self.sv_analysis_revision.wrapping_add(1);
     }
 
     pub(crate) fn apply_effective_top(&mut self) {
@@ -1168,13 +1130,21 @@ impl Workspace {
     }
 
     pub fn definition(&mut self, file: FileId, offset: TextSize) -> Option<SymbolOccurrence> {
-        let occurrences = self.ensure_symbols();
-        let key = occurrences
-            .iter()
-            .find(|occurrence| occurrence.file == file && occurrence.range.contains(offset))?
-            .key
-            .clone();
-        occurrences
+        let key = {
+            let occurrences = self.ensure_symbols();
+            find_occurrence_at(occurrences, file, offset)?.key.clone()
+        };
+        if let crate::SymbolKey::Include(target_file) = key {
+            let target = self.file(target_file)?;
+            return Some(SymbolOccurrence {
+                file: target_file,
+                range: TextRange::empty(TextSize::from(0)),
+                key,
+                decl: true,
+                language: target.language,
+            });
+        }
+        self.ensure_symbols()
             .iter()
             .find(|occurrence| occurrence.key == key && occurrence.decl)
             .cloned()
@@ -1191,6 +1161,12 @@ impl Workspace {
                 return Err("no renameable symbol at this position".to_owned());
             };
             let key = target.key.clone();
+            if matches!(key, crate::SymbolKey::Include(_)) {
+                return Err("include directives cannot be renamed".to_owned());
+            }
+            if matches!(key, crate::SymbolKey::SvMacro(_, _)) {
+                return Err("preprocessor macros cannot be renamed".to_owned());
+            }
             let target_range = target.range;
             let matching: Vec<SymbolOccurrence> = occurrences
                 .iter()
@@ -1241,13 +1217,19 @@ impl Workspace {
     fn rename_kind_label(&self, key: &crate::SymbolKey) -> &'static str {
         match key {
             crate::SymbolKey::Module(_) => "module",
+            crate::SymbolKey::Package(_) => "package",
+            crate::SymbolKey::Interface(_) => "interface",
+            crate::SymbolKey::Class(_, _) => "class",
             crate::SymbolKey::Port(_, _) => "port",
             crate::SymbolKey::Param(_, _) => "parameter",
             crate::SymbolKey::Global(_, _) => "global symbol",
             crate::SymbolKey::GlobalEnumVariant(_, _, _) => "enum variant",
             crate::SymbolKey::LocalStructMember(_, _)
-            | crate::SymbolKey::GlobalStructMember(_, _, _) => "struct member",
-            crate::SymbolKey::SvLocal(_, _) => "signal",
+            | crate::SymbolKey::GlobalStructMember(_, _, _)
+            | crate::SymbolKey::SvField(_, _) => "struct member",
+            crate::SymbolKey::SvLocal(_, _, kind) => kind.label(),
+            crate::SymbolKey::SvMacro(_, _) => "macro",
+            crate::SymbolKey::Include(_) => "header",
             crate::SymbolKey::LucidLocal(decl_file, decl_range) => {
                 self.lucid_local_kind_label(*decl_file, *decl_range)
             }
@@ -1292,6 +1274,12 @@ impl Workspace {
             return Err("no renameable symbol at this position".to_owned());
         };
         let key = target.key.clone();
+        if matches!(key, crate::SymbolKey::Include(_)) {
+            return Err("include directives cannot be renamed".to_owned());
+        }
+        if matches!(key, crate::SymbolKey::SvMacro(_, _)) {
+            return Err("preprocessor macros cannot be renamed".to_owned());
+        }
         let occurrences: Vec<_> = occurrences
             .iter()
             .filter(|occurrence| occurrence.key == key)
@@ -1327,13 +1315,25 @@ impl Workspace {
     }
 
     pub fn format(&self, file: FileId) -> Result<String, String> {
+        self.format_with_options(file, None)
+    }
+
+    pub fn format_with_options(
+        &self,
+        file: FileId,
+        sv_options: Option<SvFormatOptions>,
+    ) -> Result<String, String> {
         let source = self
             .file(file)
             .ok_or_else(|| "file is not in this workspace".to_owned())?;
         match source.language {
             Language::Lucid => Ok(format_lucid(&source.text)),
             Language::SystemVerilog | Language::SystemVerilogHeader => {
-                sv_adapter::format(&source.path, &source.text)
+                sv_adapter::format_with_options(
+                    &source.path,
+                    &source.text,
+                    sv_options.unwrap_or_default(),
+                )
             }
             Language::Acf => Ok(acf_syntax::format::format(&source.text)),
             Language::Python => {
@@ -1346,79 +1346,6 @@ impl Workspace {
             Language::Alp => Err("Alchitry project files are read-only JSON".to_owned()),
             Language::Xci => Err("Vivado IP core files are read-only".to_owned()),
         }
-    }
-
-    fn sv_sources(&self, language: Language) -> Vec<SvSource> {
-        self.files
-            .values()
-            .filter(|file| file.language == language)
-            .map(|file| SvSource {
-                file: file.id,
-                path: file.path.clone(),
-                text: file.text.clone(),
-            })
-            .collect()
-    }
-
-    pub(crate) fn sync_primitive_stubs(&mut self) {
-        let family = self.board.map(Board::family);
-        let stubs = self.component_library.primitive_stubs(family);
-        let desired_paths: HashSet<_> = stubs
-            .iter()
-            .map(|component| PathBuf::from(&component.path))
-            .collect();
-        let obsolete: Vec<_> = self
-            .files
-            .values()
-            .filter(|file| file.role == FileRole::Primitive && !desired_paths.contains(&file.path))
-            .map(|file| file.path.clone())
-            .collect();
-        for path in obsolete {
-            self.remove_file(path);
-        }
-        for stub in stubs {
-            self.upsert_file(stub.path, stub.text, FileRole::Primitive)
-                .expect("embedded primitive stubs use supported source extensions");
-        }
-    }
-
-    pub(crate) fn sync_external_modules(&mut self) -> Vec<ExternalModule> {
-        if self.synced_externals_revision == Some(self.sv_analysis_revision) {
-            return self.cached_externals.clone();
-        }
-        let mut modules = self.cached_sv_analysis.modules.clone();
-        modules.sort_by(|left, right| {
-            left.name
-                .cmp(&right.name)
-                .then_with(|| left.file.cmp(&right.file))
-                .then_with(|| left.name_range.start().cmp(&right.name_range.start()))
-        });
-        let mut seen = HashSet::new();
-        let externals: Vec<ExternalModule> = modules
-            .into_iter()
-            .filter(|module| seen.insert(module.name.clone()))
-            .map(|module| {
-                let interface = module_interface(&module);
-                let location = Some((module.file, module.name_range));
-                let external = if let Some(external) = self.external_modules.get(&module.name) {
-                    *external
-                } else {
-                    let external = ExternalModule::new(&self.db, interface.clone(), location);
-                    self.external_modules.insert(module.name.clone(), external);
-                    external
-                };
-                if external.interface(&self.db) != &interface {
-                    external.set_interface(&mut self.db).to(interface);
-                }
-                if external.location(&self.db) != location {
-                    external.set_location(&mut self.db).to(location);
-                }
-                external
-            })
-            .collect();
-        self.cached_externals = externals.clone();
-        self.synced_externals_revision = Some(self.sv_analysis_revision);
-        externals
     }
 
     pub(crate) fn sync_lucid_file_lists(&mut self) {
@@ -1500,396 +1427,63 @@ const fn is_sv_language(language: Language) -> bool {
     )
 }
 
-fn module_interface(module: &SvModule) -> ModuleInterface {
-    ModuleInterface {
-        name: module.name.clone(),
-        params: module
-            .params
-            .iter()
-            .filter(|parameter| !parameter.local)
-            .map(|parameter| ParamInfo {
-                name: parameter.name.clone(),
-                default: parameter.default.as_ref().map(|value| {
-                    Value::Bits(BitList::new(
-                        value
-                            .bits
-                            .iter()
-                            .map(|bit| if *bit { Bit::B1 } else { Bit::B0 })
-                            .collect(),
-                        value.signed,
-                    ))
-                }),
-                has_constraint: false,
-            })
-            .collect(),
-        ports: module
-            .ports
-            .iter()
-            .map(|port| PortInfo {
-                name: port.name.clone(),
-                direction: match port.direction {
-                    SvDirection::Input => Direction::Input,
-                    SvDirection::Output => Direction::Output,
-                    SvDirection::InOut => Direction::InOut,
-                },
-                signed: port.signed,
-                width: if port.param_dependent {
-                    unknown_width(&port.ty)
-                } else {
-                    concrete_width(&port.ty)
-                },
-                sv_dims: port.param_dependent.then(|| port.dims.clone()),
-            })
-            .collect(),
-    }
-}
-
-fn concrete_width(ty: &SvType) -> Width {
-    match ty {
-        SvType::Bits(width) => Width::Bits(*width),
-        SvType::Array(size, element) => Width::Array(*size, Box::new(concrete_width(element))),
-        SvType::Unknown => Width::Unknown,
-    }
-}
-
-fn unknown_width(ty: &SvType) -> Width {
-    match ty {
-        SvType::Bits(_) | SvType::Unknown => Width::UnknownBits,
-        SvType::Array(_, element) => Width::UnknownArray(Box::new(concrete_width(element))),
-    }
-}
-
-pub(crate) fn sv_bits_to_lucid_param(value: &SvBits) -> Value {
-    let raw = BitList::new(
-        value
-            .bits
-            .iter()
-            .map(|bit| if *bit { Bit::B1 } else { Bit::B0 })
-            .collect(),
-        value.signed,
-    );
-    // SystemVerilog unsized integer literals (e.g. `#(.SIZE(16))`) elaborate as
-    // 32-bit signed `int`. Narrow them to Lucid's minimum-bit literal width so
-    // concatenations and widths inside Lucid behave like native Lucid literals.
-    if value.bits.len() == 32
-        && value.signed
-        && let Some(int) = raw.to_bigint(true)
-    {
-        let width = BitList::minimum_bits(&int);
-        let signed = value.bits.last().copied().unwrap_or(false);
-        return Value::Bits(BitList::from_bigint(&int, width, signed));
-    }
-    Value::Bits(raw)
-}
-
-pub(crate) fn lucid_value_to_sv_literal(value: &Value) -> Option<String> {
-    match value {
-        Value::Bits(bits) => {
-            if bits.bits.is_empty() {
-                return None;
-            }
-            let digits = bits
-                .bits
-                .iter()
-                .rev()
-                .map(|bit| bit.as_char())
-                .collect::<String>();
-            Some(format!(
-                "{}'{}b{digits}",
-                bits.width(),
-                if bits.signed { "s" } else { "" }
-            ))
-        }
-        Value::Array(values) => Some(format!(
-            "{{{}}}",
-            values
-                .iter()
-                .rev()
-                .map(lucid_value_to_sv_literal)
-                .collect::<Option<Vec<_>>>()?
-                .join(", ")
-        )),
-        _ => None,
-    }
-}
-
-struct PrimitiveStubIndex {
-    preamble: Range<usize>,
-    modules: HashMap<String, Range<usize>>,
-}
-
-struct CachedPrimitiveStubFile {
-    path: PathBuf,
-    text: String,
-    index: PrimitiveStubIndex,
-    parsed_modules: Mutex<HashMap<String, Arc<SvAnalysis>>>,
-    full_analysis: OnceLock<Arc<SvAnalysis>>,
-}
-
-impl CachedPrimitiveStubFile {
-    fn module_analysis(&self, name: &str) -> Option<Arc<SvAnalysis>> {
-        if let Some(existing) = self
-            .parsed_modules
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(name)
-            .cloned()
-        {
-            return Some(existing);
-        }
-        let range = self.index.modules.get(name)?;
-        let mut snippet = String::with_capacity(self.index.preamble.len() + 1 + range.len());
-        snippet.push_str(&self.text[self.index.preamble.clone()]);
-        snippet.push('\n');
-        let snippet_module_start = snippet.len();
-        snippet.push_str(&self.text[range.clone()]);
-
-        let canonical = SvSource {
-            file: FileId(0),
-            path: self.path.clone(),
-            text: snippet,
-        };
-        let mut analysis = analyze(
-            &[canonical],
-            &[],
-            &SvOptions {
-                lint: false,
-                known_modules: Vec::new(),
-                skip_diagnostics_files: HashSet::from([FileId(0)]),
-                testbench_files: HashSet::new(),
-            },
-        );
-        for module in &mut analysis.modules {
-            module.name_range =
-                shift_text_range(module.name_range, snippet_module_start, range.start);
-        }
-        for occurrence in &mut analysis.occurrences {
-            occurrence.range =
-                shift_text_range(occurrence.range, snippet_module_start, range.start);
-            if let SvSymbolKey::Local(_, local_range) = &mut occurrence.key {
-                *local_range = shift_text_range(*local_range, snippet_module_start, range.start);
-            }
-        }
-        let arc = Arc::new(analysis);
-        let mut guard = self
-            .parsed_modules
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Some(Arc::clone(
-            guard
-                .entry(name.to_owned())
-                .or_insert_with(|| Arc::clone(&arc)),
-        ))
-    }
-
-    fn full_analysis(&self) -> Arc<SvAnalysis> {
-        Arc::clone(self.full_analysis.get_or_init(|| {
-            let canonical = SvSource {
-                file: FileId(0),
-                path: self.path.clone(),
-                text: self.text.clone(),
-            };
-            Arc::new(analyze(
-                &[canonical],
-                &[],
-                &SvOptions {
-                    lint: false,
-                    known_modules: Vec::new(),
-                    skip_diagnostics_files: HashSet::from([FileId(0)]),
-                    testbench_files: HashSet::new(),
-                },
-            ))
-        }))
-    }
-}
-
-fn shift_text_range(
-    range: TextRange,
-    snippet_module_start: usize,
-    orig_module_start: usize,
-) -> TextRange {
-    let start = u32::from(range.start()) as usize;
-    let end = u32::from(range.end()) as usize;
-    if start < snippet_module_start {
-        return range;
-    }
-    let new_start = orig_module_start + (start - snippet_module_start);
-    let new_end = orig_module_start + (end - snippet_module_start);
-    TextRange::new(
-        TextSize::from(new_start as u32),
-        TextSize::from(new_end as u32),
-    )
-}
-
-/// Warms the process-wide primitive stub index cache for the bundled FPGA
-/// families. Safe to call from a background thread at startup.
-pub fn warm_primitive_sv_cache() {
-    let library = ComponentLibrary::default();
-    for family in [FpgaFamily::Artix7, FpgaFamily::Ice40] {
-        for stub in library.primitive_stubs(Some(family)) {
-            let _ = cached_primitive_stub_file(Path::new(&stub.path), stub.text.as_str());
-        }
-    }
-}
-
-fn index_primitive_stub(text: &str) -> PrimitiveStubIndex {
-    let mut preamble_end = 0usize;
-    let mut saw_first_module = false;
-    let mut current: Option<(String, usize)> = None;
-    let mut modules = HashMap::new();
-    let mut offset = 0usize;
-
-    for raw_line in text.split_inclusive('\n') {
-        let line_start = offset;
-        offset += raw_line.len();
-        let line = raw_line.trim_end_matches(['\r', '\n']);
-
-        if current.is_none() {
-            if let Some(rest) = line.strip_prefix("module ") {
-                let trimmed = rest.trim_start();
-                let name_len = trimmed
-                    .bytes()
-                    .take_while(|byte| {
-                        byte.is_ascii_alphanumeric() || *byte == b'_' || *byte == b'$'
-                    })
-                    .count();
-                if name_len > 0 {
-                    if !saw_first_module {
-                        preamble_end = line_start;
-                        saw_first_module = true;
-                    }
-                    let name = trimmed[..name_len].to_owned();
-                    current = Some((name, line_start));
-                }
-            }
-        } else if line.trim() == "endmodule"
-            && let Some((name, start)) = current.take()
-        {
-            modules.insert(name, start..offset);
-        }
-    }
-
-    PrimitiveStubIndex {
-        preamble: 0..preamble_end,
-        modules,
-    }
-}
-
-fn cached_primitive_stub_file(path: &Path, text: &str) -> Arc<CachedPrimitiveStubFile> {
-    static CACHE: LazyLock<Mutex<Vec<Arc<CachedPrimitiveStubFile>>>> =
-        LazyLock::new(|| Mutex::new(Vec::new()));
-
-    {
-        let guard = CACHE
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(existing) = guard
-            .iter()
-            .find(|entry| entry.path.as_path() == path && entry.text.as_str() == text)
-        {
-            return Arc::clone(existing);
-        }
-    }
-
-    let entry = Arc::new(CachedPrimitiveStubFile {
-        path: path.to_path_buf(),
-        text: text.to_owned(),
-        index: index_primitive_stub(text),
-        parsed_modules: Mutex::new(HashMap::new()),
-        full_analysis: OnceLock::new(),
-    });
-
-    let mut guard = CACHE
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(existing) = guard
-        .iter()
-        .find(|item| item.path.as_path() == path && item.text.as_str() == text)
-    {
-        return Arc::clone(existing);
-    }
-    guard.push(Arc::clone(&entry));
-    entry
-}
-
-fn slice_primitive_files(
-    primitive_files: &[(FileId, Arc<CachedPrimitiveStubFile>)],
-    referenced: &HashSet<&str>,
-) -> Vec<SvSource> {
-    let mut sliced = Vec::new();
-    for (file, stub) in primitive_files {
-        let mut ranges: Vec<Range<usize>> = Vec::new();
-        for &name in referenced {
-            if let Some(range) = stub.index.modules.get(name) {
-                ranges.push(range.clone());
-            }
-        }
-        if ranges.is_empty() {
-            continue;
-        }
-        ranges.sort_by_key(|range| range.start);
-        let capacity =
-            stub.index.preamble.len() + ranges.iter().map(|range| range.len() + 1).sum::<usize>();
-        let mut snippet = String::with_capacity(capacity);
-        snippet.push_str(&stub.text[stub.index.preamble.clone()]);
-        for range in ranges {
-            snippet.push('\n');
-            snippet.push_str(&stub.text[range]);
-        }
-        sliced.push(SvSource {
-            file: *file,
-            path: stub.path.clone(),
-            text: snippet,
-        });
-    }
-    sliced
-}
-
-fn append_remapped_single_file(target: &mut SvAnalysis, analysis: &SvAnalysis, file_id: FileId) {
-    for module in &analysis.modules {
-        let mut remapped = module.clone();
-        remapped.file = file_id;
-        target.modules.push(remapped);
-    }
-    for occurrence in &analysis.occurrences {
-        let mut remapped = occurrence.clone();
-        remapped.file = file_id;
-        if let SvSymbolKey::Local(file, _) = &mut remapped.key {
-            *file = file_id;
-        }
-        target.occurrences.push(remapped);
-    }
-}
-
-fn append_referenced_primitives(
-    target: &mut SvAnalysis,
-    primitive_files: &[(FileId, Arc<CachedPrimitiveStubFile>)],
-    names: &[String],
-) {
-    for name in names {
-        for (file_id, stub) in primitive_files {
-            if let Some(analysis) = stub.module_analysis(name) {
-                append_remapped_single_file(target, &analysis, *file_id);
-            }
-        }
-    }
-}
-
-fn append_unindexed_primitives(
-    target: &mut SvAnalysis,
-    primitive_files: &[(FileId, Arc<CachedPrimitiveStubFile>)],
-) {
-    for (file_id, stub) in primitive_files {
-        if stub.index.modules.is_empty() && !stub.text.trim().is_empty() {
-            let analysis = stub.full_analysis();
-            append_remapped_single_file(target, &analysis, *file_id);
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{FileRole, Language, Workspace};
+
+    #[test]
+    fn hls_clock_period_falls_back_to_native_xdc_and_sdc_constraints() {
+        let mut ws = Workspace::new_empty();
+        ws.set_board(Some(super::Board::Au));
+        ws.upsert_file(
+            "constraint/clocks.xdc",
+            "create_clock -name sys_clk -period 12.5 [get_ports {clk}]\n\
+             create_clock -name fast_clk -period 8.0 [get_ports {clk_fast}]\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        assert_eq!(ws.hls_clock_period_ns(), Some(8.0));
+
+        // ACF clock takes precedence when present.
+        ws.upsert_file(
+            "constraint/board.acf",
+            "STANDARD(LVCMOS33) {\n    pin clk CLOCK FREQUENCY(100MHz)\n}\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        assert_eq!(ws.hls_clock_period_ns(), Some(10.0));
+    }
+
+    #[test]
+    fn sv_timing_name_map_resolves_subdirectory_source_includes() {
+        let mut ws = Workspace::new_empty();
+        ws.upsert_file(
+            "source/inc/defs.svh",
+            "`define DATA_W 12\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.upsert_file(
+            "source/rtl/top.sv",
+            "`include \"inc/defs.svh\"\nmodule top(input logic clk, output logic [`DATA_W-1:0] q);\n  always_ff @(posedge clk) q <= q + 1;\nendmodule\n",
+            FileRole::Source,
+        )
+        .unwrap();
+        ws.set_top(Some("top".to_owned()));
+
+        let mods = ws.sv_timing_name_map_modules();
+        let top = mods
+            .iter()
+            .find(|m| m.sv_module == "top")
+            .expect("top sv module");
+        let q = top
+            .signals
+            .iter()
+            .find(|s| s.sv_name == "q")
+            .expect("q signal");
+        assert_eq!(q.shape, Some(lucid_sv::SignalShape::Bits { width: 12 }));
+        assert_eq!(q.dims, vec![12]);
+    }
 
     #[test]
     fn classifies_lucid_systemverilog_and_header_paths() {
@@ -1959,7 +1553,7 @@ mod tests {
         first.set_board(Some(Board::Au));
         first.refresh_sv_analysis();
         assert!(
-            first.cached_sv_analysis.modules.is_empty(),
+            first.sv.analysis.modules.is_empty(),
             "unreferenced primitives should not be eagerly parsed"
         );
         first
@@ -1975,9 +1569,9 @@ mod tests {
             .unwrap()
             .id;
         first.refresh_sv_analysis();
-        assert_eq!(first.cached_sv_analysis.modules.len(), 1);
-        assert_eq!(first.cached_sv_analysis.modules[0].name, "OBUFDS");
-        assert_eq!(first.cached_sv_analysis.modules[0].file, first_stub_id);
+        assert_eq!(first.sv.analysis.modules.len(), 1);
+        assert_eq!(first.sv.analysis.modules[0].name, "OBUFDS");
+        assert_eq!(first.sv.analysis.modules[0].file, first_stub_id);
 
         let mut second = Workspace::new_empty();
         // Insert a Lucid file first so the primitive stub gets a different FileId.
@@ -1996,12 +1590,12 @@ mod tests {
             .id;
         assert_ne!(first_stub_id, second_stub_id);
         second.refresh_sv_analysis();
-        assert_eq!(second.cached_sv_analysis.modules.len(), 1);
-        assert_eq!(second.cached_sv_analysis.modules[0].name, "OBUFDS");
-        assert_eq!(second.cached_sv_analysis.modules[0].file, second_stub_id);
+        assert_eq!(second.sv.analysis.modules.len(), 1);
+        assert_eq!(second.sv.analysis.modules[0].name, "OBUFDS");
+        assert_eq!(second.sv.analysis.modules[0].file, second_stub_id);
         assert_eq!(
-            second.cached_sv_analysis.modules[0].name_range,
-            first.cached_sv_analysis.modules[0].name_range
+            second.sv.analysis.modules[0].name_range,
+            first.sv.analysis.modules[0].name_range
         );
     }
 
@@ -2094,7 +1688,7 @@ mod tests {
         use std::collections::HashSet;
         use sv_adapter::{SvOptions, SvSource, analyze};
 
-        super::warm_primitive_sv_cache();
+        crate::warm_primitive_sv_cache();
 
         // Compare sliced analysis against full-file analysis on iCE40 stubs (fast).
         let mut cu_ws = Workspace::new_empty();
@@ -2127,13 +1721,12 @@ mod tests {
             &[],
             &SvOptions {
                 lint: true,
-                known_modules: Vec::new(),
                 skip_diagnostics_files: primitive_ids,
-                testbench_files: HashSet::new(),
+                ..SvOptions::default()
             },
         );
 
-        let sliced = &cu_ws.cached_sv_analysis;
+        let sliced = &cu_ws.sv.analysis;
         assert_eq!(sliced.diagnostics, full.diagnostics);
         assert!(
             sliced
@@ -2186,7 +1779,8 @@ mod tests {
             .find(|file| file.role == FileRole::Primitive)
             .unwrap();
         let obufds = au_ws
-            .cached_sv_analysis
+            .sv
+            .analysis
             .modules
             .iter()
             .find(|m| m.name == "OBUFDS")
@@ -2195,17 +1789,126 @@ mod tests {
         assert_eq!(&au_stub.text[range], "OBUFDS");
         assert!(
             au_ws
-                .cached_sv_analysis
+                .sv
+                .analysis
                 .diagnostics
                 .iter()
                 .any(|diag| diag.file == au_sv && diag.message.contains("NO_SUCH_PORT"))
         );
         assert!(
             au_ws
-                .cached_sv_analysis
+                .sv
+                .analysis
                 .diagnostics
                 .iter()
                 .all(|diag| diag.code != "unknown-definition")
         );
+    }
+
+    #[test]
+    fn sv_completion_and_hover_reuse_per_revision_caches_across_multi_file_workspace() {
+        let mut ws = Workspace::new_empty();
+        // Populate 8 background package/interface files plus an active top module.
+        for idx in 0..8 {
+            let pkg_src = format!(
+                "package util_pkg_{idx};\n    localparam int CONST_{idx} = {idx};\nendpackage\n"
+            );
+            ws.upsert_file(
+                format!("source/util_pkg_{idx}.sv"),
+                pkg_src,
+                FileRole::Source,
+            )
+            .unwrap();
+        }
+        let top_v1 = r#"module top #(parameter int W = 8) (
+    input logic clk,
+    output logic [W-1:0] out_bus
+);
+    logic [W-1:0] alpha_sig;
+    logic signed [15:0] beta_sig;
+    assign out_bus = alpha_sig + beta_sig[W-1:0];
+endmodule
+"#;
+        let top_file = ws
+            .upsert_file("source/top.sv", top_v1, FileRole::Source)
+            .unwrap();
+
+        // 1. First completion populates the incremental index (all 9 files missed once).
+        let pos_pkg = top_v1.find("alpha_sig").unwrap() + 3;
+        let _ = ws.completions(top_file, text_size::TextSize::from(pos_pkg as u32));
+        let (hits_1, misses_1) = ws.sv.completion_index.stats();
+        assert_eq!(hits_1, 0);
+        assert_eq!(misses_1, 9);
+
+        // 2. Repeated completions at the same revision must not re-sync or re-index any file.
+        for _ in 0..5 {
+            let _ = ws.completions(top_file, text_size::TextSize::from(pos_pkg as u32));
+        }
+        assert_eq!(ws.sv.completion_index.stats(), (0, 9));
+
+        // 3. Editing only top.sv must hit cache for all 8 unchanged packages and miss only top.sv!
+        let top_v2 = top_v1.replace("W = 8", "W = 12");
+        ws.upsert_file("source/top.sv", &top_v2, FileRole::Source)
+            .unwrap();
+        let pos_pkg_v2 = top_v2.find("alpha_sig").unwrap() + 3;
+        let _ = ws.completions(top_file, text_size::TextSize::from(pos_pkg_v2 as u32));
+        let (hits_2, misses_2) = ws.sv.completion_index.stats();
+        assert_eq!(hits_2, 8, "all 8 unchanged files must be cache hits");
+        assert_eq!(misses_2, 10, "only the 1 edited file should be re-indexed");
+
+        // 4. Hovering a parameter reference must build 0 elaboration sessions.
+        let param_ref_off = top_v2.rfind("W-1").unwrap();
+        let param_hover = ws
+            .hover(top_file, text_size::TextSize::from(param_ref_off as u32))
+            .expect("parameter hover");
+        assert!(param_hover.declaration.is_some());
+        assert_eq!(ws.sv.elab_session_builds, 0);
+
+        // 5. Hovering multiple net/variable references at the same revision builds ONE session total!
+        let alpha_off = top_v2.rfind("alpha_sig").unwrap();
+        let beta_off = top_v2.rfind("beta_sig").unwrap();
+        let alpha_hover = ws
+            .hover(top_file, text_size::TextSize::from(alpha_off as u32))
+            .expect("alpha_sig hover");
+        assert_eq!(
+            alpha_hover
+                .declaration
+                .as_ref()
+                .and_then(|d| d.detail.as_deref()),
+            Some("12-bit unsigned (logic)")
+        );
+        assert_eq!(ws.sv.elab_session_builds, 1);
+
+        let beta_hover = ws
+            .hover(top_file, text_size::TextSize::from(beta_off as u32))
+            .expect("beta_sig hover");
+        assert_eq!(
+            beta_hover
+                .declaration
+                .as_ref()
+                .and_then(|d| d.detail.as_deref()),
+            Some("16-bit signed (logic)")
+        );
+        assert_eq!(
+            ws.sv.elab_session_builds, 1,
+            "second variable hover must reuse cached SvElaborationSession"
+        );
+
+        // 6. Editing top.sv invalidates the cached session and picks up the new width.
+        let top_v3 = top_v2.replace("W = 12", "W = 20");
+        ws.upsert_file("source/top.sv", &top_v3, FileRole::Source)
+            .unwrap();
+        let alpha_off_v3 = top_v3.rfind("alpha_sig").unwrap();
+        let alpha_hover_v3 = ws
+            .hover(top_file, text_size::TextSize::from(alpha_off_v3 as u32))
+            .expect("alpha_sig v3 hover");
+        assert_eq!(
+            alpha_hover_v3
+                .declaration
+                .as_ref()
+                .and_then(|d| d.detail.as_deref()),
+            Some("20-bit unsigned (logic)")
+        );
+        assert_eq!(ws.sv.elab_session_builds, 2);
     }
 }

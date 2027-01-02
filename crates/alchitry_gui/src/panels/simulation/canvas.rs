@@ -456,6 +456,7 @@ impl Element for WaveformCanvas {
                     let VisibleRow::Signal {
                         signal,
                         radix,
+                        signed,
                         enum_table,
                         numeric_range,
                         ..
@@ -482,7 +483,7 @@ impl Element for WaveformCanvas {
                         signal,
                         None,
                         *radix,
-                        signal.signed,
+                        *signed,
                         enum_table.as_ref(),
                         *numeric_range,
                         viewport,

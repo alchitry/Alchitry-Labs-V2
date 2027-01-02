@@ -307,6 +307,7 @@ fn sv_interface(module: &SvModule) -> ModuleInterface {
             .filter(|param| !param.local)
             .map(|param| ParamInfo {
                 name: param.name.clone(),
+                has_default: param.has_default,
                 default: param.default.as_ref().map(|value| {
                     Value::Bits(BitList::new(
                         value
@@ -328,7 +329,9 @@ fn sv_interface(module: &SvModule) -> ModuleInterface {
                 direction: match port.direction {
                     SvDirection::Input => Direction::Input,
                     SvDirection::Output => Direction::Output,
-                    SvDirection::InOut => Direction::InOut,
+                    SvDirection::InOut | SvDirection::Ref | SvDirection::Unspecified => {
+                        Direction::InOut
+                    }
                 },
                 signed: port.signed,
                 width: if port.param_dependent {
@@ -337,6 +340,8 @@ fn sv_interface(module: &SvModule) -> ModuleInterface {
                     concrete_width(&port.ty)
                 },
                 sv_dims: port.param_dependent.then(|| port.dims.clone()),
+                sv_unpacked_dims: port.unpacked_ranges.clone(),
+                sv_dims_default_only: port.dims_depend_on_local,
             })
             .collect(),
     }
@@ -344,16 +349,18 @@ fn sv_interface(module: &SvModule) -> ModuleInterface {
 
 fn concrete_width(ty: &SvType) -> Width {
     match ty {
-        SvType::Bits(width) => Width::Bits(*width),
-        SvType::Array(size, element) => Width::Array(*size, Box::new(concrete_width(element))),
+        SvType::Bits { width, .. } | SvType::Struct { width, .. } => Width::Bits(*width),
+        SvType::Array { size, element, .. } => {
+            Width::Array(*size, Box::new(concrete_width(element)))
+        }
         SvType::Unknown => Width::Unknown,
     }
 }
 
 fn unknown_width(ty: &SvType) -> Width {
     match ty {
-        SvType::Bits(_) | SvType::Unknown => Width::UnknownBits,
-        SvType::Array(_, element) => Width::UnknownArray(Box::new(unknown_width(element))),
+        SvType::Bits { .. } | SvType::Struct { .. } | SvType::Unknown => Width::UnknownBits,
+        SvType::Array { element, .. } => Width::UnknownArray(Box::new(unknown_width(element))),
     }
 }
 
@@ -669,14 +676,18 @@ fn width_matches(
     structs: &[lucid_analysis::value::StructType],
 ) -> bool {
     match (expected, actual) {
-        (Width::Bits(expected), SvType::Bits(actual)) => expected == actual,
+        (Width::Bits(expected), SvType::Bits { width: actual, .. }) => expected == actual,
         (
             Width::Array(expected_size, expected_element),
-            SvType::Array(actual_size, actual_element),
+            SvType::Array {
+                size: actual_size,
+                element: actual_element,
+                ..
+            },
         ) => {
             expected_size == actual_size && width_matches(expected_element, actual_element, structs)
         }
-        (Width::Struct(_), SvType::Bits(_)) => {
+        (Width::Struct(_), SvType::Bits { .. } | SvType::Struct { .. }) => {
             type_width_bits(expected, structs) == sv_type_bits(actual)
         }
         (Width::Unknown | Width::UnknownBits | Width::UnknownArray(_), _) => true,
@@ -702,11 +713,7 @@ fn type_width_bits(width: &Width, structs: &[lucid_analysis::value::StructType])
 }
 
 fn sv_type_bits(ty: &SvType) -> Option<u32> {
-    match ty {
-        SvType::Bits(bits) => Some(*bits),
-        SvType::Array(length, element) => sv_type_bits(element)?.checked_mul(*length),
-        SvType::Unknown => None,
-    }
+    ty.bit_count()
 }
 
 #[test]

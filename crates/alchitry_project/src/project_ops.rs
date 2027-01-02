@@ -23,6 +23,7 @@ pub const CORES_DIR: &str = "cores";
 pub enum NewFileKind {
     Lucid,
     SystemVerilog,
+    SystemVerilogHeader,
     Acf,
     Xdc,
     Pcf,
@@ -184,6 +185,7 @@ impl NewFileKind {
         match self {
             Self::Lucid => "luc",
             Self::SystemVerilog => "sv",
+            Self::SystemVerilogHeader => "svh",
             Self::Acf => "acf",
             Self::Xdc => "xdc",
             Self::Pcf => "pcf",
@@ -195,7 +197,7 @@ impl NewFileKind {
 
     pub const fn default_folder(self) -> &'static str {
         match self {
-            Self::Lucid | Self::SystemVerilog => SOURCE_DIR,
+            Self::Lucid | Self::SystemVerilog | Self::SystemVerilogHeader => SOURCE_DIR,
             Self::Acf | Self::Xdc | Self::Pcf | Self::Sdc => CONSTRAINT_DIR,
             Self::PythonTest | Self::SystemVerilogTest => TEST_DIR,
         }
@@ -203,7 +205,7 @@ impl NewFileKind {
 
     fn list_key(self) -> &'static str {
         match self {
-            Self::Lucid | Self::SystemVerilog => "sourceFiles",
+            Self::Lucid | Self::SystemVerilog | Self::SystemVerilogHeader => "sourceFiles",
             Self::Acf | Self::Xdc | Self::Pcf | Self::Sdc => "constraintFiles",
             Self::PythonTest | Self::SystemVerilogTest => "testFiles",
         }
@@ -423,6 +425,171 @@ pub fn set_project_board(project_path: impl AsRef<Path>, board: Board) -> io::Re
     write_project_json(&project_path, &mut json)
 }
 
+/// Sets the top-level source file in a `.alp` project by relative path, file name, declared
+/// module name, or file stem, clearing `"top"` from all other source entries.
+///
+/// Returns the normalized relative path of the newly selected top source file.
+pub fn set_project_top(project_path: impl AsRef<Path>, target: &str) -> io::Result<String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Top module or source path cannot be empty.",
+        ));
+    }
+    let normalized_target = trimmed.replace('\\', "/");
+    let normalized_target = normalized_target
+        .strip_prefix("./")
+        .unwrap_or(&normalized_target);
+
+    let project_path = project_file_path(project_path.as_ref())?;
+    let project_root = project_path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Project file has no parent directory.",
+        )
+    })?;
+    let mut json = read_project_json(&project_path)?;
+    let project = project_data_mut(&mut json)?;
+    let sources = project
+        .get_mut("sourceFiles")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Project field sourceFiles must be an array.",
+            )
+        })?;
+
+    let is_header = |path: &str| {
+        Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svh") || ext.eq_ignore_ascii_case("vh"))
+    };
+
+    let mut path_matches = Vec::new();
+    let mut name_matches = Vec::new();
+    let mut stem_matches = Vec::new();
+    let mut decl_matches: Vec<(usize, String, Option<String>)> = Vec::new();
+
+    for (index, reference) in sources.iter().enumerate() {
+        let file = reference.get("file").unwrap_or(reference);
+        let Some(ref_kind) = file.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(raw_path) = file.get("path").and_then(Value::as_str) else {
+            continue;
+        };
+        let norm_path = raw_path.replace('\\', "/");
+        if norm_path == normalized_target
+            || (!normalized_target.contains('/')
+                && norm_path == format!("{SOURCE_DIR}/{normalized_target}"))
+        {
+            path_matches.push((index, norm_path, None));
+            continue;
+        }
+        let parsed = Path::new(&norm_path);
+        if parsed
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name == normalized_target)
+        {
+            name_matches.push((index, norm_path.clone(), None));
+        }
+        if !is_header(&norm_path)
+            && parsed
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| stem == normalized_target)
+        {
+            stem_matches.push((index, norm_path.clone(), None));
+        }
+        if ref_kind == "DiskFile" && !is_header(&norm_path) {
+            let disk_path = project_root.join(&norm_path);
+            if let Ok(text) = fs::read_to_string(&disk_path) {
+                let ext = parsed
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .map(str::to_ascii_lowercase);
+                let declared_names: Vec<String> = match ext.as_deref() {
+                    Some("luc") => lucid_syntax::parse(&text)
+                        .tree()
+                        .items()
+                        .filter_map(|item| match item {
+                            lucid_syntax::ast::Item::Module(m) => {
+                                m.name().map(|n| n.text().to_owned())
+                            }
+                            lucid_syntax::ast::Item::HlsModule(m) => {
+                                m.name().map(|n| n.text().to_owned())
+                            }
+                            lucid_syntax::ast::Item::Global(_) => None,
+                        })
+                        .collect(),
+                    Some("sv" | "v") => sv_adapter::extract_module_names(&disk_path, &text),
+                    _ => Vec::new(),
+                };
+                if declared_names.iter().any(|name| name == normalized_target) {
+                    let explicit_module = if declared_names.len() > 1
+                        && declared_names.first().map(String::as_str) != Some(normalized_target)
+                    {
+                        Some(normalized_target.to_owned())
+                    } else {
+                        None
+                    };
+                    decl_matches.push((index, norm_path, explicit_module));
+                }
+            }
+        }
+    }
+
+    let chosen = [path_matches, name_matches, decl_matches, stem_matches]
+        .into_iter()
+        .find(|matches| !matches.is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Source file or module '{trimmed}' was not found in project sourceFiles."),
+            )
+        })?;
+    if chosen.len() > 1 {
+        let paths: Vec<&str> = chosen.iter().map(|(_, p, _)| p.as_str()).collect();
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "Top target '{trimmed}' is ambiguous; matches {}. Specify a full project-relative path.",
+                paths.join(", ")
+            ),
+        ));
+    }
+    let (target_index, target_path, explicit_module) = chosen.into_iter().next().unwrap();
+    if is_header(&target_path) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("Header file '{target_path}' cannot be set as the top module."),
+        ));
+    }
+
+    for (index, reference) in sources.iter_mut().enumerate() {
+        if let Some(object) = reference.as_object_mut() {
+            if index == target_index {
+                object.insert("top".to_owned(), Value::Bool(true));
+            } else {
+                object.remove("top");
+            }
+        }
+    }
+
+    if let Some(module_name) = explicit_module {
+        project.insert("top".to_owned(), Value::String(module_name));
+    } else {
+        project.remove("top");
+    }
+
+    write_project_json(&project_path, &mut json)?;
+    Ok(target_path)
+}
+
 /// Persists project-level Vivado bitstream XDC overrides in the `.alp` file.
 ///
 /// `"bitstreamXdc"` is only written when the normalized XDC text differs from
@@ -491,24 +658,31 @@ pub fn sync_project_ip_cores(project_path: impl AsRef<Path>) -> io::Result<IpCor
                 .find(|path| path.file_name().and_then(|file| file.to_str()) == Some(&expected_xci))
                 .or_else(|| {
                     files.iter().find(|path| {
-                        path.extension().and_then(|extension| extension.to_str()) == Some("xci")
+                        path.extension()
+                            .and_then(|extension| extension.to_str())
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("xci"))
                     })
                 });
             let Some(xci) = xci else {
                 scan.missing_xci.push(name);
                 continue;
             };
-            let expected_stub = format!("{name}_stub.v");
+            let expected_stub_sv = format!("{name}_stub.sv");
+            let expected_stub_v = format!("{name}_stub.v");
             let stub = files
                 .iter()
                 .find(|path| {
-                    path.file_name().and_then(|file| file.to_str()) == Some(&expected_stub)
+                    path.file_name()
+                        .and_then(|file| file.to_str())
+                        .is_some_and(|file| file == expected_stub_sv || file == expected_stub_v)
                 })
                 .or_else(|| {
                     files.iter().find(|path| {
                         path.file_name()
                             .and_then(|file| file.to_str())
-                            .is_some_and(|file| file.ends_with("_stub.v"))
+                            .is_some_and(|file| {
+                                file.ends_with("_stub.sv") || file.ends_with("_stub.v")
+                            })
                     })
                 });
             let relative_path = |path: &Path| -> io::Result<String> {
@@ -585,8 +759,12 @@ fn normalize_component_path(path: &str) -> io::Result<String> {
             .components()
             .any(|component| !matches!(component, Component::Normal(_)))
         || !matches!(
-            parsed.extension().and_then(|extension| extension.to_str()),
-            Some("luc" | "v" | "sv" | "acf" | "xdc" | "pcf" | "sdc")
+            parsed
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .map(str::to_ascii_lowercase)
+                .as_deref(),
+            Some("luc" | "v" | "sv" | "svh" | "vh" | "acf" | "xdc" | "pcf" | "sdc")
         )
     {
         return Err(io::Error::new(
@@ -1972,7 +2150,9 @@ fn validate_relative_file_path(path: &Path, kind: NewFileKind) -> io::Result<Pat
         || (matches!(
             kind,
             NewFileKind::SystemVerilog | NewFileKind::SystemVerilogTest
-        ) && extension.is_some_and(|extension| extension.eq_ignore_ascii_case("v")));
+        ) && extension.is_some_and(|extension| extension.eq_ignore_ascii_case("v")))
+        || (kind == NewFileKind::SystemVerilogHeader
+            && extension.is_some_and(|extension| extension.eq_ignore_ascii_case("vh")));
     if value.is_empty()
         || (!cfg!(windows) && value.contains('\\'))
         || value.contains(':')
@@ -2017,7 +2197,11 @@ fn project_file_path(path: &Path) -> io::Result<PathBuf> {
             format!("Project path {} is not a regular file.", path.display()),
         ));
     }
-    if path.extension().and_then(|extension| extension.to_str()) != Some("alp") {
+    if !path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("alp"))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Project file must have the .alp extension.",
@@ -2615,9 +2799,13 @@ fn validate_rename_file_name(new_name: &str, old_relative: &Path) -> io::Result<
         .unwrap_or_default();
     let (stem, extension) = match trimmed.rsplit_once('.') {
         Some((stem, supplied)) if !supplied.is_empty() => {
-            let compatible = supplied.eq_ignore_ascii_case(old_ext)
-                || (matches!(old_ext.to_ascii_lowercase().as_str(), "sv" | "v")
-                    && matches!(supplied.to_ascii_lowercase().as_str(), "sv" | "v"));
+            let old_lower = old_ext.to_ascii_lowercase();
+            let supplied_lower = supplied.to_ascii_lowercase();
+            let compatible = supplied_lower == old_lower
+                || (matches!(old_lower.as_str(), "sv" | "v")
+                    && matches!(supplied_lower.as_str(), "sv" | "v"))
+                || (matches!(old_lower.as_str(), "svh" | "vh")
+                    && matches!(supplied_lower.as_str(), "svh" | "vh"));
             if !compatible {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2804,6 +2992,7 @@ fn component_file_kind(file_name: &str) -> io::Result<NewFileKind> {
     {
         Some("luc") => Ok(NewFileKind::Lucid),
         Some("sv" | "v") => Ok(NewFileKind::SystemVerilog),
+        Some("svh" | "vh") => Ok(NewFileKind::SystemVerilogHeader),
         Some("acf") => Ok(NewFileKind::Acf),
         Some("xdc") => Ok(NewFileKind::Xdc),
         Some("pcf") => Ok(NewFileKind::Pcf),

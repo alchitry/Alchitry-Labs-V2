@@ -12,7 +12,7 @@ use std::{
 
 use alchitry_diagnostics::{Diagnostic, FileId, LineIndex, Origin, Severity};
 use alchitry_project::{
-    DesignHierarchy, FileRole, Language, PythonChecker, RenameTarget, Workspace,
+    DesignHierarchy, FileRole, Language, PythonChecker, RenameTarget, SvFormatOptions, Workspace,
     WorkspaceCodeAction, WorkspaceCompletion, WorkspaceHover, WorkspaceInlayHint,
     constraints::TopPorts,
 };
@@ -162,6 +162,7 @@ enum AnalysisRequest {
     Format {
         file: FileId,
         revision: u64,
+        sv_options: Option<SvFormatOptions>,
         reply: async_channel::Sender<Result<String, String>>,
     },
     CodeActions {
@@ -273,9 +274,19 @@ impl AnalysisController {
     }
 
     pub fn pending_name_map(&self) -> Option<alchitry_build::NameMap> {
-        self.pending_worker
-            .as_ref()
-            .map(|worker| worker.workspace.translate().name_map)
+        self.pending_worker.as_ref().map(|worker| {
+            let mut name_map = worker.workspace.translate().name_map;
+            let mut seen: std::collections::HashSet<String> = name_map
+                .all_modules()
+                .map(|m| m.sv_module.clone())
+                .collect();
+            for sv_mod in worker.workspace.sv_timing_name_map_modules() {
+                if seen.insert(sv_mod.sv_module.clone()) {
+                    name_map.sv_modules.push(sv_mod);
+                }
+            }
+            name_map
+        })
     }
 
     /// Starts the analysis worker on a dedicated GPUI scheduler session.
@@ -464,15 +475,26 @@ impl AnalysisController {
         receiver
     }
 
+    #[allow(dead_code)]
     pub fn format(
         &self,
         file: FileId,
         revision: u64,
     ) -> async_channel::Receiver<Result<String, String>> {
+        self.format_with_options(file, revision, None)
+    }
+
+    pub fn format_with_options(
+        &self,
+        file: FileId,
+        revision: u64,
+        sv_options: Option<SvFormatOptions>,
+    ) -> async_channel::Receiver<Result<String, String>> {
         let (reply, receiver) = async_channel::bounded(1);
         let _ = self.sender.send_blocking(AnalysisRequest::Format {
             file,
             revision,
+            sv_options,
             reply,
         });
         receiver
@@ -805,12 +827,13 @@ impl WorkerState {
             AnalysisRequest::Format {
                 file,
                 revision,
+                sv_options,
                 reply,
             } => {
                 if self.revisions.get(&file).copied().unwrap_or_default() != revision {
                     return;
                 }
-                let result = self.workspace.format(file);
+                let result = self.workspace.format_with_options(file, sv_options);
                 let _ = reply.try_send(result);
             }
             AnalysisRequest::CodeActions {

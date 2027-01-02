@@ -93,10 +93,32 @@ fn parse_command_handles_luc_acf_sv_tokens_and_syntax_errors() {
     assert!(stdout(&acf_out).contains("CLOCK"));
 
     let sv = dir.0.join("top.sv");
-    fs::write(&sv, "module top; endmodule\n").unwrap();
-    let sv_out = alchitry(&["parse", sv.to_str().unwrap()]);
+    fs::write(&sv, "module top(input logic clk); endmodule\n").unwrap();
+    let sv_out = alchitry(&["parse", sv.to_str().unwrap(), "--tokens"]);
     assert!(sv_out.status.success(), "{}", stderr(&sv_out));
-    assert!(!stdout(&sv_out).trim().is_empty());
+    let sv_text = stdout(&sv_out);
+    assert!(sv_text.contains("MODULE_KW"), "{sv_text}");
+    assert!(sv_text.contains("MODULE_DECL"), "{sv_text}");
+
+    let svh = dir.0.join("defs.svh");
+    fs::write(&svh, "`define WIDTH 8\n").unwrap();
+    let svh_out = alchitry(&["parse", svh.to_str().unwrap(), "--tokens"]);
+    assert!(svh_out.status.success(), "{}", stderr(&svh_out));
+    let svh_text = stdout(&svh_out);
+    assert!(svh_text.contains("SOURCE_FILE"), "{svh_text}");
+    assert!(!svh_text.contains("ERROR"), "{svh_text}");
+
+    let v = dir.0.join("legacy.v");
+    fs::write(&v, "module legacy(input clk); endmodule\n").unwrap();
+    let v_out = alchitry(&["parse", v.to_str().unwrap(), "--tokens"]);
+    assert!(v_out.status.success(), "{}", stderr(&v_out));
+    assert!(stdout(&v_out).contains("MODULE_KW"));
+
+    let vh = dir.0.join("legacy.vh");
+    fs::write(&vh, "`define LEGACY_W 4\n").unwrap();
+    let vh_out = alchitry(&["parse", vh.to_str().unwrap(), "--tokens"]);
+    assert!(vh_out.status.success(), "{}", stderr(&vh_out));
+    assert!(stdout(&vh_out).contains("SOURCE_FILE"));
 }
 
 #[test]

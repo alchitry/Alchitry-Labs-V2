@@ -481,6 +481,9 @@ mod tests {
             directory: PathBuf::from("/proj/build"),
             source_directory: PathBuf::from("/proj/build/source"),
             constraint_directory: PathBuf::from("/proj/build/constraint"),
+            sources: Vec::new(),
+            include_dirs: Vec::new(),
+            defines: Vec::new(),
             board: Board::Au,
             top: "top".to_owned(),
             sv_top: "top".to_owned(),
@@ -492,6 +495,7 @@ mod tests {
                 hls_reports: Vec::new(),
             },
             started_at: SystemTime::UNIX_EPOCH,
+            warnings: Vec::new(),
         };
 
         let vivado = vivado_command(Path::new("/opt/vivado"), &prepared);

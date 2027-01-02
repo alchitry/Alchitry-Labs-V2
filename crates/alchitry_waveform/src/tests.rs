@@ -118,6 +118,7 @@ fn counter_ports() -> Vec<PortShape> {
 
 fn counter_name_map() -> NameMap {
     NameMap {
+        sv_modules: Vec::new(),
         modules: vec![lucid_sv::ModuleName {
             lucid_module: "counter".to_owned(),
             lucid_file: "counter.luc".to_owned(),
@@ -132,6 +133,7 @@ fn counter_name_map() -> NameMap {
                     end: 5,
                     shape: None,
                     dims: Vec::new(),
+                    signed: false,
                 },
                 SignalName {
                     lucid_name: "ctr.d".to_owned(),
@@ -141,6 +143,7 @@ fn counter_name_map() -> NameMap {
                     end: 11,
                     shape: None,
                     dims: Vec::new(),
+                    signed: false,
                 },
             ],
             instances: Vec::new(),
@@ -1081,6 +1084,7 @@ b0101 !
 "#,
     );
     let name_map = NameMap {
+        sv_modules: Vec::new(),
         modules: vec![lucid_sv::ModuleName {
             lucid_module: "dut".to_owned(),
             lucid_file: "dut.luc".to_owned(),
@@ -1094,6 +1098,7 @@ b0101 !
                 end: 8,
                 shape: None,
                 dims: Vec::new(),
+                signed: false,
             }],
             instances: Vec::new(),
             timing_constraints: Vec::new(),
@@ -3345,4 +3350,241 @@ fn transition_range_summary_accessors_report_exact_bounds_and_flags() {
     assert!(mixed_sum.has_x());
     assert!(mixed_sum.has_z());
     assert!(mixed_sum.has_invalid_numeric());
+}
+
+#[test]
+fn sv_testbench_splits_dut_ports_and_propagates_signed_default_radix() {
+    let vcd = TempVcd::write(
+        "sv_tb_ports_signed.vcd",
+        "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var integer 32 @ loop_i $end
+$scope module u_dut $end
+$var wire 1 ! clk $end
+$var wire 8 # din $end
+$var wire 8 $ dout $end
+$var reg 8 % acc_signed $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b00000000000000000000000000000000 @
+b11111100 #
+b00000010 $
+b11111011 %
+#10
+1!
+#20
+0!
+",
+    );
+
+    let name_map = NameMap {
+        modules: Vec::new(),
+        sv_modules: vec![lucid_sv::ModuleName {
+            lucid_module: "u_dut".to_owned(),
+            lucid_file: "source/dut.sv".to_owned(),
+            sv_module: "u_dut".to_owned(),
+            sv_file: "source/dut.sv".to_owned(),
+            signals: vec![SignalName {
+                lucid_name: "acc_signed".to_owned(),
+                sv_name: "acc_signed".to_owned(),
+                kind: "Logic".to_owned(),
+                start: 0,
+                end: 10,
+                shape: None,
+                dims: vec![8],
+                signed: true,
+            }],
+            instances: Vec::new(),
+            timing_constraints: Vec::new(),
+        }],
+    };
+
+    let ports = vec![
+        PortShape {
+            lucid_name: "clk".to_owned(),
+            sv_name: "clk".to_owned(),
+            direction: "input".to_owned(),
+            signed: false,
+            bits: 1,
+            layout: Layout::Bits,
+        },
+        PortShape {
+            lucid_name: "din".to_owned(),
+            sv_name: "din".to_owned(),
+            direction: "input".to_owned(),
+            signed: true,
+            bits: 8,
+            layout: Layout::Bits,
+        },
+        PortShape {
+            lucid_name: "dout".to_owned(),
+            sv_name: "dout".to_owned(),
+            direction: "output".to_owned(),
+            signed: false,
+            bits: 8,
+            layout: Layout::Bits,
+        },
+    ];
+
+    let wave = load_waveform(
+        vcd.path(),
+        &WaveformLoadOptions {
+            style: ScopeStyle::Testbench,
+            target_module: Some("tb"),
+            ports: &ports,
+            name_map: Some(&name_map),
+            sim_time_ps_hint: 0,
+        },
+    )
+    .expect("load SV testbench VCD");
+
+    // Testbench-level `integer` variable defaults to SignedDec.
+    let tb_group = wave.groups.iter().find(|g| g.id == "top").unwrap();
+    let loop_i = tb_group
+        .signals
+        .iter()
+        .find(|s| s.name == "loop_i")
+        .unwrap();
+    assert!(loop_i.signed);
+    assert_eq!(loop_i.default_radix, ValueRadix::SignedDec);
+
+    // Matched DUT child scope is expanded and split into `Ports` and `Internal`.
+    let dut_group = wave.groups.iter().find(|g| g.id == "sub/u_dut").unwrap();
+    assert!(dut_group.default_expanded);
+    let ports_sub = dut_group
+        .subgroups
+        .iter()
+        .find(|g| g.id == "sub/u_dut/ports")
+        .expect("Ports subgroup");
+    assert!(ports_sub.default_expanded);
+    let din = ports_sub.signals.iter().find(|s| s.name == "din").unwrap();
+    assert_eq!(din.role, SignalRole::Input);
+    assert!(din.signed);
+    assert_eq!(din.default_radix, ValueRadix::SignedDec);
+    let dout = ports_sub.signals.iter().find(|s| s.name == "dout").unwrap();
+    assert_eq!(dout.role, SignalRole::Output);
+    assert!(!dout.signed);
+
+    let internal_sub = dut_group
+        .subgroups
+        .iter()
+        .find(|g| g.id == "sub/u_dut/internal")
+        .expect("Internal subgroup");
+    let acc = internal_sub
+        .signals
+        .iter()
+        .find(|s| s.name == "acc_signed")
+        .unwrap();
+    assert!(acc.signed);
+    assert_eq!(acc.default_radix, ValueRadix::SignedDec);
+}
+
+#[test]
+fn sv_testbench_preserves_parameterized_dut_port_width_without_truncation() {
+    let vcd = TempVcd::write(
+        "sv_tb_param_override.vcd",
+        "\
+$timescale 1ns $end
+$scope module tb $end
+$scope module dut $end
+$var wire 1 ! clk $end
+$var wire 16 # wide_in $end
+$var wire 16 $ pkt_out $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b1010101011001100 #
+b1111000010100101 $
+#10
+1!
+",
+    );
+
+    // Default-parameter PortShapes report 8 bits (e.g., W=8), while the testbench
+    // instantiated the DUT with W=16 so the VCD has 16-bit signals.
+    let default_ports = vec![
+        PortShape {
+            lucid_name: "clk".to_owned(),
+            sv_name: "clk".to_owned(),
+            direction: "input".to_owned(),
+            signed: false,
+            bits: 1,
+            layout: Layout::Bits,
+        },
+        PortShape {
+            lucid_name: "wide_in".to_owned(),
+            sv_name: "wide_in".to_owned(),
+            direction: "input".to_owned(),
+            signed: true,
+            bits: 8,
+            layout: Layout::Bits,
+        },
+        PortShape {
+            lucid_name: "pkt_out".to_owned(),
+            sv_name: "pkt_out".to_owned(),
+            direction: "output".to_owned(),
+            signed: false,
+            bits: 8,
+            layout: Layout::Struct {
+                members: vec![
+                    ("hi".to_owned(), 4, 4, false, Layout::Bits),
+                    ("lo".to_owned(), 0, 4, false, Layout::Bits),
+                ],
+            },
+        },
+    ];
+
+    let wave = load_waveform(
+        vcd.path(),
+        &WaveformLoadOptions {
+            style: ScopeStyle::Testbench,
+            target_module: Some("tb"),
+            ports: &default_ports,
+            name_map: None,
+            sim_time_ps_hint: 0,
+        },
+    )
+    .expect("load parameterized SV testbench VCD");
+
+    let dut_group = wave.groups.iter().find(|g| g.id == "sub/dut").unwrap();
+    let ports_sub = dut_group
+        .subgroups
+        .iter()
+        .find(|g| g.id == "sub/dut/ports")
+        .unwrap();
+
+    let wide_in = ports_sub
+        .signals
+        .iter()
+        .find(|s| s.name == "wide_in")
+        .unwrap();
+    assert_eq!(wide_in.bits, 16);
+    assert_eq!(wide_in.role, SignalRole::Input);
+    assert!(wide_in.signed);
+    assert_eq!(wide_in.default_radix, ValueRadix::SignedDec);
+    assert_eq!(
+        wide_in.value_at(0),
+        Some(SignalValueKind::bits("1010101011001100"))
+    );
+
+    let pkt_out = ports_sub
+        .signals
+        .iter()
+        .find(|s| s.name == "pkt_out")
+        .unwrap();
+    assert_eq!(pkt_out.bits, 16);
+    assert_eq!(pkt_out.role, SignalRole::Output);
+    // Layout children must be skipped when actual width differs from default layout width.
+    assert!(pkt_out.children.is_empty());
+    assert_eq!(
+        pkt_out.value_at(0),
+        Some(SignalValueKind::bits("1111000010100101"))
+    );
 }

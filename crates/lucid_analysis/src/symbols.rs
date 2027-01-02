@@ -1394,6 +1394,8 @@ mod tests {
                     signed: false,
                     width: Width::Bits(1),
                     sv_dims: None,
+                    sv_unpacked_dims: Vec::new(),
+                    sv_dims_default_only: false,
                 }],
             },
             Some((FileId(3), Default::default())),

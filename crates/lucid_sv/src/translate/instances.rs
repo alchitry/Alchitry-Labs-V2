@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use lucid_analysis::{
     ModuleRef, ModuleTypes, ParamEnv, module_types_in_with_sim, module_types_with_sim,
@@ -37,7 +37,9 @@ struct ChildPort {
     direction: lucid_analysis::Direction,
     base: String,
     dims: Vec<String>,
+    unpacked_dims: Vec<String>,
     flat_width: Option<String>,
+    sv_dims_default_only: bool,
 }
 
 enum ChildModule<'a> {
@@ -95,6 +97,49 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         }
     }
 
+    fn resolve_external_sv_override(
+        &self,
+        module: &str,
+        inst_start: u32,
+        params: &Connections,
+    ) -> Option<lucid_analysis::ModuleInterface> {
+        if self.ctx.options.external_sv_overrides.is_empty() {
+            return None;
+        }
+        // In a generic (non-monomorphized) Lucid parent, do not substitute a
+        // concrete SV interface if any parameter override references a generic
+        // parent parameter (its value is only known at instantiation time).
+        if !self.state.monomorphized
+            && !self.state.param_names.is_empty()
+            && params.iter().any(|(pname, conn)| match &conn.expr {
+                Some(expr) => expr_references_any_ident(expr, &self.state.param_names),
+                None => self.state.param_names.contains(pname),
+            })
+        {
+            return None;
+        }
+        let elem_params = self.state.external_sv_params.get(&inst_start)?;
+        if elem_params.is_empty() {
+            return None;
+        }
+        let mut resolved: Option<&lucid_analysis::ModuleInterface> = None;
+        for sv_params in elem_params {
+            if sv_params.is_empty() {
+                return None;
+            }
+            let key = (module.to_owned(), sv_params.clone());
+            let iface = self.ctx.options.external_sv_overrides.get(&key)?;
+            if let Some(prev) = resolved {
+                if prev.ports != iface.ports {
+                    return None;
+                }
+            } else {
+                resolved = Some(iface);
+            }
+        }
+        resolved.cloned()
+    }
+
     pub(super) fn instance(
         &mut self,
         sections: &mut ModuleSections,
@@ -118,7 +163,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             .then(|| self.state.child_envs.get(&(inst_start, 0)).copied())
             .flatten();
 
-        let Some(child) = self.child_module(&module, mono_env_0) else {
+        let Some(mut child) = self.child_module(&module, mono_env_0) else {
             self.unsupported(
                 instance.syntax().text_range(),
                 "Instances of unknown modules cannot be translated",
@@ -133,6 +178,13 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
             inherited_params,
             inherited_ports,
         );
+        if matches!(child, ChildModule::External(_))
+            && !params.is_empty()
+            && let Some(override_iface) =
+                self.resolve_external_sv_override(&module, inst_start, &params)
+        {
+            child = ChildModule::External(override_iface);
+        }
         let sizes = instance
             .array_sizes()
             .filter_map(|size| size.expr())
@@ -273,8 +325,28 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         let mut port_bindings = Vec::with_capacity(child_ports.len());
         for (port_idx, port) in child_ports.iter().enumerate() {
             let net = instance_port_name(&instance_name, &port.name);
-            let full_dims = if port.flat_width.is_some() {
+            let is_unpacked_external = !port.unpacked_dims.is_empty();
+            let unpacked_specs: Vec<UnpackedDimSpec> = if is_unpacked_external {
+                port.unpacked_dims
+                    .iter()
+                    .map(|dim| parse_unpacked_dim_spec(dim))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let unpacked_as_packed_dims: Vec<String> = unpacked_specs
+                .iter()
+                .map(|spec| packed_dimension(&spec.count_expr))
+                .collect();
+            let packed_dims = if port.flat_width.is_some() {
                 port.dims.iter().cloned().collect::<String>()
+            } else if is_unpacked_external {
+                array_dims
+                    .iter()
+                    .chain(unpacked_as_packed_dims.iter())
+                    .chain(port.dims.iter())
+                    .cloned()
+                    .collect::<String>()
             } else {
                 array_dims
                     .iter()
@@ -282,14 +354,87 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                     .cloned()
                     .collect::<String>()
             };
-            let net_declaration = format!("    {}{} {net};\n", port.base, spaced(&full_dims));
+            let net_declaration = format!("    {}{} {net};\n", port.base, spaced(&packed_dims));
+            let needs_net = match ports.get(&port.name) {
+                None => true,
+                Some(connection) if arrayed && connection.local => {
+                    port.direction != lucid_analysis::Direction::InOut
+                }
+                Some(_) => is_unpacked_external,
+            };
+            if needs_net
+                && matches!(child, ChildModule::External(_))
+                && !params.is_empty()
+                && port.sv_dims_default_only
+            {
+                self.unsupported(
+                    instance.syntax().text_range(),
+                    &format!(
+                        "Cannot determine SystemVerilog port '{}' width for overridden external module '{}' because it depends on a module localparam or parameter-dependent typedef",
+                        port.name, module
+                    ),
+                );
+            }
+            if is_unpacked_external && port.direction == lucid_analysis::Direction::InOut {
+                self.unsupported(
+                    instance.syntax().text_range(),
+                    &format!(
+                        "Cannot connect Lucid packed signals to unpacked SystemVerilog inout port '{}' on external module '{}'",
+                        port.name, module
+                    ),
+                );
+            }
             let binding = match ports.get(&port.name) {
                 None => {
                     sections.instance_declarations.push_str(&net_declaration);
-                    if arrayed {
-                        PortBinding::IndexedNet { net, port_idx }
+                    if is_unpacked_external {
+                        let sv_net = format!("U_{net}");
+                        let sv_packed = port.dims.iter().cloned().collect::<String>();
+                        let sv_unpacked = array_dims
+                            .iter()
+                            .chain(port.unpacked_dims.iter())
+                            .cloned()
+                            .collect::<String>();
+                        sections.instance_declarations.push_str(&format!(
+                            "    {}{} {sv_net}{};\n",
+                            port.base,
+                            spaced(&sv_packed),
+                            spaced(&sv_unpacked)
+                        ));
+                        emit_unpacked_port_bridge(
+                            sections,
+                            &net,
+                            &sv_net,
+                            port.direction,
+                            if arrayed { &counts } else { &[] },
+                            &unpacked_specs,
+                        );
+                        if arrayed {
+                            PortBinding::IndexedNet {
+                                net: sv_net,
+                                port_idx,
+                            }
+                        } else {
+                            PortBinding::Direct(sv_net)
+                        }
                     } else {
-                        PortBinding::Direct(net)
+                        if matches!(child, ChildModule::External(_))
+                            && port.direction == lucid_analysis::Direction::InOut
+                        {
+                            let driver_base = port.base.replacen("wire", "logic", 1);
+                            let driver_decl = format!(
+                                "    {driver_base}{} IO_{net};\n    assign {net} = IO_{net};\n",
+                                spaced(&packed_dims),
+                            );
+                            self.state
+                                .external_inout_nets
+                                .insert(net.clone(), driver_decl);
+                        }
+                        if arrayed {
+                            PortBinding::IndexedNet { net, port_idx }
+                        } else {
+                            PortBinding::Direct(net)
+                        }
                     }
                 }
                 Some(connection) if arrayed && connection.local => match port.direction {
@@ -346,7 +491,35 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         sections
                             .assigns
                             .push_str(&format!("    assign {net} = {value};\n"));
-                        PortBinding::IndexedNet { net, port_idx }
+                        if is_unpacked_external {
+                            let sv_net = format!("U_{net}");
+                            let sv_packed = port.dims.iter().cloned().collect::<String>();
+                            let sv_unpacked = array_dims
+                                .iter()
+                                .chain(port.unpacked_dims.iter())
+                                .cloned()
+                                .collect::<String>();
+                            sections.instance_declarations.push_str(&format!(
+                                "    {}{} {sv_net}{};\n",
+                                port.base,
+                                spaced(&sv_packed),
+                                spaced(&sv_unpacked)
+                            ));
+                            emit_unpacked_port_bridge(
+                                sections,
+                                &net,
+                                &sv_net,
+                                port.direction,
+                                &counts,
+                                &unpacked_specs,
+                            );
+                            PortBinding::IndexedNet {
+                                net: sv_net,
+                                port_idx,
+                            }
+                        } else {
+                            PortBinding::IndexedNet { net, port_idx }
+                        }
                     }
                     lucid_analysis::Direction::Output => {
                         sections.instance_declarations.push_str(&net_declaration);
@@ -355,7 +528,35 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         sections
                             .assigns
                             .push_str(&format!("    assign {target} = {net};\n"));
-                        PortBinding::IndexedNet { net, port_idx }
+                        if is_unpacked_external {
+                            let sv_net = format!("U_{net}");
+                            let sv_packed = port.dims.iter().cloned().collect::<String>();
+                            let sv_unpacked = array_dims
+                                .iter()
+                                .chain(port.unpacked_dims.iter())
+                                .cloned()
+                                .collect::<String>();
+                            sections.instance_declarations.push_str(&format!(
+                                "    {}{} {sv_net}{};\n",
+                                port.base,
+                                spaced(&sv_packed),
+                                spaced(&sv_unpacked)
+                            ));
+                            emit_unpacked_port_bridge(
+                                sections,
+                                &net,
+                                &sv_net,
+                                port.direction,
+                                &counts,
+                                &unpacked_specs,
+                            );
+                            PortBinding::IndexedNet {
+                                net: sv_net,
+                                port_idx,
+                            }
+                        } else {
+                            PortBinding::IndexedNet { net, port_idx }
+                        }
                     }
                 },
                 Some(connection) => {
@@ -377,8 +578,49 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             })
                             .unwrap_or_else(|| port.name.clone());
                         self.state.bound_inouts.insert(root_name);
+                        PortBinding::Direct(value)
+                    } else if is_unpacked_external {
+                        let single_packed: String = unpacked_as_packed_dims
+                            .iter()
+                            .chain(port.dims.iter())
+                            .cloned()
+                            .collect();
+                        let sv_net = format!("U_{net}");
+                        let sv_packed = port.dims.iter().cloned().collect::<String>();
+                        let sv_unpacked = port.unpacked_dims.iter().cloned().collect::<String>();
+                        sections.instance_declarations.push_str(&format!(
+                            "    {}{} {net};\n    {}{} {sv_net}{};\n",
+                            port.base,
+                            spaced(&single_packed),
+                            port.base,
+                            spaced(&sv_packed),
+                            spaced(&sv_unpacked),
+                        ));
+                        match port.direction {
+                            lucid_analysis::Direction::Input => {
+                                sections
+                                    .assigns
+                                    .push_str(&format!("    assign {net} = {value};\n"));
+                            }
+                            lucid_analysis::Direction::Output => {
+                                sections
+                                    .assigns
+                                    .push_str(&format!("    assign {value} = {net};\n"));
+                            }
+                            lucid_analysis::Direction::InOut => {}
+                        }
+                        emit_unpacked_port_bridge(
+                            sections,
+                            &net,
+                            &sv_net,
+                            port.direction,
+                            &[],
+                            &unpacked_specs,
+                        );
+                        PortBinding::Direct(sv_net)
+                    } else {
+                        PortBinding::Direct(value)
                     }
-                    PortBinding::Direct(value)
                 }
             };
             let port_name = match &child {
@@ -582,7 +824,9 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                             direction,
                             base,
                             dims,
+                            unpacked_dims: Vec::new(),
                             flat_width,
+                            sv_dims_default_only: false,
                         })
                     })
                     .collect()
@@ -618,7 +862,9 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                         direction: port.direction,
                         base,
                         dims,
+                        unpacked_dims: Vec::new(),
                         flat_width: None,
+                        sv_dims_default_only: false,
                     }
                 })
                 .collect(),
@@ -626,19 +872,54 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 .ports
                 .iter()
                 .map(|port| {
+                    let unpacked_count = port.sv_unpacked_dims.len();
+                    let unpacked_dims: Vec<String> = port
+                        .sv_unpacked_dims
+                        .iter()
+                        .map(|dim| replace_words(dim, rename))
+                        .collect();
+                    let fallback_packed_dims = || {
+                        let mut inner_width = &port.width;
+                        for _ in 0..unpacked_count {
+                            match inner_width {
+                                Width::Array(_, element) | Width::UnknownArray(element) => {
+                                    inner_width = element;
+                                }
+                                _ => break,
+                            }
+                        }
+                        width_dimensions(inner_width).unwrap_or_default()
+                    };
                     let dims = match &port.sv_dims {
-                        Some(dims) => dims
-                            .iter()
-                            .map(|dimension| packed_dimension(&replace_words(dimension, rename)))
-                            .collect(),
-                        None => width_dimensions(&port.width).unwrap_or_default(),
+                        Some(dims) => {
+                            let packed: Vec<String> = dims
+                                .iter()
+                                .skip(unpacked_count)
+                                .map(|dimension| {
+                                    packed_dimension(&replace_words(dimension, rename))
+                                })
+                                .collect();
+                            if packed.is_empty() && unpacked_count > 0 {
+                                fallback_packed_dims()
+                            } else {
+                                packed
+                            }
+                        }
+                        None => fallback_packed_dims(),
+                    };
+                    let base_kw = if port.direction == lucid_analysis::Direction::InOut {
+                        "wire"
+                    } else {
+                        "logic"
                     };
                     ChildPort {
                         name: port.name.clone(),
                         direction: port.direction,
-                        base: format!("logic{}", if port.signed { " signed" } else { "" }),
+                        base: format!("{base_kw}{}", if port.signed { " signed" } else { "" }),
                         dims,
+                        unpacked_dims,
                         flat_width: None,
+                        sv_dims_default_only: port.sv_dims_default_only,
                     }
                 })
                 .collect(),
@@ -798,4 +1079,157 @@ fn linear_to_coords(mut linear: usize, dims: &[usize]) -> Vec<usize> {
         }
     }
     coords
+}
+
+fn expr_references_any_ident(expr: &ast::Expr, names: &HashSet<String>) -> bool {
+    expr.syntax().descendants_with_tokens().any(|elem| {
+        elem.as_token().is_some_and(|token| {
+            matches!(
+                token.kind(),
+                lucid_syntax::SyntaxKind::CONST_ID
+                    | lucid_syntax::SyntaxKind::TYPE_ID
+                    | lucid_syntax::SyntaxKind::SPACE_ID
+            ) && names.contains(token.text())
+        })
+    })
+}
+
+struct UnpackedDimSpec {
+    count_expr: String,
+    low_expr: Option<String>,
+}
+
+fn split_top_level_colon(expr: &str) -> Option<(&str, &str)> {
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut ternary = 0usize;
+    for (idx, ch) in expr.char_indices() {
+        match ch {
+            '(' => paren += 1,
+            ')' => paren = paren.saturating_sub(1),
+            '[' => bracket += 1,
+            ']' => bracket = bracket.saturating_sub(1),
+            '?' if paren == 0 && bracket == 0 => ternary += 1,
+            ':' if paren == 0 && bracket == 0 => {
+                if ternary > 0 {
+                    ternary -= 1;
+                } else {
+                    return Some((&expr[..idx], &expr[idx + 1..]));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_unpacked_dim_spec(raw: &str) -> UnpackedDimSpec {
+    let inner = raw
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(raw)
+        .trim();
+    if let Some((left, right)) = split_top_level_colon(inner) {
+        let left = left.trim();
+        let right = right.trim();
+        if let (Ok(l), Ok(r)) = (left.parse::<i64>(), right.parse::<i64>()) {
+            let count = l.abs_diff(r) + 1;
+            let low = l.min(r);
+            return UnpackedDimSpec {
+                count_expr: count.to_string(),
+                low_expr: (low != 0).then(|| low.to_string()),
+            };
+        }
+        if left == "0" {
+            return UnpackedDimSpec {
+                count_expr: format!("(({right}) + 1)"),
+                low_expr: None,
+            };
+        }
+        if right == "0" {
+            return UnpackedDimSpec {
+                count_expr: format!("(({left}) + 1)"),
+                low_expr: None,
+            };
+        }
+        return UnpackedDimSpec {
+            count_expr: format!(
+                "((({left}) >= ({right})) ? (({left}) - ({right}) + 1) : (({right}) - ({left}) + 1))"
+            ),
+            low_expr: Some(format!("((({left}) >= ({right})) ? ({right}) : ({left}))")),
+        };
+    }
+    UnpackedDimSpec {
+        count_expr: inner.to_owned(),
+        low_expr: None,
+    }
+}
+
+fn emit_unpacked_port_bridge(
+    sections: &mut ModuleSections,
+    packed_net: &str,
+    unpacked_net: &str,
+    direction: lucid_analysis::Direction,
+    arr_counts: &[String],
+    unpacked_specs: &[UnpackedDimSpec],
+) {
+    if direction == lucid_analysis::Direction::InOut || unpacked_specs.is_empty() {
+        return;
+    }
+    let total_loops = arr_counts.len() + unpacked_specs.len();
+    let mut genvars = Vec::with_capacity(total_loops);
+    for idx in 0..total_loops {
+        let gv = crate::names::legal_name(format!("G_{packed_net}_{idx}"));
+        sections.assigns.push_str(&format!("    genvar {gv};\n"));
+        genvars.push(gv);
+    }
+    sections.assigns.push_str("    generate\n");
+    let mut packed_idx = String::new();
+    let mut unpacked_idx = String::new();
+    for (idx, count) in arr_counts.iter().enumerate() {
+        let gv = &genvars[idx];
+        let indent = "    ".repeat(idx + 2);
+        let blk = crate::names::legal_name(format!("g_{packed_net}_{idx}"));
+        sections.assigns.push_str(&format!(
+            "{indent}for ({gv} = 0; {gv} < ({count}); {gv} = {gv} + 1) begin : {blk}\n"
+        ));
+        packed_idx.push_str(&format!("[{gv}]"));
+        unpacked_idx.push_str(&format!("[{gv}]"));
+    }
+    for (u_idx, spec) in unpacked_specs.iter().enumerate() {
+        let loop_idx = arr_counts.len() + u_idx;
+        let gv = &genvars[loop_idx];
+        let indent = "    ".repeat(loop_idx + 2);
+        let blk = crate::names::legal_name(format!("g_{packed_net}_{loop_idx}"));
+        sections.assigns.push_str(&format!(
+            "{indent}for ({gv} = 0; {gv} < ({}); {gv} = {gv} + 1) begin : {blk}\n",
+            spec.count_expr
+        ));
+        packed_idx.push_str(&format!("[{gv}]"));
+        if let Some(low) = &spec.low_expr {
+            unpacked_idx.push_str(&format!("[({low}) + {gv}]"));
+        } else {
+            unpacked_idx.push_str(&format!("[{gv}]"));
+        }
+    }
+    let body_indent = "    ".repeat(total_loops + 2);
+    match direction {
+        lucid_analysis::Direction::Input => {
+            sections.assigns.push_str(&format!(
+                "{body_indent}assign {unpacked_net}{unpacked_idx} = {packed_net}{packed_idx};\n"
+            ));
+        }
+        lucid_analysis::Direction::Output => {
+            sections.assigns.push_str(&format!(
+                "{body_indent}assign {packed_net}{packed_idx} = {unpacked_net}{unpacked_idx};\n"
+            ));
+        }
+        lucid_analysis::Direction::InOut => {}
+    }
+    for idx in (0..total_loops).rev() {
+        let indent = "    ".repeat(idx + 2);
+        sections.assigns.push_str(&format!("{indent}end\n"));
+    }
+    sections.assigns.push_str("    endgenerate\n");
 }

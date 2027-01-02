@@ -63,21 +63,24 @@ impl WorkspaceLanguageProvider {
 
 fn completion_prefix_start(text: &str, offset: usize) -> Option<usize> {
     let before_cursor = text.get(..offset)?;
-    Some(
-        before_cursor
-            .char_indices()
-            .rev()
-            .take_while(|(_, character)| character.is_alphanumeric() || *character == '_')
-            .last()
-            .map(|(offset, _)| offset)
-            .unwrap_or(before_cursor.len()),
-    )
+    let mut start = before_cursor
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| character.is_alphanumeric() || matches!(character, '_' | '$'))
+        .last()
+        .map(|(offset, _)| offset)
+        .unwrap_or(before_cursor.len());
+    if start > 0 && before_cursor.as_bytes().get(start - 1) == Some(&b'`') {
+        start -= 1;
+    }
+    Some(start)
 }
 
 pub(super) fn is_completion_trigger(new_text: &str) -> bool {
     matches!(new_text, "[]" | "()")
         || new_text.chars().last().is_some_and(|character| {
-            character.is_alphanumeric() || matches!(character, '_' | '.' | ':' | '#' | '[' | '(')
+            character.is_alphanumeric()
+                || matches!(character, '_' | '.' | ':' | '#' | '[' | '(' | '`' | '$')
         })
 }
 

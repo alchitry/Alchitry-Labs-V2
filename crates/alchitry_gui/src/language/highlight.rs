@@ -25,7 +25,7 @@ pub(crate) fn highlighter_factory() -> InputHighlighterFactory {
     Rc::new(|language| {
         matches!(
             language,
-            "lucid" | "verilog" | "systemverilog" | "acf" | "xdc" | "pcf" | "sdc" | "python"
+            "lucid" | "verilog" | "systemverilog" | "sv" | "acf" | "xdc" | "pcf" | "sdc" | "python"
         )
         .then(|| {
             Box::new(AlchitryHighlighter {
@@ -68,10 +68,17 @@ fn tokens_for_language(language: &str, source: &str) -> Vec<(ByteRange<usize>, &
         "xdc" => xdc_tokens(source),
         "pcf" => pcf_tokens(source),
         "sdc" => sdc_tokens(source),
-        "verilog" | "systemverilog" | "sv" => generic_tokens(source, false),
+        "verilog" | "systemverilog" | "sv" => sv_tokens(source),
         "python" | "py" => generic_tokens(source, true),
         _ => Vec::new(),
     }
+}
+
+pub(super) fn sv_tokens(source: &str) -> Vec<(ByteRange<usize>, &'static str)> {
+    alchitry_project::sv_highlight_tokens(source)
+        .into_iter()
+        .map(|token| (token.range, token.capture))
+        .collect()
 }
 
 fn styles_from_tokens(
@@ -195,7 +202,7 @@ impl InputHighlighter for AlchitryHighlighter {
             "lucid" => lucid_fold_ranges(source),
             "acf" => acf_fold_ranges(source),
             "xdc" | "sdc" => tcl_fold_ranges(source),
-            "verilog" | "systemverilog" => sv_fold_ranges(source),
+            "verilog" | "systemverilog" | "sv" => sv_fold_ranges(source),
             "python" => python_fold_ranges(source),
             _ => Vec::new(),
         }

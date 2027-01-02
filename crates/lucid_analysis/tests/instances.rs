@@ -108,6 +108,8 @@ fn external_interfaces_participate_in_connection_checks() {
                 signed: false,
                 width: lucid_analysis::value::Width::Bits(8),
                 sv_dims: None,
+                sv_unpacked_dims: Vec::new(),
+                sv_dims_default_only: false,
             }],
         },
         None,

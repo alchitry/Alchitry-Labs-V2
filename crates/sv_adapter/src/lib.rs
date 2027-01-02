@@ -1,23 +1,78 @@
+mod code_actions;
+mod completion;
 mod discover;
+mod editor;
+mod hover;
 mod instrument;
+mod library;
+mod lint_cache;
+mod occurrences;
+mod ports;
 mod probe;
 mod signals;
 mod structure;
+mod sv_waveform;
+mod syntax_util;
 
+pub use code_actions::{
+    SvCaseEditInfo, SvCodeActionFacts, SvDeclRemovalInfo, SvDeclRemovalKind, SvInstanceEditInfo,
+    SvModuleScopeInfo, extract_sv_code_action_facts, sv_always_comb_replacement_range,
+    sv_attribute_anchor_offset,
+};
+pub use completion::{
+    SV_ATTRIBUTES, SV_SYSTEM_FUNCTIONS, SvAttributeDoc, SvCompletionContext, SvCompletionIndex,
+    SvCompletionItem, SvCompletionKind, SvExternalModuleCompletion, SvSystemFunctionDoc,
+    sv_attribute_doc, sv_completion_uses_semantic_session, sv_completions,
+    sv_completions_with_index, sv_completions_with_index_and_session, sv_system_function_doc,
+};
 pub use discover::{
-    LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvLucidInstantiation, SvRootOverride,
-    discover_lucid_instantiations,
+    LucidStubParam, LucidStubSpec, REQUIRED_PARAM_SENTINEL, SvLucidInstantiation, SvRootOverride,
+    discover_lucid_instantiations, discover_lucid_instantiations_with_config,
+};
+pub use editor::{
+    SvBracketKind, SvBracketToken, SvHighlightToken, sv_bracket_tokens, sv_fold_ranges,
+    sv_highlight_tokens,
+};
+pub use hover::{
+    SvHoverDeclaration, format_sv_declaration_hover, format_sv_declaration_hover_with_session,
+    sv_attribute_at_offset,
 };
 pub use instrument::{
     StagedSvFile, SvInstrumentPlanSpec, SvInstrumentationPlan, SvResolvedSignal, SvTapRequest,
     SvTopGlueContext, apply_sv_instrumentation, plan_sv_instrumentation,
+};
+pub use library::{
+    SvComponentDeps, SvComponentParam, SvComponentPort, SvComponentPortDirection,
+    SvComponentSignature, extract_sv_component_deps, extract_sv_component_signature,
+};
+pub use lint_cache::SvLintCache;
+pub use occurrences::{SvLocalKind, SvOccurrence, SvSymbolKey};
+pub(crate) use occurrences::{
+    enclosing_definition_name, occurrence_location, unresolved_formal_side,
+};
+pub use ports::{SvBits, SvDirection, SvInterfacePort, SvModule, SvParam, SvPort, SvRange, SvType};
+pub(crate) use ports::{
+    elaborated_ty_ranges, extract_interface_port_type, parse_interface_port_type, sv_bits,
+    sv_direction, sv_type, ty_is_signed,
 };
 pub use probe::{SvLocalProbeKind, SvProbeHit, SvProbeSite, resolve_sv_probe_at_offset};
 pub use signals::{
     SvElaboratedChild, SvElaboratedModule, SvElaborationSession, SvSignalInfo, SvSignalKind,
     extract_sv_module_signals,
 };
-pub use structure::{SvInstanceSummary, SvModuleSummary, extract_module_summaries};
+pub use structure::{
+    SvCdcConstraint, SvCdcEndpoint, SvCdcEndpointKind, SvInstanceSummary, SvModuleSummary,
+    SvModuleTimingInfo, SvTimingInstance, SvTimingShape, SvTimingSignal, SvTimingStructField,
+    extract_module_summaries, extract_sv_timing_info, order_sv_source_paths, order_sv_sources,
+    verilog_file_uses_sv_constructs,
+};
+pub use sv_waveform::{
+    SvParamOverride, SvWaveformDecl, SvWaveformEnum, SvWaveformInstance, SvWaveformModuleInfo,
+    extract_dumpfile_path, extract_dumpfile_path_with_config, extract_sv_instance_param_overrides,
+    extract_sv_waveform_index, has_dump_calls, has_dump_calls_with_config,
+};
+
+pub use alchitry_diagnostics::synthetic_files::{LUCID_MONO_GEN_PREFIX, LUCID_MONO_INSTANCE_NAME};
 
 /// Returns all module names declared in `text` via `astli` syntax parsing.
 pub fn extract_module_names(path: &Path, text: &str) -> Vec<String> {
@@ -37,13 +92,11 @@ use std::{
 
 use alchitry_diagnostics::{Diagnostic, FileId, Label, Origin, Severity, sort_and_dedup};
 use astli::{
-    lint::{Config, Level, Waivers, lint},
+    lint::{Config, Level, Linter},
     parse::{SyntaxTree, parse_expanded},
     preproc::{Build, Session},
-    sema::{
-        Bit, Design, Dim, Elaboration, ExprId, Hierarchy, Hir, Packed, ParameterValue, PortEntry,
-        Resolution, ScopeKind, Shape, SiteKind, Sites, SymbolKind, SymbolRef, Ty, Type, Value,
-    },
+    sema::{BodyId, Built, Design, Elaboration, ScopeKind, SymbolKind, SymbolRef},
+    syntax::SyntaxKind,
     text::{
         Diagnostic as AstDiagnostic, Disk, Origins, Reader, Severity as AstSeverity, Span, clean,
     },
@@ -63,6 +116,9 @@ pub struct SvOptions {
     pub known_modules: Vec<String>,
     pub skip_diagnostics_files: HashSet<FileId>,
     pub testbench_files: HashSet<FileId>,
+    pub top_modules: Vec<String>,
+    pub defines: Vec<(String, String)>,
+    pub include_dirs: Vec<PathBuf>,
 }
 
 impl Default for SvOptions {
@@ -72,84 +128,51 @@ impl Default for SvOptions {
             known_modules: Vec::new(),
             skip_diagnostics_files: HashSet::new(),
             testbench_files: HashSet::new(),
+            top_modules: Vec::new(),
+            defines: Vec::new(),
+            include_dirs: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvTextEdit {
+    pub file: FileId,
+    pub range: TextRange,
+    pub replacement: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SvDiagnosticFix {
+    pub code: &'static str,
+    pub file: FileId,
+    pub range: TextRange,
+    pub message: String,
+    pub edits: Vec<SvTextEdit>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SvAnalysis {
     pub diagnostics: Vec<Diagnostic>,
+    pub diagnostic_fixes: Vec<SvDiagnosticFix>,
     pub modules: Vec<SvModule>,
     pub occurrences: Vec<SvOccurrence>,
     pub probe_sites: Vec<SvProbeSite>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum SvSymbolKey {
-    Module(String),
-    Port(String, String),
-    Param(String, String),
-    Local(FileId, TextRange),
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SvOccurrence {
-    pub file: FileId,
-    pub range: TextRange,
-    pub key: SvSymbolKey,
-    pub decl: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SvModule {
-    pub name: String,
-    pub file: FileId,
-    pub name_range: TextRange,
-    pub params: Vec<SvParam>,
-    pub ports: Vec<SvPort>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SvParam {
-    pub name: String,
-    pub local: bool,
-    pub default: Option<SvBits>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SvBits {
-    pub bits: Vec<bool>,
-    pub signed: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SvPort {
-    pub name: String,
-    pub direction: SvDirection,
-    pub signed: bool,
-    pub ty: SvType,
-    pub dims: Vec<String>,
-    pub param_dependent: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SvDirection {
-    Input,
-    Output,
-    InOut,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SvType {
-    Bits(u32),
-    Array(u32, Box<SvType>),
-    Unknown,
-}
-
 pub fn analyze(sources: &[SvSource], headers: &[SvSource], options: &SvOptions) -> SvAnalysis {
+    analyze_with_cache(sources, headers, options, None)
+}
+
+pub fn analyze_with_cache(
+    sources: &[SvSource],
+    headers: &[SvSource],
+    options: &SvOptions,
+    cache: Option<&mut SvLintCache>,
+) -> SvAnalysis {
     let fallback = sources.first().or_else(|| headers.first());
     match catch_unwind(AssertUnwindSafe(|| {
-        analyze_inner(sources, headers, options)
+        analyze_inner(sources, headers, options, cache)
     })) {
         Ok(analysis) => analysis,
         Err(_) => {
@@ -161,6 +184,7 @@ pub fn analyze(sources: &[SvSource], headers: &[SvSource], options: &SvOptions) 
                     source.file,
                     &source.path.display().to_string(),
                 )],
+                diagnostic_fixes: Vec::new(),
                 modules: Vec::new(),
                 occurrences: Vec::new(),
                 probe_sites: Vec::new(),
@@ -172,6 +196,106 @@ pub fn analyze(sources: &[SvSource], headers: &[SvSource], options: &SvOptions) 
 pub fn debug_tree(path: &str, text: &str) -> String {
     let tree = astli::parse::SyntaxTree::parse(path, text.to_owned());
     format!("{:#?}", tree.root())
+}
+
+pub fn debug_tokens(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    for token in astli::syntax::tokenize(text) {
+        if token.kind == SyntaxKind::EOF {
+            continue;
+        }
+        let _ = writeln!(out, "{:?} {:?}", token.kind, token.text(text));
+    }
+    out
+}
+
+/// Returns `true` when `text` contains a `$finish(0)` call (including sized/unbased zero literals
+/// such as `$finish('0)` or `$finish(32'd0)`), ignoring comments and string literals.
+pub fn has_silent_finish(text: &str) -> bool {
+    let tokens: Vec<_> = astli::syntax::tokenize(text)
+        .into_iter()
+        .filter(|token| !token.kind.is_trivia() && token.kind != SyntaxKind::EOF)
+        .collect();
+
+    let mut i = 0;
+    while i < tokens.len() {
+        if tokens[i].kind == SyntaxKind::SYSTEM_IDENT
+            && tokens[i].text(text) == "$finish"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| t.kind == SyntaxKind::L_PAREN)
+        {
+            let mut j = i + 2;
+            let mut arg = String::new();
+            let mut depth = 1usize;
+            while j < tokens.len() && depth > 0 {
+                match tokens[j].kind {
+                    SyntaxKind::L_PAREN => depth += 1,
+                    SyntaxKind::R_PAREN => {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                arg.push_str(tokens[j].text(text));
+                j += 1;
+            }
+            if depth == 0 && is_sv_zero_literal(&arg) {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn is_sv_zero_literal(raw: &str) -> bool {
+    let clean: String = raw
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '_')
+        .collect();
+    let mut inner = clean.as_str();
+    while let Some(unwrapped) = strip_balanced_outer_parens(inner) {
+        inner = unwrapped;
+    }
+    if inner.is_empty() {
+        return false;
+    }
+    if inner == "'0" {
+        return true;
+    }
+    if let Some((_, digits)) = inner.split_once('\'') {
+        let digits = digits.strip_prefix(['s', 'S']).unwrap_or(digits);
+        let digits = digits
+            .strip_prefix(['b', 'B', 'o', 'O', 'd', 'D', 'h', 'H'])
+            .unwrap_or(digits);
+        return !digits.is_empty() && digits.chars().all(|ch| ch == '0');
+    }
+    inner.chars().all(|ch| ch == '0')
+}
+
+fn strip_balanced_outer_parens(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 && idx + 1 < bytes.len() {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    (depth == 0).then(|| &s[1..s.len() - 1])
 }
 
 fn internal_error(file: FileId, path: &str) -> Diagnostic {
@@ -187,7 +311,12 @@ fn internal_error(file: FileId, path: &str) -> Diagnostic {
     }
 }
 
-fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions) -> SvAnalysis {
+fn analyze_inner(
+    sources: &[SvSource],
+    headers: &[SvSource],
+    options: &SvOptions,
+    lint_cache: Option<&mut SvLintCache>,
+) -> SvAnalysis {
     let reader = OverlayReader::new(sources.iter().chain(headers));
     let source_by_path: HashMap<_, _> = sources
         .iter()
@@ -212,6 +341,12 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
             .collect::<Vec<_>>(),
     );
     let mut include_dirs = Vec::new();
+    for dir in &options.include_dirs {
+        let dir = clean(dir);
+        if !dir.as_os_str().is_empty() && !include_dirs.contains(&dir) {
+            include_dirs.push(dir);
+        }
+    }
     for source in sources.iter().chain(headers) {
         if let Some(parent) = source.path.parent() {
             let parent = clean(parent);
@@ -222,6 +357,9 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
     }
     for include_dir in include_dirs {
         build = build.include_dir(include_dir);
+    }
+    for (name, value) in &options.defines {
+        build = build.define(name.clone(), value.clone());
     }
 
     let mut session = Session::reading(&reader).building(build);
@@ -236,6 +374,7 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
         .collect();
 
     let mut diagnostics = Vec::new();
+    let mut diagnostic_fixes = Vec::new();
     let mut hirs = Vec::with_capacity(source_files.len());
     for (source, (_, file)) in sources.iter().zip(&source_files) {
         let skip_diagnostics = options.skip_diagnostics_files.contains(&source.file);
@@ -243,12 +382,15 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
         if !skip_diagnostics {
             for diagnostic in expanded.diagnostics {
                 if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
-                    diagnostics.push(convert_diagnostic(
+                    push_converted_diagnostic(
                         diagnostic,
                         session.origins(),
                         &source_by_path,
                         source.file,
-                    ));
+                        &options.skip_diagnostics_files,
+                        &mut diagnostics,
+                        &mut diagnostic_fixes,
+                    );
                 }
             }
         }
@@ -257,12 +399,15 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
         if !skip_diagnostics {
             for diagnostic in parsed.diagnostics.iter().cloned() {
                 if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
-                    diagnostics.push(convert_diagnostic(
+                    push_converted_diagnostic(
                         diagnostic,
                         session.origins(),
                         &source_by_path,
                         source.file,
-                    ));
+                        &options.skip_diagnostics_files,
+                        &mut diagnostics,
+                        &mut diagnostic_fixes,
+                    );
                 }
             }
         }
@@ -270,32 +415,69 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
     }
     let design = Arc::new(Design::new(hirs));
     let elaboration = Elaboration::new(Arc::clone(&design));
+    let adapter_file_ids: Vec<_> = source_files.iter().map(|(file, _)| *file).collect();
+
+    let tops = select_built_tops(
+        &design,
+        &elaboration,
+        &adapter_file_ids,
+        &options.skip_diagnostics_files,
+        &options.top_modules,
+    );
+    let built = (!tops.is_empty()).then(|| Built::new(&elaboration, &tops));
+
+    if let Some(built) = built.as_ref() {
+        for (ast_file, diagnostic) in astli::sema::check_built(&elaboration, built) {
+            let fallback = sources
+                .get(ast_file.index())
+                .map_or(FileId(0), |source| source.file);
+            if options.skip_diagnostics_files.contains(&fallback) {
+                continue;
+            }
+            if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
+                push_converted_diagnostic(
+                    diagnostic,
+                    session.origins(),
+                    &source_by_path,
+                    fallback,
+                    &options.skip_diagnostics_files,
+                    &mut diagnostics,
+                    &mut diagnostic_fixes,
+                );
+            }
+        }
+    }
+
     for (index, (file, _)) in design.files().enumerate() {
         let fallback = sources.get(index).map_or(FileId(0), |source| source.file);
         if options.skip_diagnostics_files.contains(&fallback) {
             continue;
         }
-        for diagnostic in astli::sema::check(&elaboration, file, None) {
+        for diagnostic in astli::sema::check(&elaboration, file, built.as_ref()) {
             if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
-                diagnostics.push(convert_diagnostic(
+                push_converted_diagnostic(
                     diagnostic,
                     session.origins(),
                     &source_by_path,
                     fallback,
-                ));
+                    &options.skip_diagnostics_files,
+                    &mut diagnostics,
+                    &mut diagnostic_fixes,
+                );
             }
         }
     }
-    let adapter_file_ids: Vec<_> = source_files.iter().map(|(file, _)| *file).collect();
-    let modules = extract_modules(
+
+    let modules = ports::extract_modules(
         &design,
         &elaboration,
         session.origins(),
         &adapter_file_ids,
         &source_by_path,
     );
-    let occurrences = extract_occurrences(
+    let occurrences = occurrences::extract_occurrences(
         &design,
+        &elaboration,
         session.origins(),
         &adapter_file_ids,
         &options.skip_diagnostics_files,
@@ -316,33 +498,46 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
         let _ = config.set("lowrisc", Level::Allow);
         let mut testbench_config = config.clone();
         let _ = testbench_config.set("variable-initializer", Level::Allow);
-        for source in sources {
+
+        let waivers_by_index = lint_cache::run_cached_tree_lints(
+            sources,
+            options,
+            &source_by_path,
+            &config,
+            &testbench_config,
+            lint_cache,
+            &mut diagnostics,
+            &mut diagnostic_fixes,
+        );
+
+        let linter = Linter::new(&elaboration, built.as_ref(), [&config, &testbench_config]);
+        for (index, (design_file, _)) in design.files().enumerate() {
+            let Some(source) = sources.get(index) else {
+                continue;
+            };
             if options.skip_diagnostics_files.contains(&source.file) {
                 continue;
             }
-            let tree = SyntaxTree::parse(source.path.clone(), source.text.clone());
-            let origins = tree.origins();
-            let (waivers, invalid_waivers) = Waivers::read(&tree);
-            for diagnostic in invalid_waivers {
-                diagnostics.push(convert_diagnostic(
-                    diagnostic,
-                    origins,
-                    &source_by_path,
-                    source.file,
-                ));
-            }
+            let Some(waivers) = waivers_by_index[index].as_ref() else {
+                continue;
+            };
             let active_config = if options.testbench_files.contains(&source.file) {
                 &testbench_config
             } else {
                 &config
             };
-            for diagnostic in lint(&tree, &waivers, active_config) {
-                diagnostics.push(convert_diagnostic(
-                    diagnostic,
-                    origins,
-                    &source_by_path,
-                    source.file,
-                ));
+            for diagnostic in linter.lint(design_file, session.origins(), waivers, active_config) {
+                if !is_known_module_diagnostic(&diagnostic, session.origins(), options) {
+                    push_converted_diagnostic(
+                        diagnostic,
+                        session.origins(),
+                        &source_by_path,
+                        source.file,
+                        &options.skip_diagnostics_files,
+                        &mut diagnostics,
+                        &mut diagnostic_fixes,
+                    );
+                }
             }
         }
     }
@@ -350,226 +545,82 @@ fn analyze_inner(sources: &[SvSource], headers: &[SvSource], options: &SvOptions
     sort_and_dedup(&mut diagnostics, |file| {
         paths_by_id.get(&file).cloned().unwrap_or_default()
     });
+    diagnostic_fixes.sort_by(|left, right| {
+        paths_by_id
+            .get(&left.file)
+            .cmp(&paths_by_id.get(&right.file))
+            .then_with(|| left.range.start().cmp(&right.range.start()))
+            .then_with(|| left.range.end().cmp(&right.range.end()))
+            .then_with(|| left.code.cmp(right.code))
+            .then_with(|| left.message.cmp(&right.message))
+            .then_with(|| {
+                let left_edits = left.edits.iter().map(|e| {
+                    (
+                        paths_by_id.get(&e.file),
+                        e.range.start(),
+                        e.range.end(),
+                        e.replacement.as_str(),
+                    )
+                });
+                let right_edits = right.edits.iter().map(|e| {
+                    (
+                        paths_by_id.get(&e.file),
+                        e.range.start(),
+                        e.range.end(),
+                        e.replacement.as_str(),
+                    )
+                });
+                left_edits.cmp(right_edits)
+            })
+    });
+    diagnostic_fixes.dedup();
     SvAnalysis {
         diagnostics,
+        diagnostic_fixes,
         modules,
         occurrences,
         probe_sites,
     }
 }
 
-pub fn format(path: &Path, text: &str) -> Result<String, String> {
-    let tree = SyntaxTree::parse(path.to_owned(), text.to_owned());
-    format_result(astli::fmt::format(&tree, &Default::default()))
-}
-
-fn format_result(result: Result<String, astli::fmt::Refusal>) -> Result<String, String> {
-    result.map_err(|refusal| refusal.to_string())
-}
-
-fn extract_occurrences(
+fn select_built_tops(
     design: &Design,
-    origins: &Origins,
+    elaboration: &Elaboration,
     adapter_file_ids: &[FileId],
     skip_files: &HashSet<FileId>,
-    source_by_path: &HashMap<PathBuf, FileId>,
-    text_by_path: &HashMap<PathBuf, &str>,
-) -> Vec<SvOccurrence> {
-    let mut occurrences = Vec::new();
-    for (index, (design_file, hir)) in design.files().enumerate() {
+    explicit_tops: &[String],
+) -> Vec<BodyId> {
+    let explicit: HashSet<&str> = explicit_tops.iter().map(String::as_str).collect();
+    let mut instantiated_in_sv = HashSet::<String>::new();
+    for (index, (_, hir)) in design.files().enumerate() {
         if adapter_file_ids
             .get(index)
             .is_some_and(|file| skip_files.contains(file))
         {
             continue;
         }
-        'sites: for site in Sites::new(design, design_file, origins).iter() {
-            let spelled = origins.spelled(site.span);
-            let text = origins.slice(spelled);
-            let Some((file, range)) =
-                occurrence_location(spelled, text, origins, source_by_path, text_by_path)
-            else {
-                continue;
-            };
-            let Some((key, decl)) = (match site.kind {
-                SiteKind::Declaration(symbol) => {
-                    symbol_key(design, symbol, origins, source_by_path, text_by_path)
-                        .map(|key| (key, true))
-                }
-                SiteKind::Use(_, Resolution::Declared(symbol)) => {
-                    symbol_key(design, symbol, origins, source_by_path, text_by_path)
-                        .map(|key| (key, false))
-                }
-                SiteKind::Definition {
-                    instance,
-                    definition,
-                } => {
-                    let name = match definition {
-                        Some(symbol) => {
-                            match symbol_key(design, symbol, origins, source_by_path, text_by_path)
-                            {
-                                Some(SvSymbolKey::Module(name)) => name,
-                                _ => continue 'sites,
-                            }
-                        }
-                        None => {
-                            let SymbolKind::Instance(instance) = &hir[instance].kind else {
-                                continue 'sites;
-                            };
-                            instance.definition.text.to_string()
-                        }
-                    };
-                    Some((SvSymbolKey::Module(name), false))
-                }
-                SiteKind::Formal { instance, formal } => {
-                    let key = match formal {
-                        Some(symbol) => {
-                            symbol_key(design, symbol, origins, source_by_path, text_by_path)
-                        }
-                        None => {
-                            let SymbolKind::Instance(instance_symbol) = &hir[instance].kind else {
-                                continue 'sites;
-                            };
-                            let Some(is_parameter) =
-                                unresolved_formal_side(hir, instance, spelled, origins)
-                            else {
-                                continue 'sites;
-                            };
-                            let module = instance_symbol.definition.text.to_string();
-                            if is_parameter {
-                                Some(SvSymbolKey::Param(module, text.to_owned()))
-                            } else {
-                                Some(SvSymbolKey::Port(module, text.to_owned()))
-                            }
-                        }
-                    };
-                    key.map(|key| (key, false))
-                }
-                _ => None,
-            }) else {
-                continue;
-            };
-            occurrences.push(SvOccurrence {
-                file,
-                range,
-                key,
-                decl,
-            });
-        }
-    }
-    occurrences.sort_by_key(|occurrence| {
-        (
-            occurrence.file,
-            occurrence.range.start(),
-            occurrence.range.end(),
-            occurrence.decl,
-        )
-    });
-    occurrences.dedup();
-    occurrences
-}
-
-fn symbol_key(
-    design: &Design,
-    symbol_ref: SymbolRef,
-    origins: &Origins,
-    source_by_path: &HashMap<PathBuf, FileId>,
-    text_by_path: &HashMap<PathBuf, &str>,
-) -> Option<SvSymbolKey> {
-    let symbol = design.symbol(symbol_ref);
-    let name = symbol.name.text.to_string();
-    match &symbol.kind {
-        SymbolKind::Definition { .. } => Some(SvSymbolKey::Module(name)),
-        SymbolKind::Port(_) => enclosing_definition_name(design, symbol_ref)
-            .map(|module| SvSymbolKey::Port(module, name)),
-        SymbolKind::Parameter(_) => enclosing_definition_name(design, symbol_ref)
-            .map(|module| SvSymbolKey::Param(module, name)),
-        _ => occurrence_location(
-            origins.spelled(symbol.name.span),
-            &name,
-            origins,
-            source_by_path,
-            text_by_path,
-        )
-        .map(|(file, range)| SvSymbolKey::Local(file, range)),
-    }
-}
-
-fn enclosing_definition_name(design: &Design, symbol_ref: SymbolRef) -> Option<String> {
-    let hir = &design[symbol_ref.file];
-    let scope = hir.enclosing(design.symbol(symbol_ref).scope, ScopeKind::Definition)?;
-    let owner = hir[scope].owner?;
-    Some(
-        design
-            .symbol(SymbolRef {
-                file: symbol_ref.file,
-                symbol: owner,
-            })
-            .name
-            .text
-            .to_string(),
-    )
-}
-
-fn unresolved_formal_side(
-    hir: &Hir,
-    instance: astli::sema::SymbolId,
-    span: Span,
-    origins: &Origins,
-) -> Option<bool> {
-    let SymbolKind::Instance(instance) = &hir[instance].kind else {
-        return None;
-    };
-    for (is_parameter, arguments) in [(true, &instance.parameters), (false, &instance.connections)]
-    {
-        for argument in arguments {
-            let name = match argument {
-                astli::sema::Arg::Named { name, .. } | astli::sema::Arg::Implicit { name, .. } => {
-                    name
-                }
-                astli::sema::Arg::Positional(_) | astli::sema::Arg::Wildcard(_) => continue,
-            };
-            if origins.spelled(name.span) == span {
-                return Some(is_parameter);
+        for (_, sym) in hir.symbols() {
+            if let SymbolKind::Instance(inst) = &sym.kind {
+                instantiated_in_sv.insert(inst.definition.text.to_string());
             }
         }
     }
-    None
-}
 
-fn occurrence_location(
-    span: Span,
-    expected: &str,
-    origins: &Origins,
-    source_by_path: &HashMap<PathBuf, FileId>,
-    text_by_path: &HashMap<PathBuf, &str>,
-) -> Option<(FileId, TextRange)> {
-    let path = clean(origins.path(span.src_id)?);
-    let file = *source_by_path.get(&path)?;
-    let text = text_by_path.get(&path)?;
-    let spelling = text.get(span.start as usize..span.end as usize)?;
-    if spelling != expected {
-        return None;
-    }
-    Some((
-        file,
-        TextRange::new(TextSize::from(span.start), TextSize::from(span.end)),
-    ))
-}
-
-fn extract_modules(
-    design: &Design,
-    elaboration: &Elaboration,
-    origins: &Origins,
-    source_files: &[FileId],
-    source_by_path: &HashMap<PathBuf, FileId>,
-) -> Vec<SvModule> {
-    let mut bodies = Vec::new();
-    let mut parameter_dependent_ports = HashSet::new();
-    let mut port_dimensions = HashMap::new();
-    for (file, hir) in design.files() {
+    let mut tops = Vec::new();
+    let mut seen_bodies = HashSet::new();
+    for (index, (file, hir)) in design.files().enumerate() {
+        if adapter_file_ids
+            .get(index)
+            .is_some_and(|file_id| skip_files.contains(file_id))
+        {
+            continue;
+        }
         for (_, scope) in hir.scopes() {
-            if scope.kind != ScopeKind::Definition {
+            if scope.kind != ScopeKind::Definition
+                || !scope
+                    .parent
+                    .is_some_and(|parent| hir[parent].kind == ScopeKind::File)
+            {
                 continue;
             }
             let Some(owner) = scope.owner else {
@@ -579,234 +630,82 @@ fn extract_modules(
                 file,
                 symbol: owner,
             };
+            let symbol = design.symbol(symbol_ref);
             let SymbolKind::Definition {
-                parameters, ports, ..
-            } = &design.symbol(symbol_ref).kind
+                keyword,
+                overridable,
+                prototype: false,
+                ..
+            } = &symbol.kind
             else {
                 continue;
             };
-            if let Some(body) = elaboration.body(symbol_ref) {
-                bodies.push(body);
+            if *keyword != SyntaxKind::MODULE_KW {
+                continue;
             }
-
-            let parameter_names: Vec<_> = parameters
-                .iter()
-                .filter(|&&parameter| {
-                    !matches!(
-                        &hir[parameter].kind,
-                        SymbolKind::Parameter(param) if param.is_local()
-                    )
-                })
-                .map(|&parameter| hir[parameter].name.text.as_ref())
-                .collect();
-            let definition_name = design.symbol(symbol_ref).name.text.to_string();
-            for &port_id in ports {
-                let SymbolKind::Port(port) = &hir[port_id].kind else {
-                    continue;
-                };
-                let key = (
-                    file.index(),
-                    definition_name.clone(),
-                    hir[port_id].name.text.to_string(),
-                );
-                port_dimensions.insert(
-                    key.clone(),
-                    sv_port_dimensions(hir, &port.ty, origins).unwrap_or_default(),
-                );
-                if port_type_is_parameter_dependent(hir, &port.ty, origins, &parameter_names) {
-                    parameter_dependent_ports.insert(key);
-                }
+            let name = symbol.name.text.as_ref();
+            let is_explicit = explicit.contains(name);
+            let has_required_param = overridable.iter().any(|&param_id| {
+                matches!(
+                    &hir[param_id].kind,
+                    SymbolKind::Parameter(param) if param.value.is_none()
+                )
+            });
+            let should_seed =
+                is_explicit || (!instantiated_in_sv.contains(name) && !has_required_param);
+            if should_seed
+                && let Some(body) = elaboration.body(symbol_ref)
+                && seen_bodies.insert(body)
+            {
+                tops.push(body);
             }
         }
     }
-
-    let hierarchy = Hierarchy::new(elaboration, &bodies);
-    hierarchy
-        .bodies
-        .into_iter()
-        .filter_map(|body| {
-            let definition = body.definition?;
-            if definition.keyword != "module" {
-                return None;
-            }
-            let (ast_file, name_span) = definition.at;
-            let source_file = *source_files.get(ast_file.index())?;
-            let (name_file, name_range) =
-                source_location(name_span, origins, source_by_path, source_file);
-            let name_range = if name_file == source_file {
-                name_range
-            } else {
-                TextRange::empty(TextSize::from(0))
-            };
-            let params = definition
-                .parameters
-                .into_iter()
-                .map(|parameter| SvParam {
-                    name: parameter.name.into(),
-                    local: parameter.local,
-                    default: match parameter.value {
-                        ParameterValue::Value { value, .. } => sv_bits(&value),
-                        ParameterValue::Type(_) => None,
-                    },
-                })
-                .collect();
-            let ports = definition
-                .ports
-                .into_iter()
-                .filter_map(|port| match port {
-                    PortEntry::Interface { .. } => None,
-                    PortEntry::Data {
-                        name,
-                        direction,
-                        ty,
-                    } => {
-                        let key = (
-                            ast_file.index(),
-                            definition.name.to_string(),
-                            name.to_string(),
-                        );
-                        Some(SvPort {
-                            param_dependent: parameter_dependent_ports.contains(&key),
-                            name: name.into(),
-                            direction: match direction {
-                                Some("input") => SvDirection::Input,
-                                Some("output") => SvDirection::Output,
-                                _ => SvDirection::InOut,
-                            },
-                            signed: ty_is_signed(&ty),
-                            ty: sv_type(&ty),
-                            dims: port_dimensions.get(&key).cloned().unwrap_or_default(),
-                        })
-                    }
-                })
-                .collect();
-            Some(SvModule {
-                name: definition.name.into(),
-                file: source_file,
-                name_range,
-                params,
-                ports,
-            })
-        })
-        .collect()
+    tops
 }
 
-fn sv_port_dimensions(hir: &Hir, ty: &Type, origins: &Origins) -> Option<Vec<String>> {
-    let packed = ty.packed.min(ty.dims.len());
-    ty.dims[packed..]
-        .iter()
-        .chain(&ty.dims[..packed])
-        .map(|dimension| match dimension {
-            Dim::Range(msb, lsb) => {
-                let msb = origins.slice(hir[*msb].span);
-                let lsb = origins.slice(hir[*lsb].span);
-                Some(format!(
-                    "(({msb}) >= ({lsb}) ? ({msb}) - ({lsb}) + 1 : ({lsb}) - ({msb}) + 1)"
-                ))
-            }
-            Dim::Single(size) => {
-                let text = origins.slice(hir[*size].span).trim();
-                (!text.is_empty() && text != "$").then(|| format!("({text})"))
-            }
-            Dim::Empty | Dim::Wildcard => None,
-        })
-        .collect()
+/// Layout options for SystemVerilog formatting via `astli-fmt`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SvFormatOptions {
+    /// Spaces per indentation level (default: 2).
+    pub indent: usize,
+    /// Maximum line width in columns (default: 100).
+    pub width: usize,
+    /// Maximum alignment padding in columns (default: 12).
+    pub max_pad: usize,
 }
 
-fn port_type_is_parameter_dependent(
-    hir: &Hir,
-    ty: &Type,
-    origins: &Origins,
-    parameter_names: &[&str],
-) -> bool {
-    ty.dims.iter().any(|dimension| {
-        dimension_expressions(dimension)
-            .into_iter()
-            .any(|expression| {
-                let text = origins.slice(hir[expression].span);
-                parameter_names
-                    .iter()
-                    .any(|parameter| contains_identifier(text, parameter))
-            })
-    })
-}
-
-fn dimension_expressions(dimension: &Dim) -> Vec<ExprId> {
-    match dimension {
-        Dim::Range(left, right) => vec![*left, *right],
-        Dim::Single(index) => vec![*index],
-        Dim::Empty | Dim::Wildcard => Vec::new(),
-    }
-}
-
-fn contains_identifier(text: &str, identifier: &str) -> bool {
-    text.match_indices(identifier).any(|(start, _)| {
-        let end = start + identifier.len();
-        let is_identifier_byte =
-            |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
-        let left_boundary = start == 0 || !is_identifier_byte(text.as_bytes()[start - 1]);
-        let right_boundary = end == text.len() || !is_identifier_byte(text.as_bytes()[end]);
-        left_boundary && right_boundary
-    })
-}
-
-fn sv_type(ty: &Ty) -> SvType {
-    match ty {
-        Ty::Packed(packed) => packed_sv_type(packed),
-        Ty::Array(array) => {
-            let Some(length) = array
-                .left
-                .abs_diff(array.right)
-                .checked_add(1)
-                .and_then(|length| u32::try_from(length).ok())
-            else {
-                return SvType::Unknown;
-            };
-            SvType::Array(length, Box::new(sv_type(&array.element)))
+impl Default for SvFormatOptions {
+    fn default() -> Self {
+        let defaults = astli::fmt::Options::default();
+        Self {
+            indent: defaults.indent,
+            width: defaults.width,
+            max_pad: defaults.max_pad,
         }
-        _ => SvType::Unknown,
     }
 }
 
-fn packed_sv_type(packed: &Packed) -> SvType {
-    match &packed.shape {
-        Shape::Array {
-            left,
-            right,
-            element,
-        } => {
-            let Some(length) = left
-                .abs_diff(*right)
-                .checked_add(1)
-                .and_then(|length| u32::try_from(length).ok())
-            else {
-                return SvType::Unknown;
-            };
-            SvType::Array(length, Box::new(packed_sv_type(element)))
-        }
-        _ => SvType::Bits(packed.width),
-    }
+pub fn format(path: &Path, text: &str) -> Result<String, String> {
+    format_with_options(path, text, SvFormatOptions::default())
 }
 
-fn ty_is_signed(ty: &Ty) -> bool {
-    match ty {
-        Ty::Packed(packed) => packed.signed,
-        Ty::Array(array) => ty_is_signed(&array.element),
-        _ => false,
-    }
+pub fn format_with_options(
+    path: &Path,
+    text: &str,
+    options: SvFormatOptions,
+) -> Result<String, String> {
+    let tree = SyntaxTree::parse(path.to_owned(), text.to_owned());
+    let fmt_options = astli::fmt::Options {
+        width: options.width,
+        indent: options.indent,
+        max_pad: options.max_pad,
+    };
+    format_result(astli::fmt::format(&tree, &fmt_options))
 }
 
-fn sv_bits(value: &Value) -> Option<SvBits> {
-    let value = value.bits()?;
-    if value.has_unknown() {
-        return None;
-    }
-    Some(SvBits {
-        bits: (0..value.width())
-            .map(|index| value.bit(index) == Bit::One)
-            .collect(),
-        signed: value.is_signed(),
-    })
+fn format_result(result: Result<String, astli::fmt::Refusal>) -> Result<String, String> {
+    result.map_err(|refusal| refusal.to_string())
 }
 
 fn is_known_module_diagnostic(
@@ -825,8 +724,78 @@ fn is_known_module_diagnostic(
     options.known_modules.iter().any(|known| known == name)
 }
 
-fn convert_diagnostic(
+fn push_converted_diagnostic(
     diagnostic: AstDiagnostic,
+    origins: &Origins,
+    source_by_path: &HashMap<PathBuf, FileId>,
+    fallback: FileId,
+    skip_files: &HashSet<FileId>,
+    diagnostics: &mut Vec<Diagnostic>,
+    diagnostic_fixes: &mut Vec<SvDiagnosticFix>,
+) {
+    let mut converted = convert_diagnostic(&diagnostic, origins, source_by_path, fallback);
+    if skip_files.contains(&converted.file) {
+        return;
+    }
+    converted
+        .labels
+        .retain(|label| !skip_files.contains(&label.file));
+    if let Some(fix) = extract_diagnostic_fix(&diagnostic, &converted, origins, source_by_path)
+        && fix
+            .edits
+            .iter()
+            .all(|edit| !skip_files.contains(&edit.file))
+    {
+        diagnostic_fixes.push(fix);
+    }
+    diagnostics.push(converted);
+}
+
+pub(crate) fn extract_diagnostic_fix(
+    diagnostic: &AstDiagnostic,
+    converted: &Diagnostic,
+    origins: &Origins,
+    source_by_path: &HashMap<PathBuf, FileId>,
+) -> Option<SvDiagnosticFix> {
+    if diagnostic.fix.is_empty() {
+        return None;
+    }
+    let mut edits = Vec::with_capacity(diagnostic.fix.len());
+    for edit in &diagnostic.fix {
+        let (file, range) = exact_source_location(edit.at, origins, source_by_path)?;
+        edits.push(SvTextEdit {
+            file,
+            range,
+            replacement: edit.text.clone(),
+        });
+    }
+    Some(SvDiagnosticFix {
+        code: converted.code,
+        file: converted.file,
+        range: converted.range,
+        message: converted.message.clone(),
+        edits,
+    })
+}
+
+fn exact_source_location(
+    span: Span,
+    origins: &Origins,
+    source_by_path: &HashMap<PathBuf, FileId>,
+) -> Option<(FileId, TextRange)> {
+    if origins.placed_by(span.src_id).is_some() || span.start > span.end {
+        return None;
+    }
+    let path = origins.path(span.src_id)?;
+    let &file = source_by_path.get(&clean(path))?;
+    Some((
+        file,
+        TextRange::new(TextSize::from(span.start), TextSize::from(span.end)),
+    ))
+}
+
+pub(crate) fn convert_diagnostic(
+    diagnostic: &AstDiagnostic,
     origins: &Origins,
     source_by_path: &HashMap<PathBuf, FileId>,
     fallback: FileId,
@@ -839,25 +808,25 @@ fn convert_diagnostic(
     let (file, range) = source_location(diagnostic.at, origins, source_by_path, fallback);
     let labels = diagnostic
         .labels
-        .into_iter()
+        .iter()
         .map(|label| {
             let (file, range) = source_location(label.at, origins, source_by_path, fallback);
             Label {
                 file,
                 range,
-                message: label.message,
+                message: label.message.clone(),
             }
         })
         .collect();
-    let mut notes = diagnostic.notes;
-    notes.extend(diagnostic.help);
-    if let Some(label) = diagnostic.label {
-        notes.push(label);
+    let mut notes = diagnostic.notes.clone();
+    notes.extend(diagnostic.help.iter().cloned());
+    if let Some(label) = &diagnostic.label {
+        notes.push(label.clone());
     }
     Diagnostic {
         severity,
         code: diagnostic.code.as_str(),
-        message: diagnostic.message,
+        message: diagnostic.message.clone(),
         file,
         range,
         labels,
@@ -866,7 +835,7 @@ fn convert_diagnostic(
     }
 }
 
-fn source_location(
+pub(crate) fn source_location(
     span: Span,
     origins: &Origins,
     source_by_path: &HashMap<PathBuf, FileId>,
@@ -887,12 +856,12 @@ fn source_location(
     (fallback, TextRange::empty(TextSize::from(0)))
 }
 
-struct OverlayReader {
+pub(crate) struct OverlayReader {
     files: HashMap<PathBuf, String>,
 }
 
 impl OverlayReader {
-    fn new<'a>(sources: impl Iterator<Item = &'a SvSource>) -> Self {
+    pub(crate) fn new<'a>(sources: impl Iterator<Item = &'a SvSource>) -> Self {
         Self {
             files: sources
                 .map(|source| (clean(&source.path), source.text.clone()))
@@ -934,7 +903,7 @@ mod tests {
         let source = SvSource {
             file: FileId(1),
             path: PathBuf::from("src/top.sv"),
-            text: "`include \"defs.svh\"\nmodule top; logic [`WIDTH-1:0] data; endmodule\n"
+            text: "`include \"defs.svh\"\nmodule top(output logic [`WIDTH-1:0] data); assign data = '0; endmodule\n"
                 .to_owned(),
         };
         let header = SvSource {

@@ -229,6 +229,103 @@ impl ManifestBuilder {
     }
 }
 
+/// Resolves `PortShape` descriptors for a module instantiated inside an SV testbench,
+/// applying any constant parameter overrides from the DUT instantiation so parameterized
+/// port widths decode accurately on SV bench waveforms.
+pub(crate) fn port_shapes_for_module(
+    workspace: &mut alchitry_project::Workspace,
+    staged: &StagedDesign,
+    module: &str,
+    sv_overrides: &[sv_adapter::SvParamOverride],
+) -> Vec<PortShape> {
+    let overrides: Vec<(String, Value)> = if sv_overrides.is_empty() {
+        Vec::new()
+    } else {
+        let param_names = if sv_overrides
+            .iter()
+            .any(|ov| matches!(ov, sv_adapter::SvParamOverride::Positional(_, _)))
+        {
+            workspace.module_parameter_names(module)
+        } else {
+            Vec::new()
+        };
+        let mut resolved = Vec::with_capacity(sv_overrides.len());
+        for ov in sv_overrides {
+            match ov {
+                sv_adapter::SvParamOverride::Named(name, val) => {
+                    resolved.push((name.clone(), value_from_i128(*val)));
+                }
+                sv_adapter::SvParamOverride::Positional(slot, val) => {
+                    if let Some(name) = param_names.get(*slot) {
+                        resolved.push((name.clone(), value_from_i128(*val)));
+                    }
+                }
+            }
+        }
+        resolved
+    };
+
+    let sim_interface = match workspace.sim_target(module, &overrides) {
+        Ok(iface) => iface,
+        Err(_) if !overrides.is_empty() => {
+            let Ok(iface) = workspace.sim_target(module, &[]) else {
+                return Vec::new();
+            };
+            iface
+        }
+        Err(_) => return Vec::new(),
+    };
+    let port_sv_names: BTreeMap<String, String> = staged
+        .translation
+        .name_map
+        .all_modules()
+        .find(|m| m.lucid_module == module || m.sv_module == module)
+        .map(|m| {
+            m.signals
+                .iter()
+                .map(|s| (s.lucid_name.clone(), s.sv_name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut ports = Vec::with_capacity(sim_interface.interface.ports.len());
+    for port in &sim_interface.interface.ports {
+        let Ok((layout, bits)) = layout_for_width(&port.width, &sim_interface.structs) else {
+            continue;
+        };
+        let sv_name = port_sv_names
+            .get(&port.name)
+            .cloned()
+            .unwrap_or_else(|| port.name.clone());
+        ports.push(PortShape {
+            lucid_name: port.name.clone(),
+            sv_name,
+            direction: match port.direction {
+                lucid_analysis::Direction::Input => "input",
+                lucid_analysis::Direction::Output => "output",
+                lucid_analysis::Direction::InOut => "inout",
+            }
+            .to_owned(),
+            signed: port.signed,
+            bits,
+            layout,
+        });
+    }
+    ports
+}
+
+fn value_from_i128(number: i128) -> Value {
+    let integer = num_bigint::BigInt::from(number);
+    let signed = number < 0;
+    let bit_width =
+        if (signed && number >= i32::MIN as i128) || (!signed && number <= u32::MAX as i128) {
+            32
+        } else {
+            64
+        };
+    Value::Bits(BitList::from_bigint(&integer, bit_width, signed))
+}
+
 pub(crate) fn parse_target_param_overrides(
     params: &BTreeMap<String, serde_json::Value>,
 ) -> Result<Vec<(String, Value)>, SimError> {
@@ -244,19 +341,7 @@ pub(crate) fn parse_target_param_overrides(
                     "parameter '{name}' must be an integer"
                 )]));
             };
-            let integer = num_bigint::BigInt::from(number);
-            let signed = number < 0;
-            let bit_width = if (signed && number >= i32::MIN as i128)
-                || (!signed && number <= u32::MAX as i128)
-            {
-                32
-            } else {
-                64
-            };
-            Ok((
-                name.clone(),
-                Value::Bits(BitList::from_bigint(&integer, bit_width, signed)),
-            ))
+            Ok((name.clone(), value_from_i128(number)))
         })
         .collect()
 }
@@ -592,6 +677,141 @@ mod tests {
         assert!(
             matches!(inout_err, SimError::InvalidTarget(ref errs) if errs.iter().any(|e| e.contains("inout"))),
             "{inout_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(out);
+    }
+
+    #[test]
+    fn manifest_builder_elaborates_parameterized_sv_target_with_overrides_and_packed_struct() {
+        let mut workspace = Workspace::new();
+        workspace
+            .upsert_file(
+                "sv_mod.sv",
+                r#"typedef struct packed {
+    logic [3:0] tag;
+    logic [7:0] payload;
+} sv_pkt_t;
+
+module sv_param_dut #(
+    parameter int W = 8
+) (
+    input  logic [W-1:0] data_in,
+    output logic [W-1:0] data_out,
+    output sv_pkt_t pkt
+);
+    assign data_out = data_in;
+    assign pkt = '0;
+endmodule
+
+module sv_req_param #(
+    parameter int REQ_W
+) (
+    input  logic [REQ_W-1:0] a,
+    output logic [REQ_W-1:0] b
+);
+    assign b = a;
+endmodule
+"#,
+                FileRole::Source,
+            )
+            .unwrap();
+        workspace.set_top(Some("sv_param_dut".to_owned()));
+
+        let out = std::env::temp_dir().join(format!(
+            "alchitry-sim-sv-manifest-unit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&out);
+        let staged = stage(&mut workspace, out.join("staged")).unwrap();
+
+        let mut tc = test_toolchain();
+        tc.installed.profiles = vec![Profile::Sim];
+        let mut builder = ManifestBuilder::new(&staged, &tc, out.join("run")).unwrap();
+
+        // Default parameter elaboration: W=8, packed struct preserved with exact MSB-first offsets.
+        let default_manifest = builder
+            .target(
+                &mut workspace,
+                "sv_param_dut",
+                &BTreeMap::new(),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .expect("default SV target manifest");
+        let data_in = default_manifest
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "data_in")
+            .unwrap();
+        assert_eq!(data_in.bits, 8);
+        let pkt = default_manifest
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "pkt")
+            .unwrap();
+        assert_eq!(pkt.bits, 12);
+        assert_eq!(
+            pkt.layout,
+            Layout::Struct {
+                members: vec![
+                    ("tag".to_owned(), 8, 4, false, Layout::Bits),
+                    ("payload".to_owned(), 0, 8, false, Layout::Bits),
+                ],
+            }
+        );
+
+        // Parameter override elaboration: W=12 resolves port widths dynamically.
+        let override_manifest = builder
+            .target(
+                &mut workspace,
+                "sv_param_dut",
+                &BTreeMap::from([("W".to_owned(), serde_json::json!(12))]),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .expect("overridden SV target manifest");
+        let data_in_12 = override_manifest
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "data_in")
+            .unwrap();
+        assert_eq!(data_in_12.bits, 12);
+        let data_out_12 = override_manifest
+            .ports
+            .iter()
+            .find(|p| p.sv_name == "data_out")
+            .unwrap();
+        assert_eq!(data_out_12.bits, 12);
+
+        // Missing required parameter on SV module fails with InvalidTarget.
+        let missing_req = builder
+            .target(
+                &mut workspace,
+                "sv_req_param",
+                &BTreeMap::new(),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(missing_req, SimError::InvalidTarget(ref errs) if errs.iter().any(|e| e.contains("REQ_W"))),
+            "{missing_req:?}"
+        );
+
+        // Supplying required parameter succeeds.
+        let req_ok = builder
+            .target(
+                &mut workspace,
+                "sv_req_param",
+                &BTreeMap::from([("REQ_W".to_owned(), serde_json::json!(6))]),
+                Simulator::Icarus,
+                Vec::new(),
+            )
+            .expect("SV target with supplied required param");
+        assert_eq!(
+            req_ok.ports.iter().find(|p| p.sv_name == "a").unwrap().bits,
+            6
         );
 
         let _ = std::fs::remove_dir_all(out);

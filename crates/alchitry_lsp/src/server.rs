@@ -115,6 +115,9 @@ fn server_capabilities() -> ServerCapabilities {
                 ":".to_owned(),
                 "[".to_owned(),
                 "(".to_owned(),
+                "#".to_owned(),
+                "`".to_owned(),
+                "$".to_owned(),
             ]),
             ..CompletionOptions::default()
         }),

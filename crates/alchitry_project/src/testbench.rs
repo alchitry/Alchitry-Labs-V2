@@ -1,8 +1,7 @@
 use std::path::Path;
 
-use alchitry_diagnostics::FileId;
 use lucid_syntax::{ast, parse};
-use sv_adapter::{SvDirection, SvOptions, SvSource, analyze};
+use sv_adapter::{SvDirection, SvModule, SvOptions, SvSource, analyze};
 
 use crate::Language;
 
@@ -12,12 +11,15 @@ pub struct ModuleDeclaration {
     pub language: Language,
     pub params: Vec<ModuleParameter>,
     pub ports: Vec<ModulePort>,
+    pub interface_ports: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ModuleParameter {
     pub name: String,
     pub default: Option<String>,
+    pub is_type: bool,
+    pub has_default: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +27,7 @@ pub struct ModulePort {
     pub name: String,
     pub direction: PortDirection,
     pub dims: Vec<String>,
+    pub unpacked_dims: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,9 +35,84 @@ pub enum PortDirection {
     Input,
     Output,
     InOut,
+    Ref,
+}
+
+pub fn module_declaration_from_sv(module: &SvModule) -> ModuleDeclaration {
+    ModuleDeclaration {
+        name: module.name.clone(),
+        language: Language::SystemVerilog,
+        params: module
+            .params
+            .iter()
+            .filter(|param| !param.local)
+            .map(|param| ModuleParameter {
+                name: param.name.clone(),
+                default: param
+                    .default
+                    .as_ref()
+                    .and_then(|bits| sv_bits_decimal(&bits.bits, bits.signed)),
+                is_type: param.is_type,
+                has_default: param.has_default,
+            })
+            .collect(),
+        ports: module
+            .ports
+            .iter()
+            .map(|port| ModulePort {
+                name: port.name.clone(),
+                direction: match port.direction {
+                    SvDirection::Input => PortDirection::Input,
+                    SvDirection::Output => PortDirection::Output,
+                    SvDirection::Ref => PortDirection::Ref,
+                    SvDirection::InOut | SvDirection::Unspecified => PortDirection::InOut,
+                },
+                dims: port.packed_ranges.clone(),
+                unpacked_dims: port.unpacked_ranges.clone(),
+            })
+            .collect(),
+        interface_ports: module
+            .interface_ports
+            .iter()
+            .map(|iface| iface.name.clone())
+            .collect(),
+    }
+}
+
+/// Analyzes `sv_sources` and `sv_headers` in a single pass and returns the declaration for `name`.
+pub fn find_sv_module_declaration(
+    sv_sources: &[SvSource],
+    sv_headers: &[SvSource],
+    name: &str,
+) -> Option<ModuleDeclaration> {
+    if sv_sources.is_empty() {
+        return None;
+    }
+    analyze(
+        sv_sources,
+        sv_headers,
+        &SvOptions {
+            lint: false,
+            ..SvOptions::default()
+        },
+    )
+    .modules
+    .into_iter()
+    .find(|module| module.name == name)
+    .map(|module| module_declaration_from_sv(&module))
 }
 
 pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<ModuleDeclaration> {
+    module_declarations_with_sv_context(language, path, text, &[], &[])
+}
+
+pub fn module_declarations_with_sv_context(
+    language: Language,
+    path: &Path,
+    text: &str,
+    extra_sv_sources: &[SvSource],
+    sv_headers: &[SvSource],
+) -> Vec<ModuleDeclaration> {
     match language {
         Language::Lucid => parse(text)
             .tree()
@@ -58,6 +136,7 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                                 name: port.name()?.text(),
                                 direction,
                                 dims: extract_lucid_port_dims(&port),
+                                unpacked_dims: Vec::new(),
                             })
                         })
                         .collect();
@@ -66,6 +145,7 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                         language,
                         params,
                         ports,
+                        interface_ports: Vec::new(),
                     })
                 }
                 ast::Item::HlsModule(module) => {
@@ -87,6 +167,7 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                                 name: ctrl_name.to_owned(),
                                 direction,
                                 dims: Vec::new(),
+                                unpacked_dims: Vec::new(),
                             });
                         }
                     };
@@ -131,6 +212,7 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                             name: port_name,
                             direction,
                             dims: extract_lucid_port_dims(&port),
+                            unpacked_dims: Vec::new(),
                         });
                     }
                     Some(ModuleDeclaration {
@@ -138,20 +220,28 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
                         language,
                         params,
                         ports,
+                        interface_ports: Vec::new(),
                     })
                 }
                 ast::Item::Global(_) => None,
             })
             .collect(),
         Language::SystemVerilog => {
-            let source = SvSource {
-                file: FileId(0),
+            let target_id = alchitry_diagnostics::synthetic_files::TESTBENCH_TARGET;
+            let mut sources = Vec::with_capacity(extra_sv_sources.len() + 1);
+            sources.push(SvSource {
+                file: target_id,
                 path: path.to_path_buf(),
                 text: text.to_owned(),
-            };
+            });
+            for extra in extra_sv_sources {
+                if extra.path != path {
+                    sources.push(extra.clone());
+                }
+            }
             analyze(
-                &[source],
-                &[],
+                &sources,
+                sv_headers,
                 &SvOptions {
                     lint: false,
                     ..SvOptions::default()
@@ -159,35 +249,8 @@ pub fn module_declarations(language: Language, path: &Path, text: &str) -> Vec<M
             )
             .modules
             .into_iter()
-            .filter(|module| module.file == FileId(0))
-            .map(|module| ModuleDeclaration {
-                name: module.name,
-                language,
-                params: module
-                    .params
-                    .into_iter()
-                    .filter(|param| !param.local)
-                    .map(|param| ModuleParameter {
-                        name: param.name,
-                        default: param
-                            .default
-                            .and_then(|bits| sv_bits_decimal(&bits.bits, bits.signed)),
-                    })
-                    .collect(),
-                ports: module
-                    .ports
-                    .into_iter()
-                    .map(|port| ModulePort {
-                        name: port.name,
-                        direction: match port.direction {
-                            SvDirection::Input => PortDirection::Input,
-                            SvDirection::Output => PortDirection::Output,
-                            SvDirection::InOut => PortDirection::InOut,
-                        },
-                        dims: port.dims,
-                    })
-                    .collect(),
-            })
+            .filter(|module| module.file == target_id)
+            .map(|module| module_declaration_from_sv(&module))
             .collect()
         }
         _ => Vec::new(),
@@ -199,12 +262,16 @@ fn extract_lucid_params(param_list: Option<ast::ParamList>) -> Vec<ModuleParamet
         .into_iter()
         .flat_map(|list| list.params().collect::<Vec<_>>())
         .filter_map(|param| {
+            let default = param
+                .default()
+                .and_then(|default| default.expr())
+                .map(|expr| expr.syntax().text().to_string());
+            let has_default = default.is_some();
             Some(ModuleParameter {
                 name: param.name()?.text(),
-                default: param
-                    .default()
-                    .and_then(|default| default.expr())
-                    .map(|expr| expr.syntax().text().to_string()),
+                default,
+                is_type: false,
+                has_default,
             })
         })
         .collect()
@@ -324,26 +391,31 @@ fn expand_hls_mem_ports(ports: &mut Vec<ModulePort>, base: &str, port: &ast::Por
         name: format!("{base}_addr"),
         direction: PortDirection::Output,
         dims: addr_dims,
+        unpacked_dims: Vec::new(),
     });
     ports.push(ModulePort {
         name: format!("{base}_rdata"),
         direction: PortDirection::Input,
         dims: elem_dims.clone(),
+        unpacked_dims: Vec::new(),
     });
     ports.push(ModulePort {
         name: format!("{base}_wdata"),
         direction: PortDirection::Output,
         dims: elem_dims,
+        unpacked_dims: Vec::new(),
     });
     ports.push(ModulePort {
         name: format!("{base}_we"),
         direction: PortDirection::Output,
         dims: Vec::new(),
+        unpacked_dims: Vec::new(),
     });
     ports.push(ModulePort {
         name: format!("{base}_ce"),
         direction: PortDirection::Output,
         dims: Vec::new(),
+        unpacked_dims: Vec::new(),
     });
 }
 
@@ -354,6 +426,13 @@ pub fn python_testbench_template(module: &ModuleDeclaration) -> String {
     let mut overrides = Vec::new();
     let mut parameter_notes = Vec::new();
     for param in &module.params {
+        if param.is_type {
+            parameter_notes.push(format!(
+                "{} is a SystemVerilog type parameter and cannot be overridden via @alchitry.target.",
+                param.name
+            ));
+            continue;
+        }
         match param.default.as_deref() {
             Some(default) => match decimal_default(default) {
                 Some(default) => overrides.push(format!("{}={default}", param.name)),
@@ -371,6 +450,11 @@ pub fn python_testbench_template(module: &ModuleDeclaration) -> String {
                 ));
             }
         }
+    }
+    for iface in &module.interface_ports {
+        parameter_notes.push(format!(
+            "TODO: interface port `{iface}` requires an SV wrapper to drive from cocotb."
+        ));
     }
     for note in parameter_notes {
         output.push_str("# ");
@@ -458,6 +542,22 @@ pub fn system_verilog_testbench_template(module: &ModuleDeclaration) -> String {
     let mut parameter_notes = Vec::new();
     let mut param_connections = Vec::new();
     for param in &module.params {
+        if param.is_type {
+            if param.has_default {
+                parameter_notes.push(format!(
+                    "{} is a type parameter with a default type; review whether to override it.",
+                    param.name
+                ));
+            } else {
+                output.push_str(&format!("    localparam type {} = logic;\n", param.name));
+                param_connections.push(format!(".{}({})", param.name, param.name));
+                parameter_notes.push(format!(
+                    "TODO: choose a suitable type for required type parameter {}.",
+                    param.name
+                ));
+            }
+            continue;
+        }
         match param.default.as_deref() {
             Some(default) => match decimal_default(default) {
                 Some(default) => {
@@ -504,24 +604,40 @@ pub fn system_verilog_testbench_template(module: &ModuleDeclaration) -> String {
     });
 
     for port in &module.ports {
-        let dims = if port.dims.is_empty() {
+        let packed = if port.dims.is_empty() {
             String::new()
         } else {
             format!(" {}", port.dims.join(""))
+        };
+        let unpacked = if port.unpacked_dims.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", port.unpacked_dims.join(""))
         };
         let is_reset = Some(port.name.as_str()) == reset.map(|reset| reset.name.as_str());
         let active_low = port.name.to_ascii_lowercase().ends_with("_n");
         let decl = match port.direction {
             PortDirection::Input => {
-                let init = if is_reset && !active_low { "1" } else { "0" };
-                format!("    logic{dims} {} = {init};\n", port.name)
+                if port.unpacked_dims.is_empty() {
+                    let init = if is_reset && !active_low { "1" } else { "0" };
+                    format!("    logic{packed} {} = {init};\n", port.name)
+                } else {
+                    format!("    logic{packed} {}{unpacked};\n", port.name)
+                }
             }
-            PortDirection::Output => format!("    logic{dims} {};\n", port.name),
-            PortDirection::InOut => format!("    wire{dims} {};\n", port.name),
+            PortDirection::Output | PortDirection::Ref => {
+                format!("    logic{packed} {}{unpacked};\n", port.name)
+            }
+            PortDirection::InOut => format!("    wire{packed} {}{unpacked};\n", port.name),
         };
         output.push_str(&decl);
     }
-    if !module.ports.is_empty() {
+    for iface in &module.interface_ports {
+        output.push_str(&format!(
+            "    // TODO: instantiate interface for port `{iface}`\n"
+        ));
+    }
+    if !module.ports.is_empty() || !module.interface_ports.is_empty() {
         output.push('\n');
     }
 
@@ -541,6 +657,9 @@ pub fn system_verilog_testbench_template(module: &ModuleDeclaration) -> String {
             ""
         };
         output.push_str(&format!("        .{}({}){comma}\n", port.name, port.name));
+    }
+    for iface in &module.interface_ports {
+        output.push_str(&format!("        // .{iface}({iface})\n"));
     }
     output.push_str("    );\n\n");
 
@@ -695,11 +814,15 @@ fn is_python_keyword(name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    use alchitry_diagnostics::FileId;
+    use sv_adapter::{SvOptions, SvSource, analyze};
 
     use super::{
         ModuleDeclaration, ModuleParameter, ModulePort, PortDirection, module_declarations,
-        python_testbench_template, system_verilog_testbench_template,
+        module_declarations_with_sv_context, python_testbench_template,
+        system_verilog_testbench_template,
     };
     use crate::Language;
 
@@ -719,10 +842,14 @@ mod tests {
                 ModuleParameter {
                     name: "WIDTH".to_owned(),
                     default: Some("8".to_owned()),
+                    is_type: false,
+                    has_default: true,
                 },
                 ModuleParameter {
                     name: "REQUIRED".to_owned(),
                     default: None,
+                    is_type: false,
+                    has_default: false,
                 },
             ]
         );
@@ -733,16 +860,19 @@ mod tests {
                     name: "clk".to_owned(),
                     direction: PortDirection::Input,
                     dims: Vec::new(),
+                    unpacked_dims: Vec::new(),
                 },
                 ModulePort {
                     name: "in".to_owned(),
                     direction: PortDirection::Input,
                     dims: vec!["[(WIDTH)-1:0]".to_owned()],
+                    unpacked_dims: Vec::new(),
                 },
                 ModulePort {
                     name: "out".to_owned(),
                     direction: PortDirection::Output,
                     dims: vec!["[3:0]".to_owned()],
+                    unpacked_dims: Vec::new(),
                 },
             ]
         );
@@ -753,7 +883,7 @@ mod tests {
         let modules = module_declarations(
             Language::SystemVerilog,
             Path::new("test.sv"),
-            "module sample #(parameter WIDTH = 8, parameter signed NEG = -1, localparam SKIP = 2) (input logic clk, input logic in, output logic out); endmodule\n",
+            "module sample #(parameter WIDTH = 8, parameter signed NEG = -1, localparam SKIP = 2) (input logic clk, input logic [WIDTH-1:0] in, output logic [7:0] out [0:3]); endmodule\n",
         );
 
         assert_eq!(modules.len(), 1);
@@ -764,16 +894,162 @@ mod tests {
                 ModuleParameter {
                     name: "WIDTH".to_owned(),
                     default: Some("8".to_owned()),
+                    is_type: false,
+                    has_default: true,
                 },
                 ModuleParameter {
                     name: "NEG".to_owned(),
                     default: Some("-1".to_owned()),
+                    is_type: false,
+                    has_default: true,
                 },
             ]
         );
         assert_eq!(modules[0].ports.len(), 3);
         assert_eq!(modules[0].ports[1].direction, PortDirection::Input);
+        assert_eq!(modules[0].ports[1].dims, vec!["[WIDTH-1:0]"]);
+        assert!(modules[0].ports[1].unpacked_dims.is_empty());
         assert_eq!(modules[0].ports[2].direction, PortDirection::Output);
+        assert_eq!(modules[0].ports[2].dims, vec!["[7:0]"]);
+        assert_eq!(modules[0].ports[2].unpacked_dims, vec!["[0:3]"]);
+    }
+
+    #[test]
+    fn sv_template_for_vectored_unpacked_type_param_and_interface_sv_module_is_valid_sv() {
+        let dut_src = r#"
+interface bus_if;
+    logic valid;
+endinterface
+
+typedef logic [7:0] byte_t;
+typedef logic [7:0] row_t [0:3];
+
+module fancy #(
+    parameter WIDTH = 8,
+    parameter DEPTH = 2,
+    parameter type DATA_T = logic [3:0],
+    parameter type REQ_T
+) (
+    input  logic              clk,
+    input  logic [WIDTH-1:0]  din,
+    input  logic [7:0]        mem_in [0:3],
+    input  byte_t             b,
+    input  byte_t [WIDTH-1:0] dyn_bytes,
+    input  row_t              rows [0:DEPTH-1],
+    input  DATA_T             typed_in,
+    output logic [3:0][7:0]   mat_out,
+    inout  wire  [1:0]        io_bus,
+    bus_if                    bus
+);
+endmodule
+"#;
+        let modules = module_declarations(Language::SystemVerilog, Path::new("fancy.sv"), dut_src);
+        assert_eq!(modules.len(), 1);
+        let decl = &modules[0];
+        assert_eq!(decl.interface_ports, vec!["bus"]);
+
+        let sv_tb = system_verilog_testbench_template(decl);
+        assert!(sv_tb.contains("localparam WIDTH = 8;"), "{sv_tb}");
+        assert!(sv_tb.contains("localparam DEPTH = 2;"), "{sv_tb}");
+        // Defaulted type parameter should NOT be overridden with mismatched `logic`.
+        assert!(
+            !sv_tb.contains("localparam type DATA_T"),
+            "defaulted type param should keep its default:\n{sv_tb}"
+        );
+        assert!(
+            sv_tb.contains("DATA_T is a type parameter with a default type"),
+            "{sv_tb}"
+        );
+        // Required type parameter gets a valid placeholder localparam type.
+        assert!(sv_tb.contains("localparam type REQ_T = logic;"), "{sv_tb}");
+        assert!(sv_tb.contains("logic [WIDTH-1:0] din = 0;"), "{sv_tb}");
+        assert!(sv_tb.contains("logic [7:0] mem_in [0:3];"), "{sv_tb}");
+        assert!(sv_tb.contains("logic [7:0] b = 0;"), "{sv_tb}");
+        // Param-dependent arrays of typedefs preserve both outer param dim and inner typedef dims.
+        assert!(
+            sv_tb.contains("logic [WIDTH-1:0][7:0] dyn_bytes = 0;"),
+            "{sv_tb}"
+        );
+        assert!(
+            sv_tb.contains("logic [7:0] rows [0:DEPTH-1][0:3];"),
+            "{sv_tb}"
+        );
+        assert!(sv_tb.contains("logic [3:0] typed_in = 0;"), "{sv_tb}");
+        assert!(sv_tb.contains("logic [3:0][7:0] mat_out;"), "{sv_tb}");
+        assert!(sv_tb.contains("wire [1:0] io_bus;"), "{sv_tb}");
+        assert!(
+            sv_tb.contains("TODO: instantiate interface for port `bus`"),
+            "{sv_tb}"
+        );
+        assert!(
+            !sv_tb.contains(">="),
+            "must not emit ternary size exprs:\n{sv_tb}"
+        );
+
+        // Verify generated SV testbench parses cleanly with zero syntax errors.
+        let analysis = analyze(
+            &[
+                SvSource {
+                    file: FileId(0),
+                    path: PathBuf::from("fancy.sv"),
+                    text: dut_src.to_owned(),
+                },
+                SvSource {
+                    file: FileId(1),
+                    path: PathBuf::from("fancy_tb.sv"),
+                    text: sv_tb.clone(),
+                },
+            ],
+            &[],
+            &SvOptions {
+                lint: false,
+                ..SvOptions::default()
+            },
+        );
+        let tb_errors: Vec<_> = analysis
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.file == FileId(1)
+                    && d.severity == alchitry_diagnostics::Severity::Error
+                    && d.code != "port-not-connected"
+            })
+            .collect();
+        assert!(tb_errors.is_empty(), "errors: {tb_errors:#?}\n{sv_tb}");
+
+        let py_tb = python_testbench_template(decl);
+        assert!(
+            py_tb.contains("DATA_T is a SystemVerilog type parameter"),
+            "{py_tb}"
+        );
+        assert!(!py_tb.contains("DATA_T=1"), "{py_tb}");
+        assert!(!py_tb.contains("REQ_T=1"), "{py_tb}");
+        assert!(py_tb.contains("interface port `bus`"), "{py_tb}");
+    }
+
+    #[test]
+    fn sv_module_declarations_resolve_project_headers_and_packages() {
+        let pkg = SvSource {
+            file: FileId(1),
+            path: PathBuf::from("src/types_pkg.sv"),
+            text: "package types_pkg; typedef logic [15:0] word_t; endpackage\n".to_owned(),
+        };
+        let hdr = SvSource {
+            file: FileId(2),
+            path: PathBuf::from("src/defs.svh"),
+            text: "`define DATA_W 12\n".to_owned(),
+        };
+        let mod_src = "`include \"defs.svh\"\nmodule consumer import types_pkg::*; (input word_t w, output logic [`DATA_W-1:0] y); endmodule\n";
+        let modules = module_declarations_with_sv_context(
+            Language::SystemVerilog,
+            Path::new("src/consumer.sv"),
+            mod_src,
+            &[pkg],
+            &[hdr],
+        );
+        assert_eq!(modules.len(), 1);
+        assert_eq!(modules[0].ports[0].dims, vec!["[15:0]"]);
+        assert_eq!(modules[0].ports[1].dims, vec!["[11:0]"]);
     }
 
     fn sample_lucid_module() -> ModuleDeclaration {
@@ -784,14 +1060,20 @@ mod tests {
                 ModuleParameter {
                     name: "WIDTH".to_owned(),
                     default: Some("8".to_owned()),
+                    is_type: false,
+                    has_default: true,
                 },
                 ModuleParameter {
                     name: "REQUIRED".to_owned(),
                     default: None,
+                    is_type: false,
+                    has_default: false,
                 },
                 ModuleParameter {
                     name: "MODE".to_owned(),
                     default: Some("MODE_A".to_owned()),
+                    is_type: false,
+                    has_default: true,
                 },
             ],
             ports: vec![
@@ -799,23 +1081,28 @@ mod tests {
                     name: "clk".to_owned(),
                     direction: PortDirection::Input,
                     dims: Vec::new(),
+                    unpacked_dims: Vec::new(),
                 },
                 ModulePort {
                     name: "rst_n".to_owned(),
                     direction: PortDirection::Input,
                     dims: Vec::new(),
+                    unpacked_dims: Vec::new(),
                 },
                 ModulePort {
                     name: "in".to_owned(),
                     direction: PortDirection::Input,
                     dims: vec!["[7:0]".to_owned()],
+                    unpacked_dims: Vec::new(),
                 },
                 ModulePort {
                     name: "out".to_owned(),
                     direction: PortDirection::Output,
                     dims: vec!["[3:0]".to_owned()],
+                    unpacked_dims: Vec::new(),
                 },
             ],
+            interface_ports: Vec::new(),
         }
     }
 
@@ -878,6 +1165,7 @@ mod tests {
                 name: "sda".to_owned(),
                 direction: PortDirection::InOut,
                 dims: vec!["[1:0]".to_owned(), "[3:0]".to_owned()],
+                unpacked_dims: Vec::new(),
             }
         );
 
@@ -898,13 +1186,16 @@ mod tests {
                     name: "a".to_owned(),
                     direction: PortDirection::Input,
                     dims: vec!["[3:0]".to_owned()],
+                    unpacked_dims: Vec::new(),
                 },
                 ModulePort {
                     name: "y".to_owned(),
                     direction: PortDirection::Output,
                     dims: vec!["[3:0]".to_owned()],
+                    unpacked_dims: Vec::new(),
                 },
             ],
+            interface_ports: Vec::new(),
         };
         let py_comb = python_testbench_template(&comb);
         assert!(py_comb.contains("await Timer(10, unit=\"ns\")"));
@@ -923,13 +1214,16 @@ mod tests {
                     name: "rst".to_owned(),
                     direction: PortDirection::Input,
                     dims: Vec::new(),
+                    unpacked_dims: Vec::new(),
                 },
                 ModulePort {
                     name: "q".to_owned(),
                     direction: PortDirection::Output,
                     dims: Vec::new(),
+                    unpacked_dims: Vec::new(),
                 },
             ],
+            interface_ports: Vec::new(),
         };
         let py_rst = python_testbench_template(&active_high);
         assert!(

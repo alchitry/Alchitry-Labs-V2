@@ -2270,7 +2270,7 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
         })
     }
 
-    pub(super) fn named_signal(&self, names: &[String], mode: SignalMode) -> String {
+    pub(super) fn named_signal(&mut self, names: &[String], mode: SignalMode) -> String {
         let with_members = |base: String, members: &[String]| {
             if members.is_empty() {
                 base
@@ -2324,7 +2324,12 @@ impl<'ctx, 'a> Translator<'ctx, 'a> {
                 return with_members(dff_name(first, field), members);
             }
             [port, members @ ..] if self.state.instances.contains(first) => {
-                return with_members(instance_port_name(first, port), members);
+                let net = instance_port_name(first, port);
+                if mode == SignalMode::Write && self.state.external_inout_nets.contains_key(&net) {
+                    self.state.written_external_inouts.insert(net.clone());
+                    return with_members(format!("IO_{net}"), members);
+                }
+                return with_members(net, members);
             }
             [] if self.state.param_names.contains(first)
                 || self.state.param_map.contains_key(first) =>

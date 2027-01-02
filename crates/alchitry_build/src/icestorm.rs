@@ -1,12 +1,11 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     process::{Command, ExitStatus},
     sync::atomic::AtomicBool,
 };
 
 use alchitry_boards::Board;
-use alchitry_project::SOURCE_DIR;
 use alchitry_toolchain::{Profile, Tool, Toolchain, process, require};
 
 use crate::{BuildError, PreparedBuild, board_bitstream_path, freshness::build_meta_path};
@@ -31,8 +30,8 @@ pub(crate) fn build(
         detail: format!("{error}. Install the Ice40 profile in Settings > External Tools."),
     })?;
 
-    let inputs = source_files(&prepared.source_directory)?;
-    if inputs.is_empty() {
+    let compile_spec = crate::compile_spec::HdlCompileSpec::from_prepared(prepared)?;
+    if compile_spec.hdl_sources.is_empty() {
         return Err(BuildError::MissingTool {
             tool: "SystemVerilog sources".to_owned(),
             detail: format!(
@@ -65,7 +64,10 @@ pub(crate) fn build(
     let pcf_text = merged_pcf(&prepared.constraint_directory)?;
     fs::write(&pcf, pcf_text)?;
     let script_path = prepared.directory.join("yosys.ys");
-    fs::write(&script_path, yosys_script(&prepared.sv_top, &inputs))?;
+    fs::write(
+        &script_path,
+        compile_spec.yosys_ice40_script(&prepared.directory),
+    )?;
 
     output("Starting Yosys (slang)...");
     let mut yosys = toolchain.command(Tool::Yosys);
@@ -190,44 +192,6 @@ fn remove_stale_icecube_reports(directory: &Path) -> Result<(), std::io::Error> 
     Ok(())
 }
 
-fn source_files(directory: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
-    let mut files = Vec::new();
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| {
-                extension.eq_ignore_ascii_case("v") || extension.eq_ignore_ascii_case("sv")
-            })
-        {
-            files.push(path);
-        }
-    }
-    files.sort();
-    Ok(files)
-}
-
-fn yosys_script(top: &str, inputs: &[PathBuf]) -> String {
-    let mut script = format!("read_slang -top {top} -I {SOURCE_DIR}");
-    for input in inputs {
-        script.push(' ');
-        script.push_str(SOURCE_DIR);
-        script.push('/');
-        script.push_str(&yosys_escape(
-            &input.file_name().unwrap_or_default().to_string_lossy(),
-        ));
-    }
-    script.push_str("\nsynth_ice40 -top ");
-    script.push_str(top);
-    script.push_str(" -json alchitry.json\n");
-    script
-}
-
-fn yosys_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace(' ', "\\ ")
-}
-
 fn nextpnr_args(
     board: Board,
     json: &Path,
@@ -303,32 +267,10 @@ fn append_lines(output: &mut String, text: &str) {
 }
 
 fn parse_clock_constraints(text: &str) -> Vec<(String, f64)> {
-    text.lines()
-        .filter_map(|line| {
-            if line.trim_start().starts_with('#') {
-                return None;
-            }
-            let period = line
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .windows(2)
-                .find(|window| window[0] == "-period")
-                .and_then(|window| window[1].trim_end_matches(';').parse::<f64>().ok())?;
-            if !period.is_finite() || period <= 0.0 {
-                return None;
-            }
-            let port_text = line.split_once("get_ports")?.1;
-            let end = port_text.find(']')?;
-            let port = port_text[..end]
-                .trim()
-                .trim_start_matches('[')
-                .trim()
-                .trim_matches(['{', '}', '"', '\'']);
-            if port.is_empty() {
-                return None;
-            }
-            Some((port.to_owned(), 1000.0 / period))
-        })
+    alchitry_constraints::parse_native_clock_constraints(text)
+        .into_iter()
+        .filter(|clock| clock.target_kind == alchitry_constraints::NativeClockTargetKind::Port)
+        .map(|clock| (clock.port, 1000.0 / clock.period_ns))
         .collect()
 }
 
@@ -342,10 +284,7 @@ mod tests {
 
     use alchitry_boards::Board;
 
-    use super::{
-        merged_pcf, nextpnr_args, parse_clock_constraints, remove_stale_icecube_reports,
-        source_files, yosys_escape, yosys_script,
-    };
+    use super::{merged_pcf, nextpnr_args, parse_clock_constraints, remove_stale_icecube_reports};
     use crate::BuildError;
 
     struct TempDir(PathBuf);
@@ -396,9 +335,14 @@ mod tests {
     fn parses_clock_constraints_edge_cases_and_ignores_invalid_entries() {
         let sdc = "\
 # create_clock -period 10 [get_ports commented]
-create_clock -period 5.0; [get_ports {clk}]
+create_clock -period 5.0 [get_ports {clk}];
 create_clock -period 20 [get_ports \"data_clk\"]
-create_clock -period 25 [get_ports 'aux_clk']
+create_clock -period 25 \\
+    [get_ports aux_clk]
+create_clock -period 10 [get_ports {clk_a clk_b}]
+create_clock -period 10 [get_pins u_pll/clk_out]
+create_clock -period 10 [get_nets internal_clk]
+create_generated_clock -divide_by 2 -source [get_ports clk] [get_pins u_div/q]
 create_clock -period 0 [get_ports zero]
 create_clock -period -5 [get_ports neg]
 create_clock -period NaN [get_ports nan_clk]
@@ -412,23 +356,45 @@ create_clock -period 10 [get_ports unclosed
                 ("clk".to_owned(), 200.0),
                 ("data_clk".to_owned(), 50.0),
                 ("aux_clk".to_owned(), 40.0),
+                ("clk_a".to_owned(), 100.0),
+                ("clk_b".to_owned(), 100.0),
             ]
         );
     }
 
     #[test]
     fn generates_slang_script_escaping_spaces_and_backslashes() {
-        assert_eq!(yosys_escape(r"a\b c.sv"), r"a\\b\ c.sv");
-        let script = yosys_script(
+        assert_eq!(
+            crate::compile_spec::yosys_arg(r"a\b c.sv"),
+            r#""a\\b c.sv""#
+        );
+        let spec = crate::compile_spec::HdlCompileSpec::from_ordered(
             "alchitry_top",
-            &[
+            PathBuf::from("build/source"),
+            vec![
                 PathBuf::from("build/source/a.sv"),
                 PathBuf::from(r"build/source/my mod.sv"),
             ],
+            &[
+                PathBuf::from("build/source"),
+                PathBuf::from("build/source/inc"),
+                PathBuf::from("build/source/my inc"),
+            ],
+            &[
+                ("USE_FAST".to_owned(), "1".to_owned()),
+                ("INIT_VAL".to_owned(), "8'h5A".to_owned()),
+                ("MSG".to_owned(), "a;b".to_owned()),
+            ],
         );
-        assert!(script.contains("read_slang -top alchitry_top -I source"));
+        let script = spec.yosys_ice40_script(Path::new("build"));
+        assert!(
+            script.contains(
+                "read_slang -top alchitry_top -I source -I source/inc -I \"source/my inc\" -D USE_FAST=1 -D \"INIT_VAL=8'h5A\" -D \"MSG=a;b\""
+            ),
+            "{script}"
+        );
         assert!(script.contains("source/a.sv"));
-        assert!(script.contains(r"source/my\ mod.sv"));
+        assert!(script.contains("\"source/my mod.sv\""));
         assert!(script.contains("synth_ice40 -top alchitry_top -json alchitry.json"));
     }
 
@@ -465,7 +431,7 @@ create_clock -period 10 [get_ports unclosed
         for name in ["z.sv", "a.v", "B.SV", "ignored.luc", "notes.txt"] {
             fs::write(temp.path().join(name), "").unwrap();
         }
-        let files: Vec<_> = source_files(temp.path())
+        let files: Vec<_> = crate::compile_spec::discover_hdl_sources(temp.path())
             .unwrap()
             .into_iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())

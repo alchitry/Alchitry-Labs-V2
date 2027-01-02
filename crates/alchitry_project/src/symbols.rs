@@ -2,7 +2,7 @@ use acf_syntax::{SyntaxKind as AcfKind, ast::AstNode as AcfAstNode};
 use alchitry_diagnostics::FileId;
 use lucid_analysis::{LucidSymbolKey, project_lucid_symbols};
 use lucid_syntax::{SyntaxKind, lex};
-use sv_adapter::SvSymbolKey;
+use sv_adapter::{SvLocalKind, SvSymbolKey};
 use text_size::{TextRange, TextSize};
 
 use crate::{FileRole, Language, Workspace};
@@ -10,10 +10,16 @@ use crate::{FileRole, Language, Workspace};
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum SymbolKey {
     Module(String),
+    Package(String),
+    Interface(String),
+    Class(FileId, TextRange),
     Port(String, String),
     Param(String, String),
     LucidLocal(FileId, TextRange),
-    SvLocal(FileId, TextRange),
+    SvLocal(FileId, TextRange, SvLocalKind),
+    SvField(FileId, TextRange),
+    SvMacro(FileId, TextRange),
+    Include(FileId),
     Global(String, String),
     GlobalEnumVariant(String, String, String),
     LocalStructMember(FileId, TextRange),
@@ -70,7 +76,7 @@ pub(super) fn collect(workspace: &mut Workspace) -> Vec<SymbolOccurrence> {
         });
     }
 
-    for occurrence in &workspace.cached_sv_analysis.occurrences {
+    for occurrence in &workspace.sv.analysis.occurrences {
         let Some(file) = workspace.file(occurrence.file) else {
             continue;
         };
@@ -79,9 +85,15 @@ pub(super) fn collect(workspace: &mut Workspace) -> Vec<SymbolOccurrence> {
         }
         let key = match &occurrence.key {
             SvSymbolKey::Module(name) => SymbolKey::Module(name.clone()),
+            SvSymbolKey::Package(name) => SymbolKey::Package(name.clone()),
+            SvSymbolKey::Interface(name) => SymbolKey::Interface(name.clone()),
+            SvSymbolKey::Class(file, range) => SymbolKey::Class(*file, *range),
             SvSymbolKey::Port(module, port) => SymbolKey::Port(module.clone(), port.clone()),
             SvSymbolKey::Param(module, param) => SymbolKey::Param(module.clone(), param.clone()),
-            SvSymbolKey::Local(file, range) => SymbolKey::SvLocal(*file, *range),
+            SvSymbolKey::Local(file, range, kind) => SymbolKey::SvLocal(*file, *range, *kind),
+            SvSymbolKey::Field(file, range) => SymbolKey::SvField(*file, *range),
+            SvSymbolKey::Macro(file, range) => SymbolKey::SvMacro(*file, *range),
+            SvSymbolKey::Include(target) => SymbolKey::Include(*target),
         };
         occurrences.push(SymbolOccurrence {
             file: occurrence.file,

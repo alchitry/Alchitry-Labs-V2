@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -7,9 +7,10 @@ use std::{
 use alchitry_diagnostics::{Diagnostic, LineIndex, Origin, Severity};
 use alchitry_library::create_project as create_template_project;
 use alchitry_project::{
-    FileRole, HierarchyModuleOrigin, HierarchyNode, Language, ModuleDeclaration, NewFileKind,
-    PortDirection, Workspace, add_project_components, create_project_file, module_declarations,
-    python_testbench_template, set_project_board, system_verilog_testbench_template,
+    DesignHierarchy, FileRole, HierarchyModuleOrigin, HierarchyNode, Language, ModuleDeclaration,
+    NewFileKind, PortDirection, Workspace, add_project_components, create_project_file,
+    python_testbench_template, set_project_board, set_project_top,
+    system_verilog_testbench_template,
 };
 use lucid_sv::TranslateOptions;
 use serde::Deserialize;
@@ -169,27 +170,34 @@ pub fn get_hierarchy(state: &mut ServerState, args: Value) -> ToolOutcome {
         return ToolOutcome::error(error);
     }
 
-    let workspace = state.workspace();
-    let hierarchy = workspace.design_hierarchy();
+    let file_metas: Vec<_> = state
+        .workspace()
+        .files()
+        .filter(|file| {
+            matches!(file.language, Language::Lucid | Language::SystemVerilog)
+                && !matches!(file.role, FileRole::Primitive)
+        })
+        .map(|file| (file.id, file.path.clone(), file.role))
+        .collect();
 
-    let mut modules = Vec::new();
-    for file in workspace.files() {
-        if !matches!(file.language, Language::Lucid | Language::SystemVerilog) {
-            continue;
-        }
-        if matches!(file.role, FileRole::Primitive) {
-            continue;
-        }
-        for decl in module_declarations(file.language, &file.path, &file.text) {
-            if let Some(filter) = args.module.as_deref()
-                && decl.name != filter
-            {
-                continue;
+    let (hierarchy, modules) = {
+        let workspace = state.workspace_mut();
+        let hierarchy = workspace.design_hierarchy_with_resolved_widths();
+        let mut modules = Vec::new();
+        for (file_id, path, role) in &file_metas {
+            for decl in workspace.module_declarations_in_file(*file_id) {
+                if let Some(filter) = args.module.as_deref()
+                    && decl.name != filter
+                {
+                    continue;
+                }
+                modules.push(module_decl_json(&decl, path, *role));
             }
-            modules.push(module_decl_json(&decl, &file.path, file.role));
         }
-    }
-    modules.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+        modules.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
+        (hierarchy, modules)
+    };
+    let workspace = state.workspace();
 
     if let Some(filter) = args.module.as_deref()
         && modules.is_empty()
@@ -199,11 +207,14 @@ pub fn get_hierarchy(state: &mut ServerState, args: Value) -> ToolOutcome {
 
     ToolOutcome::ok(json!({
         "topModule": hierarchy.top_module,
-        "root": hierarchy.root.as_ref().map(|node| hierarchy_node_json(workspace, node)),
+        "root": hierarchy
+            .root
+            .as_ref()
+            .map(|node| hierarchy_node_json(workspace, &hierarchy, node, Some(""))),
         "unreferenced": hierarchy
             .unreferenced
             .iter()
-            .map(|node| hierarchy_node_json(workspace, node))
+            .map(|node| hierarchy_node_json(workspace, &hierarchy, node, None))
             .collect::<Vec<_>>(),
         "modules": modules,
     }))
@@ -411,7 +422,7 @@ pub fn manage_project(state: &mut ServerState, args: Value) -> ToolOutcome {
             };
             let Some(kind_str) = args.kind.as_deref() else {
                 return ToolOutcome::error(
-                    "action 'create_file' requires `kind` (lucid|sv|acf|xdc|pcf|sdc|python_test|sv_test)",
+                    "action 'create_file' requires `kind` (lucid|sv|sv_header|acf|xdc|pcf|sdc|python_test|sv_test)",
                 );
             };
             let kind = match parse_new_file_kind(kind_str) {
@@ -456,6 +467,56 @@ pub fn manage_project(state: &mut ServerState, args: Value) -> ToolOutcome {
                 "action": "set_board",
                 "project": project_path.display().to_string(),
                 "board": board.name(),
+            }))
+        }
+        "set_top" => {
+            let path_arg = args
+                .path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let module_arg = args
+                .module
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let target = match (path_arg, module_arg) {
+                (Some(path), Some(module)) if path != module => {
+                    return ToolOutcome::error(
+                        "action 'set_top' accepts either `path` or `module`, not both with different values",
+                    );
+                }
+                (Some(path), _) => path,
+                (None, Some(module)) => module,
+                (None, None) => {
+                    return ToolOutcome::error(
+                        "action 'set_top' requires `path` (project-relative source path) or `module` (declared module name)",
+                    );
+                }
+            };
+            let project_path = match state.resolve_project_path(args.project.as_deref()) {
+                Ok(path) => path,
+                Err(error) => return ToolOutcome::error(error),
+            };
+            let top_file = match set_project_top(&project_path, target) {
+                Ok(top_file) => top_file,
+                Err(error) => {
+                    return ToolOutcome::error(format!("failed to set project top: {error}"));
+                }
+            };
+            let info = match state.load_project(&project_path, &[]) {
+                Ok(info) => info,
+                Err(error) => {
+                    return ToolOutcome::error(format!(
+                        "set top file to '{top_file}', but failed to reload project: {error}"
+                    ));
+                }
+            };
+            ToolOutcome::ok(json!({
+                "action": "set_top",
+                "project": project_path.display().to_string(),
+                "topFile": top_file,
+                "topModule": info.top,
             }))
         }
         "format_file" => {
@@ -522,12 +583,7 @@ pub fn manage_project(state: &mut ServerState, args: Value) -> ToolOutcome {
             if let Err(error) = state.load_project(&project_path, &[]) {
                 return ToolOutcome::error(error);
             }
-            let decl = state
-                .workspace()
-                .files()
-                .filter(|file| matches!(file.language, Language::Lucid | Language::SystemVerilog))
-                .flat_map(|file| module_declarations(file.language, &file.path, &file.text))
-                .find(|decl| decl.name == module_name);
+            let decl = state.workspace_mut().find_module_declaration(module_name);
             let Some(decl) = decl else {
                 return ToolOutcome::error(format!(
                     "module '{module_name}' not found in project {}",
@@ -581,7 +637,7 @@ pub fn manage_project(state: &mut ServerState, args: Value) -> ToolOutcome {
             }
         }
         other => ToolOutcome::error(format!(
-            "unknown manage_project action '{other}'; expected one of: create_project, add_component, create_file, set_board, format_file, scaffold_testbench"
+            "unknown manage_project action '{other}'; expected one of: create_project, add_component, create_file, set_board, set_top, format_file, scaffold_testbench"
         )),
     }
 }
@@ -671,7 +727,12 @@ fn origin_str(origin: Origin) -> &'static str {
     }
 }
 
-pub(crate) fn hierarchy_node_json(workspace: &Workspace, node: &HierarchyNode) -> Value {
+pub(crate) fn hierarchy_node_json(
+    workspace: &Workspace,
+    hierarchy: &DesignHierarchy,
+    node: &HierarchyNode,
+    instance_path: Option<&str>,
+) -> Value {
     let def = node.definition.and_then(|loc| {
         let file = workspace.file(loc.file)?;
         let index = LineIndex::new(&file.text);
@@ -682,7 +743,35 @@ pub(crate) fn hierarchy_node_json(workspace: &Workspace, node: &HierarchyNode) -
             "column": col,
         }))
     });
-    json!({
+    let resolved_widths: BTreeMap<&str, &str> = instance_path
+        .and_then(|path| hierarchy.resolved_signal_widths.get(path))
+        .map(|widths| {
+            widths
+                .iter()
+                .map(|(signal, width)| (signal.as_str(), width.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let children: Vec<Value> = node
+        .children
+        .iter()
+        .map(|child| {
+            let child_path = instance_path.map(|prefix| {
+                let seg = if child.is_generate_block || child.array_dims.is_empty() {
+                    child.instance_name.clone()
+                } else {
+                    format!("{}[0]", child.instance_name)
+                };
+                if prefix.is_empty() {
+                    seg
+                } else {
+                    format!("{prefix}.{seg}")
+                }
+            });
+            hierarchy_node_json(workspace, hierarchy, child, child_path.as_deref())
+        })
+        .collect();
+    let mut obj = json!({
         "instance": node.instance_name,
         "module": node.module_name,
         "arrayDims": node.array_dims,
@@ -694,13 +783,16 @@ pub(crate) fn hierarchy_node_json(workspace: &Workspace, node: &HierarchyNode) -
             HierarchyModuleOrigin::Unresolved => "unresolved",
         },
         "isCycle": node.is_cycle,
+        "isGenerateBlock": node.is_generate_block,
         "definition": def,
-        "children": node
-            .children
-            .iter()
-            .map(|child| hierarchy_node_json(workspace, child))
-            .collect::<Vec<_>>(),
-    })
+        "children": children,
+    });
+    if !resolved_widths.is_empty()
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("resolvedWidths".to_owned(), json!(resolved_widths));
+    }
+    obj
 }
 
 pub(crate) fn module_decl_json(decl: &ModuleDeclaration, path: &Path, role: FileRole) -> Value {
@@ -722,6 +814,7 @@ pub(crate) fn module_decl_json(decl: &ModuleDeclaration, path: &Path, role: File
                     PortDirection::Input => "input",
                     PortDirection::Output => "output",
                     PortDirection::InOut => "inout",
+                    PortDirection::Ref => "ref",
                 },
                 "dims": port.dims,
             })
@@ -733,6 +826,7 @@ fn parse_new_file_kind(kind: &str) -> Result<NewFileKind, String> {
     match kind.to_ascii_lowercase().as_str() {
         "lucid" | "luc" => Ok(NewFileKind::Lucid),
         "sv" | "systemverilog" => Ok(NewFileKind::SystemVerilog),
+        "sv_header" | "systemverilog_header" | "svh" | "vh" => Ok(NewFileKind::SystemVerilogHeader),
         "acf" => Ok(NewFileKind::Acf),
         "xdc" => Ok(NewFileKind::Xdc),
         "pcf" => Ok(NewFileKind::Pcf),
@@ -740,7 +834,7 @@ fn parse_new_file_kind(kind: &str) -> Result<NewFileKind, String> {
         "python_test" | "py_test" | "python" => Ok(NewFileKind::PythonTest),
         "sv_test" | "systemverilog_test" => Ok(NewFileKind::SystemVerilogTest),
         other => Err(format!(
-            "unknown file kind '{other}'; expected lucid, sv, acf, xdc, pcf, sdc, python_test, or sv_test"
+            "unknown file kind '{other}'; expected lucid, sv, sv_header, acf, xdc, pcf, sdc, python_test, or sv_test"
         )),
     }
 }

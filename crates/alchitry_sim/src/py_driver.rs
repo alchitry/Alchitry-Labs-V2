@@ -253,6 +253,9 @@ pub fn run_python_tests_with_cancel(
         let Some(group) = groups.get(key) else {
             continue;
         };
+        if !workspace.is_lucid_module(&group.module) {
+            continue;
+        }
         let Ok(overrides) = parse_target_param_overrides(&group.params) else {
             continue;
         };
@@ -599,6 +602,7 @@ mod tests {
             source_directory: PathBuf::from("staged"),
             sources: Vec::new(),
             includes: Vec::new(),
+            defines: Vec::new(),
             extra_toplevels: Vec::new(),
             translation: Translation {
                 files: Vec::new(),

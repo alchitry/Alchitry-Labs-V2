@@ -171,3 +171,111 @@ fn timing_command_reads_timing_report_json_and_supports_json_output() {
     assert_eq!(parsed["timing"]["status"], "failed");
     assert_eq!(parsed["timing"]["constraints_met"], false);
 }
+
+#[test]
+fn translate_and_build_commands_respect_custom_components_directory() {
+    let directory = test_directory();
+    let comp_dir = directory.0.join("custom_components");
+    fs::create_dir_all(comp_dir.join("Custom")).unwrap();
+    fs::write(
+        comp_dir.join("Custom/sv_inv.sv"),
+        "module sv_inv (\n    input logic a,\n    output logic y\n);\n    assign y = ~a;\nendmodule\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(directory.0.join("src")).unwrap();
+    fs::write(
+        directory.0.join("src/top.luc"),
+        "module top (\n    input a,\n    output y\n) {\n    sv_inv inv\n    always {\n        inv.a = a\n        y = inv.y\n    }\n}\n",
+    )
+    .unwrap();
+    let project = directory.0.join("project.alp");
+    fs::write(
+        &project,
+        r#"{"project":{"type":"V1.3","projectName":"Custom Comp Test","board":"Alchitry Au","sourceFiles":[{"file":{"type":"DiskFile","path":"src/top.luc"},"top":true},{"file":{"type":"Component","path":"Custom/sv_inv.sv"}}]}}"#,
+    )
+    .unwrap();
+
+    // Without --components, translate must fail because Custom/sv_inv.sv is missing.
+    let missing_out = directory.0.join("out_missing");
+    let missing = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args([
+            "translate",
+            project.to_str().unwrap(),
+            "--out",
+            missing_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(1));
+
+    // With --components, translate resolves the custom SV component cleanly.
+    let ok_out = directory.0.join("out_ok");
+    let ok = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args([
+            "translate",
+            project.to_str().unwrap(),
+            "--out",
+            ok_out.to_str().unwrap(),
+            "--components",
+            comp_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&ok.stderr),
+        String::from_utf8_lossy(&ok.stdout)
+    );
+    assert!(ok_out.join("top.sv").is_file());
+
+    // Build without --components fails early with missing-component diagnostics, whereas
+    // passing --components clears the diagnostic stage cleanly (though Vivado isn't installed).
+    let build_missing = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args([
+            "build",
+            project.to_str().unwrap(),
+            "--vivado",
+            directory.0.join("no_vivado").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!build_missing.status.success());
+    let build_missing_stderr = String::from_utf8_lossy(&build_missing.stderr);
+    let build_missing_stdout = String::from_utf8_lossy(&build_missing.stdout);
+    assert!(
+        build_missing_stderr.contains("error(s)")
+            || build_missing_stdout.contains("Custom/sv_inv.sv"),
+        "stdout: {build_missing_stdout}\nstderr: {build_missing_stderr}"
+    );
+    assert!(!directory.0.join("build").exists());
+
+    let build_with_comp = Command::new(env!("CARGO_BIN_EXE_alchitry"))
+        .args([
+            "build",
+            project.to_str().unwrap(),
+            "--components",
+            comp_dir.to_str().unwrap(),
+            "--vivado",
+            directory.0.join("no_vivado").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!build_with_comp.status.success());
+    let build_ok_stdout = String::from_utf8_lossy(&build_with_comp.stdout);
+    let build_ok_stderr = String::from_utf8_lossy(&build_with_comp.stderr);
+    assert!(
+        !build_ok_stdout.contains("Custom/sv_inv.sv") && !build_ok_stderr.contains("error(s)"),
+        "expected build --components to clear diagnostics cleanly;\nstdout: {build_ok_stdout}\nstderr: {build_ok_stderr}"
+    );
+    assert!(
+        directory
+            .0
+            .join("build")
+            .join("source")
+            .join("top.sv")
+            .is_file(),
+        "expected build --components to stage translated sources;\nstdout: {build_ok_stdout}\nstderr: {build_ok_stderr}"
+    );
+}

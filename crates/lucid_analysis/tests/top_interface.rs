@@ -102,6 +102,8 @@ fn top_interface_supports_external_top_with_empty_port_ranges() {
                 signed: false,
                 width: lucid_analysis::value::Width::Bits(1),
                 sv_dims: None,
+                sv_unpacked_dims: Vec::new(),
+                sv_dims_default_only: false,
             }],
         },
         None,

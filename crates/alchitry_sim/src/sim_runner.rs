@@ -104,6 +104,7 @@ pub(crate) struct SimCompileConfig<'a> {
     pub top_module: &'a str,
     pub sources: &'a [PathBuf],
     pub includes: &'a [PathBuf],
+    pub defines: &'a [(String, String)],
     pub backend: SimBackend,
 }
 
@@ -262,6 +263,17 @@ pub(crate) fn compile_sim(
             for include in config.includes {
                 cmd.arg("-I").arg(posix_path(include));
             }
+            for (name, value) in config.defines {
+                let key = name.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if value.is_empty() {
+                    cmd.arg(format!("-D{key}"));
+                } else {
+                    cmd.arg(format!("-D{key}={value}"));
+                }
+            }
             for source in config.sources {
                 cmd.arg(posix_path(source));
             }
@@ -338,6 +350,17 @@ pub(crate) fn compile_sim(
             for include in config.includes {
                 cmd.arg(format!("-I{}", posix_path(include)));
             }
+            for (name, value) in config.defines {
+                let key = name.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if value.is_empty() {
+                    cmd.arg(format!("-D{key}"));
+                } else {
+                    cmd.arg(format!("-D{key}={value}"));
+                }
+            }
             for source in &final_sources {
                 cmd.arg(posix_path(source));
             }
@@ -385,15 +408,50 @@ pub(crate) fn compile_sim(
     }
 }
 
-pub(crate) fn compile_and_run_sim(
-    config: &SimCompileConfig<'_>,
+pub(crate) fn cached_compiled_sim(top_module: &str, backend: &SimBackend) -> CompiledSim {
+    match backend {
+        SimBackend::Icarus {
+            vvp_output,
+            vvp_fst,
+            filter_harmless,
+            ..
+        } => CompiledSim {
+            simulator: Simulator::Icarus,
+            artifact: vvp_output.clone(),
+            compile_lines: Vec::new(),
+            vvp_fst: *vvp_fst,
+            uses_fst: *vvp_fst,
+            filter_harmless: *filter_harmless,
+        },
+        SimBackend::Verilator {
+            build_dir, trace, ..
+        } => {
+            let exe_name = if cfg!(windows) {
+                format!("V{top_module}.exe")
+            } else {
+                format!("V{top_module}")
+            };
+            CompiledSim {
+                simulator: Simulator::Verilator,
+                artifact: build_dir.join(exe_name),
+                compile_lines: Vec::new(),
+                vvp_fst: false,
+                uses_fst: matches!(trace, Trace::Fst),
+                filter_harmless: false,
+            }
+        }
+    }
+}
+
+pub(crate) fn run_compiled_sim(
+    compiled: &CompiledSim,
+    toolchain: &Toolchain,
     cancelled: &AtomicBool,
-) -> Result<SimRunOutput, SimCompileError> {
-    let compiled = compile_sim(config, cancelled)?;
+) -> SimRunOutput {
     let mut run_cmd = sim_run_command(
         compiled.simulator,
         &compiled.artifact,
-        config.toolchain,
+        toolchain,
         compiled.vvp_fst,
     );
     let _fst_temp = if cfg!(windows) && compiled.uses_fst {
@@ -407,6 +465,11 @@ pub(crate) fn compile_and_run_sim(
     } else {
         None
     };
+    if let Some(work_dir) = compiled.artifact.parent()
+        && work_dir.is_dir()
+    {
+        run_cmd.current_dir(work_dir);
+    }
 
     let started = Instant::now();
     let mut run_lines = Vec::new();
@@ -422,13 +485,13 @@ pub(crate) fn compile_and_run_sim(
     );
     let wall_ms = started.elapsed().as_millis() as u64;
 
-    Ok(SimRunOutput {
+    SimRunOutput {
         simulator: compiled.simulator,
-        compile_lines: compiled.compile_lines,
+        compile_lines: compiled.compile_lines.clone(),
         run_lines,
         run_result,
         wall_ms,
-    })
+    }
 }
 
 fn is_harmless_icarus_line(line: &str) -> bool {

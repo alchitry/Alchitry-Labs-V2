@@ -104,7 +104,7 @@ fn floor_char_boundary(text: &str, mut offset: usize) -> usize {
 pub(super) fn editor_language(language: Language) -> &'static str {
     match language {
         Language::Lucid => "lucid",
-        Language::SystemVerilog | Language::SystemVerilogHeader => "verilog",
+        Language::SystemVerilog | Language::SystemVerilogHeader => "systemverilog",
         Language::Python => "python",
         Language::Acf | Language::NativeConstraint(ConstraintFormat::Acf) => "acf",
         Language::NativeConstraint(ConstraintFormat::Xdc) => "xdc",

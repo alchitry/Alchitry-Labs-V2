@@ -179,14 +179,14 @@ fn concrete_parameter_instances_match_sv_parameter_constant_and_port_types() {
                         .find(|sv_port| sv_port.name == port.name)
                         .is_some_and(|sv_port| {
                             let actual_width = match &sv_port.ty {
-                                SvType::Bits(width) => Width::Bits(*width),
-                                SvType::Array(size, element) => match element.as_ref() {
-                                    SvType::Bits(width) => {
+                                SvType::Bits { width, .. } => Width::Bits(*width),
+                                SvType::Array { size, element, .. } => match element.as_ref() {
+                                    SvType::Bits { width, .. } => {
                                         Width::Array(*size, Box::new(Width::Bits(*width)))
                                     }
                                     _ => return false,
                                 },
-                                SvType::Unknown => Width::Unknown,
+                                SvType::Struct { .. } | SvType::Unknown => Width::Unknown,
                             };
                             actual_width == port.width
                         })
@@ -217,12 +217,14 @@ fn concrete_parameter_instances_match_sv_parameter_constant_and_port_types() {
                 .unwrap_or_else(|| panic!("missing SV port {} at {}", port.name, node.path));
             let expected_width = port.width.clone();
             let actual_width = match &sv_port.ty {
-                SvType::Bits(width) => Width::Bits(*width),
-                SvType::Array(size, element) => match element.as_ref() {
-                    SvType::Bits(width) => Width::Array(*size, Box::new(Width::Bits(*width))),
+                SvType::Bits { width, .. } => Width::Bits(*width),
+                SvType::Array { size, element, .. } => match element.as_ref() {
+                    SvType::Bits { width, .. } => {
+                        Width::Array(*size, Box::new(Width::Bits(*width)))
+                    }
                     _ => panic!("unsupported SV port type {:?}", sv_port.ty),
                 },
-                SvType::Unknown => Width::Unknown,
+                SvType::Struct { .. } | SvType::Unknown => Width::Unknown,
             };
             assert_eq!(
                 actual_width, expected_width,
@@ -317,9 +319,12 @@ fn library_counter_defaults_and_interface_match_its_translated_module() {
             .find(|sv_port| sv_port.name == port.name)
             .unwrap_or_else(|| panic!("missing SV port {}", port.name));
         assert_eq!(
-            actual.ty,
+            match actual.ty {
+                SvType::Bits { width, .. } => width,
+                ref other => panic!("unexpected SV counter port type {other:?}"),
+            },
             match port.width {
-                Width::Bits(width) => SvType::Bits(width),
+                Width::Bits(width) => width,
                 ref width => panic!("unexpected Lucid counter width {width:?}"),
             },
             "counter port {}",
@@ -592,11 +597,7 @@ fn assert_bits(expected: &ExprInfo, actual: &SvBits, description: &str) {
 }
 
 fn sv_type_bit_count(ty: &SvType) -> Option<u32> {
-    match ty {
-        SvType::Bits(width) => Some(*width),
-        SvType::Array(size, element) => sv_type_bit_count(element)?.checked_mul(*size),
-        SvType::Unknown => None,
-    }
+    ty.bit_count()
 }
 
 fn lucid_type_bit_count(width: &Width) -> Option<u32> {
@@ -605,4 +606,128 @@ fn lucid_type_bit_count(width: &Width) -> Option<u32> {
         Width::Array(size, element) => lucid_type_bit_count(element)?.checked_mul(*size),
         Width::Struct(_) | Width::UnknownBits | Width::UnknownArray(_) | Width::Unknown => None,
     }
+}
+
+#[test]
+fn external_sv_unpacked_ports_generate_valid_packed_unpacked_bridges() {
+    let ext_sv = r#"
+module ext_unpacked (
+    input  logic [7:0] din  [0:3],
+    output logic [7:0] dout [1:4]
+);
+    genvar i;
+    generate
+        for (i = 0; i < 4; i = i + 1) begin : g_copy
+            assign dout[1 + i] = din[i];
+        end
+    endgenerate
+endmodule
+"#;
+    let lucid_src = r#"
+module top (
+    input  a[4][8],
+    input  b[2][4][8],
+    output y_direct[4][8],
+    output y_body[4][8],
+    output y_arr[2][4][8]
+) {
+    ext_unpacked u_direct(.din(a), .dout(y_direct))
+    ext_unpacked u_body
+    ext_unpacked u_arr[2](.din(b), .dout(y_arr))
+
+    always {
+        u_body.din = a
+        y_body = u_body.dout
+    }
+}
+"#;
+    let db = AnalysisDatabase::default();
+    let ext_interface = lucid_analysis::ModuleInterface {
+        name: "ext_unpacked".to_owned(),
+        params: Vec::new(),
+        ports: vec![
+            lucid_analysis::PortInfo {
+                name: "din".to_owned(),
+                direction: lucid_analysis::Direction::Input,
+                signed: false,
+                width: Width::Array(4, Box::new(Width::Bits(8))),
+                sv_dims: None,
+                sv_unpacked_dims: vec!["[0:3]".to_owned()],
+                sv_dims_default_only: false,
+            },
+            lucid_analysis::PortInfo {
+                name: "dout".to_owned(),
+                direction: lucid_analysis::Direction::Output,
+                signed: false,
+                width: Width::Array(4, Box::new(Width::Bits(8))),
+                sv_dims: None,
+                sv_unpacked_dims: vec!["[1:4]".to_owned()],
+                sv_dims_default_only: false,
+            },
+        ],
+    };
+    let ext_mod = lucid_analysis::ExternalModule::new(&db, ext_interface, None);
+    let source = SourceFile::new(
+        &db,
+        FileId(1),
+        PathBuf::from("top.luc"),
+        lucid_src.to_owned(),
+    );
+    let project = Project::new(
+        &db,
+        vec![source],
+        Vec::new(),
+        vec![ext_mod],
+        Some("top".to_owned()),
+    );
+    let translated = lucid_sv::translate(&db, project);
+    let errors: Vec<_> = translated
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(errors.is_empty(), "{errors:#?}");
+
+    let top_sv = &translated
+        .files
+        .iter()
+        .find(|f| f.name == "top.sv")
+        .expect("top.sv")
+        .text;
+    assert!(top_sv.contains("U_M_u_direct_din"), "{top_sv}");
+    assert!(top_sv.contains("U_M_u_direct_dout"), "{top_sv}");
+    assert!(top_sv.contains("U_M_u_body_din"), "{top_sv}");
+    assert!(top_sv.contains("U_M_u_arr_din"), "{top_sv}");
+    assert!(top_sv.contains("[(1) +"), "{top_sv}");
+
+    // Verify astli accepts the translated SV together with the external unpacked SV module.
+    let analysis = analyze(
+        &[
+            SvSource {
+                file: FileId(10),
+                path: PathBuf::from("ext_unpacked.sv"),
+                text: ext_sv.to_owned(),
+            },
+            SvSource {
+                file: FileId(11),
+                path: PathBuf::from("top.sv"),
+                text: top_sv.clone(),
+            },
+        ],
+        &[],
+        &SvOptions {
+            lint: false,
+            top_modules: vec!["top".to_owned()],
+            ..SvOptions::default()
+        },
+    );
+    let sv_errors: Vec<_> = analysis
+        .diagnostics
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .collect();
+    assert!(
+        sv_errors.is_empty(),
+        "SV errors:\n{sv_errors:#?}\n\n{top_sv}"
+    );
 }

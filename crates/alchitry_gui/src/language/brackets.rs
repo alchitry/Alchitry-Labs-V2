@@ -6,6 +6,10 @@ enum BracketKind {
     Bracket,
     Brace,
     Angle,
+    BeginEnd,
+    CaseEndcase,
+    ForkJoin,
+    GenerateEndgenerate,
 }
 
 #[derive(Clone)]
@@ -145,6 +149,24 @@ fn collect_brackets(language: &str, text: &str) -> Vec<BracketToken> {
             }
             out
         }
+        "verilog" | "systemverilog" | "sv" => alchitry_project::sv_bracket_tokens(text)
+            .into_iter()
+            .map(|token| BracketToken {
+                range: token.range,
+                kind: match token.kind {
+                    alchitry_project::SvBracketKind::Paren => BracketKind::Paren,
+                    alchitry_project::SvBracketKind::Bracket => BracketKind::Bracket,
+                    alchitry_project::SvBracketKind::Brace => BracketKind::Brace,
+                    alchitry_project::SvBracketKind::BeginEnd => BracketKind::BeginEnd,
+                    alchitry_project::SvBracketKind::CaseEndcase => BracketKind::CaseEndcase,
+                    alchitry_project::SvBracketKind::ForkJoin => BracketKind::ForkJoin,
+                    alchitry_project::SvBracketKind::GenerateEndgenerate => {
+                        BracketKind::GenerateEndgenerate
+                    }
+                },
+                open: token.open,
+            })
+            .collect(),
         _ => collect_generic_brackets(
             text,
             matches!(language, "python" | "xdc" | "pcf" | "sdc"),
@@ -223,6 +245,47 @@ fn is_bracket_byte(byte: u8, allow_angle: bool) -> bool {
         || (allow_angle && matches!(byte, b'<' | b'>'))
 }
 
+fn is_sv_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
+
+fn cursor_touches_sv_block_keyword(text: &str, cursor: usize) -> bool {
+    let bytes = text.as_bytes();
+    let probe = if cursor < bytes.len() && is_sv_ident_byte(bytes[cursor]) {
+        cursor
+    } else if cursor > 0 && bytes.get(cursor - 1).is_some_and(|&b| is_sv_ident_byte(b)) {
+        cursor - 1
+    } else {
+        return false;
+    };
+    let mut start = probe;
+    while start > 0 && is_sv_ident_byte(bytes[start - 1]) {
+        start -= 1;
+    }
+    let mut end = probe + 1;
+    while end < bytes.len() && is_sv_ident_byte(bytes[end]) {
+        end += 1;
+    }
+    matches!(
+        text.get(start..end),
+        Some(
+            "begin"
+                | "end"
+                | "case"
+                | "casez"
+                | "casex"
+                | "randcase"
+                | "endcase"
+                | "fork"
+                | "join"
+                | "join_any"
+                | "join_none"
+                | "generate"
+                | "endgenerate"
+        )
+    )
+}
+
 pub(crate) fn cursor_touches_bracket(language: &str, text: &str, cursor: usize) -> bool {
     let bytes = text.as_bytes();
     let allow_angle = language == "lucid";
@@ -242,6 +305,11 @@ pub(crate) fn cursor_touches_bracket(language: &str, text: &str, cursor: usize) 
     if allow_angle
         && bytes.get(cursor).is_some_and(|&b| matches!(b, b'c' | b'x'))
         && bytes.get(cursor + 1) == Some(&b'{')
+    {
+        return true;
+    }
+    if matches!(language, "verilog" | "systemverilog" | "sv")
+        && cursor_touches_sv_block_keyword(text, cursor)
     {
         return true;
     }

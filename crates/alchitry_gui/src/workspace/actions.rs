@@ -15,6 +15,7 @@ actions!(
         SaveProjectCopy,
         NewLucidFile,
         NewSystemVerilogFile,
+        NewSystemVerilogHeaderFile,
         NewAcfFile,
         NewXdcFile,
         NewPcfFile,
@@ -116,6 +117,7 @@ pub(crate) fn is_supported_palette_command(id: &str) -> bool {
             | "file.save_project_copy"
             | "file.new_lucid"
             | "file.new_systemverilog"
+            | "file.new_systemverilog_header"
             | "file.new_acf"
             | "file.new_xdc"
             | "file.new_pcf"
@@ -163,6 +165,7 @@ impl WorkspaceShell {
             .on_action(cx.listener(Self::on_save_project_copy))
             .on_action(cx.listener(Self::on_new_lucid_file))
             .on_action(cx.listener(Self::on_new_system_verilog_file))
+            .on_action(cx.listener(Self::on_new_system_verilog_header_file))
             .on_action(cx.listener(Self::on_new_acf_file))
             .on_action(cx.listener(Self::on_new_xdc_file))
             .on_action(cx.listener(Self::on_new_pcf_file))
@@ -222,6 +225,9 @@ impl WorkspaceShell {
             "file.new_lucid" => self.create_new_file(NewFileKind::Lucid, window, cx),
             "file.new_systemverilog" => {
                 self.create_new_file(NewFileKind::SystemVerilog, window, cx)
+            }
+            "file.new_systemverilog_header" => {
+                self.create_new_file(NewFileKind::SystemVerilogHeader, window, cx)
             }
             "file.new_acf" => self.create_new_file(NewFileKind::Acf, window, cx),
             "file.new_xdc" => self.create_new_file(NewFileKind::Xdc, window, cx),
@@ -357,6 +363,15 @@ impl WorkspaceShell {
         cx: &mut Context<Self>,
     ) {
         self.create_new_file(NewFileKind::SystemVerilog, window, cx);
+    }
+
+    fn on_new_system_verilog_header_file(
+        &mut self,
+        _: &NewSystemVerilogHeaderFile,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.create_new_file(NewFileKind::SystemVerilogHeader, window, cx);
     }
 
     fn on_new_acf_file(&mut self, _: &NewAcfFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -640,6 +655,7 @@ pub(super) fn register_menus(cx: &mut App) {
         MenuItem::action("Save Project Copy…", SaveProjectCopy),
         MenuItem::action("New Lucid File…", NewLucidFile),
         MenuItem::action("New SystemVerilog File…", NewSystemVerilogFile),
+        MenuItem::action("New SystemVerilog Header…", NewSystemVerilogHeaderFile),
         MenuItem::action("New ACF Constraint…", NewAcfFile),
         MenuItem::action("New XDC Constraint…", NewXdcFile),
         MenuItem::action("New PCF Constraint…", NewPcfFile),

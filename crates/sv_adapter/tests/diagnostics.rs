@@ -350,3 +350,297 @@ fn empty_sources_and_headers_return_default_analysis() {
     let analysis = analyze(&[], &[], &SvOptions::default());
     assert_eq!(analysis, sv_adapter::SvAnalysis::default());
 }
+
+#[test]
+fn reports_built_and_design_lint_rules() {
+    let text = r#"
+package unused_pkg;
+    localparam int P = 1;
+endpackage
+
+module child #(parameter int W = 8) (
+    input logic [W-1:0] a,
+    input logic         en,
+    output logic [3:0]  y
+);
+    assign y = a;
+endmodule
+
+module top (
+    input logic        sel,
+    input logic [7:0]  din,
+    input logic [1:0]  mode,
+    output logic       latch_out,
+    output logic [3:0] narrow_out,
+    output logic       undriven_out
+);
+    import unused_pkg::*;
+    logic unused_sig;
+    logic [7:0] wide_val;
+    assign wide_val = din;
+
+    always_comb begin
+        if (sel)
+            latch_out = din[0];
+    end
+
+    logic [3:0] case_out;
+    always_comb begin
+        case (mode)
+            2'd0: case_out = 4'd1;
+            2'd1: case_out = 4'd2;
+            default: ;
+        endcase
+    end
+
+    logic [3:0] incomplete_out;
+    always_comb begin
+        incomplete_out = 4'd0;
+        case (mode)
+            2'd0: incomplete_out = 4'd1;
+            2'd1: incomplete_out = 4'd2;
+        endcase
+    end
+
+    assign narrow_out = case_out ^ incomplete_out;
+
+    child u_child (
+        .a(wide_val),
+        .y()
+    );
+endmodule
+"#;
+    let diagnostics = run(
+        text,
+        SvOptions {
+            lint: true,
+            top_modules: vec!["top".to_owned()],
+            ..SvOptions::default()
+        },
+    );
+    let codes: Vec<&str> = diagnostics.iter().map(|d| d.code).collect();
+    for expected in [
+        "inferred-latch",
+        "width-trunc",
+        "undriven-signal",
+        "unused-signal",
+        "unused-import",
+        "unconnected-input",
+        "case-incomplete",
+    ] {
+        assert!(
+            codes.contains(&expected),
+            "expected diagnostic `{expected}`, got: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn reports_unset_parameter_and_generate_elaboration_errors_from_built() {
+    let text = r#"
+module needs_param #(parameter int W) (
+    input logic [W-1:0] a,
+    output logic [W-1:0] y
+);
+    if (W == 0) begin : g_bad
+        $error("W must be positive");
+    end
+    assign y = a;
+endmodule
+
+module top (
+    input logic [7:0] a,
+    output logic [7:0] y
+);
+    needs_param u_missing (.a(a), .y(y));
+    needs_param #(.W(0)) u_zero (.a(a), .y());
+endmodule
+"#;
+    let diagnostics = run(
+        text,
+        SvOptions {
+            lint: false,
+            top_modules: vec!["top".to_owned()],
+            ..SvOptions::default()
+        },
+    );
+    assert!(
+        diagnostics.iter().any(|d| d.code == "unset-parameter"),
+        "expected unset-parameter diagnostic: {diagnostics:#?}"
+    );
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Error && d.message.contains("W must be positive")),
+        "expected generate-block $error diagnostic: {diagnostics:#?}"
+    );
+}
+
+#[test]
+fn reusable_defaultless_module_does_not_false_error_unless_selected_as_top() {
+    let text = "module reusable #(parameter int W) (input logic [W-1:0] a, output logic [W-1:0] y); assign y = a; endmodule\n";
+    let standalone = run(text, options());
+    assert!(
+        standalone.iter().all(|d| d.code != "unset-parameter"),
+        "reusable module should not emit unset-parameter when not top: {standalone:#?}"
+    );
+
+    let as_top = run(
+        text,
+        SvOptions {
+            lint: false,
+            top_modules: vec!["reusable".to_owned()],
+            ..SvOptions::default()
+        },
+    );
+    assert!(
+        as_top.iter().any(|d| d.code == "unset-parameter"),
+        "explicit top with defaultless param should emit unset-parameter: {as_top:#?}"
+    );
+}
+
+#[test]
+fn astli_allow_waivers_cover_design_and_built_lint_rules() {
+    let text = r#"
+module top (
+    input logic       sel,
+    input logic [7:0] din,
+    output logic      latch_out,
+    output logic [3:0] narrow_out
+);
+    (* astli_allow = "unused-signal" *)
+    logic unused_ok;
+
+    (* astli_allow = "inferred-latch" *)
+    always_comb begin
+        if (sel)
+            latch_out = din[0];
+    end
+
+    (* astli_allow = "width-trunc" *)
+    assign narrow_out = din;
+endmodule
+"#;
+    let diagnostics = run(
+        text,
+        SvOptions {
+            lint: true,
+            top_modules: vec!["top".to_owned()],
+            ..SvOptions::default()
+        },
+    );
+    for waived in [
+        "unused-signal",
+        "inferred-latch",
+        "width-trunc",
+        "invalid-waiver",
+    ] {
+        assert!(
+            diagnostics.iter().all(|d| d.code != waived),
+            "expected `{waived}` to be waived: {diagnostics:#?}"
+        );
+    }
+}
+
+#[test]
+fn preserves_astli_lint_auto_fixes_with_exact_source_edits() {
+    let text = "module top(input logic clk, output logic y);\n    always_ff @(posedge clk) begin\n        int count = 0;\n        y <= count[0];\n    end\nendmodule\n";
+    let source = SvSource {
+        file: FileId(9),
+        path: PathBuf::from("top.sv"),
+        text: text.to_owned(),
+    };
+    let analysis = analyze(&[source], &[], &SvOptions::default());
+    let fix = analysis
+        .diagnostic_fixes
+        .iter()
+        .find(|fix| fix.code == "explicit-static")
+        .expect("expected explicit-static auto-fix");
+    assert_eq!(fix.file, FileId(9));
+    assert_eq!(fix.edits.len(), 1);
+    assert_eq!(fix.edits[0].file, FileId(9));
+    assert_eq!(fix.edits[0].replacement, "static ");
+}
+
+#[test]
+fn lint_cache_reuses_unchanged_files_and_invalidates_edited_files() {
+    let mut cache = sv_adapter::SvLintCache::default();
+    let a = SvSource {
+        file: FileId(1),
+        path: PathBuf::from("a.sv"),
+        text: "module a(input logic x, output logic y); assign y = x; endmodule\n".to_owned(),
+    };
+    let b = SvSource {
+        file: FileId(2),
+        path: PathBuf::from("b.sv"),
+        text: "module b(input logic x, output logic y); assign y = x; endmodule\n".to_owned(),
+    };
+
+    let _ = sv_adapter::analyze_with_cache(
+        &[a.clone(), b.clone()],
+        &[],
+        &SvOptions::default(),
+        Some(&mut cache),
+    );
+    assert_eq!(cache.stats(), (0, 2));
+    assert_eq!(cache.len(), 2);
+
+    // Edit only `b.sv`; `a.sv` must hit the lint cache while `b.sv` misses.
+    let b_edited = SvSource {
+        file: FileId(2),
+        path: PathBuf::from("b.sv"),
+        text: "module b(input logic clk, input logic d, output logic q); always_ff @(posedge clk) q = d; endmodule\n"
+            .to_owned(),
+    };
+    let analysis = sv_adapter::analyze_with_cache(
+        &[a, b_edited],
+        &[],
+        &SvOptions::default(),
+        Some(&mut cache),
+    );
+    assert_eq!(cache.stats(), (1, 3));
+    assert!(
+        analysis
+            .diagnostics
+            .iter()
+            .any(|d| d.file == FileId(2) && d.code == "always-ff-non-blocking"),
+        "{:#?}",
+        analysis.diagnostics
+    );
+}
+
+#[test]
+fn options_defines_and_include_dirs_control_preprocessing() {
+    let source = SvSource {
+        file: FileId(1),
+        path: PathBuf::from("src/top.sv"),
+        text: "`include \"cfg.svh\"\nmodule top(output logic [`EXTRA_W-1:0] y); assign y = '0; endmodule\n"
+            .to_owned(),
+    };
+    let header = SvSource {
+        file: FileId(2),
+        path: PathBuf::from("inc/cfg.svh"),
+        text: "`ifdef ENABLE_WIDE\n`define EXTRA_W 16\n`else\n`define EXTRA_W 4\n`endif\n"
+            .to_owned(),
+    };
+    let options = SvOptions {
+        lint: true,
+        defines: vec![("ENABLE_WIDE".to_owned(), "1".to_owned())],
+        include_dirs: vec![PathBuf::from("inc")],
+        ..SvOptions::default()
+    };
+    let analysis = analyze(&[source], &[header], &options);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:#?}",
+        analysis.diagnostics
+    );
+    let top = analysis.modules.iter().find(|m| m.name == "top").unwrap();
+    assert_eq!(
+        top.ports[0].ty,
+        sv_adapter::SvType::Bits {
+            width: 16,
+            range: Some(sv_adapter::SvRange { left: 15, right: 0 }),
+        }
+    );
+}

@@ -69,7 +69,7 @@ pub(crate) struct PanelCodeActionProvider {
 
 impl CodeActionProvider for PanelCodeActionProvider {
     fn id(&self) -> SharedString {
-        "alchitry-lucid-code-actions".into()
+        "alchitry-code-actions".into()
     }
 
     fn code_actions(

@@ -195,6 +195,88 @@ impl std::fmt::Display for PortPath {
     }
 }
 
+/// Native SystemVerilog port shape preserving packed vs. unpacked dimensions,
+/// exact `[left:right]` bounds (ascending or descending), and packed struct members.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NativePortType {
+    /// Scalar (`range: None`) or packed vector (`range: Some((left, right))`).
+    Bits {
+        width: u32,
+        range: Option<(i64, i64)>,
+    },
+    /// Packed or unpacked array dimension with declared `[left:right]` bounds.
+    Array {
+        left: i64,
+        right: i64,
+        packed: bool,
+        element: Box<NativePortType>,
+    },
+    /// Packed struct whose members are listed MSB-first.
+    Struct(Vec<(String, NativePortType)>),
+    Unknown,
+}
+
+impl NativePortType {
+    pub fn bit_count(&self) -> Option<u64> {
+        match self {
+            Self::Bits { width, .. } => Some(u64::from(*width)),
+            Self::Array {
+                left,
+                right,
+                element,
+                ..
+            } => {
+                let len = left.abs_diff(*right).checked_add(1)?;
+                len.checked_mul(element.bit_count()?)
+            }
+            Self::Struct(members) => members.iter().try_fold(0u64, |total, (_, member)| {
+                total.checked_add(member.bit_count()?)
+            }),
+            Self::Unknown => None,
+        }
+    }
+
+    pub fn has_unpacked(&self) -> bool {
+        match self {
+            Self::Array {
+                packed, element, ..
+            } => !*packed || element.has_unpacked(),
+            Self::Bits { .. } | Self::Struct(_) | Self::Unknown => false,
+        }
+    }
+
+    pub fn contains_index(left: i64, right: i64, index: u32) -> bool {
+        let idx = i64::from(index);
+        idx >= left.min(right) && idx <= left.max(right)
+    }
+
+    pub fn to_port_type(&self) -> PortType {
+        match self {
+            Self::Bits { width, .. } => PortType::Bits(*width),
+            Self::Array {
+                left,
+                right,
+                element,
+                ..
+            } => match left
+                .abs_diff(*right)
+                .checked_add(1)
+                .and_then(|len| u32::try_from(len).ok())
+            {
+                Some(size) => PortType::Array(size, Box::new(element.to_port_type())),
+                None => PortType::Unknown,
+            },
+            Self::Struct(members) => PortType::Struct(
+                members
+                    .iter()
+                    .map(|(name, ty)| (name.clone(), ty.to_port_type()))
+                    .collect(),
+            ),
+            Self::Unknown => PortType::Unknown,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PortType {
     Bits(u32),
@@ -228,8 +310,114 @@ pub struct TopPort {
     pub name: String,
     pub direction: PortDirection,
     pub width: PortType,
+    /// When `Some`, the top module is native SystemVerilog and uses declared
+    /// SV array dimensions, `[left:right]` bounds, and packed struct layout
+    /// instead of Lucid's 1D flattened top-port export convention.
+    pub sv_shape: Option<NativePortType>,
     pub file: FileId,
     pub range: TextRange,
+}
+
+impl TopPort {
+    /// Expands all 1-bit leaf ACF port paths up to `limit` bits, honoring
+    /// native SystemVerilog `[left:right]` bounds when `sv_shape` is present.
+    pub fn leaf_paths(&self, limit: u64) -> Option<Vec<String>> {
+        if let Some(shape) = &self.sv_shape {
+            let count = shape.bit_count()?;
+            if count > limit {
+                return None;
+            }
+            if count == 1 && !matches!(shape, NativePortType::Array { .. }) {
+                if let NativePortType::Bits {
+                    range: Some((left, right)),
+                    ..
+                } = shape
+                    && left == right
+                    && *left != 0
+                {
+                    return Some(vec![format!("{}[{left}]", self.name)]);
+                }
+                return Some(vec![self.name.clone()]);
+            }
+            let mut paths = Vec::with_capacity(count as usize);
+            collect_native_sv_leaf_paths(&self.name, shape, &mut paths);
+            return Some(paths);
+        }
+        let count = self.width.bit_count()?;
+        if count > limit {
+            return None;
+        }
+        if count == 1 {
+            return Some(vec![self.name.clone()]);
+        }
+        let mut paths = Vec::with_capacity(count as usize);
+        collect_port_type_leaf_paths(&self.name, &self.width, &mut paths);
+        Some(paths)
+    }
+}
+
+fn collect_port_type_leaf_paths(prefix: &str, ty: &PortType, output: &mut Vec<String>) {
+    match ty {
+        PortType::Bits(1) => output.push(prefix.to_owned()),
+        PortType::Bits(width) => {
+            output.extend((0..*width).map(|index| format!("{prefix}[{index}]")));
+        }
+        PortType::Array(size, element) => {
+            for index in 0..*size {
+                collect_port_type_leaf_paths(&format!("{prefix}[{index}]"), element, output);
+            }
+        }
+        PortType::Struct(members) => {
+            for (name, member) in members {
+                collect_port_type_leaf_paths(&format!("{prefix}.{name}"), member, output);
+            }
+        }
+        PortType::Unknown => {}
+    }
+}
+
+fn collect_native_sv_leaf_paths(prefix: &str, ty: &NativePortType, output: &mut Vec<String>) {
+    match ty {
+        NativePortType::Bits {
+            width: 1,
+            range: None | Some((0, 0)),
+        } => output.push(prefix.to_owned()),
+        NativePortType::Bits {
+            range: Some((left, right)),
+            ..
+        } => {
+            let lo = (*left).min(*right);
+            let hi = (*left).max(*right);
+            for index in lo..=hi {
+                if index >= 0 {
+                    output.push(format!("{prefix}[{index}]"));
+                }
+            }
+        }
+        NativePortType::Bits { width, range: None } => {
+            output.extend((0..*width).map(|index| format!("{prefix}[{index}]")));
+        }
+        NativePortType::Array {
+            left,
+            right,
+            element,
+            ..
+        } => {
+            let lo = (*left).min(*right);
+            let hi = (*left).max(*right);
+            for index in lo..=hi {
+                if index >= 0 {
+                    collect_native_sv_leaf_paths(&format!("{prefix}[{index}]"), element, output);
+                }
+            }
+        }
+        NativePortType::Struct(members) => {
+            for (name, member) in members {
+                collect_native_sv_leaf_paths(&format!("{prefix}.{name}"), member, output);
+            }
+        }
+        NativePortType::Unknown => {}
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -240,5 +428,9 @@ pub struct TopPorts {
 impl TopPorts {
     pub fn get(&self, name: &str) -> Option<&TopPort> {
         self.ports.iter().find(|port| port.name == name)
+    }
+
+    pub fn is_native_sv(&self) -> bool {
+        self.ports.iter().any(|port| port.sv_shape.is_some())
     }
 }

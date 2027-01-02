@@ -41,6 +41,12 @@ impl Workspace {
         if file_data.language == Language::Acf {
             return self.acf_code_actions(file, text, query_range, &diagnostics);
         }
+        if matches!(
+            file_data.language,
+            Language::SystemVerilog | Language::SystemVerilogHeader
+        ) {
+            return self.sv_code_actions(file, text, query_range, &diagnostics);
+        }
         if file_data.language != Language::Lucid {
             return Vec::new();
         }

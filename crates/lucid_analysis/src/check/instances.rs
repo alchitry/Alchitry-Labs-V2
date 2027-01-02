@@ -38,6 +38,7 @@ struct ConnectionEntry {
 struct ParameterEntry {
     name: String,
     default: Option<ExprInfo>,
+    has_default: bool,
     default_expr: Option<String>,
     test_only: bool,
     constraint: Option<String>,
@@ -123,6 +124,7 @@ impl CheckContext<'_> {
                         .iter()
                         .map(|param| ParameterEntry {
                             name: param.name.clone(),
+                            has_default: param.default.is_some(),
                             default: param.default.clone(),
                             default_expr: param.default_expr.clone(),
                             test_only: param.test_only,
@@ -140,6 +142,7 @@ impl CheckContext<'_> {
                         .iter()
                         .map(|param| ParameterEntry {
                             name: param.name.clone(),
+                            has_default: param.has_default || param.default.is_some(),
                             default: param
                                 .default
                                 .clone()
@@ -197,6 +200,8 @@ impl CheckContext<'_> {
                     );
                 }
                 default.clone()
+            } else if parameter.has_default {
+                ExprInfo::undefined(Width::Unknown, Constness::Fixed)
             } else {
                 self.emit(
                     instance_range,

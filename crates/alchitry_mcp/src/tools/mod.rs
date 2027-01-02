@@ -72,7 +72,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "get_hierarchy",
-            description: "Return the design instantiation hierarchy tree and declared module ports/parameters (including synthesized Lucid HLS handshake ports) for an Alchitry project.",
+            description: "Return the elaborated design instantiation hierarchy tree (with resolved parameter-context signal widths in `resolvedWidths`) and declared module ports/parameters (including synthesized Lucid HLS handshake ports) for an Alchitry project.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -118,7 +118,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "manage_project",
-            description: "Safely mutate an Alchitry project: create a new project from a template, add library components (with dependencies), create and register new source/constraint/test files, change target board, format a Lucid file, or scaffold a Python/SV testbench.",
+            description: "Safely mutate an Alchitry project: create a new project from a Lucid or SystemVerilog template, add library components (with dependencies), create and register new source/header/constraint/test files, change target board or top module, format a Lucid/SystemVerilog/ACF file, or scaffold a Python/SV testbench.",
             input_schema: json!({
                 "type": "object",
                 "required": ["action"],
@@ -130,6 +130,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                             "add_component",
                             "create_file",
                             "set_board",
+                            "set_top",
                             "format_file",
                             "scaffold_testbench"
                         ],
@@ -167,11 +168,11 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                     },
                     "path": {
                         "type": "string",
-                        "description": "Relative path within project (for create_file, format_file, scaffold_testbench)."
+                        "description": "Relative path within project (for create_file, set_top, format_file, scaffold_testbench)."
                     },
                     "kind": {
                         "type": "string",
-                        "enum": ["lucid", "sv", "acf", "xdc", "pcf", "sdc", "python_test", "sv_test"],
+                        "enum": ["lucid", "sv", "sv_header", "acf", "xdc", "pcf", "sdc", "python_test", "sv_test"],
                         "description": "File kind (for create_file)."
                     },
                     "contents": {
@@ -180,7 +181,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                     },
                     "module": {
                         "type": "string",
-                        "description": "Target module name (for scaffold_testbench)."
+                        "description": "Target module name (for set_top or scaffold_testbench)."
                     },
                     "language": {
                         "type": "string",
@@ -242,7 +243,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "waveform_signals",
-            description: "List Lucid-mapped signals, groups, bit widths, roles, clock period, and transition counts in an FST or VCD simulation waveform.",
+            description: "List Lucid- and SystemVerilog-mapped signals, groups, bit widths, roles, clock period, and transition counts in an FST or VCD simulation waveform.",
             input_schema: json!({
                 "type": "object",
                 "required": ["trace"],
@@ -261,7 +262,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                     },
                     "nameMap": {
                         "type": "string",
-                        "description": "Optional path to name_map.json for Lucid name resolution."
+                        "description": "Optional path to name_map.json for Lucid/SV name resolution."
                     },
                     "includeChildren": {
                         "type": "boolean",
@@ -293,7 +294,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                     "signals": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Signal names or full Lucid paths to inspect."
+                        "description": "Signal names or full Lucid/SystemVerilog paths to inspect."
                     },
                     "startPs": {
                         "type": "integer",
@@ -504,7 +505,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: "get_timing_report",
-            description: "Inspect the latest build's structured, Lucid-mapped timing report across Vivado, nextpnr-ice40, nextpnr-xilinx, and iCEcube2, including setup/hold/pulse-width metrics, marginal phys_opt warnings, clocks, top failing paths with hop breakdowns, root-cause diagnoses, module hotspots, and run-to-run timing history.",
+            description: "Inspect the latest build's structured, Lucid- and SystemVerilog-mapped timing report across Vivado, nextpnr-ice40, nextpnr-xilinx, and iCEcube2, including setup/hold/pulse-width metrics, marginal phys_opt warnings, clocks, top failing paths with hop breakdowns, language-aware root-cause diagnoses, module hotspots, and run-to-run timing history.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -531,7 +532,7 @@ pub fn list_tools(allow_hardware: bool) -> Vec<ToolDefinition> {
                     },
                     "module": {
                         "type": "string",
-                        "description": "Optional substring filter matching Lucid or raw netlist module/signal names."
+                        "description": "Optional substring filter matching Lucid, SystemVerilog, or raw netlist module/signal names."
                     }
                 }
             }),

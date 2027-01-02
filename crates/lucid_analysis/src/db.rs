@@ -78,6 +78,8 @@ pub struct ModuleInterface {
 pub struct ParamInfo {
     pub name: String,
     pub default: Option<Value>,
+    /// True when the parameter declares a default value (even if non-bit, e.g. SV `real`, `string`, or `type`).
+    pub has_default: bool,
     pub has_constraint: bool,
 }
 
@@ -95,6 +97,12 @@ pub struct PortInfo {
     pub signed: bool,
     pub width: Width,
     pub sv_dims: Option<Vec<String>>,
+    /// Exact SystemVerilog unpacked array dimensions (e.g. `["[0:1]"]`), emitted after the net name.
+    pub sv_unpacked_dims: Vec<String>,
+    /// True when an external SV port's dimensions depend on a module `localparam`
+    /// or parameter-dependent `typedef` and therefore cannot be computed by
+    /// syntactic module-parameter substitution alone when parameters are overridden.
+    pub sv_dims_default_only: bool,
 }
 
 #[salsa::input]
