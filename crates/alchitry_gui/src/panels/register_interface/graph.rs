@@ -6,8 +6,8 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 use gpui_kit::{component::ActiveTheme, *};
 
 use crate::ui::waveform_graph::{
-    DragPanInteraction, build_analog_polyline_paths, normalize_y, paint_time_ruler,
-    paint_vertical_marker, pick_nice_step, shape_cached_label,
+    DragPanInteraction, build_analog_polyline_paths, drive_drag_momentum, normalize_y,
+    paint_time_ruler, paint_vertical_marker, pick_nice_step, shape_cached_label,
 };
 
 use super::number::{Radix, format_value, raw_to_f64};
@@ -346,9 +346,11 @@ impl GraphLinkState {
         self.cursor_x.map(|x| self.to_graph_x(x))
     }
 
-    pub(crate) fn scroll_by_px(&mut self, delta_px: f32) {
+    pub(crate) fn scroll_by_px(&mut self, delta_px: f32) -> bool {
+        let before = self.x_offset;
         self.x_offset = self.clamp_offset(self.x_offset + f64::from(delta_px) / self.x_scale);
         self.update_following();
+        (self.x_offset - before).abs() > 1e-9
     }
 
     pub(crate) fn zoom_by(&mut self, factor: f64, center_x: f32) {
@@ -386,11 +388,13 @@ pub(crate) fn format_time_seconds(seconds: f64) -> String {
 }
 
 pub(crate) type GraphChangeCallback = Rc<dyn Fn(&mut App)>;
+pub(crate) type GraphScrollCallback = Rc<dyn Fn(f32, &mut App) -> bool>;
 
 #[derive(Clone)]
 pub(crate) struct RealtimeGraphCanvas {
     pub(crate) id: ElementId,
     pub(crate) address: u32,
+    pub(crate) interactive: bool,
     pub(crate) data: Rc<RefCell<RealtimeGraphData>>,
     pub(crate) link: Rc<RefCell<GraphLinkState>>,
     pub(crate) interaction: Rc<RefCell<DragPanInteraction>>,
@@ -398,6 +402,7 @@ pub(crate) struct RealtimeGraphCanvas {
     pub(crate) signed: bool,
     pub(crate) fractional_bits: u32,
     pub(crate) on_change: GraphChangeCallback,
+    pub(crate) on_scroll_y: GraphScrollCallback,
 }
 
 impl Element for RealtimeGraphCanvas {
@@ -468,6 +473,17 @@ impl Element for RealtimeGraphCanvas {
         // Skip all ruler, gridline, chunk-scan, path-tessellation, and label work
         // for graphs currently scrolled outside the visible viewport mask.
         if !bounds.intersects(&window.content_mask().bounds) {
+            // Keep mouse listeners active if this graph owns an in-progress drag that
+            // scrolled itself out of the viewport, so pointer moves and release still complete.
+            if self.interactive
+                && self
+                    .interaction
+                    .borrow()
+                    .is_dragging_owner(u64::from(self.address))
+            {
+                drop(data);
+                self.register_mouse_handlers(bounds, hitbox, window);
+            }
             return;
         }
 
@@ -903,7 +919,15 @@ impl Element for RealtimeGraphCanvas {
         }
 
         drop(data);
-        self.register_mouse_handlers(bounds, hitbox, window);
+        if self.interactive {
+            let owner = u64::from(self.address);
+            if self.interaction.borrow().is_dragging_owner(owner)
+                && self.interaction.borrow().is_actively_dragging()
+            {
+                window.set_cursor_style(CursorStyle::ClosedHand, hitbox);
+            }
+            self.register_mouse_handlers(bounds, hitbox, window);
+        }
     }
 }
 
@@ -915,16 +939,19 @@ impl RealtimeGraphCanvas {
         window: &mut Window,
     ) {
         let width_px = f32::from(bounds.size.width);
+        let owner = u64::from(self.address);
 
         // Scroll wheel: zoom centered on cursor X; Shift+wheel or horizontal wheel pans.
         {
             let link = self.link.clone();
+            let interaction = self.interaction.clone();
             let on_change = self.on_change.clone();
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
                     return;
                 }
+                interaction.borrow_mut().stop_momentum();
                 let delta = event.delta.pixel_delta(px(20.0));
                 let dx = f32::from(delta.x);
                 let dy = f32::from(delta.y);
@@ -933,7 +960,7 @@ impl RealtimeGraphCanvas {
                 let mut link = link.borrow_mut();
                 if event.modifiers.shift || dx.abs() > dy.abs() {
                     let pan = if dx.abs() > dy.abs() { -dx } else { -dy };
-                    link.scroll_by_px(pan);
+                    let _ = link.scroll_by_px(pan);
                     link.cursor_x = Some(local_x);
                 } else if dy.abs() > 0.01 {
                     let factor = if dy > 0.0 { 1.18 } else { 1.0 / 1.18 };
@@ -948,7 +975,7 @@ impl RealtimeGraphCanvas {
             });
         }
 
-        // Mouse down: double-click re-pins to follow latest data; single click starts pan drag.
+        // Mouse down: double-click re-pins to follow latest data; single click stops momentum and starts pan drag.
         {
             let link = self.link.clone();
             let interaction = self.interaction.clone();
@@ -962,23 +989,29 @@ impl RealtimeGraphCanvas {
                     return;
                 }
                 if event.click_count >= 2 {
+                    interaction.borrow_mut().stop_momentum();
                     link.borrow_mut().follow_latest();
                     on_change(cx);
                     cx.stop_propagation();
                     return;
                 }
-                let local_x = f32::from(event.position.x - bounds.origin.x);
-                interaction.borrow_mut().begin(local_x);
+                interaction.borrow_mut().begin_for(
+                    owner,
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    cx.background_executor().now(),
+                );
                 link.borrow_mut().dragging = true;
                 cx.stop_propagation();
             });
         }
 
-        // Mouse move: pan when dragging, otherwise update shared hover cursor.
+        // Mouse move: pan both axes when dragging, otherwise update shared hover cursor.
         {
             let link = self.link.clone();
             let interaction = self.interaction.clone();
             let on_change = self.on_change.clone();
+            let on_scroll_y = self.on_scroll_y.clone();
             let hitbox = hitbox.clone();
             let address = self.address;
             window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
@@ -986,15 +1019,32 @@ impl RealtimeGraphCanvas {
                     return;
                 }
                 let local_x = f32::from(event.position.x - bounds.origin.x);
-                if interaction.borrow().is_dragging() {
-                    if let Some(dx) = interaction.borrow_mut().update(local_x) {
-                        let mut link = link.borrow_mut();
-                        link.scroll_by_px(-dx);
-                        link.cursor_x = Some(local_x.clamp(0.0, width_px));
-                        link.hovered_address = Some(address);
-                        drop(link);
+                if interaction.borrow().is_dragging_owner(owner) {
+                    let was_active = interaction.borrow().is_actively_dragging();
+                    let delta = interaction.borrow_mut().update(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        cx.background_executor().now(),
+                    );
+                    let now_active = interaction.borrow().is_actively_dragging();
+                    if let Some((dx, dy)) = delta {
+                        if dx.abs() > 1e-4 {
+                            let mut link = link.borrow_mut();
+                            let _ = link.scroll_by_px(-dx);
+                            link.cursor_x = Some(local_x.clamp(0.0, width_px));
+                            link.hovered_address = Some(address);
+                        }
+                        let moved_y = dy.abs() > 1e-4 && on_scroll_y(dy, cx);
+                        if (dx.abs() > 1e-4 || (!was_active && now_active)) && !moved_y {
+                            on_change(cx);
+                        }
+                    } else if !was_active && now_active {
                         on_change(cx);
                     }
+                    return;
+                }
+
+                if interaction.borrow().is_dragging() {
                     return;
                 }
 
@@ -1019,19 +1069,42 @@ impl RealtimeGraphCanvas {
             });
         }
 
-        // Mouse up: end drag pan.
+        // Mouse up: end drag pan and launch friction-decay momentum if flung.
         {
             let link = self.link.clone();
             let interaction = self.interaction.clone();
             let on_change = self.on_change.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            let on_scroll_y = self.on_scroll_y.clone();
+            window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
                     return;
                 }
-                if interaction.borrow_mut().end().is_some() {
-                    link.borrow_mut().dragging = false;
-                    on_change(cx);
+                let Some(end) = interaction.borrow_mut().end_for(
+                    owner,
+                    cx.background_executor().now(),
+                    !cx.reduce_motion(),
+                ) else {
+                    return;
+                };
+                link.borrow_mut().dragging = false;
+                if end.was_drag && end.momentum_started {
+                    let link_m = link.clone();
+                    let on_change_m = on_change.clone();
+                    let on_scroll_y_m = on_scroll_y.clone();
+                    drive_drag_momentum(
+                        interaction.clone(),
+                        move |dx, dy, cx| {
+                            let moved_x = dx.abs() > 1e-4 && link_m.borrow_mut().scroll_by_px(-dx);
+                            let moved_y = dy.abs() > 1e-4 && on_scroll_y_m(dy, cx);
+                            if moved_x && !moved_y {
+                                on_change_m(cx);
+                            }
+                            (moved_x, moved_y)
+                        },
+                        window,
+                    );
                 }
+                on_change(cx);
             });
         }
     }

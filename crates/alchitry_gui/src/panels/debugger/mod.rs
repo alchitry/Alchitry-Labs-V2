@@ -179,6 +179,7 @@ pub(crate) struct HardwareDebuggerPanel {
     decim_input: Entity<InputState>,
     capture_split_state: Entity<ResizableState>,
     capture_scroll_y: f32,
+    capture_max_scroll_y: Cell<f32>,
     capture_list_height: Rc<Cell<f32>>,
     pub(crate) selected_capture_row: Option<CaptureRowKey>,
     pub(crate) expanded_capture_signals: HashSet<String>,
@@ -429,6 +430,7 @@ impl HardwareDebuggerPanel {
             decim_input,
             capture_split_state,
             capture_scroll_y: 0.0,
+            capture_max_scroll_y: Cell::new(0.0),
             capture_list_height: Rc::new(Cell::new(0.0)),
             selected_capture_row: None,
             expanded_capture_signals: HashSet::new(),
@@ -440,6 +442,11 @@ impl HardwareDebuggerPanel {
         panel.reload_for_current_project(window, cx);
         panel.sync_connected_boards(&initial_snapshot, cx);
         panel
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capture_scroll_y(&self) -> f32 {
+        self.capture_scroll_y
     }
 
     pub(crate) fn notify_tab_group(&self, cx: &mut App) {
@@ -520,6 +527,7 @@ impl HardwareDebuggerPanel {
         self.last_capture_dropped = 0;
         self.stream_telemetry = None;
         self.live_follow = false;
+        self.canvas_interaction.borrow_mut().stop_momentum();
         self.capture_scroll_y = 0.0;
         self.selected_capture_row = None;
         self.expanded_capture_signals.clear();
@@ -1064,6 +1072,7 @@ impl HardwareDebuggerPanel {
         vp.end_time_ps = new_end;
 
         if !streaming_update || !had_waveform || vp.view_end_ps <= vp.view_start_ps {
+            self.canvas_interaction.borrow_mut().stop_momentum();
             vp.fit_to_duration();
             vp.ref_cursor_ps = None;
             vp.hover_ps = None;
@@ -1283,6 +1292,7 @@ impl HardwareDebuggerPanel {
         };
         if let Some(ts) = target {
             self.live_follow = false;
+            self.canvas_interaction.borrow_mut().stop_momentum();
             vp.jump_to_time(ts);
             drop(vp);
             cx.notify();
@@ -1300,6 +1310,7 @@ impl HardwareDebuggerPanel {
             return;
         };
         self.live_follow = false;
+        self.canvas_interaction.borrow_mut().stop_momentum();
         self.waveform_viewport.borrow_mut().jump_to_time(trig_ps);
         cx.notify();
     }

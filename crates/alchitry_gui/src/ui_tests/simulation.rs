@@ -2639,3 +2639,286 @@ fn waveform_lazy_value_search_and_edge_jumps_are_non_blocking_and_respect_cancel
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn waveform_canvas_drag_scrolls_both_axes_with_fling_momentum(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+
+    let (_project_dir, project_path) = project();
+    let wave_dir = TestDirectory::new();
+    let vcd_path = wave_dir.0.join("tall_wave.vcd");
+    let mut vcd =
+        String::from("$timescale 1ns $end\n$scope module TOP $end\n$scope module dut $end\n");
+    let mut ports = Vec::new();
+    for i in 0..40usize {
+        let sym = format!("s{i}");
+        vcd.push_str(&format!("$var wire 1 {sym} sig_{i:02} $end\n"));
+        ports.push(PortShape {
+            lucid_name: format!("sig_{i:02}"),
+            sv_name: format!("sig_{i:02}"),
+            direction: "output".to_owned(),
+            signed: false,
+            bits: 1,
+            layout: Layout::Bits,
+        });
+    }
+    vcd.push_str("$upscope $end\n$upscope $end\n$enddefinitions $end\n#0\n");
+    for i in 0..40usize {
+        vcd.push_str(&format!("0s{i}\n"));
+    }
+    vcd.push_str("#100\n");
+    for i in 0..40usize {
+        vcd.push_str(&format!("1s{i}\n"));
+    }
+    fs::write(&vcd_path, vcd).unwrap();
+
+    let (window_handle, shell) = workspace(cx);
+    let (sender, job) = JobHandle::for_test();
+    let test_file = project_path
+        .parent()
+        .unwrap()
+        .join("testbench/test_tall.py");
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+            shell
+                .shared
+                .simulation
+                .borrow_mut()
+                .begin_run(SimulationJobConfig::all());
+            shell.open_simulation_panel(window, cx);
+            shell.active_job_is_simulation = true;
+            shell.launch_job(job, "Running simulations", window, cx);
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    sender
+        .send_blocking(JobEvent::TestReport(TestReport {
+            file: test_file,
+            name: "tall_wave".to_owned(),
+            kind: TestKind::Python,
+            status: TestStatus::Passed,
+            message: None,
+            traceback: None,
+            location: None,
+            sim_time_ps: 100_000,
+            wall_ms: 5,
+            waveform: Some(vcd_path),
+            output: "PASS tall_wave\n".to_owned(),
+            target_module: Some("dut".to_owned()),
+            ports,
+            name_map: None,
+        }))
+        .unwrap();
+    sender
+        .send_blocking(JobEvent::Finished {
+            message: "1 passed".to_owned(),
+            success: true,
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let (panel, canvas_center) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            {
+                let mut sim = shell.read(cx).shared.simulation.borrow_mut();
+                sim.viewport.view_start_ps = 35_000.0;
+                sim.viewport.view_end_ps = 55_000.0;
+            }
+            let panel = shell.read(cx).simulation_panels[0].clone();
+            panel.update(cx, |_, cx| cx.notify());
+            window.render_frame(cx);
+            let bounds = window.find("sim-waveform-pane").bounds();
+            (panel, bounds.center())
+        })
+        .unwrap();
+
+    let read_state = |cx: &mut TestAppContext| -> (f64, f32) {
+        cx.update_window(window_handle.into(), |_, _, cx| {
+            let start_ps = shell
+                .read(cx)
+                .shared
+                .simulation
+                .borrow()
+                .viewport
+                .view_start_ps;
+            let scroll_y = panel.read(cx).signal_scroll_y();
+            (start_ps, scroll_y)
+        })
+        .unwrap()
+    };
+
+    // 1. Diagonal fling (drag left & up): pans forward in time and scrolls signals downward,
+    //    then keeps coasting on both axes with decaying per-frame steps.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(canvas_center, None, cx);
+        window.pointer_down(canvas_center, gpui_kit::MouseButton::Left, cx);
+    })
+    .unwrap();
+    for step in 1..=3 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let pos = gpui_kit::point(
+            canvas_center.x - gpui_kit::px(step as f32 * 24.0),
+            canvas_center.y - gpui_kit::px(step as f32 * 20.0),
+        );
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.pointer_move(pos, Some(gpui_kit::MouseButton::Left), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    let release_pos = gpui_kit::point(
+        canvas_center.x - gpui_kit::px(72.0),
+        canvas_center.y - gpui_kit::px(60.0),
+    );
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_up(release_pos, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let (start_after_drag, scroll_after_drag) = read_state(cx);
+    assert!(
+        start_after_drag > 35_000.0,
+        "expected horizontal drag to pan forward in time, got {start_after_drag}"
+    );
+    assert!(
+        scroll_after_drag > 20.0,
+        "expected vertical drag to scroll signal rows down, got {scroll_after_drag}"
+    );
+
+    let mut prev_start = start_after_drag;
+    let mut prev_scroll = scroll_after_drag;
+    let mut first_dx = 0.0_f64;
+    let mut last_nonzero_dx = 0.0_f64;
+    let mut first_dy = 0.0_f32;
+    let mut last_nonzero_dy = 0.0_f32;
+    for frame in 0..80 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (cur_start, cur_scroll) = read_state(cx);
+        let dx = cur_start - prev_start;
+        let dy = cur_scroll - prev_scroll;
+        assert!(dx >= -1e-6, "momentum panned backwards horizontally ({dx})");
+        assert!(dy >= -1e-4, "momentum scrolled backwards vertically ({dy})");
+        if frame == 0 {
+            first_dx = dx;
+            first_dy = dy;
+        }
+        if dx > 1e-3 {
+            last_nonzero_dx = dx;
+        }
+        if dy > 1e-3 {
+            last_nonzero_dy = dy;
+        }
+        prev_start = cur_start;
+        prev_scroll = cur_scroll;
+    }
+
+    assert!(
+        prev_start > start_after_drag + 500.0,
+        "expected horizontal fling momentum after release (drag={start_after_drag}, final={prev_start})"
+    );
+    assert!(
+        prev_scroll > scroll_after_drag + 30.0,
+        "expected vertical fling momentum after release (drag={scroll_after_drag}, final={prev_scroll})"
+    );
+    assert!(
+        first_dx > last_nonzero_dx && first_dy > last_nonzero_dy,
+        "expected friction decay to shrink per-frame steps (dx: {first_dx} -> {last_nonzero_dx}, dy: {first_dy} -> {last_nonzero_dy})"
+    );
+
+    // 2. Catching an active fling with pointer_down cancels momentum immediately.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(canvas_center, None, cx);
+        window.pointer_down(canvas_center, gpui_kit::MouseButton::Left, cx);
+    })
+    .unwrap();
+    for step in 1..=2 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let pos = gpui_kit::point(
+            canvas_center.x + gpui_kit::px(step as f32 * 25.0),
+            canvas_center.y + gpui_kit::px(step as f32 * 20.0),
+        );
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.pointer_move(pos, Some(gpui_kit::MouseButton::Left), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let up_pos = gpui_kit::point(
+            canvas_center.x + gpui_kit::px(50.0),
+            canvas_center.y + gpui_kit::px(40.0),
+        );
+        window.pointer_up(up_pos, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(16));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        // Click down without moving to catch/stop momentum.
+        window.pointer_move(canvas_center, None, cx);
+        window.pointer_down(canvas_center, gpui_kit::MouseButton::Left, cx);
+        window.pointer_up(canvas_center, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let caught = read_state(cx);
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    let after_catch = read_state(cx);
+    assert!(
+        (after_catch.0 - caught.0).abs() < 1e-4 && (after_catch.1 - caught.1).abs() < 1e-4,
+        "expected pointer click to stop fling momentum (caught={caught:?}, after={after_catch:?})"
+    );
+
+    // 3. Reduced motion still allows direct 2D drag without momentum coasting.
+    cx.update(|cx| cx.set_reduce_motion(true));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(canvas_center, None, cx);
+        window.pointer_down(canvas_center, gpui_kit::MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(16));
+    let rm_end = gpui_kit::point(
+        canvas_center.x - gpui_kit::px(40.0),
+        canvas_center.y - gpui_kit::px(30.0),
+    );
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(rm_end, Some(gpui_kit::MouseButton::Left), cx);
+        window.pointer_up(rm_end, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let rm_at_release = read_state(cx);
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    let rm_after = read_state(cx);
+    assert!(
+        (rm_after.0 - rm_at_release.0).abs() < 1e-4 && (rm_after.1 - rm_at_release.1).abs() < 1e-4,
+        "expected reduced motion to skip momentum coasting (release={rm_at_release:?}, after={rm_after:?})"
+    );
+}

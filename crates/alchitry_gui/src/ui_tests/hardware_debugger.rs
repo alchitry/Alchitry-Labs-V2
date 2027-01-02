@@ -1987,3 +1987,156 @@ fn hardware_debugger_stream_slot_coalescing_pan_error_preservation_and_link_erro
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn debugger_waveform_canvas_drag_scrolls_both_axes_with_momentum(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+
+    let (_directory, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    let (panel, canvas_center) = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            shell.update(cx, |shell, cx| {
+                open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            });
+            window.render_frame(cx);
+            fast_click(window, "hardware-debugger", cx);
+            fast_click(window, "dbg-tab-capture", cx);
+
+            let panel = shell.read(cx).hardware_debuggers[0].clone();
+            panel.update(cx, |panel, cx| {
+                let specs: Vec<(String, u32)> = (0..36usize)
+                    .map(|i| (format!("probe_{i:02}"), 1u32))
+                    .collect();
+                let sigs = manifest_signals_from_specs(
+                    &specs
+                        .iter()
+                        .map(|(n, w)| (n.as_str(), *w))
+                        .collect::<Vec<_>>(),
+                );
+                let manifest = DebugManifest {
+                    schema_hash: 0xABCD_1234,
+                    board: "Au".into(),
+                    profile: ResolvedDebugProfile::Balanced,
+                    transport: alchitry_project::DebugTransportChoice::Jtag,
+                    probe_width: 36,
+                    capture_width: 36,
+                    ram_width: 48,
+                    ram_depth: 1024,
+                    page_words: 0,
+                    jtag_chain: 4,
+                    clock_signal: "clk".into(),
+                    clock_freq_hz: Some(100_000_000),
+                    signals: sigs,
+                };
+                let info = CoreInfo {
+                    protocol_version: 1,
+                    schema_hash: 0xABCD_1234,
+                    profile: DebugProfile::Balanced,
+                    probe_width: 36,
+                    capture_width: 36,
+                    ram_width: 48,
+                    ram_depth: 1024,
+                    page_words: 0,
+                    capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_PRETRIGGER,
+                };
+                panel.state.attach(info, Some(manifest));
+                let samples = (0..100u64)
+                    .map(|cycle| DecodedSample {
+                        cycle,
+                        words: vec![(cycle & 1) as u32, 0],
+                    })
+                    .collect();
+                let capture = DecodedCapture {
+                    probe_width: 36,
+                    samples,
+                    trigger_index: Some(50),
+                    wrapped: false,
+                    total_samples: 100,
+                    dropped_cycles: 0,
+                };
+                panel.state.apply_decoded_capture(&capture);
+                panel.sync_viewport_for_capture(false, false);
+                // Zoom in around middle so horizontal pan has ample room in both directions.
+                panel.waveform_viewport.borrow_mut().zoom_around(0.5, 0.2);
+                cx.notify();
+            });
+            window.render_frame(cx);
+            // Second render ensures measured capture_list_height is reflected in capture_max_scroll_y.
+            window.render_frame(cx);
+            let bounds = window.find("dbg-capture-waveform-pane").bounds();
+            (panel, bounds.center())
+        })
+        .unwrap();
+
+    let read_state = |cx: &mut TestAppContext| -> (f64, f32) {
+        cx.update_window(window_handle.into(), |_, _, cx| {
+            let vp_start = panel.read(cx).waveform_viewport.borrow().view_start_ps;
+            let scroll_y = panel.read(cx).capture_scroll_y();
+            (vp_start, scroll_y)
+        })
+        .unwrap()
+    };
+
+    let (initial_start, initial_scroll) = read_state(cx);
+    assert_eq!(initial_scroll, 0.0);
+
+    // Diagonal fling (drag left & up): pans forward in time and scrolls probes downward.
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(canvas_center, None, cx);
+        window.pointer_down(canvas_center, gpui_kit::MouseButton::Left, cx);
+    })
+    .unwrap();
+    for step in 1..=3 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let pos = gpui_kit::point(
+            canvas_center.x - gpui_kit::px(step as f32 * 22.0),
+            canvas_center.y - gpui_kit::px(step as f32 * 18.0),
+        );
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.pointer_move(pos, Some(gpui_kit::MouseButton::Left), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let end = gpui_kit::point(
+            canvas_center.x - gpui_kit::px(66.0),
+            canvas_center.y - gpui_kit::px(54.0),
+        );
+        window.pointer_up(end, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let (after_drag_start, after_drag_scroll) = read_state(cx);
+    assert!(
+        after_drag_start > initial_start,
+        "expected horizontal drag to pan forward (initial={initial_start}, after={after_drag_start})"
+    );
+    assert!(
+        after_drag_scroll > 15.0,
+        "expected vertical drag to scroll debugger rows down (got {after_drag_scroll})"
+    );
+
+    for _ in 0..40 {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    let (final_start, final_scroll) = read_state(cx);
+    assert!(
+        final_start > after_drag_start + 100.0,
+        "expected horizontal momentum coasting on debugger waveform (drag={after_drag_start}, final={final_start})"
+    );
+    assert!(
+        final_scroll > after_drag_scroll + 25.0,
+        "expected vertical momentum coasting on debugger waveform (drag={after_drag_scroll}, final={final_scroll})"
+    );
+}

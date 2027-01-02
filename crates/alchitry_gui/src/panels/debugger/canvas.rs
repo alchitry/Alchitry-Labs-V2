@@ -29,7 +29,7 @@ pub(crate) const DEBUGGER_ROW_HEIGHT_PX: f32 = 30.0;
 
 pub(crate) type CanvasChangeCallback = Rc<dyn Fn(&mut App)>;
 pub(crate) type CanvasRowSelectCallback = Rc<dyn Fn(usize, &mut App)>;
-pub(crate) type CanvasScrollCallback = Rc<dyn Fn(f32, &mut App)>;
+pub(crate) type CanvasScrollCallback = Rc<dyn Fn(f32, &mut App) -> bool>;
 
 #[derive(Clone)]
 pub(crate) struct DebuggerCanvasRow {

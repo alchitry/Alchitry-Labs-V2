@@ -261,7 +261,7 @@ impl WaveformPalette {
 pub(crate) type CanvasInteractionState = DragPanInteraction;
 
 pub(crate) type CanvasChangeCallback = Rc<dyn Fn(&mut App)>;
-pub(crate) type CanvasScrollCallback = Rc<dyn Fn(f32, &mut App)>;
+pub(crate) type CanvasScrollCallback = Rc<dyn Fn(f32, &mut App) -> bool>;
 
 #[derive(Clone)]
 pub(crate) struct WaveformCanvas {
@@ -525,13 +525,13 @@ impl Element for WaveformCanvas {
             cx,
         );
 
-        // 6. Mouse interaction listeners
+        // 6. Track live canvas width, drag cursor, and mouse interaction listeners
         self.register_mouse_handlers(bounds, hitbox, window);
     }
 }
 
 /// Shared adapter wiring any [`WaveformViewport`] owner into [`register_waveform_pointer_handlers`]
-/// so pan, zoom, double-click fit, and hover crosshair updates share a single implementation.
+/// so pan, zoom, double-click fit, 2D drag momentum, and hover crosshair updates share a single implementation.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn register_viewport_canvas_handlers<F>(
     bounds: Bounds<Pixels>,
@@ -551,11 +551,15 @@ pub(crate) fn register_viewport_canvas_handlers<F>(
 {
     let on_pan = {
         let with_viewport = with_viewport.clone();
-        Rc::new(move |dx: f32, width_px: f32, cx: &mut App| {
-            with_viewport(&mut |vp| vp.pan_by_pixels(dx, width_px));
+        Rc::new(move |dx: f32, width_px: f32, cx: &mut App| -> bool {
+            let mut moved = false;
+            with_viewport(&mut |vp| {
+                moved = vp.pan_by_pixels(dx, width_px);
+            });
             if let Some(cb) = &on_user_pan {
                 cb(cx);
             }
+            moved
         })
     };
     let on_zoom = {
