@@ -224,10 +224,53 @@ impl TestEntry {
     }
 }
 
+/// Lightweight copyable snapshot of the waveform viewport's time axis and markers,
+/// used by waveform canvases during `paint` to avoid deep-cloning `WaveformViewport`
+/// on every frame.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaveformTimeWindow {
+    pub(crate) start_time_ps: u64,
+    pub(crate) end_time_ps: u64,
+    pub(crate) view_start_ps: f64,
+    pub(crate) view_end_ps: f64,
+    pub(crate) cursor_ps: Option<u64>,
+    pub(crate) ref_cursor_ps: Option<u64>,
+    pub(crate) hover_ps: Option<u64>,
+}
+
+impl WaveformTimeWindow {
+    #[inline]
+    pub(crate) fn visible_span_ps(&self) -> f64 {
+        (self.view_end_ps - self.view_start_ps).max(1.0)
+    }
+
+    #[inline]
+    pub(crate) fn time_to_x(&self, time_ps: f64, width_px: f32) -> f32 {
+        if width_px <= 0.0 {
+            return 0.0;
+        }
+        let frac = (time_ps - self.view_start_ps) / self.visible_span_ps();
+        (frac * f64::from(width_px)) as f32
+    }
+
+    #[inline]
+    pub(crate) fn x_to_time_ps(&self, x: f32, width_px: f32) -> u64 {
+        if width_px <= 0.0 {
+            return self.start_time_ps;
+        }
+        let frac = (f64::from(x) / f64::from(width_px)).clamp(0.0, 1.0);
+        let t = self.view_start_ps + frac * self.visible_span_ps();
+        let lo = self.start_time_ps as f64;
+        let hi = self.end_time_ps.max(self.start_time_ps) as f64;
+        t.round().clamp(lo, hi) as u64
+    }
+}
+
 /// Interactive timeline and signal display state for the waveform canvas.
 #[derive(Clone, Debug)]
 pub(crate) struct WaveformViewport {
-    pub(crate) duration_ps: u64,
+    pub(crate) start_time_ps: u64,
+    pub(crate) end_time_ps: u64,
     pub(crate) view_start_ps: f64,
     pub(crate) view_end_ps: f64,
     pub(crate) cursor_ps: Option<u64>,
@@ -251,7 +294,8 @@ pub(crate) struct WaveformViewport {
 impl Default for WaveformViewport {
     fn default() -> Self {
         Self {
-            duration_ps: 100_000,
+            start_time_ps: 0,
+            end_time_ps: 100_000,
             view_start_ps: 0.0,
             view_end_ps: 100_000.0,
             cursor_ps: None,
@@ -274,19 +318,68 @@ impl Default for WaveformViewport {
     }
 }
 
+/// Right-side breathing room added by `fit_to_duration` and `roll_to_end` as a fraction of visible span.
+pub(crate) const VIEWPORT_FIT_PAD_RATIO: f64 = 0.03;
+/// Maximum zoom-out span as a fraction of the total waveform span.
+pub(crate) const VIEWPORT_MAX_SPAN_RATIO: f64 = 1.15;
+/// Extra over-pan margin allowed past the waveform end as a fraction of total span.
+pub(crate) const VIEWPORT_RIGHT_OVERPAN_RATIO: f64 = 0.08;
+/// Left-edge tolerance (fraction of total span) for considering the viewport to show the full timeline.
+pub(crate) const VIEWPORT_FULL_SPAN_START_TOL: f64 = 0.02;
+/// Right-edge / span tolerance (fraction of total span) for considering the viewport to show the full timeline.
+pub(crate) const VIEWPORT_FULL_SPAN_END_TOL: f64 = 0.95;
+
 impl WaveformViewport {
+    #[inline]
+    pub(crate) fn time_window(&self) -> WaveformTimeWindow {
+        WaveformTimeWindow {
+            start_time_ps: self.start_time_ps,
+            end_time_ps: self.end_time_ps,
+            view_start_ps: self.view_start_ps,
+            view_end_ps: self.view_end_ps,
+            cursor_ps: self.cursor_ps,
+            ref_cursor_ps: self.ref_cursor_ps,
+            hover_ps: self.hover_ps,
+        }
+    }
+
+    /// Returns `(start_ps, end_ps, total_span_ps)` as `f64`, ensuring `end_ps >= start_ps + 1`
+    /// and `total_span_ps >= 1.0`.
+    #[inline]
+    pub(crate) fn time_bounds(&self) -> (f64, f64, f64) {
+        let start = self.start_time_ps as f64;
+        let end = self.end_time_ps.max(self.start_time_ps.saturating_add(1)) as f64;
+        let total = (end - start).max(1.0);
+        (start, end, total)
+    }
+
+    /// Returns `true` when the current visible window spans virtually the entire waveform timeline.
+    #[inline]
+    pub(crate) fn is_showing_full_span(&self) -> bool {
+        let (start, _, total) = self.time_bounds();
+        self.view_start_ps <= start + total * VIEWPORT_FULL_SPAN_START_TOL
+            && self.view_end_ps >= start + total * VIEWPORT_FULL_SPAN_END_TOL
+    }
+
     #[cfg(test)]
     pub(crate) fn sync_for_waveform(
         &mut self,
         wave: &LoadedWaveform,
         failure_time_ps: Option<u64>,
     ) {
-        self.duration_ps = wave.duration_ps.max(1);
+        self.start_time_ps = wave.start_time_ps;
+        self.end_time_ps = wave.end_time_ps.max(wave.start_time_ps.saturating_add(1));
         self.seed_group_defaults(&wave.groups);
         self.fit_to_duration();
         self.ref_cursor_ps = None;
         self.hover_ps = None;
-        self.cursor_ps = failure_time_ps.filter(|&t| t > 0).or(Some(0));
+        self.cursor_ps = Some(
+            failure_time_ps
+                .filter(|&t| t > 0)
+                .map_or(self.start_time_ps, |t| {
+                    t.clamp(self.start_time_ps, self.end_time_ps)
+                }),
+        );
     }
 
     pub(crate) fn sync_for_waveform_with_layout(
@@ -310,11 +403,18 @@ impl WaveformViewport {
             self.hide_static = false;
             self.seed_group_defaults(&wave.groups);
         }
-        self.duration_ps = wave.duration_ps.max(1);
+        self.start_time_ps = wave.start_time_ps;
+        self.end_time_ps = wave.end_time_ps.max(wave.start_time_ps.saturating_add(1));
         self.fit_to_duration();
         self.ref_cursor_ps = None;
         self.hover_ps = None;
-        self.cursor_ps = failure_time_ps.filter(|&t| t > 0).or(Some(0));
+        self.cursor_ps = Some(
+            failure_time_ps
+                .filter(|&t| t > 0)
+                .map_or(self.start_time_ps, |t| {
+                    t.clamp(self.start_time_ps, self.end_time_ps)
+                }),
+        );
     }
 
     pub(crate) fn to_saved_layout(&self) -> SavedWaveformLayout {
@@ -437,51 +537,73 @@ impl WaveformViewport {
     }
 
     pub(crate) fn fit_to_duration(&mut self) {
-        let dur = (self.duration_ps.max(1)) as f64;
-        let pad = (dur * 0.03).max(1.0);
-        self.view_start_ps = 0.0;
-        self.view_end_ps = dur + pad;
+        let (start, end, total) = self.time_bounds();
+        let pad = (total * VIEWPORT_FIT_PAD_RATIO).max(1.0);
+        self.view_start_ps = start;
+        self.view_end_ps = end + pad;
     }
 
+    /// Pins a window of `desired_span` picoseconds to the live leading edge with standard right pad.
+    pub(crate) fn roll_to_end(&mut self, desired_span: f64) {
+        let (start_f, end_f, total) = self.time_bounds();
+        let span = desired_span.max(1.0).min(total * VIEWPORT_MAX_SPAN_RATIO);
+        let pad = (span * VIEWPORT_FIT_PAD_RATIO).max(1.0);
+        let end = end_f + pad;
+        let start = (end - span).max(start_f);
+        self.view_start_ps = start;
+        self.view_end_ps = (start + span).max(end);
+    }
+
+    /// Clamps the current visible window into `[start_time_ps, end_ps + overpan]`.
+    pub(crate) fn clamp_to_bounds(&mut self) {
+        let (start_f, end_f, total) = self.time_bounds();
+        let max_end = end_f + total * VIEWPORT_RIGHT_OVERPAN_RATIO;
+        if self.view_end_ps > max_end {
+            let span = (self.view_end_ps - self.view_start_ps).min(max_end - start_f);
+            self.view_end_ps = max_end;
+            self.view_start_ps = (max_end - span).max(start_f);
+        }
+        if self.view_start_ps < start_f {
+            let span = (self.view_end_ps - self.view_start_ps).max(1.0);
+            self.view_start_ps = start_f;
+            self.view_end_ps = (start_f + span).min(max_end).max(start_f + 1.0);
+        }
+    }
+
+    #[inline]
     pub(crate) fn visible_span_ps(&self) -> f64 {
-        (self.view_end_ps - self.view_start_ps).max(1.0)
+        self.time_window().visible_span_ps()
     }
 
+    #[cfg(test)]
     pub(crate) fn time_to_x(&self, time_ps: f64, width_px: f32) -> f32 {
-        if width_px <= 0.0 {
-            return 0.0;
-        }
-        let frac = (time_ps - self.view_start_ps) / self.visible_span_ps();
-        (frac * f64::from(width_px)) as f32
+        self.time_window().time_to_x(time_ps, width_px)
     }
 
+    #[inline]
     pub(crate) fn x_to_time_ps(&self, x: f32, width_px: f32) -> u64 {
-        if width_px <= 0.0 {
-            return 0;
-        }
-        let frac = (f64::from(x) / f64::from(width_px)).clamp(0.0, 1.0);
-        let t = self.view_start_ps + frac * self.visible_span_ps();
-        t.round().clamp(0.0, self.duration_ps as f64) as u64
+        self.time_window().x_to_time_ps(x, width_px)
     }
 
     /// Zooms by `factor` (< 1.0 zooms in, > 1.0 zooms out) keeping `anchor_fraction` (0..=1) fixed.
     pub(crate) fn zoom_around(&mut self, anchor_fraction: f64, factor: f64) {
         let anchor_fraction = anchor_fraction.clamp(0.0, 1.0);
         let old_span = self.visible_span_ps();
-        let max_span = (self.duration_ps.max(1) as f64) * 1.15;
+        let (min_start, end_ps, total_span) = self.time_bounds();
+        let max_span = total_span * VIEWPORT_MAX_SPAN_RATIO;
         let min_span = 10.0_f64.min(max_span);
         let new_span = (old_span * factor).clamp(min_span, max_span);
         let anchor_time = self.view_start_ps + anchor_fraction * old_span;
         let mut start = anchor_time - anchor_fraction * new_span;
         let mut end = start + new_span;
-        let max_end = (self.duration_ps.max(1) as f64) * 1.08;
-        if start < 0.0 {
-            end -= start;
-            start = 0.0;
+        let max_end = end_ps + total_span * VIEWPORT_RIGHT_OVERPAN_RATIO;
+        if start < min_start {
+            end += min_start - start;
+            start = min_start;
         }
         if end > max_end {
             let overflow = end - max_end;
-            start = (start - overflow).max(0.0);
+            start = (start - overflow).max(min_start);
             end = max_end;
         }
         self.view_start_ps = start;
@@ -494,16 +616,17 @@ impl WaveformViewport {
         }
         let span = self.visible_span_ps();
         let delta_ps = -(f64::from(dx_px) / f64::from(width_px)) * span;
-        let max_end = (self.duration_ps.max(1) as f64) * 1.08;
+        let (min_start, end_ps, total_span) = self.time_bounds();
+        let max_end = end_ps + total_span * VIEWPORT_RIGHT_OVERPAN_RATIO;
         let mut start = self.view_start_ps + delta_ps;
         let mut end = self.view_end_ps + delta_ps;
-        if start < 0.0 {
-            end -= start;
-            start = 0.0;
+        if start < min_start {
+            end += min_start - start;
+            start = min_start;
         }
         if end > max_end {
             let overflow = end - max_end;
-            start = (start - overflow).max(0.0);
+            start = (start - overflow).max(min_start);
             end = max_end;
         }
         self.view_start_ps = start;
@@ -512,17 +635,18 @@ impl WaveformViewport {
 
     /// Moves cursor to `time_ps` and recenters the viewport if `time_ps` is outside the visible span.
     pub(crate) fn jump_to_time(&mut self, time_ps: u64) {
-        let clamped = time_ps.min(self.duration_ps);
+        let clamped = time_ps.clamp(self.start_time_ps, self.end_time_ps.max(self.start_time_ps));
         self.cursor_ps = Some(clamped);
         let t = clamped as f64;
         if t < self.view_start_ps || t > self.view_end_ps {
             let span = self.visible_span_ps();
-            let max_end = (self.duration_ps.max(1) as f64) * 1.08;
-            let mut start = (t - span * 0.5).max(0.0);
+            let (min_start, end_ps, total_span) = self.time_bounds();
+            let max_end = end_ps + total_span * VIEWPORT_RIGHT_OVERPAN_RATIO;
+            let mut start = (t - span * 0.5).max(min_start);
             let mut end = start + span;
             if end > max_end {
                 end = max_end;
-                start = (end - span).max(0.0);
+                start = (end - span).max(min_start);
             }
             self.view_start_ps = start;
             self.view_end_ps = end.max(start + 1.0);
@@ -559,7 +683,9 @@ impl WaveformViewport {
     }
 
     pub(crate) fn inspect_time_ps(&self) -> u64 {
-        self.hover_ps.or(self.cursor_ps).unwrap_or(0)
+        self.hover_ps
+            .or(self.cursor_ps)
+            .unwrap_or(self.start_time_ps)
     }
 
     pub(crate) fn delta_label(&self, clock_period_ps: Option<u64>) -> Option<String> {
@@ -787,6 +913,11 @@ impl VisibleRowsCache {
         self.rows = Some(Arc::clone(&rows));
         rows
     }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.key = None;
+        self.rows = None;
+    }
 }
 
 fn parse_bit_child_id(signal_id: &str) -> Option<(&str, u32)> {
@@ -799,19 +930,21 @@ fn parse_bit_child_id(signal_id: &str) -> Option<(&str, u32)> {
 }
 
 fn bit_is_static(parent: &WaveSignal, bit_index: u32) -> bool {
+    if !parent.is_loaded() {
+        return false;
+    }
+    if let Some(summary) = parent.transitions.global_summary()
+        && let Some(bit_summary) = summary.summarize_bit(bit_index)
+    {
+        return bit_summary.is_some();
+    }
     let bit_pos = bit_index as usize;
+    let raw = parent.transitions.raw_view();
     let mut first_val: Option<alchitry_waveform::BitState> = None;
-    for transition in &parent.transitions {
-        let alchitry_waveform::SignalValueKind::Bits(bits) = &transition.value else {
+    for i in 0..raw.len() {
+        let Some(val) = raw.bit_at(i, bit_pos) else {
             continue;
         };
-        let bytes = bits.as_bytes();
-        let ch = if bit_pos < bytes.len() {
-            bytes[bytes.len() - 1 - bit_pos] as char
-        } else {
-            '0'
-        };
-        let val = alchitry_waveform::BitState::from_char(ch);
         if let Some(prev) = first_val {
             if prev != val {
                 return false;
@@ -830,7 +963,10 @@ fn bit_child_matches_filter(signal: &WaveSignal, filter: &str, hide_static: bool
     if (!filter.contains('[') && !filter.contains(']')) || !signal.can_expand_bits() {
         return false;
     }
-    if hide_static && signal.is_static && !signal.is_clock {
+    if hide_static
+        && !signal.is_clock_without_loading()
+        && signal.is_static_if_loaded().unwrap_or(false)
+    {
         return false;
     }
     let name_lower = signal.name.to_ascii_lowercase();
@@ -898,7 +1034,26 @@ fn find_signal_with_kind_cached(
     if let Some((parent_id, bit_idx)) = parse_bit_child_id(signal_id)
         && let Some(parent) = search_structural_signal(wave, parent_id)
         && parent.can_expand_bits()
+        && bit_idx < parent.bits
     {
+        if !parent.is_loaded() {
+            // Keep bit slices of unloaded lazy signals non-blocking via a zero-copy
+            // lazy BitSlice so callers (value search, pinned rows, etc.) never
+            // synchronously decode `wellen` on the UI paint thread.
+            let slice_sig = WaveSignal {
+                id: format!("{}/[{bit_idx}]", parent.id),
+                name: format!("{}[{bit_idx}]", parent.name),
+                full_path: format!("{}[{bit_idx}]", parent.full_path),
+                bits: 1,
+                signed: false,
+                role: parent.role,
+                is_clock: false,
+                default_radix: ValueRadix::Binary,
+                transitions: parent.transitions.slice_bits(parent.bits, bit_idx, 1),
+                children: Vec::new(),
+            };
+            return Some((Arc::new(slice_sig), true));
+        }
         if let Some((wave_arc, cache)) = bit_cache {
             return cache
                 .bits_for(wave_arc, parent)
@@ -919,6 +1074,7 @@ pub(crate) fn find_signal_by_id(wave: &LoadedWaveform, signal_id: &str) -> Optio
 }
 
 /// Flattens a `LoadedWaveform` into visible rows according to pinning, expansion, scope, static toggle, and filter text.
+#[cfg(test)]
 pub(crate) fn flatten_visible_rows(
     wave: &LoadedWaveform,
     viewport: &WaveformViewport,
@@ -1011,6 +1167,10 @@ fn collect_bit_child_rows(
     bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
+    if !parent.is_loaded() {
+        // Wait for background preload of `parent` before expanding its bit rows.
+        return;
+    }
     let owned_bits: Vec<Arc<WaveSignal>>;
     let bit_signals: &[Arc<WaveSignal>] = if let Some((wave_arc, cache)) = bit_cache {
         cache.bits_for(wave_arc, parent)
@@ -1074,7 +1234,7 @@ fn collect_pinned_signal_rows(
         viewport.effective_radix(signal)
     };
     let numeric_range = (radix == ValueRadix::Analog)
-        .then(|| signal.numeric_range())
+        .then(|| signal.numeric_range_if_loaded().flatten())
         .flatten();
     out.push(VisibleRow::Signal {
         signal: Arc::clone(signal),
@@ -1131,11 +1291,13 @@ fn collect_group_rows(
     mut bit_cache: Option<&mut (&Arc<LoadedWaveform>, &mut ExpandedBitsCache)>,
     out: &mut Vec<VisibleRow>,
 ) {
-    let matching_count = count_matching_signals(group, filter, viewport.hide_static);
+    let expanded = filtering || viewport.expanded_groups.contains(&group.id);
+    let expanded_groups = (!filtering).then_some(&viewport.expanded_groups);
+    let matching_count =
+        count_matching_signals(group, filter, viewport.hide_static, expanded_groups, true);
     if filtering && matching_count == 0 {
         return;
     }
-    let expanded = filtering || viewport.expanded_groups.contains(&group.id);
     out.push(VisibleRow::GroupHeader {
         id: group.id.clone(),
         label: group.label.clone(),
@@ -1205,7 +1367,7 @@ fn collect_signal_rows(
         Arc::new(signal.clone())
     };
     let numeric_range = (radix == ValueRadix::Analog)
-        .then(|| signal_arc.numeric_range())
+        .then(|| signal_arc.numeric_range_if_loaded().flatten())
         .flatten();
     out.push(VisibleRow::Signal {
         signal: signal_arc,
@@ -1247,14 +1409,19 @@ fn collect_signal_rows(
 }
 
 fn signal_matches(signal: &WaveSignal, filter: &str, hide_static: bool) -> bool {
-    if hide_static && signal.is_static && !signal.is_clock {
+    if !filter.is_empty()
+        && !signal.name.to_ascii_lowercase().contains(filter)
+        && !signal.full_path.to_ascii_lowercase().contains(filter)
+    {
         return false;
     }
-    if filter.is_empty() {
-        return true;
+    if hide_static
+        && !signal.is_clock_without_loading()
+        && signal.is_static_if_loaded().unwrap_or(false)
+    {
+        return false;
     }
-    signal.name.to_ascii_lowercase().contains(filter)
-        || signal.full_path.to_ascii_lowercase().contains(filter)
+    true
 }
 
 fn subtree_signal_matches(signal: &WaveSignal, filter: &str, hide_static: bool) -> bool {
@@ -1266,16 +1433,30 @@ fn subtree_signal_matches(signal: &WaveSignal, filter: &str, hide_static: bool) 
         || (!filter.is_empty() && bit_child_matches_filter(signal, filter, hide_static))
 }
 
-fn count_matching_signals(group: &WaveGroup, filter: &str, hide_static: bool) -> usize {
+fn count_matching_signals(
+    group: &WaveGroup,
+    filter: &str,
+    hide_static: bool,
+    expanded_groups: Option<&HashSet<String>>,
+    ancestor_expanded: bool,
+) -> usize {
+    let self_expanded = ancestor_expanded
+        && (!filter.is_empty() || expanded_groups.is_none_or(|set| set.contains(&group.id)));
     let direct = group
         .signals
         .iter()
-        .filter(|sig| subtree_signal_matches(sig, filter, hide_static))
+        .filter(|sig| {
+            if !self_expanded && filter.is_empty() && !sig.is_loaded() {
+                true
+            } else {
+                subtree_signal_matches(sig, filter, hide_static)
+            }
+        })
         .count();
     let nested: usize = group
         .subgroups
         .iter()
-        .map(|sub| count_matching_signals(sub, filter, hide_static))
+        .map(|sub| count_matching_signals(sub, filter, hide_static, expanded_groups, self_expanded))
         .sum();
     direct + nested
 }
@@ -1641,7 +1822,7 @@ mod tests {
     #[test]
     fn viewport_zoom_pan_and_delta_math_work() {
         let mut vp = WaveformViewport {
-            duration_ps: 100_000,
+            end_time_ps: 100_000,
             ..Default::default()
         };
         vp.fit_to_duration();
@@ -1697,6 +1878,23 @@ def helper():
         is_static: bool,
         children: Vec<WaveSignal>,
     ) -> WaveSignal {
+        let transitions = if is_static {
+            vec![alchitry_waveform::Transition {
+                time_ps: 0,
+                value: alchitry_waveform::SignalValueKind::from_u64(0, 8),
+            }]
+        } else {
+            vec![
+                alchitry_waveform::Transition {
+                    time_ps: 0,
+                    value: alchitry_waveform::SignalValueKind::from_u64(0, 8),
+                },
+                alchitry_waveform::Transition {
+                    time_ps: 10,
+                    value: alchitry_waveform::SignalValueKind::from_u64(1, 8),
+                },
+            ]
+        };
         WaveSignal {
             id: id.to_owned(),
             name: name.to_owned(),
@@ -1705,9 +1903,8 @@ def helper():
             signed: false,
             role: alchitry_waveform::SignalRole::Internal,
             is_clock,
-            is_static,
             default_radix: ValueRadix::Hex,
-            transitions: Vec::new(),
+            transitions: transitions.into(),
             children,
         }
     }
@@ -1728,7 +1925,8 @@ def helper():
         );
 
         LoadedWaveform {
-            duration_ps: 100_000,
+            start_time_ps: 0,
+            end_time_ps: 100_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
             groups: vec![
@@ -1893,7 +2091,7 @@ def helper():
     #[test]
     fn waveform_viewport_coords_pan_jump_radix_and_delta_edge_cases() {
         let mut vp = WaveformViewport {
-            duration_ps: 100_000,
+            end_time_ps: 100_000,
             view_start_ps: 10_000.0,
             view_end_ps: 30_000.0,
             ..Default::default()
@@ -1908,7 +2106,7 @@ def helper():
         assert!((vp.view_start_ps - 20_000.0).abs() < 1e-3);
         assert!((vp.view_end_ps - 40_000.0).abs() < 1e-3);
 
-        // jump_to_time recenters when outside visible span and clamps to duration_ps.
+        // jump_to_time recenters when outside visible span and clamps to end_time_ps.
         vp.jump_to_time(200_000);
         assert_eq!(vp.cursor_ps, Some(100_000));
         assert!(vp.view_start_ps <= 100_000.0 && 100_000.0 <= vp.view_end_ps);
@@ -1932,6 +2130,27 @@ def helper():
         assert_eq!(vp.delta_label(None).as_deref(), Some("Δt 15 ns"));
         vp.ref_cursor_ps = None;
         assert_eq!(vp.delta_label(Some(10_000)), None);
+
+        // Rolling non-zero start window: time_bounds, is_showing_full_span, roll_to_end, clamp_to_bounds.
+        let mut rolling = WaveformViewport {
+            start_time_ps: 50_000,
+            end_time_ps: 150_000,
+            ..Default::default()
+        };
+        assert_eq!(rolling.time_bounds(), (50_000.0, 150_000.0, 100_000.0));
+        rolling.fit_to_duration();
+        assert!(rolling.is_showing_full_span());
+        rolling.roll_to_end(20_000.0);
+        assert!(!rolling.is_showing_full_span());
+        assert!((rolling.visible_span_ps() - 20_000.0).abs() < 1e-3);
+        assert!(rolling.view_end_ps > 150_000.0);
+
+        // Clamping brings out-of-range left/right windows back inside valid bounds.
+        rolling.view_start_ps = 0.0;
+        rolling.view_end_ps = 20_000.0;
+        rolling.clamp_to_bounds();
+        assert_eq!(rolling.view_start_ps, 50_000.0);
+        assert_eq!(rolling.view_end_ps, 70_000.0);
     }
 
     #[test]
@@ -2067,15 +2286,17 @@ def helper():
         led.transitions = vec![
             alchitry_waveform::Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("0101".to_owned()),
+                value: SignalValueKind::bits("0101"),
             },
             alchitry_waveform::Transition {
                 time_ps: 10_000,
-                value: SignalValueKind::Bits("1010".to_owned()),
+                value: SignalValueKind::bits("1010"),
             },
-        ];
+        ]
+        .into();
         let wave = Arc::new(LoadedWaveform {
-            duration_ps: 20_000,
+            start_time_ps: 0,
+            end_time_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
             groups: vec![WaveGroup {
@@ -2154,11 +2375,11 @@ def helper():
         assert_eq!(bit2.name, "led[2]");
         assert_eq!(
             bit2.value_at(0),
-            Some(&SignalValueKind::Bit(alchitry_waveform::BitState::One))
+            Some(SignalValueKind::Bit(alchitry_waveform::BitState::One))
         );
         assert_eq!(
             bit2.value_at(10_000),
-            Some(&SignalValueKind::Bit(alchitry_waveform::BitState::Zero))
+            Some(SignalValueKind::Bit(alchitry_waveform::BitState::Zero))
         );
         vp.pin_signal("ports/led/[2]");
         let pinned_rows = flatten_visible_rows_cached(&wave, &vp, &mut cache);
@@ -2207,15 +2428,17 @@ def helper():
         partial_led.transitions = vec![
             alchitry_waveform::Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("0000".to_owned()),
+                value: SignalValueKind::bits("0000"),
             },
             alchitry_waveform::Transition {
                 time_ps: 10_000,
-                value: SignalValueKind::Bits("0001".to_owned()),
+                value: SignalValueKind::bits("0001"),
             },
-        ];
+        ]
+        .into();
         let partial_wave = Arc::new(LoadedWaveform {
-            duration_ps: 20_000,
+            start_time_ps: 0,
+            end_time_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
             groups: vec![WaveGroup {
@@ -2257,15 +2480,17 @@ def helper():
         mode_sig.transitions = vec![
             alchitry_waveform::Transition {
                 time_ps: 0,
-                value: SignalValueKind::Bits("00".to_owned()),
+                value: SignalValueKind::bits("00"),
             },
             alchitry_waveform::Transition {
                 time_ps: 10_000,
-                value: SignalValueKind::Bits("01".to_owned()),
+                value: SignalValueKind::bits("01"),
             },
-        ];
+        ]
+        .into();
         let enum_wave = Arc::new(LoadedWaveform {
-            duration_ps: 20_000,
+            start_time_ps: 0,
+            end_time_ps: 20_000,
             clock_period_ps: Some(10_000),
             clock_rising_edges_ps: Vec::new(),
             groups: vec![WaveGroup {
@@ -2317,5 +2542,168 @@ def helper():
             }
             _ => unreachable!(),
         }
+    }
+
+    #[test]
+    fn flatten_visible_rows_keeps_collapsed_lazy_signals_unloaded_with_hide_static() {
+        use alchitry_waveform::{
+            Layout, PortShape, ScopeStyle, WaveformLoadOptions, load_waveform,
+        };
+
+        let vcd = r#"$timescale 1ns $end
+$scope module TOP $end
+$scope module top $end
+$var wire 1 ! clk $end
+$var wire 8 " led $end
+$var wire 8 # hidden_internal $end
+$scope module sub_a $end
+$var wire 8 $ alpha $end
+$upscope $end
+$scope module sub_b $end
+$var wire 8 % beta $end
+$upscope $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b00000000 "
+b00000001 #
+b00010000 $
+b00100000 %
+#5
+1!
+b00000001 "
+#10
+0!
+b00000010 "
+b00010001 $
+"#;
+        let dir = std::env::temp_dir().join(format!(
+            "alchitry-gui-lazy-hide-static-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("lazy_hide_static.vcd");
+        std::fs::write(&path, vcd).unwrap();
+
+        let ports = vec![
+            PortShape {
+                lucid_name: "clk".to_owned(),
+                sv_name: "clk".to_owned(),
+                direction: "input".to_owned(),
+                signed: false,
+                bits: 1,
+                layout: Layout::Bits,
+            },
+            PortShape {
+                lucid_name: "led".to_owned(),
+                sv_name: "led".to_owned(),
+                direction: "output".to_owned(),
+                signed: false,
+                bits: 8,
+                layout: Layout::Bits,
+            },
+        ];
+        let wave = load_waveform(
+            &path,
+            &WaveformLoadOptions {
+                style: ScopeStyle::Dut,
+                target_module: Some("top"),
+                ports: &ports,
+                name_map: None,
+                sim_time_ps_hint: 0,
+            },
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut vp = WaveformViewport::default();
+        vp.sync_for_waveform(&wave, None);
+        vp.scope_filter = SignalScopeFilter::All;
+        vp.hide_static = true;
+
+        // With `internal` and `submodules` collapsed, flattening rows must NOT decode
+        // any lazy signal even when `hide_static = true`.
+        let rows = flatten_visible_rows(&wave, &vp);
+        assert!(!rows.is_empty());
+
+        let internal_sig = &wave
+            .groups
+            .iter()
+            .find(|g| g.id == "internal")
+            .unwrap()
+            .signals[0];
+        let subs_group = wave.groups.iter().find(|g| g.id == "submodules").unwrap();
+        let alpha = &subs_group.subgroups[0].signals[0];
+        let beta = &subs_group.subgroups[1].signals[0];
+
+        assert!(!internal_sig.transitions.is_loaded());
+        assert_eq!(internal_sig.transitions.memory_bytes(), 0);
+        assert!(!alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+
+        // Expanding `submodules` (leaving `sub_a` and `sub_b` collapsed) still must NOT
+        // decode `alpha` or `beta`.
+        vp.expanded_groups.insert("submodules".to_owned());
+        let _ = flatten_visible_rows(&wave, &vp);
+        assert!(!alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+
+        // Expanding `sub_a` exposes `alpha` in visible rows WITHOUT synchronously blocking
+        // the UI thread on wellen decode (`alpha` shows a loading placeholder until preloaded).
+        vp.expanded_groups
+            .insert(subs_group.subgroups[0].id.clone());
+        // Even if `alpha` is already in `expanded_signals` (e.g. restored layout) or a bit child
+        // `alpha/[0]` is queried via `find_signal_with_kind` (with `bit_cache = None`, as used by
+        // value search), neither path may synchronously decode `alpha` on the UI thread.
+        vp.expanded_signals.insert(alpha.id.clone());
+        let bit0_id = format!("{}/[0]", alpha.id);
+        let (bit0_sig, is_bit_slice) =
+            find_signal_with_kind(&wave, &bit0_id).expect("lazy bit child lookup");
+        assert!(is_bit_slice);
+        assert!(!bit0_sig.is_loaded());
+        assert!(!alpha.transitions.is_loaded());
+
+        let rows_with_sub_a = flatten_visible_rows(&wave, &vp);
+        assert!(rows_with_sub_a.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal { signal, .. } if signal.id == alpha.id
+        )));
+        assert!(!alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+        assert!(!internal_sig.transitions.is_loaded());
+
+        // Background preloading only the visible `alpha` track decodes `alpha` while keeping
+        // collapsed `beta` and `internal_sig` unloaded; `alpha` toggles so it stays visible
+        // under `hide_static = true` and its expanded bit rows now appear cleanly.
+        let loaded = alchitry_waveform::WaveTransitions::preload_many(std::slice::from_ref(
+            &alpha.transitions,
+        ));
+        assert_eq!(loaded, 1);
+        assert!(alpha.transitions.is_loaded());
+        assert!(!beta.transitions.is_loaded());
+        assert!(!internal_sig.transitions.is_loaded());
+        let rows_after_alpha_load = flatten_visible_rows(&wave, &vp);
+        assert!(rows_after_alpha_load.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal { signal, .. } if signal.id == alpha.id
+        )));
+        assert!(rows_after_alpha_load.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal { signal, is_bit_slice: true, .. } if signal.id == bit0_id
+        )));
+
+        // Expanding and preloading constant `internal_sig` then hides it under `hide_static = true`.
+        vp.expanded_groups.insert("internal".to_owned());
+        let _ = alchitry_waveform::WaveTransitions::preload_many(std::slice::from_ref(
+            &internal_sig.transitions,
+        ));
+        assert!(internal_sig.transitions.is_loaded());
+        let rows_after_internal_load = flatten_visible_rows(&wave, &vp);
+        assert!(!rows_after_internal_load.iter().any(|r| matches!(
+            r,
+            VisibleRow::Signal { signal, .. } if signal.id == internal_sig.id
+        )));
     }
 }

@@ -3,14 +3,14 @@
 //! State model, live capture-depth calculator, and waveform builder for the
 //! Hardware Debugger GUI panel.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use alchitry_interface::debugger::{
     CAP_ADV_TRIGGER, CAP_BIT_EXACT, CAP_BITSTREAM_RLE, CAP_COMPACTOR, CAP_POW2_PACK, CAP_STREAMING,
     CAP_WORD_RLE, CoreInfo, DebugProfile, DecodedCapture, TriggerRule,
 };
 use alchitry_project::{DebugManifest, ManifestSignal};
-use alchitry_waveform::{HardwareSignalSpec, LoadedWaveform, OverflowGap, ValueRadix};
+use alchitry_waveform::{HardwareSignalSpec, LoadedWaveform, ValueRadix};
 
 /// Runtime per-signal UI configuration row in the Hardware Debugger panel.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -82,6 +82,9 @@ pub struct HardwareDebuggerState {
     pub streaming_mode: bool,
     pub status_message: String,
     pub last_waveform: Option<Arc<LoadedWaveform>>,
+    /// Cached `full_path -> (group_idx, signal_idx)` lookup for `last_waveform` so
+    /// per-frame capture rendering resolves signals in O(1).
+    waveform_signal_index: HashMap<String, (usize, usize)>,
     /// Whether `last_waveform` was built in cycle mode (unknown clock frequency)
     /// rather than picosecond wall-clock time. Stored alongside `last_waveform` so
     /// subsequent manifest reloads never reinterpret a captured waveform's x-axis units.
@@ -104,6 +107,7 @@ impl Default for HardwareDebuggerState {
             status_message: "Not connected — load a debug-instrumented bitstream and connect."
                 .to_owned(),
             last_waveform: None,
+            waveform_signal_index: HashMap::new(),
             last_waveform_cycle_mode: false,
         }
     }
@@ -466,13 +470,35 @@ impl HardwareDebuggerState {
         ((u32::from(max_post) * post_pct) / 100) as u16
     }
 
-    /// Looks up a captured waveform signal by its full Lucid path.
+    /// Looks up a captured waveform signal by its full Lucid path in O(1).
     pub fn wave_signal(&self, lucid_path: &str) -> Option<&alchitry_waveform::WaveSignal> {
         let wave = self.last_waveform.as_ref()?;
+        let &(g_idx, s_idx) = self.waveform_signal_index.get(lucid_path)?;
         wave.groups
-            .iter()
-            .flat_map(|group| group.signals.iter())
-            .find(|sig| sig.full_path == lucid_path)
+            .get(g_idx)
+            .and_then(|g| g.signals.get(s_idx))
+            .filter(|sig| sig.full_path == lucid_path)
+    }
+
+    fn rebuild_waveform_signal_index(&mut self, wave: &LoadedWaveform) {
+        let total: usize = wave.groups.iter().map(|g| g.signals.len()).sum();
+        let same_shape = self.waveform_signal_index.len() == total
+            && wave.groups.iter().enumerate().all(|(g_idx, group)| {
+                group.signals.iter().enumerate().all(|(s_idx, sig)| {
+                    self.waveform_signal_index.get(&sig.full_path) == Some(&(g_idx, s_idx))
+                })
+            });
+        if same_shape {
+            return;
+        }
+        self.waveform_signal_index.clear();
+        self.waveform_signal_index.reserve(total);
+        for (g_idx, group) in wave.groups.iter().enumerate() {
+            for (s_idx, sig) in group.signals.iter().enumerate() {
+                self.waveform_signal_index
+                    .insert(sig.full_path.clone(), (g_idx, s_idx));
+            }
+        }
     }
 
     /// Formats the captured signal value at `time_ps` using the given display radix and sign flag.
@@ -502,20 +528,22 @@ impl HardwareDebuggerState {
         self.clock_freq_hz().is_none()
     }
 
-    /// Converts a decoded hardware capture into a [`LoadedWaveform`] and caches it.
-    pub fn apply_decoded_capture(&mut self, capture: &DecodedCapture) -> Arc<LoadedWaveform> {
-        let cycle_mode = self.is_cycle_mode();
-        let period_ps = if let Some(freq_hz) = self.clock_freq_hz() {
+    /// Returns the effective sample period in picoseconds (or cycle stride in cycle mode).
+    pub fn sample_period_ps(&self) -> u64 {
+        if let Some(freq_hz) = self.clock_freq_hz() {
             ((1_000_000_000_000u128 * (u128::from(self.decim_div) + 1)) / u128::from(freq_hz))
                 .max(1)
                 .min(u128::from(u64::MAX)) as u64
         } else {
             // Unknown clock frequency: represent waveform x-axis directly in clock cycles.
             u64::from(self.decim_div).saturating_add(1)
-        };
+        }
+    }
 
-        let specs: Vec<HardwareSignalSpec> = self
-            .rows
+    /// Builds [`HardwareSignalSpec`] metadata for all active probe rows so background
+    /// streaming workers can construct [`LoadedWaveform`] snapshots completely off-thread.
+    pub fn build_hardware_signal_specs(&self) -> Vec<HardwareSignalSpec> {
+        self.rows
             .iter()
             .filter(|r| !self.supports_signal_masking() || r.enabled)
             .map(|r| HardwareSignalSpec {
@@ -531,55 +559,44 @@ impl HardwareDebuggerState {
                 signed: r.signed,
                 default_radix: r.effective_canvas_radix(),
             })
-            .collect();
+            .collect()
+    }
 
-        let sample_slices: Vec<(u64, &[u32])> = capture
-            .samples
-            .iter()
-            .map(|s| (s.cycle, s.words.as_slice()))
-            .collect();
-
-        let trigger_cycle = capture
-            .trigger_index
-            .and_then(|idx| capture.samples.get(idx).map(|s| s.cycle));
-
-        let overflow_gaps = if capture.dropped_cycles > 0 {
-            let end_ps = if let (Some(first), Some(last)) = (
-                capture.samples.iter().map(|s| s.cycle).min(),
-                capture.samples.iter().map(|s| s.cycle).max(),
-            ) {
-                last.saturating_sub(first)
-                    .saturating_add(1)
-                    .saturating_mul(period_ps)
-            } else {
-                period_ps
-            };
-            vec![OverflowGap {
-                start_time_ps: end_ps.saturating_sub(period_ps),
-                end_time_ps: end_ps,
-                dropped_cycles: capture.dropped_cycles,
-            }]
-        } else {
-            Vec::new()
-        };
-
-        let wave = Arc::new(LoadedWaveform::from_hardware_capture(
-            &specs,
-            &sample_slices,
-            period_ps,
-            trigger_cycle,
-            overflow_gaps,
-        ));
-        self.last_waveform = Some(wave.clone());
+    /// Installs a pre-built [`LoadedWaveform`] produced off-thread in O(1) without
+    /// rebuilding transitions or allocating strings on the UI thread.
+    pub fn apply_prebuilt_waveform(
+        &mut self,
+        waveform: Arc<LoadedWaveform>,
+        cycle_mode: bool,
+        captured_samples: u64,
+        dropped_cycles: u32,
+    ) {
+        self.rebuild_waveform_signal_index(&waveform);
+        self.last_waveform = Some(waveform);
         self.last_waveform_cycle_mode = cycle_mode;
         self.status_message = format!(
             "Captured {} samples{}",
-            capture.captured_cycle_count(),
-            if capture.dropped_cycles > 0 {
-                format!(" ({} dropped)", capture.dropped_cycles)
+            captured_samples,
+            if dropped_cycles > 0 {
+                format!(" ({dropped_cycles} dropped)")
             } else {
                 String::new()
             }
+        );
+    }
+
+    /// Converts a decoded hardware capture into a [`LoadedWaveform`] and caches it,
+    /// delegating directly to the production worker waveform builder.
+    pub fn apply_decoded_capture(&mut self, capture: &DecodedCapture) -> Arc<LoadedWaveform> {
+        let cycle_mode = self.is_cycle_mode();
+        let period_ps = self.sample_period_ps();
+        let specs = self.build_hardware_signal_specs();
+        let wave = super::worker::build_waveform_from_decoded(&specs, period_ps, capture);
+        self.apply_prebuilt_waveform(
+            wave.clone(),
+            cycle_mode,
+            capture.captured_cycle_count(),
+            capture.dropped_cycles,
         );
         wave
     }
@@ -897,8 +914,8 @@ mod tests {
         assert_eq!(delta_sig.numeric_range(), Some((-2.0, -1.0)));
         assert_eq!(wave.groups[0].signals[1].default_radix, ValueRadix::Enum);
         assert_eq!(
-            wave.overflow_gaps[0].end_time_ps, wave.duration_ps,
-            "OverflowGap end_time_ps must match actual cycle-based duration_ps"
+            wave.overflow_gaps[0].end_time_ps, wave.end_time_ps,
+            "OverflowGap end_time_ps must match actual cycle-based end_time_ps"
         );
     }
 }

@@ -52,13 +52,13 @@ use crate::{
 
 use analysis::{ProjectWaveformIndex, SignalSourceLocation};
 use canvas::{CanvasInteractionState, ROW_HEIGHT_PX, RULER_HEIGHT_PX, WaveformCanvas};
-#[cfg(test)]
-pub(crate) use state::find_signal_by_id;
 pub(crate) use state::{
     ConsoleFilter, ConsoleSeverity, ExpandedBitsCache, SignalScopeFilter, SimulationModel,
     SimulationRunState, VisibleRow, VisibleRowsCache, WaveformLoadState,
-    extract_python_test_functions, find_signal_with_kind, flatten_visible_rows,
+    extract_python_test_functions, find_signal_with_kind,
 };
+#[cfg(test)]
+pub(crate) use state::{find_signal_by_id, flatten_visible_rows};
 
 pub(crate) const SIMULATION_PANEL_CONTEXT: &str = "SimulationPanel";
 
@@ -89,6 +89,33 @@ struct PinnedDragState {
     active_slot: Option<usize>,
 }
 
+struct ValueSearchCacheEntry {
+    wave: std::sync::Weak<LoadedWaveform>,
+    transitions: alchitry_waveform::TransitionsId,
+    transitions_len: usize,
+    selected_signal_id: Option<String>,
+    waveform_index: std::sync::Weak<analysis::ProjectWaveformIndex>,
+    target_module: Option<String>,
+    query_text: String,
+    enum_table: Option<std::sync::Weak<alchitry_waveform::EnumStateTable>>,
+    matches: Vec<u64>,
+}
+
+#[derive(Clone, Debug)]
+enum PendingLazyJump {
+    ValueMatch {
+        wave: std::sync::Weak<LoadedWaveform>,
+        signal_id: String,
+        query_text: String,
+        forward: bool,
+    },
+    Edge {
+        wave: std::sync::Weak<LoadedWaveform>,
+        signal_id: String,
+        forward: bool,
+    },
+}
+
 pub(crate) struct SimulationPanel {
     focus_handle: FocusHandle,
     shared: SharedWorkspace,
@@ -106,6 +133,8 @@ pub(crate) struct SimulationPanel {
     canvas_interaction: Rc<RefCell<CanvasInteractionState>>,
     bit_children_cache: RefCell<ExpandedBitsCache>,
     visible_rows_cache: RefCell<VisibleRowsCache>,
+    value_search_cache: RefCell<Option<ValueSearchCacheEntry>>,
+    pending_lazy_jump: Option<PendingLazyJump>,
     signal_scroll_y: f32,
     pub(crate) console_editor: Entity<EditorState>,
     console_smooth_scroll: SmoothEditorScroll,
@@ -116,6 +145,7 @@ pub(crate) struct SimulationPanel {
     console_last_filter: ConsoleFilter,
     console_last_wrap: bool,
     console_last_test_key: Option<(u64, Option<usize>)>,
+    console_last_source_sig: Option<(usize, usize)>,
     test_list_scroll: SmoothScrollHandle,
     show_test_list: Option<bool>,
     console_collapsed: bool,
@@ -274,6 +304,12 @@ impl SimulationPanel {
                         .borrow_mut()
                         .viewport
                         .value_search_query = text;
+                    if matches!(
+                        this.pending_lazy_jump,
+                        Some(PendingLazyJump::ValueMatch { .. })
+                    ) {
+                        this.pending_lazy_jump = None;
+                    }
                     cx.notify();
                 }
                 InputEvent::PressEnter { shift, .. } => {
@@ -317,6 +353,8 @@ impl SimulationPanel {
             canvas_interaction: Rc::new(RefCell::new(CanvasInteractionState::default())),
             bit_children_cache: RefCell::new(ExpandedBitsCache::default()),
             visible_rows_cache: RefCell::new(VisibleRowsCache::default()),
+            value_search_cache: RefCell::new(None),
+            pending_lazy_jump: None,
             signal_scroll_y: 0.0,
             console_editor,
             console_smooth_scroll,
@@ -327,6 +365,7 @@ impl SimulationPanel {
             console_last_filter: ConsoleFilter::All,
             console_last_wrap: initial_wrap,
             console_last_test_key: None,
+            console_last_source_sig: None,
             test_list_scroll: SmoothScrollHandle::default(),
             show_test_list: None,
             console_collapsed: false,
@@ -611,7 +650,8 @@ impl SimulationPanel {
     }
 
     fn resolve_target_signal(
-        wave: &LoadedWaveform,
+        &self,
+        wave: &Arc<LoadedWaveform>,
         viewport: &state::WaveformViewport,
     ) -> Option<(Arc<WaveSignal>, bool)> {
         if let Some(id) = viewport.selected_signal_id.as_deref()
@@ -619,14 +659,18 @@ impl SimulationPanel {
         {
             return Some(found);
         }
-        let rows = flatten_visible_rows(wave, viewport);
+        let rows = self.visible_rows_cache.borrow_mut().get_or_build(
+            wave,
+            viewport,
+            &mut self.bit_children_cache.borrow_mut(),
+        );
         rows.iter()
             .find_map(|row| match row {
                 VisibleRow::Signal {
                     signal,
                     is_bit_slice,
                     ..
-                } if !signal.is_clock => Some((signal.clone(), *is_bit_slice)),
+                } if !signal.is_clock_without_loading() => Some((signal.clone(), *is_bit_slice)),
                 _ => None,
             })
             .or_else(|| {
@@ -641,52 +685,123 @@ impl SimulationPanel {
             })
     }
 
-    fn value_search_status(&self, cx: &App) -> Option<(usize, Option<usize>)> {
-        let sim = self.shared.simulation.borrow();
-        let input_text = self.value_search_input.read(cx).value();
-        let query_text = input_text.trim();
-        if query_text.is_empty() {
-            return None;
+    fn spawn_lazy_preload_batch(
+        &self,
+        batch: Vec<alchitry_waveform::WaveTransitions>,
+        cx: &mut Context<Self>,
+    ) {
+        if batch.is_empty() {
+            return;
         }
-        let wave = sim.selected_waveform()?;
-        let (signal, is_bit_slice) = Self::resolve_target_signal(wave, &sim.viewport)?;
-        let enum_table = (!is_bit_slice)
-            .then(|| sim.viewport.enum_table_for(&signal))
-            .flatten();
-        let query = parse_value_query(query_text, enum_table.as_deref())?;
-        let matches = signal.matching_transitions(&query);
-        let current_1_based = sim
-            .viewport
-            .cursor_ps
-            .and_then(|cursor| matches.iter().position(|&t| t == cursor).map(|idx| idx + 1));
-        Some((matches.len(), current_1_based))
+        cx.spawn(async move |this, cx| {
+            let loaded = cx
+                .background_executor()
+                .spawn(async move { alchitry_waveform::WaveTransitions::preload_many(&batch) })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.finish_lazy_preload(loaded > 0, cx);
+            });
+        })
+        .detach();
     }
 
-    pub(crate) fn jump_value_match(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
-        self.ensure_waveform_index_fresh();
-        let live_input = self.value_search_input.read(cx).value().to_string();
-        let mut sim = self.shared.simulation.borrow_mut();
-        sim.viewport.value_search_query = live_input;
-        let query_text = sim.viewport.value_search_query.trim().to_owned();
-        if query_text.is_empty() {
-            return false;
+    fn finish_lazy_preload(&mut self, any_loaded: bool, cx: &mut Context<Self>) {
+        if any_loaded {
+            self.visible_rows_cache.borrow_mut().invalidate();
+            *self.value_search_cache.borrow_mut() = None;
         }
-        let Some(wave) = sim.selected_waveform().cloned() else {
-            return false;
-        };
-        let Some((signal, is_bit_slice)) = Self::resolve_target_signal(&wave, &sim.viewport) else {
-            return false;
-        };
-        if sim.viewport.selected_signal_id.is_none() {
-            sim.viewport.selected_signal_id = Some(signal.id.clone());
+
+        let mut jumped = false;
+        if let Some(pending) = self.pending_lazy_jump.clone() {
+            let live_query = self.value_search_input.read(cx).value().trim().to_owned();
+            let mut sim = self.shared.simulation.borrow_mut();
+            let Some(wave) = sim.selected_waveform().cloned() else {
+                self.pending_lazy_jump = None;
+                drop(sim);
+                if any_loaded {
+                    cx.notify();
+                }
+                return;
+            };
+            let (pending_wave, signal_id) = match &pending {
+                PendingLazyJump::ValueMatch {
+                    wave, signal_id, ..
+                }
+                | PendingLazyJump::Edge {
+                    wave, signal_id, ..
+                } => (wave, signal_id.as_str()),
+            };
+            let same_wave = pending_wave
+                .upgrade()
+                .is_some_and(|expected| Arc::ptr_eq(&expected, &wave));
+            let still_valid = same_wave
+                && match &pending {
+                    PendingLazyJump::ValueMatch {
+                        signal_id,
+                        query_text,
+                        ..
+                    } => {
+                        sim.viewport.selected_signal_id.as_deref() == Some(signal_id.as_str())
+                            && live_query == *query_text
+                    }
+                    PendingLazyJump::Edge { signal_id, .. } => {
+                        match sim.viewport.selected_signal_id.as_deref() {
+                            Some(id) => id == signal_id.as_str(),
+                            None => self
+                                .resolve_target_signal(&wave, &sim.viewport)
+                                .is_some_and(|(resolved, _)| resolved.id == *signal_id),
+                        }
+                    }
+                };
+
+            if !still_valid {
+                self.pending_lazy_jump = None;
+            } else if let Some((signal, is_bit_slice)) = find_signal_with_kind(&wave, signal_id) {
+                if signal.is_loaded() {
+                    self.pending_lazy_jump = None;
+                    jumped = match pending {
+                        PendingLazyJump::ValueMatch {
+                            query_text,
+                            forward,
+                            ..
+                        } => Self::execute_loaded_value_match_jump(
+                            &mut sim.viewport,
+                            &signal,
+                            is_bit_slice,
+                            &query_text,
+                            forward,
+                        ),
+                        PendingLazyJump::Edge { forward, .. } => {
+                            Self::execute_loaded_edge_jump(&mut sim.viewport, &signal, forward)
+                        }
+                    };
+                } else if !signal.transitions.is_loading() {
+                    self.pending_lazy_jump = None;
+                }
+            } else {
+                self.pending_lazy_jump = None;
+            }
         }
+
+        if any_loaded || jumped {
+            cx.notify();
+        }
+    }
+
+    fn execute_loaded_value_match_jump(
+        viewport: &mut state::WaveformViewport,
+        signal: &WaveSignal,
+        is_bit_slice: bool,
+        query_text: &str,
+        forward: bool,
+    ) -> bool {
         let enum_table = (!is_bit_slice)
-            .then(|| sim.viewport.enum_table_for(&signal))
+            .then(|| viewport.enum_table_for(signal))
             .flatten();
-        let Some(query) = parse_value_query(&query_text, enum_table.as_deref()) else {
+        let Some(query) = parse_value_query(query_text, enum_table.as_deref()) else {
             return false;
         };
-        let now = sim.viewport.cursor_ps.unwrap_or(0);
+        let now = viewport.cursor_ps.unwrap_or(0);
         let matches = signal.matching_transitions(&query);
         if matches.is_empty() {
             return false;
@@ -701,7 +816,205 @@ impl SimulationPanel {
                 .or_else(|| matches.last().copied())
         };
         if let Some(target_ps) = target_ps {
-            sim.viewport.jump_to_time(target_ps);
+            viewport.jump_to_time(target_ps);
+            return true;
+        }
+        false
+    }
+
+    fn execute_loaded_edge_jump(
+        viewport: &mut state::WaveformViewport,
+        signal: &WaveSignal,
+        forward: bool,
+    ) -> bool {
+        let now = viewport.cursor_ps.unwrap_or(0);
+        let next_ps = if forward {
+            signal.next_edge(now)
+        } else {
+            signal.prev_edge(now)
+        };
+        if let Some(target_ps) = next_ps {
+            viewport.jump_to_time(target_ps);
+            return true;
+        }
+        false
+    }
+
+    fn schedule_visible_lazy_loads(
+        &self,
+        wave: &Arc<LoadedWaveform>,
+        rows: &[VisibleRow],
+        first_visible: usize,
+        last_visible: usize,
+        selected_signal_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let preload_end = last_visible.saturating_add(16).min(rows.len());
+        let mut batch = Vec::new();
+        for row in &rows[first_visible..preload_end] {
+            if let VisibleRow::Signal { signal, .. } = row
+                && !signal.is_loaded()
+                && signal.transitions.try_claim_background_load()
+            {
+                batch.push(signal.transitions.clone());
+            }
+        }
+        if let Some(selected_id) = selected_signal_id {
+            let mut found_in_rows = false;
+            for row in rows {
+                if let VisibleRow::Signal { signal, .. } = row
+                    && signal.id == selected_id
+                {
+                    found_in_rows = true;
+                    if !signal.is_loaded() && signal.transitions.try_claim_background_load() {
+                        batch.push(signal.transitions.clone());
+                    }
+                    break;
+                }
+            }
+            if !found_in_rows
+                && let Some((signal, _)) = find_signal_with_kind(wave, selected_id)
+                && !signal.is_loaded()
+                && signal.transitions.try_claim_background_load()
+            {
+                batch.push(signal.transitions.clone());
+            }
+        }
+        self.spawn_lazy_preload_batch(batch, cx);
+    }
+
+    fn value_search_status(&self, cx: &App) -> Option<(usize, Option<usize>)> {
+        let sim = self.shared.simulation.borrow();
+        let input_text = self.value_search_input.read(cx).value();
+        let query_text = input_text.trim();
+        if query_text.is_empty() {
+            return None;
+        }
+        let wave = sim.selected_waveform()?;
+        let cursor_ps = sim.viewport.cursor_ps;
+
+        // Fast path: reuse cached match timestamps when waveform, explicit selected signal,
+        // waveform index, target module, and query match.
+        if sim.viewport.selected_signal_id.is_some() {
+            let cache = self.value_search_cache.borrow();
+            if let Some(entry) = cache.as_ref()
+                && entry.query_text == query_text
+                && entry.selected_signal_id == sim.viewport.selected_signal_id
+                && entry.target_module == sim.viewport.target_module
+                && entry
+                    .waveform_index
+                    .upgrade()
+                    .is_some_and(|idx| Arc::ptr_eq(&idx, &sim.viewport.waveform_index))
+                && entry.wave.upgrade().is_some_and(|w| Arc::ptr_eq(&w, wave))
+                && entry.transitions.strong_count() > 0
+            {
+                let current_1_based = cursor_ps
+                    .and_then(|cursor| entry.matches.binary_search(&cursor).ok().map(|i| i + 1));
+                return Some((entry.matches.len(), current_1_based));
+            }
+        }
+
+        let (signal, is_bit_slice) = self.resolve_target_signal(wave, &sim.viewport)?;
+        if !signal.is_loaded() {
+            return None;
+        }
+        let enum_table = (!is_bit_slice)
+            .then(|| sim.viewport.enum_table_for(&signal))
+            .flatten();
+
+        {
+            let cache = self.value_search_cache.borrow();
+            if let Some(entry) = cache.as_ref()
+                && entry.query_text == query_text
+                && entry.target_module == sim.viewport.target_module
+                && match (&entry.enum_table, &enum_table) {
+                    (None, None) => true,
+                    (Some(weak), Some(cur)) => weak
+                        .upgrade()
+                        .is_some_and(|cached| Arc::ptr_eq(&cached, cur)),
+                    _ => false,
+                }
+                && entry.transitions_len == signal.transitions.raw_view().len()
+                && entry.transitions.matches(&signal.transitions)
+            {
+                let current_1_based = cursor_ps
+                    .and_then(|cursor| entry.matches.binary_search(&cursor).ok().map(|i| i + 1));
+                return Some((entry.matches.len(), current_1_based));
+            }
+        }
+
+        let query = parse_value_query(query_text, enum_table.as_deref())?;
+        let matches = signal.matching_transitions(&query);
+        let total = matches.len();
+        let current_1_based =
+            cursor_ps.and_then(|cursor| matches.binary_search(&cursor).ok().map(|idx| idx + 1));
+        *self.value_search_cache.borrow_mut() = Some(ValueSearchCacheEntry {
+            wave: Arc::downgrade(wave),
+            transitions: signal.transitions.identity_id(),
+            transitions_len: signal.transitions.raw_view().len(),
+            selected_signal_id: sim.viewport.selected_signal_id.clone(),
+            waveform_index: Arc::downgrade(&sim.viewport.waveform_index),
+            target_module: sim.viewport.target_module.clone(),
+            query_text: query_text.to_owned(),
+            enum_table: enum_table.as_ref().map(Arc::downgrade),
+            matches,
+        });
+        Some((total, current_1_based))
+    }
+
+    pub(crate) fn jump_value_match(&mut self, forward: bool, cx: &mut Context<Self>) -> bool {
+        self.ensure_waveform_index_fresh();
+        let live_input = self.value_search_input.read(cx).value().to_string();
+        let mut sim = self.shared.simulation.borrow_mut();
+        sim.viewport.value_search_query = live_input;
+        let query_text = sim.viewport.value_search_query.trim().to_owned();
+        if query_text.is_empty() {
+            self.pending_lazy_jump = None;
+            return false;
+        }
+        let Some(wave) = sim.selected_waveform().cloned() else {
+            self.pending_lazy_jump = None;
+            return false;
+        };
+        let Some((signal, is_bit_slice)) = self.resolve_target_signal(&wave, &sim.viewport) else {
+            self.pending_lazy_jump = None;
+            return false;
+        };
+        if sim.viewport.selected_signal_id.is_none() {
+            sim.viewport.selected_signal_id = Some(signal.id.clone());
+        }
+        let enum_table = (!is_bit_slice)
+            .then(|| sim.viewport.enum_table_for(&signal))
+            .flatten();
+        if parse_value_query(&query_text, enum_table.as_deref()).is_none() {
+            self.pending_lazy_jump = None;
+            return false;
+        }
+        if !signal.is_loaded() {
+            let claimed = signal.transitions.try_claim_background_load();
+            if claimed || !signal.is_loaded() {
+                self.pending_lazy_jump = Some(PendingLazyJump::ValueMatch {
+                    wave: Arc::downgrade(&wave),
+                    signal_id: signal.id.clone(),
+                    query_text,
+                    forward,
+                });
+                drop(sim);
+                if claimed {
+                    self.spawn_lazy_preload_batch(vec![signal.transitions.clone()], cx);
+                }
+                cx.notify();
+                return false;
+            }
+        }
+        self.pending_lazy_jump = None;
+        if Self::execute_loaded_value_match_jump(
+            &mut sim.viewport,
+            &signal,
+            is_bit_slice,
+            &query_text,
+            forward,
+        ) {
             drop(sim);
             cx.notify();
             return true;
@@ -747,19 +1060,31 @@ impl SimulationPanel {
     fn jump_edge(&mut self, forward: bool, cx: &mut Context<Self>) {
         let mut sim = self.shared.simulation.borrow_mut();
         let Some(wave) = sim.selected_waveform().cloned() else {
+            self.pending_lazy_jump = None;
             return;
         };
-        let Some((signal, _)) = Self::resolve_target_signal(&wave, &sim.viewport) else {
+        let Some((signal, _)) = self.resolve_target_signal(&wave, &sim.viewport) else {
+            self.pending_lazy_jump = None;
             return;
         };
-        let now = sim.viewport.cursor_ps.unwrap_or(0);
-        let next_ps = if forward {
-            signal.next_edge(now)
-        } else {
-            signal.prev_edge(now)
-        };
-        if let Some(target_ps) = next_ps {
-            sim.viewport.jump_to_time(target_ps);
+        if !signal.is_loaded() {
+            let claimed = signal.transitions.try_claim_background_load();
+            if claimed || !signal.is_loaded() {
+                self.pending_lazy_jump = Some(PendingLazyJump::Edge {
+                    wave: Arc::downgrade(&wave),
+                    signal_id: signal.id.clone(),
+                    forward,
+                });
+                drop(sim);
+                if claimed {
+                    self.spawn_lazy_preload_batch(vec![signal.transitions.clone()], cx);
+                }
+                cx.notify();
+                return;
+            }
+        }
+        self.pending_lazy_jump = None;
+        if Self::execute_loaded_edge_jump(&mut sim.viewport, &signal, forward) {
             drop(sim);
             cx.notify();
         }
@@ -1137,6 +1462,7 @@ impl SimulationPanel {
                                             div()
                                                 .id("sim-value-search-status")
                                                 .test_support()
+                                                .aria_label(label.clone())
                                                 .px_1()
                                                 .font_family(theme.mono_font_family.clone())
                                                 .text_xs()
@@ -1404,84 +1730,99 @@ impl SimulationPanel {
 
     fn render_waveform_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let sim = self.shared.simulation.borrow();
-        let run_state = sim.run_state.clone();
-        let selected_entry = sim.selected_entry().cloned();
-        let viewport = sim.viewport.clone();
-        drop(sim);
-
-        let Some(entry) = selected_entry else {
-            let message = match run_state {
-                SimulationRunState::Running { title } => format!("{title}…"),
-                SimulationRunState::Failed(error) => format!("Simulation failed: {error}"),
-                SimulationRunState::Cancelled => "Simulation cancelled.".to_owned(),
-                _ => "Run a Python or SystemVerilog testbench to view signals and console output."
-                    .to_owned(),
+        let (wave, rows, inspect_ps, selected_signal_id, pinned_total, failure_time_ps) = {
+            let sim = self.shared.simulation.borrow();
+            let Some(entry) = sim.selected_entry() else {
+                let message = match &sim.run_state {
+                    SimulationRunState::Running { title } => format!("{title}…"),
+                    SimulationRunState::Failed(error) => format!("Simulation failed: {error}"),
+                    SimulationRunState::Cancelled => "Simulation cancelled.".to_owned(),
+                    _ => {
+                        "Run a Python or SystemVerilog testbench to view signals and console output."
+                            .to_owned()
+                    }
+                };
+                return div()
+                    .id("sim-empty-state")
+                    .test_support()
+                    .flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .p_4()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(message)
+                    .into_any_element();
             };
-            return div()
-                .id("sim-empty-state")
-                .test_support()
-                .flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .p_4()
-                .text_sm()
-                .text_color(theme.muted_foreground)
-                .child(message)
-                .into_any_element();
+
+            let wave = match &entry.waveform {
+                WaveformLoadState::Loaded(wave) => Arc::clone(wave),
+                WaveformLoadState::Loading => {
+                    let test_name = entry.report.name.clone();
+                    return div()
+                        .flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Loading waveform for {test_name}…"))
+                        .into_any_element();
+                }
+                WaveformLoadState::Failed(error) => {
+                    let error = error.clone();
+                    return div()
+                        .flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(format!("Could not load waveform: {error}"))
+                        .into_any_element();
+                }
+                WaveformLoadState::Unavailable => {
+                    return div()
+                        .flex()
+                        .size_full()
+                        .items_center()
+                        .justify_center()
+                        .p_4()
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            "No waveform file was generated for this test. Check the Console Output below.",
+                        )
+                        .into_any_element();
+                }
+            };
+
+            let rows = self.visible_rows_cache.borrow_mut().get_or_build(
+                &wave,
+                &sim.viewport,
+                &mut self.bit_children_cache.borrow_mut(),
+            );
+            let failure_time_ps = matches!(
+                entry.report.status,
+                TestStatus::Failed | TestStatus::Errored
+            )
+            .then_some(entry.report.sim_time_ps);
+            (
+                wave,
+                rows,
+                sim.viewport.inspect_time_ps(),
+                sim.viewport.selected_signal_id.clone(),
+                sim.viewport.pinned_signals.len(),
+                failure_time_ps,
+            )
         };
 
-        let wave = match &entry.waveform {
-            WaveformLoadState::Loaded(wave) => wave.clone(),
-            WaveformLoadState::Loading => {
-                return div()
-                    .flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Loading waveform for {}…", entry.report.name))
-                    .into_any_element();
-            }
-            WaveformLoadState::Failed(error) => {
-                return div()
-                    .flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .p_4()
-                    .text_sm()
-                    .text_color(theme.danger)
-                    .child(format!("Could not load waveform: {error}"))
-                    .into_any_element();
-            }
-            WaveformLoadState::Unavailable => {
-                return div()
-                    .flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .p_4()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("No waveform file was generated for this test. Check the Console Output below.")
-                    .into_any_element();
-            }
-        };
-
-        let rows = self.visible_rows_cache.borrow_mut().get_or_build(
-            &wave,
-            &viewport,
-            &mut self.bit_children_cache.borrow_mut(),
-        );
         let total_content_h = rows.len() as f32 * ROW_HEIGHT_PX;
         let max_scroll = (total_content_h - 120.0).max(0.0);
         let scroll_y = self.signal_scroll_y.clamp(0.0, max_scroll);
-        let inspect_ps = viewport.inspect_time_ps();
         let view = cx.entity();
-        let pinned_total = viewport.pinned_signals.len();
         let visible_pinned_count = rows
             .iter()
             .filter(|row| {
@@ -1508,6 +1849,14 @@ impl SimulationPanel {
         let first_visible = ((scroll_y / ROW_HEIGHT_PX).floor().max(0.0) as usize).min(rows.len());
         let visible_count = (effective_h / ROW_HEIGHT_PX).ceil() as usize + 4;
         let last_visible = first_visible.saturating_add(visible_count).min(rows.len());
+        self.schedule_visible_lazy_loads(
+            &wave,
+            &rows,
+            first_visible,
+            last_visible,
+            selected_signal_id.as_deref(),
+            cx,
+        );
 
         let mut visible_pin_pos = rows[..first_visible]
             .iter()
@@ -1628,8 +1977,7 @@ impl SimulationPanel {
                     let row_expanded = *expanded;
                     let row_is_bit_expandable = *has_children && signal.children.is_empty();
                     let indent = (*depth as f32) * 12.0 + 6.0;
-                    let is_selected =
-                        viewport.selected_signal_id.as_deref() == Some(signal.id.as_str());
+                    let is_selected = selected_signal_id.as_deref() == Some(signal.id.as_str());
                     let is_being_dragged = active_pin_drag
                         .as_ref()
                         .zip(pinned_index)
@@ -1641,47 +1989,63 @@ impl SimulationPanel {
                     } else {
                         transparent_black()
                     };
-                    let (dir_glyph, dir_color) = match signal.role {
+                    let is_loaded = signal.is_loaded();
+                    let is_clock = signal.is_clock_without_loading();
+                    let is_static = is_loaded && signal.is_static();
+                    let (dir_glyph, dir_color) = match signal.role_without_loading() {
                         SignalRole::Clock => ("∿", theme.muted_foreground),
                         SignalRole::Input => ("→", theme.info),
                         SignalRole::Output => ("←", theme.primary),
                         SignalRole::InOut => ("⇄", rgb(0xb87be8).into()),
                         SignalRole::Internal => ("·", theme.success.alpha(0.85)),
                     };
-                    let active_val = signal.value_at(inspect_ps);
-                    let decoded_enum = active_val.and_then(|val| {
-                        (*radix == ValueRadix::Enum)
-                            .then(|| enum_table.as_deref().and_then(|t| t.decode_value(val)))
-                            .flatten()
-                    });
-                    let live_value = active_val
-                        .map(|val| {
-                            val.format_with_enum(*radix, signal.signed, enum_table.as_deref())
-                        })
-                        .unwrap_or_else(|| "—".to_owned());
-                    let value_tooltip = active_val.and_then(|val| {
-                        let state_name = decoded_enum?;
-                        let raw_hex = val.format(ValueRadix::Hex, signal.signed);
-                        let raw_dec = val.format(ValueRadix::UnsignedDec, signal.signed);
-                        Some(format!("{state_name} ({raw_hex} · {raw_dec})"))
-                    });
-                    let value_has_x = active_val.is_some_and(|val| val.has_x());
-                    let value_color = if value_has_x {
-                        theme.danger
-                    } else if decoded_enum.is_some() {
-                        theme.primary
-                    } else if signal.is_static && !signal.is_clock {
-                        theme.muted_foreground
+                    let (live_value, value_tooltip, value_color) = if !is_loaded {
+                        ("Loading…".to_owned(), None, theme.muted_foreground)
                     } else {
-                        theme.foreground
+                        let active_val = signal.value_at(inspect_ps);
+                        let decoded_enum = active_val.as_ref().and_then(|val| {
+                            (*radix == ValueRadix::Enum)
+                                .then(|| enum_table.as_deref().and_then(|t| t.decode_value(val)))
+                                .flatten()
+                        });
+                        let formatted = active_val
+                            .as_ref()
+                            .map(|val| {
+                                val.format_with_enum(*radix, signal.signed, enum_table.as_deref())
+                            })
+                            .unwrap_or_else(|| "—".to_owned());
+                        let tooltip = active_val.as_ref().and_then(|val| {
+                            let state_name = decoded_enum?;
+                            let raw_hex = val.format(ValueRadix::Hex, signal.signed);
+                            let raw_dec = val.format(ValueRadix::UnsignedDec, signal.signed);
+                            Some(format!("{state_name} ({raw_hex} · {raw_dec})"))
+                        });
+                        let value_has_x = active_val.is_some_and(|val| val.has_x());
+                        let color = if value_has_x {
+                            theme.danger
+                        } else if decoded_enum.is_some() {
+                            theme.primary
+                        } else if is_static && !is_clock {
+                            theme.muted_foreground
+                        } else {
+                            theme.foreground
+                        };
+                        (formatted, tooltip, color)
                     };
-                    let name_color = if signal.is_static && !signal.is_clock {
+                    let name_color = if is_static && !is_clock {
                         theme.muted_foreground
                     } else {
                         theme.foreground
                     };
                     let width_tag = (signal.bits > 1).then(|| format!("[{}]", signal.bits));
-                    let current_override = viewport.radix_overrides.get(&signal.id).copied();
+                    let current_override = self
+                        .shared
+                        .simulation
+                        .borrow()
+                        .viewport
+                        .radix_overrides
+                        .get(&signal.id)
+                        .copied();
                     let view_for_menu = view.clone();
 
                     let pin_bounds_observer = pinned_index.map(|pin_idx| {
@@ -2044,12 +2408,6 @@ impl SimulationPanel {
             );
         }
 
-        let failure_time_ps = matches!(
-            entry.report.status,
-            TestStatus::Failed | TestStatus::Errored
-        )
-        .then_some(entry.report.sim_time_ps);
-
         let panel_for_change = cx.entity().downgrade();
         let on_change = Rc::new(move |cx: &mut App| {
             let _ = panel_for_change.update(cx, |_, cx| cx.notify());
@@ -2232,20 +2590,43 @@ impl SimulationPanel {
     }
 
     fn synchronize_console(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let theme = cx.theme().clone();
-        let palette = (
-            theme.danger,
-            theme.warning,
-            theme.success,
-            theme.foreground,
-            theme.muted_foreground,
-        );
+        let palette = {
+            let theme = cx.theme();
+            (
+                theme.danger,
+                theme.warning,
+                theme.success,
+                theme.foreground,
+                theme.muted_foreground,
+            )
+        };
 
-        let (filter, line_wrap, test_key, text, decorations, line_meta) = {
+        let (filter, line_wrap, test_key, source_sig, text, decorations, line_meta) = {
             let sim = self.shared.simulation.borrow();
             let filter = sim.console_filter;
             let line_wrap = sim.console_line_wrap;
             let test_key = Some((sim.run_id, sim.selected_test));
+            let source_sig = if let Some(entry) = sim.selected_entry() {
+                let total_bytes = entry
+                    .console_lines
+                    .iter()
+                    .map(|l| l.text.len())
+                    .sum::<usize>();
+                (entry.console_lines.len(), total_bytes)
+            } else {
+                let total_bytes = sim.run_log.iter().map(String::len).sum::<usize>();
+                (sim.run_log.len(), total_bytes)
+            };
+
+            if self.console_last_wrap == line_wrap
+                && self.console_last_test_key == test_key
+                && self.console_last_filter == filter
+                && self.console_last_palette == Some(palette)
+                && self.console_last_source_sig == Some(source_sig)
+            {
+                return;
+            }
+
             let mut text = String::new();
             let mut decorations = Vec::new();
             let mut line_meta: Vec<ConsoleLineMeta> = Vec::new();
@@ -2326,7 +2707,15 @@ impl SimulationPanel {
                 line_meta.push((None, None));
             }
 
-            (filter, line_wrap, test_key, text, decorations, line_meta)
+            (
+                filter,
+                line_wrap,
+                test_key,
+                source_sig,
+                text,
+                decorations,
+                line_meta,
+            )
         };
 
         if self.console_last_wrap != line_wrap {
@@ -2379,6 +2768,7 @@ impl SimulationPanel {
             self.console_decorations.set(decorations, cx);
             self.console_last_palette = Some(palette);
         }
+        self.console_last_source_sig = Some(source_sig);
     }
 
     fn render_console_section(

@@ -11,14 +11,16 @@ use gpui_kit::{component::ActiveTheme, *};
 use crate::{
     panels::simulation::{
         canvas::{
-            RULER_HEIGHT_PX, WaveformPalette, paint_ruler, paint_signal_row_with_palette,
-            signal_color_palette, snap_to_nearest_edge,
+            EDGE_SNAP_THRESHOLD_PX, RULER_HEIGHT_PX, WaveformPalette, paint_ruler,
+            paint_signal_row_with_palette, register_viewport_canvas_handlers, signal_color_palette,
+            snap_to_nearest_edge,
         },
         state::WaveformViewport,
     },
     ui::waveform_graph::{
-        DragPanInteraction, paint_time_ruler, paint_vertical_marker, pick_nice_step,
-        shape_cached_label,
+        DragPanInteraction, WaveformOverlaySpec, paint_delta_span_band, paint_time_ruler,
+        paint_waveform_canvas_chrome, paint_waveform_overlays, paint_waveform_row_backdrop,
+        pick_nice_step, shape_cached_label, visible_row_range,
     },
 };
 
@@ -32,6 +34,9 @@ pub(crate) type CanvasScrollCallback = Rc<dyn Fn(f32, &mut App)>;
 #[derive(Clone)]
 pub(crate) struct DebuggerCanvasRow {
     pub(crate) signal: Option<Arc<WaveSignal>>,
+    /// When `Some(bit)`, renders bit `bit` directly from the parent multi-bit
+    /// `WaveSignal` without allocating or copying a separate bit-slice signal.
+    pub(crate) bit_index: Option<u32>,
     pub(crate) radix: ValueRadix,
     pub(crate) signed: bool,
     pub(crate) enabled: bool,
@@ -49,6 +54,7 @@ pub(crate) struct DebuggerWaveformCanvas {
     pub(crate) scroll_y: f32,
     pub(crate) interaction: Rc<RefCell<DragPanInteraction>>,
     pub(crate) on_change: CanvasChangeCallback,
+    pub(crate) on_user_pan: Option<CanvasChangeCallback>,
     pub(crate) on_select_row: CanvasRowSelectCallback,
     pub(crate) on_scroll_y: CanvasScrollCallback,
 }
@@ -106,7 +112,7 @@ impl Element for DebuggerWaveformCanvas {
             return;
         }
 
-        let viewport = self.viewport.borrow().clone();
+        let viewport = self.viewport.borrow().time_window();
         let (theme, mono_font, ui_font) = {
             let t = cx.theme();
             (
@@ -115,34 +121,14 @@ impl Element for DebuggerWaveformCanvas {
                 font(t.font_family.clone()),
             )
         };
-        let ruler_bounds = Bounds::new(
-            bounds.origin,
-            size(bounds.size.width, px(DEBUGGER_RULER_HEIGHT_PX)),
-        );
-        let body_bounds = Bounds::new(
-            point(
-                bounds.origin.x,
-                bounds.origin.y + px(DEBUGGER_RULER_HEIGHT_PX),
-            ),
-            size(
-                bounds.size.width,
-                px((height_px - DEBUGGER_RULER_HEIGHT_PX).max(0.0)),
-            ),
-        );
-
-        // Background & ruler bar
-        window.paint_quad(fill(bounds, theme.background));
-        window.paint_quad(fill(ruler_bounds, theme.muted.alpha(0.35)));
-        window.paint_quad(fill(
-            Bounds::new(
-                point(
-                    bounds.origin.x,
-                    bounds.origin.y + px(DEBUGGER_RULER_HEIGHT_PX - 1.0),
-                ),
-                size(bounds.size.width, px(1.0)),
-            ),
+        let (ruler_bounds, body_bounds) = paint_waveform_canvas_chrome(
+            bounds,
+            DEBUGGER_RULER_HEIGHT_PX,
+            theme.background,
+            theme.muted.alpha(0.35),
             theme.border,
-        ));
+            window,
+        );
 
         // Time/cycle ruler (only tick-labeled when a capture is loaded)
         if self.wave.is_some() {
@@ -173,7 +159,7 @@ impl Element for DebuggerWaveformCanvas {
                     } else {
                         paint_ruler(
                             ruler_bounds,
-                            &viewport,
+                            viewport,
                             &mono_font,
                             theme.muted_foreground,
                             theme.border,
@@ -191,19 +177,20 @@ impl Element for DebuggerWaveformCanvas {
                 bounds: body_bounds,
             }),
             |window| {
-                let body_h = f32::from(body_bounds.size.height);
-                let first_visible =
-                    (self.scroll_y / DEBUGGER_ROW_HEIGHT_PX).floor().max(0.0) as usize;
-                let visible_count = (body_h / DEBUGGER_ROW_HEIGHT_PX).ceil() as usize + 2;
-                let last_visible = (first_visible + visible_count).min(self.rows.len());
+                let visible = visible_row_range(
+                    self.scroll_y,
+                    f32::from(body_bounds.size.height),
+                    DEBUGGER_ROW_HEIGHT_PX,
+                    self.rows.len(),
+                );
 
                 // 1. Row backgrounds & dividers
                 for (row_idx, row) in self
                     .rows
                     .iter()
                     .enumerate()
-                    .take(last_visible)
-                    .skip(first_visible)
+                    .take(visible.end)
+                    .skip(visible.start)
                 {
                     let row_y = f32::from(body_bounds.origin.y)
                         + row_idx as f32 * DEBUGGER_ROW_HEIGHT_PX
@@ -212,40 +199,28 @@ impl Element for DebuggerWaveformCanvas {
                         point(body_bounds.origin.x, px(row_y)),
                         size(body_bounds.size.width, px(DEBUGGER_ROW_HEIGHT_PX)),
                     );
-                    if row.selected {
-                        window.paint_quad(fill(row_bounds, theme.primary.alpha(0.10)));
-                    } else if row_idx % 2 == 1 {
-                        window.paint_quad(fill(row_bounds, theme.muted.alpha(0.14)));
-                    }
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(
-                                body_bounds.origin.x,
-                                px(row_y + DEBUGGER_ROW_HEIGHT_PX - 1.0),
-                            ),
-                            size(body_bounds.size.width, px(1.0)),
-                        ),
-                        theme.border.alpha(0.35),
-                    ));
+                    paint_waveform_row_backdrop(
+                        row_bounds,
+                        row.selected,
+                        row_idx,
+                        theme.primary.alpha(0.10),
+                        theme.muted.alpha(0.14),
+                        Some(theme.border.alpha(0.35)),
+                        window,
+                    );
                 }
 
                 // 2. Delta span band between cursor A and ref cursor B
                 if self.wave.is_some()
                     && let (Some(a), Some(b)) = (viewport.cursor_ps, viewport.ref_cursor_ps)
                 {
-                    let x_a = viewport.time_to_x(a as f64, width_px);
-                    let x_b = viewport.time_to_x(b as f64, width_px);
-                    let left = x_a.min(x_b).clamp(0.0, width_px);
-                    let right = x_a.max(x_b).clamp(0.0, width_px);
-                    if right > left {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(body_bounds.origin.x + px(left), body_bounds.origin.y),
-                                size(px(right - left), body_bounds.size.height),
-                            ),
-                            theme.info.alpha(0.10),
-                        ));
-                    }
+                    paint_delta_span_band(
+                        body_bounds,
+                        viewport.time_to_x(a as f64, width_px),
+                        viewport.time_to_x(b as f64, width_px),
+                        theme.info.alpha(0.10),
+                        window,
+                    );
                 }
 
                 // 3. Signal traces (or masked-off notice)
@@ -254,8 +229,8 @@ impl Element for DebuggerWaveformCanvas {
                         .rows
                         .iter()
                         .enumerate()
-                        .take(last_visible)
-                        .skip(first_visible)
+                        .take(visible.end)
+                        .skip(visible.start)
                     {
                         let row_y = f32::from(body_bounds.origin.y)
                             + row_idx as f32 * DEBUGGER_ROW_HEIGHT_PX
@@ -293,14 +268,27 @@ impl Element for DebuggerWaveformCanvas {
                         }
 
                         if let Some(signal) = &row.signal {
-                            let color = if row.has_trigger && signal.bits <= 1 {
+                            let color = if row.has_trigger
+                                && (row.bit_index.is_some() || signal.bits <= 1)
+                            {
                                 theme.warning
                             } else {
                                 signal_color_palette(signal, theme)
                             };
                             paint_signal_row_with_palette(
-                                row_bounds, signal, row.radix, row.signed, None, None, &viewport,
-                                color, &mono_font, theme, window, cx,
+                                row_bounds,
+                                signal,
+                                row.bit_index,
+                                row.radix,
+                                row.signed,
+                                None,
+                                None,
+                                viewport,
+                                color,
+                                &mono_font,
+                                theme,
+                                window,
+                                cx,
                             );
                         }
                     }
@@ -310,106 +298,31 @@ impl Element for DebuggerWaveformCanvas {
 
         // 4. Full-height overlays (overflow gaps, trigger marker, hover, ref cursor, primary cursor)
         if let Some(wave) = &self.wave {
-            window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                for gap in &wave.overflow_gaps {
-                    let x0 = viewport
-                        .time_to_x(gap.start_time_ps as f64, width_px)
-                        .clamp(0.0, width_px);
-                    let x1 = viewport
-                        .time_to_x(gap.end_time_ps as f64, width_px)
-                        .clamp(0.0, width_px);
-                    if x1 > x0 {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(
-                                    bounds.origin.x + px(x0),
-                                    bounds.origin.y + px(DEBUGGER_RULER_HEIGHT_PX),
-                                ),
-                                size(
-                                    px((x1 - x0).max(2.0)),
-                                    px((height_px - DEBUGGER_RULER_HEIGHT_PX).max(0.0)),
-                                ),
-                            ),
-                            theme.danger.alpha(0.14),
-                        ));
+            let cycle_mode = self.cycle_mode;
+            paint_waveform_overlays(
+                bounds,
+                &WaveformOverlaySpec {
+                    ruler_height_px: DEBUGGER_RULER_HEIGHT_PX,
+                    overflow_gaps: &wave.overflow_gaps,
+                    trigger_marker: wave.trigger_marker.as_ref(),
+                    extra_marker: None,
+                    hover_ps: viewport.hover_ps,
+                    ref_cursor_ps: viewport.ref_cursor_ps,
+                    cursor_ps: viewport.cursor_ps,
+                    colors: theme.overlay_colors(),
+                },
+                &mono_font,
+                |t| viewport.time_to_x(t, width_px),
+                |t| {
+                    if cycle_mode {
+                        format!("{t} cyc")
+                    } else {
+                        format_time_ps(t)
                     }
-                }
-
-                if let Some(ref trig) = wave.trigger_marker {
-                    let x = viewport.time_to_x(trig.time_ps as f64, width_px);
-                    if x >= 0.0 && x <= width_px {
-                        let label = trig.label.as_deref().unwrap_or("TRIG");
-                        paint_vertical_marker(
-                            bounds,
-                            x,
-                            theme.warning,
-                            Some(label),
-                            &mono_font,
-                            theme.background,
-                            window,
-                            cx,
-                        );
-                    }
-                }
-
-                if let Some(hover_ps) = viewport.hover_ps {
-                    let x = viewport.time_to_x(hover_ps as f64, width_px);
-                    if x >= 0.0 && x <= width_px {
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(
-                                    bounds.origin.x + px(x),
-                                    bounds.origin.y + px(DEBUGGER_RULER_HEIGHT_PX),
-                                ),
-                                size(px(1.0), px((height_px - DEBUGGER_RULER_HEIGHT_PX).max(0.0))),
-                            ),
-                            theme.foreground.alpha(0.22),
-                        ));
-                    }
-                }
-
-                if let Some(ref_ps) = viewport.ref_cursor_ps {
-                    let x = viewport.time_to_x(ref_ps as f64, width_px);
-                    if x >= 0.0 && x <= width_px {
-                        let label = if self.cycle_mode {
-                            format!("B {ref_ps} cyc")
-                        } else {
-                            format!("B {}", format_time_ps(ref_ps))
-                        };
-                        paint_vertical_marker(
-                            bounds,
-                            x,
-                            theme.info,
-                            Some(&label),
-                            &mono_font,
-                            theme.background,
-                            window,
-                            cx,
-                        );
-                    }
-                }
-
-                if let Some(cursor_ps) = viewport.cursor_ps {
-                    let x = viewport.time_to_x(cursor_ps as f64, width_px);
-                    if x >= 0.0 && x <= width_px {
-                        let label = if self.cycle_mode {
-                            format!("{cursor_ps} cyc")
-                        } else {
-                            format_time_ps(cursor_ps)
-                        };
-                        paint_vertical_marker(
-                            bounds,
-                            x,
-                            theme.primary,
-                            Some(&label),
-                            &mono_font,
-                            theme.background,
-                            window,
-                            cx,
-                        );
-                    }
-                }
-            });
+                },
+                window,
+                cx,
+            );
 
             self.register_mouse_handlers(bounds, hitbox, window);
         }
@@ -423,152 +336,48 @@ impl DebuggerWaveformCanvas {
         hitbox: &Hitbox,
         window: &mut Window,
     ) {
-        let width_px = f32::from(bounds.size.width);
-        let scroll_y = self.scroll_y;
+        let viewport_for_mut = self.viewport.clone();
+        let viewport_for_click = self.viewport.clone();
+        let rows = self.rows.clone();
+        let on_select_row = self.on_select_row.clone();
+        let on_change = self.on_change.clone();
 
-        // Scroll wheel: zoom around cursor, Shift/horizontal pans, Alt scrolls rows vertically.
-        {
-            let viewport = self.viewport.clone();
-            let on_change = self.on_change.clone();
-            let on_scroll_y = self.on_scroll_y.clone();
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
-                    return;
-                }
-                let delta = event.delta.pixel_delta(px(20.0));
-                let dx = f32::from(delta.x);
-                let dy = f32::from(delta.y);
-
-                if event.modifiers.alt {
-                    on_scroll_y(-dy, cx);
-                    cx.stop_propagation();
-                    return;
-                }
-
-                let local_x = (f32::from(event.position.x - bounds.origin.x)).clamp(0.0, width_px);
-                let mut vp = viewport.borrow_mut();
-                if event.modifiers.shift || dx.abs() > dy.abs() {
-                    let pan_dx = if dx.abs() > dy.abs() { dx } else { dy };
-                    vp.pan_by_pixels(pan_dx, width_px);
-                } else if dy.abs() > 0.01 {
-                    let anchor = f64::from(local_x / width_px.max(1.0));
-                    let factor = if dy > 0.0 { 0.82 } else { 1.22 };
-                    vp.zoom_around(anchor, factor);
-                }
-                drop(vp);
-                on_change(cx);
-                cx.stop_propagation();
-            });
-        }
-
-        // Mouse down: double-click fits duration, single-click starts drag/cursor placement.
-        {
-            let viewport = self.viewport.clone();
-            let interaction = self.interaction.clone();
-            let on_change = self.on_change.clone();
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble
-                    || event.button != MouseButton::Left
-                    || !hitbox.is_hovered(window)
-                {
-                    return;
-                }
-                if event.click_count >= 2 {
-                    viewport.borrow_mut().fit_to_duration();
-                    on_change(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                let local_x = f32::from(event.position.x - bounds.origin.x);
-                interaction.borrow_mut().begin(local_x);
-                cx.stop_propagation();
-            });
-        }
-
-        // Mouse move: pan while dragging, or update hover crosshair.
-        {
-            let viewport = self.viewport.clone();
-            let interaction = self.interaction.clone();
-            let on_change = self.on_change.clone();
-            let hitbox = hitbox.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Bubble {
-                    return;
-                }
-                let local_x = f32::from(event.position.x - bounds.origin.x);
-                if interaction.borrow().is_dragging() {
-                    if let Some(dx) = interaction.borrow_mut().update(local_x) {
-                        viewport.borrow_mut().pan_by_pixels(dx, width_px);
-                        on_change(cx);
-                    }
-                    return;
-                }
-
-                if hitbox.is_hovered(window) {
-                    let clamped_x = local_x.clamp(0.0, width_px);
-                    let mut vp = viewport.borrow_mut();
-                    let hover_ps = vp.x_to_time_ps(clamped_x, width_px);
-                    if vp.hover_ps != Some(hover_ps) {
-                        vp.hover_ps = Some(hover_ps);
-                        drop(vp);
-                        on_change(cx);
-                    }
-                } else {
-                    let mut vp = viewport.borrow_mut();
-                    if vp.hover_ps.is_some() {
-                        vp.hover_ps = None;
-                        drop(vp);
-                        on_change(cx);
-                    }
-                }
-            });
-        }
-
-        // Mouse up: commit click cursor (with soft edge snap!) or end drag pan.
-        {
-            let viewport = self.viewport.clone();
-            let rows = self.rows.clone();
-            let interaction = self.interaction.clone();
-            let on_change = self.on_change.clone();
-            let on_select_row = self.on_select_row.clone();
-            window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                    return;
-                }
-                let Some(was_drag) = interaction.borrow_mut().end() else {
-                    return;
-                };
-                if was_drag {
-                    return;
-                }
-
-                let local_x = (f32::from(event.position.x - bounds.origin.x)).clamp(0.0, width_px);
-                let local_y = f32::from(event.position.y - bounds.origin.y);
-                let mut vp = viewport.borrow_mut();
-                let mut clicked_ps = vp.x_to_time_ps(local_x, width_px);
+        register_viewport_canvas_handlers(
+            bounds,
+            hitbox,
+            self.interaction.clone(),
+            DEBUGGER_RULER_HEIGHT_PX,
+            DEBUGGER_ROW_HEIGHT_PX,
+            self.scroll_y,
+            move |f| f(&mut viewport_for_mut.borrow_mut()),
+            self.on_user_pan.clone(),
+            Rc::new(move |click, cx| {
+                let mut vp = viewport_for_click.borrow_mut();
+                let mut clicked_ps = vp.x_to_time_ps(click.local_x, click.width_px);
                 let mut selected_row = None;
 
-                if local_y >= DEBUGGER_RULER_HEIGHT_PX {
-                    let row_idx = ((local_y - DEBUGGER_RULER_HEIGHT_PX + scroll_y)
-                        / DEBUGGER_ROW_HEIGHT_PX)
-                        .floor();
-                    if row_idx >= 0.0
-                        && let Some(row) = rows.get(row_idx as usize)
+                if let Some(idx) = click.row_idx
+                    && let Some(row) = rows.get(idx)
+                {
+                    selected_row = Some(idx);
+                    if row.enabled
+                        && let Some(signal) = &row.signal
                     {
-                        selected_row = Some(row_idx as usize);
-                        if row.enabled
-                            && let Some(signal) = &row.signal
-                            && let Some(snapped) =
-                                snap_to_nearest_edge(signal, &vp, local_x, width_px, 7.0)
-                        {
+                        let tw = vp.time_window();
+                        if let Some(snapped) = snap_to_nearest_edge(
+                            signal,
+                            row.bit_index,
+                            tw,
+                            click.local_x,
+                            click.width_px,
+                            EDGE_SNAP_THRESHOLD_PX,
+                        ) {
                             clicked_ps = snapped;
                         }
                     }
                 }
 
-                if event.modifiers.shift {
+                if click.shift {
                     vp.ref_cursor_ps = Some(clicked_ps);
                 } else {
                     vp.cursor_ps = Some(clicked_ps);
@@ -578,7 +387,10 @@ impl DebuggerWaveformCanvas {
                     on_select_row(idx, cx);
                 }
                 on_change(cx);
-            });
-        }
+            }),
+            self.on_scroll_y.clone(),
+            self.on_change.clone(),
+            window,
+        );
     }
 }

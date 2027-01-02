@@ -1,8 +1,9 @@
 //! Shared waveform and real-time time-series graphing primitives used by both
 //! the simulation waveform viewer and the Register Interface live plotter.
 
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 
+use alchitry_waveform::{OverflowGap, TriggerMarker};
 use gpui_kit::*;
 
 const MAX_SHAPED_LABEL_CACHE_ENTRIES: usize = 1024;
@@ -392,9 +393,452 @@ pub(crate) fn build_analog_polyline_paths(
     (fill_path, stroke_path)
 }
 
+/// Computes the half-open range of visible rows (`first..last`) for a scrollable
+/// fixed-height row list, adding a 2-row overscan buffer and clamping to `total_rows`.
+#[inline]
+pub(crate) fn visible_row_range(
+    scroll_y: f32,
+    body_height_px: f32,
+    row_height_px: f32,
+    total_rows: usize,
+) -> Range<usize> {
+    if total_rows == 0 || row_height_px <= 0.0 || body_height_px <= 0.0 {
+        return 0..0;
+    }
+    let first_visible = ((scroll_y / row_height_px).floor().max(0.0) as usize).min(total_rows);
+    let visible_count = (body_height_px / row_height_px).ceil().max(0.0) as usize + 2;
+    let last_visible = first_visible.saturating_add(visible_count).min(total_rows);
+    first_visible..last_visible
+}
+
+/// Maps a canvas-local Y coordinate below `ruler_height_px` into a row index for
+/// a scrollable fixed-height row list.
+#[inline]
+pub(crate) fn row_index_at_y(
+    local_y: f32,
+    ruler_height_px: f32,
+    scroll_y: f32,
+    row_height_px: f32,
+) -> Option<usize> {
+    if local_y < ruler_height_px || row_height_px <= 0.0 {
+        return None;
+    }
+    let idx = ((local_y - ruler_height_px + scroll_y) / row_height_px).floor();
+    (idx >= 0.0).then_some(idx as usize)
+}
+
+/// Paints the waveform canvas background, ruler header bar, and 1 px ruler separator,
+/// returning `(ruler_bounds, body_bounds)`.
+pub(crate) fn paint_waveform_canvas_chrome(
+    bounds: Bounds<Pixels>,
+    ruler_height_px: f32,
+    background: Hsla,
+    ruler_background: Hsla,
+    border: Hsla,
+    window: &mut Window,
+) -> (Bounds<Pixels>, Bounds<Pixels>) {
+    let height_px = f32::from(bounds.size.height);
+    let ruler_bounds = Bounds::new(bounds.origin, size(bounds.size.width, px(ruler_height_px)));
+    let body_bounds = Bounds::new(
+        point(bounds.origin.x, bounds.origin.y + px(ruler_height_px)),
+        size(
+            bounds.size.width,
+            px((height_px - ruler_height_px).max(0.0)),
+        ),
+    );
+    window.paint_quad(fill(bounds, background));
+    window.paint_quad(fill(ruler_bounds, ruler_background));
+    window.paint_quad(fill(
+        Bounds::new(
+            point(bounds.origin.x, bounds.origin.y + px(ruler_height_px - 1.0)),
+            size(bounds.size.width, px(1.0)),
+        ),
+        border,
+    ));
+    (ruler_bounds, body_bounds)
+}
+
+/// Paints a single waveform row's selection highlight or alternating zebra stripe
+/// and an optional 1 px bottom divider line.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_waveform_row_backdrop(
+    row_bounds: Bounds<Pixels>,
+    selected: bool,
+    row_idx: usize,
+    selected_bg: Hsla,
+    zebra_bg: Hsla,
+    divider_color: Option<Hsla>,
+    window: &mut Window,
+) {
+    if selected {
+        window.paint_quad(fill(row_bounds, selected_bg));
+    } else if row_idx % 2 == 1 {
+        window.paint_quad(fill(row_bounds, zebra_bg));
+    }
+    if let Some(divider) = divider_color {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(
+                    row_bounds.origin.x,
+                    row_bounds.origin.y + row_bounds.size.height - px(1.0),
+                ),
+                size(row_bounds.size.width, px(1.0)),
+            ),
+            divider,
+        ));
+    }
+}
+
+/// Paints the shaded delta span band between primary cursor A and reference cursor B.
+pub(crate) fn paint_delta_span_band(
+    body_bounds: Bounds<Pixels>,
+    x_a: f32,
+    x_b: f32,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let width_px = f32::from(body_bounds.size.width);
+    let left = x_a.min(x_b).clamp(0.0, width_px);
+    let right = x_a.max(x_b).clamp(0.0, width_px);
+    if right > left {
+        window.paint_quad(fill(
+            Bounds::new(
+                point(body_bounds.origin.x + px(left), body_bounds.origin.y),
+                size(px(right - left), body_bounds.size.height),
+            ),
+            color,
+        ));
+    }
+}
+
+/// Theme colors used by [`paint_waveform_overlays`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaveformOverlayColors {
+    pub(crate) background: Hsla,
+    pub(crate) foreground: Hsla,
+    pub(crate) primary: Hsla,
+    pub(crate) info: Hsla,
+    pub(crate) warning: Hsla,
+    pub(crate) danger: Hsla,
+}
+
+/// Optional extra full-height marker painted in [`paint_waveform_overlays`]
+/// (e.g., simulation failure timestamp `"FAIL"`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaveformOverlayMarker<'a> {
+    pub(crate) time_ps: u64,
+    pub(crate) label: &'a str,
+    pub(crate) color: Hsla,
+}
+
+/// Full-height timeline overlay inputs shared by simulation and debugger waveform canvases.
+pub(crate) struct WaveformOverlaySpec<'a> {
+    pub(crate) ruler_height_px: f32,
+    pub(crate) overflow_gaps: &'a [OverflowGap],
+    pub(crate) trigger_marker: Option<&'a TriggerMarker>,
+    pub(crate) extra_marker: Option<WaveformOverlayMarker<'a>>,
+    pub(crate) hover_ps: Option<u64>,
+    pub(crate) ref_cursor_ps: Option<u64>,
+    pub(crate) cursor_ps: Option<u64>,
+    pub(crate) colors: WaveformOverlayColors,
+}
+
+/// Paints clipped full-height waveform overlays in consistent z-order:
+/// overflow gaps, trigger marker, optional extra marker, hover crosshair,
+/// reference cursor B, and primary cursor A.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_waveform_overlays<X, F>(
+    bounds: Bounds<Pixels>,
+    spec: &WaveformOverlaySpec<'_>,
+    mono_font: &Font,
+    time_to_x: X,
+    format_time: F,
+    window: &mut Window,
+    cx: &mut App,
+) where
+    X: Fn(f64) -> f32,
+    F: Fn(u64) -> String,
+{
+    let width_px = f32::from(bounds.size.width);
+    let height_px = f32::from(bounds.size.height);
+    let body_h = (height_px - spec.ruler_height_px).max(0.0);
+    let colors = spec.colors;
+
+    window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        for gap in spec.overflow_gaps {
+            let x0 = time_to_x(gap.start_time_ps as f64).clamp(0.0, width_px);
+            let x1 = time_to_x(gap.end_time_ps as f64).clamp(0.0, width_px);
+            if x1 > x0 {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(
+                            bounds.origin.x + px(x0),
+                            bounds.origin.y + px(spec.ruler_height_px),
+                        ),
+                        size(px((x1 - x0).max(2.0)), px(body_h)),
+                    ),
+                    colors.danger.alpha(0.14),
+                ));
+            }
+        }
+
+        if let Some(trig) = spec.trigger_marker {
+            let x = time_to_x(trig.time_ps as f64);
+            if x >= 0.0 && x <= width_px {
+                let label = trig.label.as_deref().unwrap_or("TRIG");
+                paint_vertical_marker(
+                    bounds,
+                    x,
+                    colors.warning,
+                    Some(label),
+                    mono_font,
+                    colors.background,
+                    window,
+                    cx,
+                );
+            }
+        }
+
+        if let Some(marker) = spec.extra_marker {
+            let x = time_to_x(marker.time_ps as f64);
+            if x >= 0.0 && x <= width_px {
+                paint_vertical_marker(
+                    bounds,
+                    x,
+                    marker.color,
+                    Some(marker.label),
+                    mono_font,
+                    colors.background,
+                    window,
+                    cx,
+                );
+            }
+        }
+
+        if let Some(hover_ps) = spec.hover_ps {
+            let x = time_to_x(hover_ps as f64);
+            if x >= 0.0 && x <= width_px {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(
+                            bounds.origin.x + px(x),
+                            bounds.origin.y + px(spec.ruler_height_px),
+                        ),
+                        size(px(1.0), px(body_h)),
+                    ),
+                    colors.foreground.alpha(0.22),
+                ));
+            }
+        }
+
+        if let Some(ref_ps) = spec.ref_cursor_ps {
+            let x = time_to_x(ref_ps as f64);
+            if x >= 0.0 && x <= width_px {
+                let label = format!("B {}", format_time(ref_ps));
+                paint_vertical_marker(
+                    bounds,
+                    x,
+                    colors.info,
+                    Some(&label),
+                    mono_font,
+                    colors.background,
+                    window,
+                    cx,
+                );
+            }
+        }
+
+        if let Some(cursor_ps) = spec.cursor_ps {
+            let x = time_to_x(cursor_ps as f64);
+            if x >= 0.0 && x <= width_px {
+                let label = format_time(cursor_ps);
+                paint_vertical_marker(
+                    bounds,
+                    x,
+                    colors.primary,
+                    Some(&label),
+                    mono_font,
+                    colors.background,
+                    window,
+                    cx,
+                );
+            }
+        }
+    });
+}
+
+/// Click payload delivered by [`register_waveform_pointer_handlers`] on left mouse-up
+/// when the pointer did not drag.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaveformClickEvent {
+    pub(crate) local_x: f32,
+    pub(crate) row_idx: Option<usize>,
+    pub(crate) shift: bool,
+    pub(crate) width_px: f32,
+}
+
+pub(crate) type WaveformPanCallback = Rc<dyn Fn(f32, f32, &mut App)>;
+pub(crate) type WaveformZoomCallback = Rc<dyn Fn(f64, f64, &mut App)>;
+pub(crate) type WaveformFitCallback = Rc<dyn Fn(&mut App)>;
+pub(crate) type WaveformHoverCallback = Rc<dyn Fn(Option<f32>, f32) -> bool>;
+pub(crate) type WaveformClickCallback = Rc<dyn Fn(WaveformClickEvent, &mut App)>;
+pub(crate) type WaveformScrollCallback = Rc<dyn Fn(f32, &mut App)>;
+pub(crate) type WaveformChangeCallback = Rc<dyn Fn(&mut App)>;
+
+/// Callback bundle consumed by [`register_waveform_pointer_handlers`] to wire
+/// wheel zoom/pan, double-click fit, drag pan, hover crosshair, and click dispatch.
+pub(crate) struct WaveformPointerHandlers {
+    pub(crate) on_pan: WaveformPanCallback,
+    pub(crate) on_zoom: WaveformZoomCallback,
+    pub(crate) on_fit: WaveformFitCallback,
+    pub(crate) on_hover_x: WaveformHoverCallback,
+    pub(crate) on_click: WaveformClickCallback,
+    pub(crate) on_scroll_y: WaveformScrollCallback,
+    pub(crate) on_change: WaveformChangeCallback,
+}
+
+/// Registers the standard waveform canvas mouse interaction listeners:
+/// - Scroll wheel: cursor-anchored zoom, Shift/horizontal pan, Alt vertical row scroll.
+/// - Left mouse down: double-click fits duration, single-click begins drag-pan or click.
+/// - Mouse move: updates drag-pan delta or live hover crosshair.
+/// - Left mouse up: ends drag-pan or dispatches a single-click event.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn register_waveform_pointer_handlers(
+    bounds: Bounds<Pixels>,
+    hitbox: &Hitbox,
+    interaction: Rc<RefCell<DragPanInteraction>>,
+    ruler_height_px: f32,
+    row_height_px: f32,
+    scroll_y: f32,
+    handlers: WaveformPointerHandlers,
+    window: &mut Window,
+) {
+    let width_px = f32::from(bounds.size.width);
+
+    // Scroll wheel: zoom around cursor, Shift/horizontal pans, Alt scrolls rows vertically.
+    {
+        let on_pan = handlers.on_pan.clone();
+        let on_zoom = handlers.on_zoom.clone();
+        let on_scroll_y = handlers.on_scroll_y.clone();
+        let on_change = handlers.on_change.clone();
+        let hitbox = hitbox.clone();
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble || !hitbox.is_hovered(window) {
+                return;
+            }
+            let delta = event.delta.pixel_delta(px(20.0));
+            let dx = f32::from(delta.x);
+            let dy = f32::from(delta.y);
+
+            if event.modifiers.alt {
+                on_scroll_y(-dy, cx);
+                cx.stop_propagation();
+                return;
+            }
+
+            let local_x = (f32::from(event.position.x - bounds.origin.x)).clamp(0.0, width_px);
+            if event.modifiers.shift || dx.abs() > dy.abs() {
+                let pan_dx = if dx.abs() > dy.abs() { dx } else { dy };
+                on_pan(pan_dx, width_px, cx);
+            } else if dy.abs() > 0.01 {
+                let anchor = f64::from(local_x / width_px.max(1.0));
+                let factor = if dy > 0.0 { 0.82 } else { 1.22 };
+                on_zoom(anchor, factor, cx);
+            }
+            on_change(cx);
+            cx.stop_propagation();
+        });
+    }
+
+    // Mouse down: double-click fits duration, single-click begins drag/cursor placement.
+    {
+        let on_fit = handlers.on_fit.clone();
+        let on_change = handlers.on_change.clone();
+        let interaction = interaction.clone();
+        let hitbox = hitbox.clone();
+        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble
+                || event.button != MouseButton::Left
+                || !hitbox.is_hovered(window)
+            {
+                return;
+            }
+            if event.click_count >= 2 {
+                on_fit(cx);
+                on_change(cx);
+                cx.stop_propagation();
+                return;
+            }
+            let local_x = f32::from(event.position.x - bounds.origin.x);
+            interaction.borrow_mut().begin(local_x);
+            cx.stop_propagation();
+        });
+    }
+
+    // Mouse move: pan while dragging, or update live hover timestamp.
+    {
+        let on_pan = handlers.on_pan.clone();
+        let on_hover_x = handlers.on_hover_x.clone();
+        let on_change = handlers.on_change.clone();
+        let interaction = interaction.clone();
+        let hitbox = hitbox.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let local_x = f32::from(event.position.x - bounds.origin.x);
+            if interaction.borrow().is_dragging() {
+                if let Some(dx) = interaction.borrow_mut().update(local_x) {
+                    on_pan(dx, width_px, cx);
+                    on_change(cx);
+                }
+                return;
+            }
+
+            let hovered_x = hitbox
+                .is_hovered(window)
+                .then(|| local_x.clamp(0.0, width_px));
+            if on_hover_x(hovered_x, width_px) {
+                on_change(cx);
+            }
+        });
+    }
+
+    // Mouse up: commit single click or finish drag-pan.
+    {
+        let on_click = handlers.on_click;
+        let interaction = interaction.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
+                return;
+            }
+            let Some(was_drag) = interaction.borrow_mut().end() else {
+                return;
+            };
+            if was_drag {
+                return;
+            }
+            let local_x = (f32::from(event.position.x - bounds.origin.x)).clamp(0.0, width_px);
+            let local_y = f32::from(event.position.y - bounds.origin.y);
+            let row_idx = row_index_at_y(local_y, ruler_height_px, scroll_y, row_height_px);
+            on_click(
+                WaveformClickEvent {
+                    local_x,
+                    row_idx,
+                    shift: event.modifiers.shift,
+                    width_px,
+                },
+                cx,
+            );
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{normalize_y, pick_nice_step, pick_tick_step_ps};
+    use super::{
+        normalize_y, pick_nice_step, pick_tick_step_ps, row_index_at_y, visible_row_range,
+    };
 
     #[test]
     fn picks_clean_1_2_5_steps() {
@@ -411,5 +855,26 @@ mod tests {
         assert!((normalize_y(100.0, 0.0, 100.0, 10.0, 110.0) - 10.0).abs() < 1e-4);
         assert!((normalize_y(50.0, 0.0, 100.0, 10.0, 110.0) - 60.0).abs() < 1e-4);
         assert!((normalize_y(42.0, 42.0, 42.0, 10.0, 110.0) - 60.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn visible_row_range_and_hit_index_handle_scroll_and_bounds() {
+        assert_eq!(visible_row_range(0.0, 200.0, 26.0, 0), 0..0);
+        assert_eq!(visible_row_range(0.0, 0.0, 26.0, 50), 0..0);
+        assert_eq!(visible_row_range(0.0, 200.0, 0.0, 50), 0..0);
+        // 200 / 26 = 7.69 -> ceil = 8, + 2 overscan = 10
+        assert_eq!(visible_row_range(0.0, 200.0, 26.0, 50), 0..10);
+        // Scrolled down 65 px -> floor(65/26) = 2, 2..12
+        assert_eq!(visible_row_range(65.0, 200.0, 26.0, 50), 2..12);
+        // Clamped cleanly at total_rows
+        assert_eq!(visible_row_range(65.0, 200.0, 26.0, 8), 2..8);
+        assert_eq!(visible_row_range(500.0, 200.0, 26.0, 8), 8..8);
+
+        // row_index_at_y ignores ruler area and negative/zero row height
+        assert_eq!(row_index_at_y(20.0, 28.0, 0.0, 26.0), None);
+        assert_eq!(row_index_at_y(28.0, 28.0, 0.0, 26.0), Some(0));
+        assert_eq!(row_index_at_y(54.0, 28.0, 0.0, 26.0), Some(1));
+        assert_eq!(row_index_at_y(28.0, 28.0, 52.0, 26.0), Some(2));
+        assert_eq!(row_index_at_y(40.0, 28.0, 0.0, 0.0), None);
     }
 }

@@ -1105,7 +1105,7 @@ mod tests {
         .expect("VCD generated in interactive harness format must load cleanly");
 
         let _ = fs::remove_file(&vcd_path);
-        assert_eq!(loaded.duration_ps, 20_000);
+        assert_eq!(loaded.end_time_ps, 20_000);
         let names: Vec<&str> = loaded
             .groups
             .iter()

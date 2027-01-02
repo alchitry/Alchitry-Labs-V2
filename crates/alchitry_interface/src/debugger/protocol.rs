@@ -154,6 +154,34 @@ pub struct CoreStatus {
     pub dropped_cycles: u32,
 }
 
+impl CoreStatus {
+    /// Builds a lightweight status snapshot synthesized from streaming micro-frame flags
+    /// and incremental counters without issuing a full 6-register JTAG status read.
+    pub const fn streaming_snapshot(
+        state: CaptureState,
+        overflow_seen: bool,
+        sample_count: u64,
+        dropped_cycles: u32,
+    ) -> Self {
+        Self {
+            state,
+            wrapped: false,
+            overflow_seen,
+            fifo_avail_words: 0,
+            write_ptr: 0,
+            last_fill: 0,
+            sample_count,
+            trigger_pos: 0,
+            dropped_cycles,
+        }
+    }
+
+    /// Builds an idle status snapshot with the given committed sample count.
+    pub const fn idle(sample_count: u64) -> Self {
+        Self::streaming_snapshot(CaptureState::Idle, false, sample_count, 0)
+    }
+}
+
 /// One parsed 64-byte JTAG streaming micro-frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MicroFrame {

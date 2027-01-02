@@ -61,6 +61,8 @@ pub struct JtagDebugTransport {
     instruction: Instruction,
     core_id: u8,
     ir_selected: bool,
+    stream_tx_buf: Vec<u8>,
+    stream_rx_buf: Vec<u8>,
 }
 
 impl JtagDebugTransport {
@@ -75,6 +77,8 @@ impl JtagDebugTransport {
             instruction: Instruction::User4,
             core_id: 0,
             ir_selected: false,
+            stream_tx_buf: Vec::new(),
+            stream_rx_buf: Vec::new(),
         })
     }
 
@@ -110,9 +114,13 @@ impl JtagDebugTransport {
         opcode | (self.core_id & 0x0F)
     }
 
+    fn shift_dr_bytes(jtag: &mut XilinxJtag, tx: &[u8], rx: Option<&mut [u8]>) -> Result<()> {
+        jtag.jtag_mut().shift_dr(tx.len() * 8, tx, rx, |_| {})
+    }
+
     fn shift_bytes(&mut self, tx: &[u8], rx: Option<&mut [u8]>) -> Result<()> {
         self.ensure_ir()?;
-        self.jtag.jtag_mut().shift_dr(tx.len() * 8, tx, rx, |_| {})
+        Self::shift_dr_bytes(&mut self.jtag, tx, rx)
     }
 }
 
@@ -158,13 +166,34 @@ impl DebugTransport for JtagDebugTransport {
         if frame_count == 0 {
             return Ok(Vec::new());
         }
+        self.ensure_ir()?;
         let total = 1 + frame_count * MICRO_FRAME_BYTES;
-        let mut tx = vec![0u8; total];
-        tx[0] = self.cmd(OP_STREAM_BURST);
-        let mut rx = vec![0u8; total];
-        self.shift_bytes(&tx, Some(&mut rx))?;
-        parse_micro_frames(&rx[1..])
+        if self.stream_tx_buf.len() != total {
+            self.stream_tx_buf.resize(total, 0);
+        }
+        if self.stream_rx_buf.len() != total {
+            self.stream_rx_buf.resize(total, 0);
+        }
+        self.stream_tx_buf[0] = self.cmd(OP_STREAM_BURST);
+        Self::shift_dr_bytes(
+            &mut self.jtag,
+            &self.stream_tx_buf,
+            Some(&mut self.stream_rx_buf),
+        )?;
+        parse_micro_frames(&self.stream_rx_buf[1..])
     }
+}
+
+/// Result of one streaming micro-frame burst read, including wire slot occupancy
+/// and overflow/sequence diagnostics for real-time bandwidth metering.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StreamBurst {
+    pub words: Vec<u32>,
+    pub valid_slots: usize,
+    pub total_slots: usize,
+    pub last_flags: u8,
+    pub any_overflow: bool,
+    pub seq_gaps: u32,
 }
 
 /// High-level controller wrapping any `DebugTransport`.
@@ -244,6 +273,12 @@ impl<T: DebugTransport> DebugClient<T> {
             trigger_pos: trig_pos,
             dropped_cycles: dropped,
         })
+    }
+
+    /// Reads only the non-destructive `REG_DROPPED_TOTAL` counter (1 register round-trip),
+    /// safe to issue at a low cadence during live streaming without disturbing `stream_fifo`.
+    pub fn read_dropped_cycles(&mut self) -> Result<u32> {
+        self.transport.read_reg(REG_DROPPED_TOTAL)
     }
 
     /// Programs per-signal trigger rules, post-trigger depth, holdoff, and decimation divider.
@@ -416,13 +451,43 @@ impl<T: DebugTransport> DebugClient<T> {
 
     /// Polls `frame_count` 64-byte micro-frames during real-time streaming.
     pub fn poll_stream(&mut self, frame_count: usize) -> Result<(Vec<u32>, u8)> {
+        let burst = self.poll_stream_burst(frame_count)?;
+        Ok((burst.words, burst.last_flags))
+    }
+
+    /// Polls `frame_count` 64-byte micro-frames and returns both payload words and
+    /// wire-level slot occupancy / overflow / sequence diagnostics.
+    pub fn poll_stream_burst(&mut self, frame_count: usize) -> Result<StreamBurst> {
         let frames = self.transport.read_stream_frames(frame_count)?;
-        let mut words = Vec::new();
+        let frames_received = frames.len();
+        let mut words = Vec::with_capacity(frames.iter().map(|f| f.words.len()).sum());
         let mut last_flags = 0u8;
+        let mut any_overflow = false;
+        let mut seq_gaps = 0u32;
+        let mut prev_seq: Option<u8> = None;
         for frame in frames {
             last_flags = frame.flags;
+            if ((frame.flags >> 3) & 1) != 0 {
+                any_overflow = true;
+            }
+            if let Some(prev) = prev_seq {
+                let expected = (prev + 1) & 0x0F;
+                if frame.seq != expected {
+                    seq_gaps = seq_gaps.saturating_add(1);
+                }
+            }
+            prev_seq = Some(frame.seq);
             words.extend(frame.words);
         }
-        Ok((words, last_flags))
+        let valid_slots = words.len();
+        let total_slots = frame_count.max(frames_received) * super::protocol::SLOTS_PER_FRAME;
+        Ok(StreamBurst {
+            words,
+            valid_slots,
+            total_slots,
+            last_flags,
+            any_overflow,
+            seq_gaps,
+        })
     }
 }

@@ -2789,7 +2789,7 @@ mod tests {
             },
         )
         .expect("captured VCD should parse cleanly");
-        assert_eq!(loaded.duration_ps, 200_000);
+        assert_eq!(loaded.end_time_ps, 200_000);
 
         // 4. Live duration capture runs paced in real time (not an instant burst) and stays interactive.
         let timed_vcd = work_dir.join("out").join("timed_capture.vcd");
@@ -2841,7 +2841,7 @@ mod tests {
         )
         .expect("timed captured VCD should parse cleanly");
         assert_eq!(
-            loaded_timed.duration_ps,
+            loaded_timed.end_time_ps,
             timed_cap.cycles.saturating_mul(10_000)
         );
 

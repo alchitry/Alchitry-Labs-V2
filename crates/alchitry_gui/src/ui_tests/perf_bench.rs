@@ -117,7 +117,7 @@ fn synthetic_lucid_source(lines: usize) -> String {
 
 fn synthetic_waveform(signal_count: usize, transitions_per_signal: usize) -> Arc<LoadedWaveform> {
     let step_ps = 10_000u64;
-    let duration_ps = (transitions_per_signal as u64) * step_ps;
+    let end_time_ps = (transitions_per_signal as u64) * step_ps;
     let mut signals = Vec::with_capacity(signal_count);
 
     // Primary clock
@@ -140,9 +140,8 @@ fn synthetic_waveform(signal_count: usize, transitions_per_signal: usize) -> Arc
         signed: false,
         role: SignalRole::Clock,
         is_clock: true,
-        is_static: false,
         default_radix: ValueRadix::Binary,
-        transitions: clk_transitions,
+        transitions: clk_transitions.into(),
         children: Vec::new(),
     });
 
@@ -166,7 +165,7 @@ fn synthetic_waveform(signal_count: usize, transitions_per_signal: usize) -> Arc
                     } else {
                         (1u32 << bits) - 1
                     });
-                SignalValueKind::Bits(format!("{v:0width$b}", width = bits as usize))
+                SignalValueKind::from_u64(u64::from(v), bits)
             } else {
                 SignalValueKind::Bit(if (t + idx) % 3 == 0 {
                     BitState::One
@@ -193,19 +192,18 @@ fn synthetic_waveform(signal_count: usize, transitions_per_signal: usize) -> Arc
             signed: false,
             role,
             is_clock: false,
-            is_static: false,
             default_radix: if is_bus {
                 ValueRadix::Hex
             } else {
                 ValueRadix::Binary
             },
-            transitions,
+            transitions: transitions.into(),
             children: Vec::new(),
         });
     }
 
     Arc::new(LoadedWaveform::from_groups(
-        duration_ps,
+        end_time_ps,
         vec![WaveGroup {
             id: "ports".to_owned(),
             label: "Ports".to_owned(),
@@ -367,7 +365,7 @@ fn perf_bench_simulation_waveform_hover_pan_zoom(cx: &mut TestAppContext) {
                 message: None,
                 traceback: None,
                 location: None,
-                sim_time_ps: wave.duration_ps,
+                sim_time_ps: wave.end_time_ps,
                 wall_ms: 42,
                 waveform: None,
                 output: "PASS stress_waveform\n".to_owned(),
@@ -382,7 +380,7 @@ fn perf_bench_simulation_waveform_hover_pan_zoom(cx: &mut TestAppContext) {
                 sim.selected_test = Some(0);
                 sim.viewport.scope_filter = SignalScopeFilter::All;
                 sim.viewport.expanded_groups.insert("ports".to_owned());
-                sim.viewport.duration_ps = wave.duration_ps;
+                sim.viewport.end_time_ps = wave.end_time_ps;
                 sim.viewport.fit_to_duration();
             }
             let panel = shell.open_simulation_panel(window, cx);
@@ -395,7 +393,7 @@ fn perf_bench_simulation_waveform_hover_pan_zoom(cx: &mut TestAppContext) {
         let zoomed_out_hover = measure_frames(window, cx, 3, 40, |i, _, cx| {
             shell.update(cx, |shell, cx| {
                 shell.shared.simulation.borrow_mut().viewport.hover_ps =
-                    Some(((i as u64) * 500_000) % wave.duration_ps);
+                    Some(((i as u64) * 500_000) % wave.end_time_ps);
                 sim_panel.update(cx, |_, cx| cx.notify());
             });
         });
@@ -657,6 +655,256 @@ fn perf_bench_pin_planner_scroll(cx: &mut TestAppContext) {
             );
         });
         report_stats("pin_planner_scroll_and_hover", stats);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "performance benchmark; run explicitly with --release -- --ignored --nocapture"]
+fn perf_bench_simulation_waveform_huge_250k_and_analog(cx: &mut TestAppContext) {
+    let (_dir, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+    // 100 signals x 250,000 transitions = 25 million transitions total!
+    let wave = synthetic_waveform(100, 250_000);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let sim_panel = shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path.clone(), window, cx);
+            let mut entry = TestEntry::from_report(TestReport {
+                file: project_path.with_file_name("test_bench.py"),
+                name: "huge_250k_waveform".to_owned(),
+                kind: TestKind::Python,
+                status: TestStatus::Passed,
+                message: None,
+                traceback: None,
+                location: None,
+                sim_time_ps: wave.end_time_ps,
+                wall_ms: 120,
+                waveform: None,
+                output: "PASS huge_250k_waveform\n".to_owned(),
+                target_module: Some("alchitry_top".to_owned()),
+                ports: Vec::new(),
+                name_map: None,
+            });
+            entry.waveform = WaveformLoadState::Loaded(wave.clone());
+            {
+                let mut sim = shell.shared.simulation.borrow_mut();
+                sim.tests = vec![entry];
+                sim.selected_test = Some(0);
+                sim.viewport.scope_filter = SignalScopeFilter::All;
+                sim.viewport.expanded_groups.insert("ports".to_owned());
+                // Render 8 visible buses as analog traces to exercise O(1) hierarchical envelopes!
+                for idx in (1..24).step_by(3) {
+                    sim.viewport
+                        .radix_overrides
+                        .insert(format!("ports/sig_{idx:03}"), ValueRadix::Analog);
+                }
+                sim.viewport.end_time_ps = wave.end_time_ps;
+                sim.viewport.fit_to_duration();
+            }
+            let panel = shell.open_simulation_panel(window, cx);
+            panel.update(cx, |_, cx| cx.notify());
+            panel
+        });
+        window.render_frame(cx);
+
+        // 1. Zoomed OUT across 250,000 transitions/signal — pan + analog envelope rebuilds
+        let zoomed_out_pan = measure_frames(window, cx, 3, 40, |i, _, cx| {
+            shell.update(cx, |shell, cx| {
+                let mut sim = shell.shared.simulation.borrow_mut();
+                let start = (i as f64) * 5_000_000.0;
+                let span = (wave.end_time_ps as f64) * 0.75;
+                sim.viewport.view_start_ps = start;
+                sim.viewport.view_end_ps = start + span;
+                sim.viewport.hover_ps = Some((start + span * 0.5) as u64);
+                drop(sim);
+                sim_panel.update(cx, |_, cx| cx.notify());
+            });
+        });
+        report_stats(
+            "sim_waveform_100x250k_analog_zoomed_out_pan",
+            zoomed_out_pan,
+        );
+
+        // 2. Zoomed IN (~40 visible segments per row) — pan
+        shell.update(cx, |shell, cx| {
+            let mut sim = shell.shared.simulation.borrow_mut();
+            sim.viewport.view_start_ps = 1_000_000_000.0;
+            sim.viewport.view_end_ps = 1_000_400_000.0;
+            drop(sim);
+            sim_panel.update(cx, |_, cx| cx.notify());
+        });
+        window.render_frame(cx);
+
+        let zoomed_in_pan = measure_frames(window, cx, 3, 40, |i, _, cx| {
+            shell.update(cx, |shell, cx| {
+                let mut sim = shell.shared.simulation.borrow_mut();
+                let start = 1_000_000_000.0 + (i as f64) * 2_500.0;
+                sim.viewport.view_start_ps = start;
+                sim.viewport.view_end_ps = start + 400_000.0;
+                drop(sim);
+                sim_panel.update(cx, |_, cx| cx.notify());
+            });
+        });
+        report_stats("sim_waveform_100x250k_analog_zoomed_in_pan", zoomed_in_pan);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+#[ignore = "performance benchmark; run explicitly with --release -- --ignored --nocapture"]
+fn perf_bench_hardware_debugger_live_streaming_144fps(cx: &mut TestAppContext) {
+    use alchitry_interface::debugger::{CaptureState, CoreStatus};
+    use alchitry_waveform::StreamingWaveformBuilder;
+
+    use crate::panels::debugger::worker::{StreamTelemetry, StreamingFrame};
+
+    let (_dir, project_path) = project();
+    let (window_handle, shell) = workspace(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        shell.update(cx, |shell, cx| {
+            open_project_for_ui_test(shell, project_path, window, cx);
+        });
+        window.render_frame(cx);
+        fast_click(window, "hardware-debugger", cx);
+        fast_click(window, "dbg-tab-capture", cx);
+        let panel = shell.read(cx).hardware_debuggers[0].clone();
+
+        let names: Vec<String> = (0..16).map(|idx| format!("mod_a.bus_{idx:02}")).collect();
+        let specs: Vec<(&str, u32)> = names.iter().map(|s| (s.as_str(), 8)).collect();
+        let signals = manifest_signals_from_specs(&specs);
+        let manifest = DebugManifest {
+            schema_hash: 0x1234_5678,
+            board: "Au V2".to_owned(),
+            profile: ResolvedDebugProfile::Full,
+            transport: DebugTransportChoice::Jtag,
+            probe_width: 128,
+            capture_width: 128,
+            ram_width: 128,
+            ram_depth: 2048,
+            page_words: 16,
+            jtag_chain: 4,
+            clock_signal: "clk".to_owned(),
+            clock_freq_hz: Some(100_000_000),
+            signals,
+        };
+
+        let mut builder = panel.update(cx, |panel, cx| {
+            panel.state.load_manifest_preview(manifest);
+            panel.state.streaming_mode = true;
+            panel.live_follow = true;
+            for idx in 0..4 {
+                panel
+                    .expanded_capture_signals
+                    .insert(format!("mod_a.bus_{idx:02}"));
+            }
+            panel.state.toggle_signal_analog(4);
+            panel.state.toggle_signal_analog(5);
+            let builder = StreamingWaveformBuilder::new(
+                panel.state.build_hardware_signal_specs(),
+                panel.state.sample_period_ps(),
+                250_000,
+            );
+            cx.notify();
+            builder
+        });
+
+        // Pre-populate 100,000 streamed samples before measuring steady-state 144Hz streaming frames.
+        for cyc in 0..100_000u64 {
+            let words = [
+                (cyc.wrapping_mul(17) & 0xFFFF_FFFF) as u32,
+                (cyc.wrapping_mul(31) & 0xFFFF_FFFF) as u32,
+                (cyc.wrapping_mul(7) & 0xFFFF_FFFF) as u32,
+                (cyc & 0xFFFF_FFFF) as u32,
+            ];
+            builder.push_sample(cyc, &words);
+        }
+        let initial_wave = Arc::new(builder.snapshot(&[], None, Vec::new()));
+        panel.update(cx, |panel, cx| {
+            panel.apply_streaming_frame(
+                StreamingFrame {
+                    status: CoreStatus::streaming_snapshot(
+                        CaptureState::Streaming,
+                        false,
+                        100_000,
+                        0,
+                    ),
+                    waveform: initial_wave,
+                    cycle_mode: false,
+                    captured_samples: 100_000,
+                    dropped_cycles: 0,
+                    streaming_update: false,
+                    telemetry: Some(StreamTelemetry {
+                        bytes_per_sec: 450_000.0,
+                        max_bytes_per_sec: 703_125.0,
+                        utilization: 0.64,
+                        peak_utilization: 0.72,
+                        slot_fill: 0.64,
+                        total_words: 400_000,
+                        overflow_seen: false,
+                        dropping_now: false,
+                        dropped_cycles: 0,
+                        seq_gaps: 0,
+                        streaming: true,
+                    }),
+                },
+                cx,
+            );
+            // Zoom to a crisp oscilloscope timebase window (400 cycles = 4 us)
+            let end_ps = panel.waveform_viewport.borrow().end_time_ps as f64;
+            panel.waveform_viewport.borrow_mut().view_start_ps = end_ps - 4_000_000.0;
+            panel.waveform_viewport.borrow_mut().view_end_ps = end_ps;
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        // Pre-build 45 incremental frames off the UI thread (mirroring worker thread behavior).
+        let mut frames = Vec::with_capacity(45);
+        let mut next_cyc = 100_000u64;
+        for f in 0..45u64 {
+            for _ in 0..256u64 {
+                let words = [
+                    (next_cyc.wrapping_mul(17) & 0xFFFF_FFFF) as u32,
+                    (next_cyc.wrapping_mul(31) & 0xFFFF_FFFF) as u32,
+                    (next_cyc.wrapping_mul(7) & 0xFFFF_FFFF) as u32,
+                    (next_cyc & 0xFFFF_FFFF) as u32,
+                ];
+                builder.push_sample(next_cyc, &words);
+                next_cyc += 1;
+            }
+            frames.push(StreamingFrame {
+                status: CoreStatus::streaming_snapshot(CaptureState::Streaming, false, next_cyc, 0),
+                waveform: Arc::new(builder.snapshot(&[], None, Vec::new())),
+                cycle_mode: false,
+                captured_samples: next_cyc,
+                dropped_cycles: 0,
+                streaming_update: true,
+                telemetry: Some(StreamTelemetry {
+                    bytes_per_sec: 480_000.0 + (f as f64 * 1_000.0),
+                    max_bytes_per_sec: 703_125.0,
+                    utilization: (0.68 + (f as f32 * 0.002)).min(0.99),
+                    peak_utilization: 0.77,
+                    slot_fill: 0.70,
+                    total_words: (next_cyc * 4),
+                    overflow_seen: false,
+                    dropping_now: false,
+                    dropped_cycles: 0,
+                    seq_gaps: 0,
+                    streaming: true,
+                }),
+            });
+        }
+
+        let mut frame_iter = frames.into_iter();
+        let stats = measure_frames(window, cx, 3, 40, |_, _, cx| {
+            if let Some(frame) = frame_iter.next() {
+                panel.update(cx, |panel, cx| {
+                    panel.apply_streaming_frame(frame, cx);
+                });
+            }
+        });
+        report_stats("hw_debugger_live_stream_100k_16x8b_4exp_2analog", stats);
     })
     .unwrap();
 }

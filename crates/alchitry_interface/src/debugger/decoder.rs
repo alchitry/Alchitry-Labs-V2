@@ -1469,6 +1469,7 @@ enum StreamingDecoderState {
 /// transition memory bounded via a rolling window.
 pub struct StreamingCaptureDecoder {
     state: StreamingDecoderState,
+    drained_incremental: bool,
 }
 
 impl StreamingCaptureDecoder {
@@ -1541,7 +1542,10 @@ impl StreamingCaptureDecoder {
             }
         };
 
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            drained_incremental: false,
+        })
     }
 
     /// Feeds newly received 32-bit transport stream words into the incremental decoder.
@@ -1681,9 +1685,74 @@ impl StreamingCaptureDecoder {
         }
     }
 
+    /// Drains newly committed sparse samples since the previous drain into `out`
+    /// without cloning history, keeping the latest sample state intact for RLE
+    /// deduplication. Returns the latest committed cycle index (including any
+    /// O(1) RLE repeat advance) if at least one sample has been committed.
+    ///
+    /// **Note:** Mutually exclusive with [`Self::snapshot`], which expects the
+    /// full committed history to remain inside the decoder's internal buffer.
+    pub fn drain_incremental(&mut self, out: &mut Vec<DecodedSample>) -> Option<u64> {
+        self.drained_incremental = true;
+        let buf = match &mut self.state {
+            StreamingDecoderState::SimpleRaw { buf, .. }
+            | StreamingDecoderState::FullRaw { buf, .. }
+            | StreamingDecoderState::FullPaged { buf, .. } => buf,
+            StreamingDecoderState::Balanced(dec) => &mut dec.buf,
+        };
+        out.extend(buf.samples.drain(..));
+        buf.last_sample.as_ref().map(|s| s.cycle)
+    }
+
+    /// Peeks any in-progress partial page in `Full` paged mode without mutating
+    /// committed decoder state, returning `(partial_samples, latest_partial_cycle)`.
+    pub fn peek_partial_page(&self) -> (Vec<DecodedSample>, Option<u64>) {
+        let StreamingDecoderState::FullPaged {
+            probe_width,
+            active_indices,
+            k,
+            active_bytes,
+            bits,
+            cycle,
+            prev,
+            buf,
+            ..
+        } = &self.state
+        else {
+            return (Vec::new(), None);
+        };
+        if !Self::full_paged_has_peekable_partial(bits, *k) {
+            return (Vec::new(), None);
+        }
+        let mut tail_buf = SparseSampleBuffer::new(None);
+        tail_buf.last_sample = buf.last_sample.clone();
+        let mut peek_cycle = *cycle;
+        let mut peek_prev = prev.clone();
+        let mut reader = bits.reader(bits.available_bits());
+        decode_full_page_sparse(
+            *probe_width,
+            active_indices,
+            *k,
+            *active_bytes,
+            &mut reader,
+            &mut peek_cycle,
+            &mut peek_prev,
+            &mut tail_buf,
+        );
+        let latest = tail_buf.last_sample.as_ref().map(|s| s.cycle);
+        (tail_buf.samples.into_iter().collect(), latest)
+    }
+
     /// Produces a sparse [`DecodedCapture`] snapshot for UI rendering without
     /// consuming any partially received packet or page bytes.
+    ///
+    /// **Note:** Mutually exclusive with [`Self::drain_incremental`]; once samples
+    /// have been drained incrementally, the decoder no longer retains prior history.
     pub fn snapshot(&self, status: &CoreStatus) -> DecodedCapture {
+        debug_assert!(
+            !self.drained_incremental,
+            "StreamingCaptureDecoder::snapshot() must not be called after drain_incremental()"
+        );
         match &self.state {
             StreamingDecoderState::SimpleRaw {
                 probe_width, buf, ..
