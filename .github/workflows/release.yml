@@ -158,9 +158,9 @@ jobs:
           sudo apt-get install -y cmake pkg-config gcc g++ clang libfontconfig-dev libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libasound2-dev libudev-dev libvulkan1 vulkan-validationlayers
       - name: Build and stage release binaries
         env:
-          ALCHITRY_APTABASE_KEY: ${{ secrets.ALCHITRY_APTABASE_KEY }}
-          ALCHITRY_APTABASE_HOST: ${{ secrets.ALCHITRY_APTABASE_HOST }}
-          ALCHITRY_SENTRY_DSN: ${{ secrets.ALCHITRY_SENTRY_DSN }}
+          ALCHITRY_APTABASE_KEY: ${{ secrets.ALCHITRY_APTABASE_KEY || vars.ALCHITRY_APTABASE_KEY }}
+          ALCHITRY_APTABASE_HOST: ${{ secrets.ALCHITRY_APTABASE_HOST || vars.ALCHITRY_APTABASE_HOST }}
+          ALCHITRY_SENTRY_DSN: ${{ secrets.ALCHITRY_SENTRY_DSN || vars.ALCHITRY_SENTRY_DSN }}
           ALCHITRY_RELEASE_CHANNEL: ${{ inputs.channel || 'beta' }}
           ALCHITRY_APP_VERSION: ${{ inputs.version || '' }}
           ALCHITRY_BUILD_DATE: ${{ inputs.build_date || '' }}
@@ -186,7 +186,6 @@ jobs:
       channel: ${{ steps.config.outputs.channel }}
       action: ${{ steps.config.outputs.action }}
       version: ${{ steps.config.outputs.version }}
-      repo: ${{ steps.config.outputs.repo }}
     steps:
       - uses: actions/checkout@v7
 
@@ -238,17 +237,14 @@ jobs:
             stable)
               CONFIG_FILE="stable.conf"
               LOCAL_CONF="conveyor-local.conf"
-              TARGET_REPO="alchitry/Alchitry-Labs-V2"
               ;;
             beta)
               CONFIG_FILE="beta.conf"
               LOCAL_CONF="conveyor-local-beta.conf"
-              TARGET_REPO="alchitry/Alchitry-Labs-V2-Beta"
               ;;
             nightly)
               CONFIG_FILE="nightly.conf"
               LOCAL_CONF="conveyor-local-nightly.conf"
-              TARGET_REPO="alchitry/Alchitry-Labs-V2-Nightly"
               if [ "$INPUT_ACTION" = "publish" ]; then
                 echo "Error: nightly channel only supports 'site' and 'copied-site' (never Microsoft Store or VS Code registries)." >&2
                 exit 1
@@ -286,10 +282,9 @@ jobs:
           echo "action=$INPUT_ACTION" >> "$GITHUB_OUTPUT"
           echo "config_file=$CONFIG_FILE" >> "$GITHUB_OUTPUT"
           echo "local_conf=$LOCAL_CONF" >> "$GITHUB_OUTPUT"
-          echo "repo=$TARGET_REPO" >> "$GITHUB_OUTPUT"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "command=$COMMAND" >> "$GITHUB_OUTPUT"
-          echo "Packaging channel=$INPUT_CHANNEL action=$INPUT_ACTION version=$VERSION vscode_version=$VSCODE_VERSION config=$CONFIG_FILE repo=$TARGET_REPO"
+          echo "Packaging channel=$INPUT_CHANNEL action=$INPUT_ACTION version=$VERSION vscode_version=$VSCODE_VERSION config=$CONFIG_FILE"
 
       - name: Write optional Conveyor signing and store config
         id: secrets
@@ -307,16 +302,16 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID || vars.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID || vars.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID || vars.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
-          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
-          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
-          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID }}
-          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME || vars.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER || vars.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME || vars.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID || vars.MS_STORE_STORE_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID || vars.MS_STORE_CLIENT_ID }}
           MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
-          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID || vars.MS_STORE_TENANT_ID }}
         run: |
           if [ -z "$CONVEYOR_SIGNING_KEY" ]; then
             echo "Missing required secret: CONVEYOR_SIGNING_KEY" >&2
@@ -497,16 +492,16 @@ jobs:
           CONVEYOR_SIGNING_KEY: ${{ secrets.CONVEYOR_SIGNING_KEY }}
           CONVEYOR_PASSPHRASE: ${{ secrets.CONVEYOR_PASSPHRASE }}
           CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID || vars.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
-          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
-          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
-          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID }}
-          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME || vars.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER || vars.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME || vars.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID || vars.MS_STORE_STORE_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID || vars.MS_STORE_CLIENT_ID }}
           MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
-          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID || vars.MS_STORE_TENANT_ID }}
         run: |
           PASS_ARGS=()
           if [ -n "$CONVEYOR_PASSPHRASE" ]; then
@@ -534,16 +529,16 @@ jobs:
           CONVEYOR_SIGNING_KEY: ${{ secrets.CONVEYOR_SIGNING_KEY }}
           CONVEYOR_PASSPHRASE: ${{ secrets.CONVEYOR_PASSPHRASE }}
           CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID || vars.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
-          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
-          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
-          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID }}
-          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME || vars.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER || vars.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME || vars.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID || vars.MS_STORE_STORE_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID || vars.MS_STORE_CLIENT_ID }}
           MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
-          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID || vars.MS_STORE_TENANT_ID }}
         run: |
           SITE_DIR="output"
           if [ "${{ steps.config.outputs.action }}" != "site" ]; then
@@ -582,16 +577,16 @@ jobs:
           CONVEYOR_SIGNING_KEY: ${{ secrets.CONVEYOR_SIGNING_KEY }}
           CONVEYOR_PASSPHRASE: ${{ secrets.CONVEYOR_PASSPHRASE }}
           CONVEYOR_GITHUB_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_ID: ${{ secrets.APPLE_ID || vars.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID || vars.APPLE_TEAM_ID }}
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
-          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME }}
-          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER }}
-          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME }}
-          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID }}
-          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID }}
+          MS_STORE_IDENTITY_NAME: ${{ secrets.MS_STORE_IDENTITY_NAME || vars.MS_STORE_IDENTITY_NAME }}
+          MS_STORE_PUBLISHER: ${{ secrets.MS_STORE_PUBLISHER || vars.MS_STORE_PUBLISHER }}
+          MS_STORE_PUBLISHER_DISPLAY_NAME: ${{ secrets.MS_STORE_PUBLISHER_DISPLAY_NAME || vars.MS_STORE_PUBLISHER_DISPLAY_NAME }}
+          MS_STORE_STORE_ID: ${{ secrets.MS_STORE_STORE_ID || vars.MS_STORE_STORE_ID }}
+          MS_STORE_CLIENT_ID: ${{ secrets.MS_STORE_CLIENT_ID || vars.MS_STORE_CLIENT_ID }}
           MS_STORE_CLIENT_SECRET: ${{ secrets.MS_STORE_CLIENT_SECRET }}
-          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID }}
+          MS_STORE_TENANT_ID: ${{ secrets.MS_STORE_TENANT_ID || vars.MS_STORE_TENANT_ID }}
         run: |
           PASS_ARGS=()
           if [ -n "$CONVEYOR_PASSPHRASE" ]; then
@@ -636,8 +631,8 @@ jobs:
           CHANNEL: ${{ needs.package.outputs.channel }}
           VERSION: ${{ needs.package.outputs.version }}
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          AUR_GIT_NAME: ${{ secrets.AUR_GIT_NAME || 'Alchitry Release Bot' }}
-          AUR_GIT_EMAIL: ${{ secrets.AUR_GIT_EMAIL || 'support@alchitry.com' }}
+          AUR_GIT_NAME: ${{ secrets.AUR_GIT_NAME || vars.AUR_GIT_NAME || 'Alchitry Release Bot' }}
+          AUR_GIT_EMAIL: ${{ secrets.AUR_GIT_EMAIL || vars.AUR_GIT_EMAIL || 'support@alchitry.com' }}
         run: |
           if [ -z "$AUR_SSH_PRIVATE_KEY" ]; then
             echo "::notice::AUR_SSH_PRIVATE_KEY is not configured; skipping automated AUR update. Run 'cargo xtask update-aur' locally instead."
@@ -797,9 +792,25 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.CONVEYOR_GITHUB_TOKEN || secrets.GITHUB_TOKEN }}
-          TARGET_REPO: ${{ needs.package.outputs.repo }}
+          CHANNEL: ${{ needs.package.outputs.channel }}
           VERSION: ${{ needs.package.outputs.version }}
         run: |
+          case "$CHANNEL" in
+            stable)
+              TARGET_REPO="alchitry/Alchitry-Labs-V2"
+              ;;
+            beta)
+              TARGET_REPO="alchitry/Alchitry-Labs-V2-Beta"
+              ;;
+            nightly)
+              TARGET_REPO="alchitry/Alchitry-Labs-V2-Nightly"
+              ;;
+            *)
+              echo "Error: unsupported release channel '$CHANNEL'" >&2
+              exit 1
+              ;;
+          esac
+
           gh release upload "$VERSION" dist/vscode/*.vsix \
             --repo "$TARGET_REPO" \
             --clobber
