@@ -13,7 +13,10 @@ use std::{sync::Arc, time::Instant};
 
 use alchitry_boards::{Board, ConverterVersion};
 use alchitry_interface::debugger::{DecodedCapture, DecodedSample};
-use alchitry_project::{DebugManifest, DebugTransportChoice, ResolvedDebugProfile};
+use alchitry_project::{
+    CAP_FLEX_BYTE, CAP_RLE_BYTE_STREAM, CAP_RLE_DELTA, DebugManifest, DebugRleMode,
+    DebugTransportChoice, FlexibleBufferMode,
+};
 use alchitry_sim::{
     BoardBinding, BoardSnapshot, IoBinding, IoSnapshot, TestKind, TestReport, TestStatus,
 };
@@ -504,13 +507,16 @@ fn perf_bench_hardware_debugger_capture_hover_pan(cx: &mut TestAppContext) {
         let manifest = DebugManifest {
             schema_hash: 0x1234_5678,
             board: "Au V2".to_owned(),
-            profile: ResolvedDebugProfile::Full,
+            flex_buffer: FlexibleBufferMode::ByteExact,
+            rle_mode: DebugRleMode::Byte,
             transport: DebugTransportChoice::Jtag,
             probe_width: 128,
             capture_width: 128,
-            ram_width: 128,
+            trigger_width: 128,
+            ram_width: 160,
             ram_depth: 2048,
             page_words: 16,
+            capabilities: CAP_FLEX_BYTE | CAP_RLE_BYTE_STREAM | CAP_RLE_DELTA,
             jtag_chain: 4,
             clock_signal: "clk".to_owned(),
             clock_freq_hz: Some(100_000_000),
@@ -531,6 +537,7 @@ fn perf_bench_hardware_debugger_capture_hover_pan(cx: &mut TestAppContext) {
             wrapped: false,
             total_samples: 2048,
             dropped_cycles: 0,
+            overflow_gaps: Vec::new(),
         };
 
         panel.update(cx, |panel, cx| {
@@ -777,13 +784,16 @@ fn perf_bench_hardware_debugger_live_streaming_144fps(cx: &mut TestAppContext) {
         let manifest = DebugManifest {
             schema_hash: 0x1234_5678,
             board: "Au V2".to_owned(),
-            profile: ResolvedDebugProfile::Full,
+            flex_buffer: FlexibleBufferMode::ByteExact,
+            rle_mode: DebugRleMode::Byte,
             transport: DebugTransportChoice::Jtag,
             probe_width: 128,
             capture_width: 128,
-            ram_width: 128,
+            trigger_width: 128,
+            ram_width: 160,
             ram_depth: 2048,
             page_words: 16,
+            capabilities: CAP_FLEX_BYTE | CAP_RLE_BYTE_STREAM | CAP_RLE_DELTA,
             jtag_chain: 4,
             clock_signal: "clk".to_owned(),
             clock_freq_hz: Some(100_000_000),

@@ -16,9 +16,9 @@ use gpui_kit::{component::ActiveTheme, *};
 use crate::ui::waveform_graph::{
     DragPanInteraction, WaveformClickCallback, WaveformOverlayColors, WaveformOverlayMarker,
     WaveformOverlaySpec, WaveformPointerHandlers, normalize_y, paint_delta_span_band,
-    paint_time_ruler, paint_waveform_canvas_chrome, paint_waveform_overlays,
-    paint_waveform_row_backdrop, pick_tick_step_ps, register_waveform_pointer_handlers,
-    shape_cached_label, visible_row_range,
+    paint_overflow_gap_backgrounds, paint_time_ruler, paint_waveform_canvas_chrome,
+    paint_waveform_overlays, paint_waveform_row_backdrop, pick_tick_step_ps,
+    register_waveform_pointer_handlers, shape_cached_label, visible_row_range,
 };
 
 const MAX_CACHED_WAVEFORM_ROWS: usize = 256;
@@ -445,6 +445,15 @@ impl Element for WaveformCanvas {
                     );
                 }
 
+                // 3b. Dropped overflow region background shading (behind signal traces)
+                paint_overflow_gap_backgrounds(
+                    body_bounds,
+                    &self.wave.overflow_gaps,
+                    |t| viewport.time_to_x(t, width_px),
+                    theme.danger,
+                    window,
+                );
+
                 // 4. Signal traces
                 for (row_idx, row) in self
                     .rows
@@ -497,7 +506,7 @@ impl Element for WaveformCanvas {
             },
         );
 
-        // 5. Full-height overlays (overflow gaps, trigger marker, failure marker, hover crosshair, ref cursor B, primary cursor A)
+        // 5. Full-height overlays (overflow gap edges/badges, trigger marker, failure marker, hover crosshair, ref cursor B, primary cursor A)
         let extra_marker = self
             .failure_time_ps
             .filter(|&fail_ps| fail_ps > 0)
@@ -822,7 +831,6 @@ fn paint_loading_row_placeholder(
         );
     }
 }
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_signal_row_with_palette(
     row_bounds: Bounds<Pixels>,

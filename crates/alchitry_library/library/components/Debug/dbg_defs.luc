@@ -1,6 +1,7 @@
 /**
     "name": "Debugger Definitions"
-    "description": "Shared protocol constants, register map, and bus structs for the Alchitry in-chip hardware debugger."
+    "description": "Shared protocol v2 constants, register map, and transport-agnostic core bus structs for the Alchitry in-chip hardware debugger."
+    "internal": true
 **/
 /******************************************************************************
 
@@ -29,23 +30,20 @@
 ******************************************************************************/
 
 global DbgDefs {
-    // Discovery magic ("ADB") + protocol version 1
-    const MAGIC_VER = 32h41444201
+    // Discovery magic ("ADB") + protocol version 2
+    const MAGIC_VER = 32h41444202
 
-    // Core profile identifiers
-    const PROFILE_SIMPLE   = 8h01
-    const PROFILE_BALANCED = 8h02
-    const PROFILE_FULL     = 8h03
-
-    // Capability bitmask flags
-    const CAP_COMPACTOR     = 32h00000001
-    const CAP_POW2_PACK     = 32h00000002
-    const CAP_BIT_EXACT     = 32h00000004
-    const CAP_WORD_RLE      = 32h00000008
-    const CAP_BITSTREAM_RLE = 32h00000010
-    const CAP_ADV_TRIGGER   = 32h00000020
-    const CAP_STREAMING     = 32h00000040
-    const CAP_PRETRIGGER    = 32h00000080
+    // Orthogonal capability bitmask flags
+    const CAP_FLEX_POW2       = 32h00000001 // compactor + power-of-2 lane packing
+    const CAP_FLEX_BYTE       = 32h00000002 // compactor + sub-byte pow2 + byte-exact packing
+    const CAP_RLE_WORD        = 32h00000004 // word-aligned RLE + readout coalescer
+    const CAP_RLE_BYTE_STREAM = 32h00000008 // byte-aligned stream RLE (1B short / 4B long)
+    const CAP_RLE_DELTA       = 32h00000010 // sparse-byte delta enabled inside byte stream
+    const CAP_STREAMING       = 32h00000020 // continuous elastic FIFO streaming
+    const CAP_PRETRIGGER      = 32h00000040 // circular pre/post-trigger capture
+    const CAP_INLINE_TRIG     = 32h00000080 // inline trigger marker embedded in stream
+    const CAP_DECIMATION      = 32h00000100 // 24-bit sample decimation divider
+    const CAP_HOLDOFF         = 32h00000200 // 16-bit trigger match-skip holdoff
 
     // Capture FSM states
     const STATE_IDLE         = 3d0
@@ -78,7 +76,10 @@ global DbgDefs {
     const REG_SAMPLE_CNT_LO = 8h30
     const REG_SAMPLE_CNT_HI = 8h34
     const REG_TRIG_POS_LO   = 8h38
-    const REG_DROPPED_TOTAL = 8h3C
+    const REG_DROPPED_TOTAL = 8h3C // saturating total dropped raw sample cycles in streaming mode
+    const REG_GAP_INFO      = 8h40 // [15:0]=pending gap pairs, [16]=front_valid, [17]=stream_paused
+    const REG_GAP_DELTA     = 8h44 // accepted raw samples since previous gap/checkpoint
+    const REG_GAP_LEN       = 8h48 // dropped raw sample cycles in gap (reading pops front pair)
 
     // Transport command opcodes (command byte [7:6])
     const OP_STATUS    = 2b00
@@ -86,8 +87,18 @@ global DbgDefs {
     const OP_REG_WRITE = 2b10
     const OP_EXT       = 2b11
 
-    // Micro-frame trailer sync byte
+    // Micro-frame sync byte (lockstep JTAG/SPI transports)
     const STREAM_SYNC_BYTE = 8h5A
+
+    // Inline trigger marker for word-RLE coalescer (RLE_LONG count == 0)
+    const WORD_RLE_TRIG_MARKER = 32h80000000
+
+    // Byte-aligned RLE/delta stream opcodes
+    const BYTE_TOK_FULL          = 8hD0 // 0xD0 + active_bytes
+    const BYTE_TOK_KEYFRAME      = 8hE0 // 0xE0 + active_bytes (emits sample)
+    const BYTE_TOK_TRIG          = 8hE1 // 0xE1 (1-byte inline trigger marker)
+    const BYTE_TOK_KEYFRAME_PREV = 8hE2 // 0xE2 + prev_sample (restores baseline, 0 cycles)
+    const BYTE_TOK_PAD           = 8hFF // 0xFF (1-byte NOP / page-tail pad)
 
     // Transport-agnostic core bus interfaces
     struct reg_req {
@@ -103,14 +114,13 @@ global DbgDefs {
     }
 
     struct cfg_shift {
-        en,         // 1-cycle strobe per shifted config bit
-        data        // serial config bit
+        en,         // 1-cycle strobe per shifted config byte
+        data[8]     // byte to right-shift into config chain
     }
 
     struct stream_out {
         valid,      // 1 when data holds a valid 32-bit readout word
         data[32],   // 32-bit readout word
-        avail[16],  // available 32-bit readout words (clamped to 16 bits)
         flags[4]    // [2:0] = fsm_state, [3] = overflow_seen
     }
 }

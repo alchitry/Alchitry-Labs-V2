@@ -18,9 +18,10 @@ use crate::{
         state::WaveformViewport,
     },
     ui::waveform_graph::{
-        DragPanInteraction, WaveformOverlaySpec, paint_delta_span_band, paint_time_ruler,
-        paint_waveform_canvas_chrome, paint_waveform_overlays, paint_waveform_row_backdrop,
-        pick_nice_step, shape_cached_label, visible_row_range,
+        DragPanInteraction, WaveformOverlaySpec, paint_delta_span_band,
+        paint_overflow_gap_backgrounds, paint_time_ruler, paint_waveform_canvas_chrome,
+        paint_waveform_overlays, paint_waveform_row_backdrop, pick_nice_step, shape_cached_label,
+        visible_row_range,
     },
 };
 
@@ -223,6 +224,17 @@ impl Element for DebuggerWaveformCanvas {
                     );
                 }
 
+                // 2b. Dropped overflow region background shading (behind signal traces)
+                if let Some(wave) = &self.wave {
+                    paint_overflow_gap_backgrounds(
+                        body_bounds,
+                        &wave.overflow_gaps,
+                        |t| viewport.time_to_x(t, width_px),
+                        theme.danger,
+                        window,
+                    );
+                }
+
                 // 3. Signal traces (or masked-off notice)
                 if self.wave.is_some() {
                     for (row_idx, row) in self
@@ -296,7 +308,7 @@ impl Element for DebuggerWaveformCanvas {
             },
         );
 
-        // 4. Full-height overlays (overflow gaps, trigger marker, hover, ref cursor, primary cursor)
+        // 4. Full-height overlays (overflow gap edges/badges, trigger marker, hover, ref cursor, primary cursor)
         if let Some(wave) = &self.wave {
             let cycle_mode = self.cycle_mode;
             paint_waveform_overlays(

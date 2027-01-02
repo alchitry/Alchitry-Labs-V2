@@ -5,7 +5,7 @@ use crate::{
     loader::group_is_empty,
     signal::{
         HardwareSignalSpec, LoadedWaveform, OverflowGap, SignalRole, WaveGroup, WaveSignal,
-        extract_hardware_signal_value,
+        extract_hardware_signal_value, unknown_signal_value,
     },
     summary::TRANSITION_BLOCK_SIZE,
     transitions::WaveTransitions,
@@ -161,6 +161,11 @@ impl StreamingWaveformBuilder {
     }
 
     #[inline]
+    pub fn origin_cycle(&self) -> Option<u64> {
+        self.origin_cycle
+    }
+
+    #[inline]
     pub fn cycle_span(&self) -> u64 {
         match (self.origin_cycle, self.last_cycle) {
             (Some(first), Some(last)) => last.saturating_sub(first).saturating_add(1),
@@ -179,6 +184,29 @@ impl StreamingWaveformBuilder {
         for track in &mut self.tracks {
             let value = extract_hardware_signal_value(words, track.spec.lsb, track.spec.width);
             track.push_value(time_ps, value, cap);
+        }
+    }
+
+    /// Injects an unknown (`X`) interval across `[start_cycle, end_cycle)` on all active tracks
+    /// so dropped streaming regions render cleanly as unknown and resumed samples exit `X`
+    /// even when their value matches the pre-drop state.
+    pub fn push_unknown_gap(&mut self, start_cycle: u64, end_cycle: u64) {
+        if end_cycle <= start_cycle {
+            return;
+        }
+        let origin = *self.origin_cycle.get_or_insert(start_cycle);
+        let end_inclusive = end_cycle.saturating_sub(1);
+        self.last_cycle = Some(
+            self.last_cycle
+                .map_or(end_inclusive, |prev| prev.max(end_inclusive)),
+        );
+        let start_time_ps = start_cycle
+            .saturating_sub(origin)
+            .saturating_mul(self.clock_period_ps);
+        let cap = self.max_transitions_per_signal;
+        for track in &mut self.tracks {
+            let x_val = unknown_signal_value(track.spec.width);
+            track.push_value(start_time_ps, x_val, cap);
         }
     }
 
@@ -220,10 +248,16 @@ impl StreamingWaveformBuilder {
         if let Some(end_c) = pending_end_cycle {
             last_cycle = last_cycle.max(end_c);
         }
+        let max_gap_end = overflow_gaps
+            .iter()
+            .map(|g| g.end_time_ps)
+            .max()
+            .unwrap_or(0);
         let cycle_span = last_cycle.saturating_sub(origin_cycle);
         let end_time_ps = cycle_span
             .saturating_add(1)
             .saturating_mul(period)
+            .max(max_gap_end)
             .max(period);
 
         let mut start_time_ps = 0u64;
@@ -255,6 +289,28 @@ impl StreamingWaveformBuilder {
             });
         }
         start_time_ps = start_time_ps.min(end_time_ps.saturating_sub(period));
+
+        let overflow_gaps = if start_time_ps > 0 {
+            overflow_gaps
+                .into_iter()
+                .filter_map(|mut gap| {
+                    if gap.end_time_ps <= start_time_ps {
+                        return None;
+                    }
+                    if gap.start_time_ps < start_time_ps {
+                        gap.start_time_ps = start_time_ps;
+                        gap.dropped_cycles = gap
+                            .end_time_ps
+                            .saturating_sub(gap.start_time_ps)
+                            .div_ceil(period)
+                            .max(1);
+                    }
+                    Some(gap)
+                })
+                .collect()
+        } else {
+            overflow_gaps
+        };
 
         let rising_edges = if !any_evicted && cycle_span <= 65_535 {
             (0..=cycle_span).map(|c| c.saturating_mul(period)).collect()

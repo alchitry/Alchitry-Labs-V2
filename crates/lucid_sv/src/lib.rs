@@ -10,8 +10,8 @@ use alchitry_diagnostics::Diagnostic;
 use serde::{Deserialize, Serialize};
 
 pub use debug_instrument::{
-    DebugInstrumentSpec, InstrumentProfile, InstrumentTransport, InstrumentedResult, TappedSignal,
-    generate_vivado_debugger_xdc, instrument_translation,
+    DebugInstrumentSpec, InstrumentFlexBuffer, InstrumentRleMode, InstrumentTransport,
+    InstrumentedResult, TappedSignal, generate_vivado_debugger_xdc,
 };
 pub use lucid_calyx::{Bottleneck, BottleneckKind, ScheduleKind, ScheduleReport, TargetFamily};
 pub use monomorphize::{ExternalLucidInstance, ExternalSvCall, external_sv_instantiations};

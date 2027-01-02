@@ -1,25 +1,25 @@
-//! Wire protocol constants, register map, trigger encoding, and micro-frame parsing
-//! for the Alchitry in-chip hardware debugger (`Debug/dbg_defs.luc`).
+//! Protocol v2 constants, register map, byte-aligned config packing, and
+//! 64-byte micro-frame parsing for the Alchitry in-chip hardware debugger
+//! (`Debug/dbg_defs.luc`).
 
 use crate::error::{InterfaceError, Result};
 
-pub const MAGIC_VER: u32 = 0x4144_4201; // "ADB" + version 1
+pub const MAGIC_VER: u32 = 0x4144_4202; // "ADB" + protocol version 2
 pub const MAGIC_MASK: u32 = 0xFFFF_FF00;
 pub const MAGIC_PREFIX: u32 = 0x4144_4200;
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
-pub const PROFILE_SIMPLE: u8 = 0x01;
-pub const PROFILE_BALANCED: u8 = 0x02;
-pub const PROFILE_FULL: u8 = 0x03;
-
-pub const CAP_COMPACTOR: u32 = 1 << 0;
-pub const CAP_POW2_PACK: u32 = 1 << 1;
-pub const CAP_BIT_EXACT: u32 = 1 << 2;
-pub const CAP_WORD_RLE: u32 = 1 << 3;
-pub const CAP_BITSTREAM_RLE: u32 = 1 << 4;
-pub const CAP_ADV_TRIGGER: u32 = 1 << 5;
-pub const CAP_STREAMING: u32 = 1 << 6;
-pub const CAP_PRETRIGGER: u32 = 1 << 7;
+/// Orthogonal capability bitmask flags (must match `Debug/dbg_defs.luc`).
+pub const CAP_FLEX_POW2: u32 = 1 << 0;
+pub const CAP_FLEX_BYTE: u32 = 1 << 1;
+pub const CAP_RLE_WORD: u32 = 1 << 2;
+pub const CAP_RLE_BYTE_STREAM: u32 = 1 << 3;
+pub const CAP_RLE_DELTA: u32 = 1 << 4;
+pub const CAP_STREAMING: u32 = 1 << 5;
+pub const CAP_PRETRIGGER: u32 = 1 << 6;
+pub const CAP_INLINE_TRIG: u32 = 1 << 7;
+pub const CAP_DECIMATION: u32 = 1 << 8;
+pub const CAP_HOLDOFF: u32 = 1 << 9;
 
 pub const REG_MAGIC_VER: u8 = 0x00;
 pub const REG_SCHEMA_LO: u8 = 0x04;
@@ -37,13 +37,27 @@ pub const REG_SAMPLE_CNT_LO: u8 = 0x30;
 pub const REG_SAMPLE_CNT_HI: u8 = 0x34;
 pub const REG_TRIG_POS_LO: u8 = 0x38;
 pub const REG_DROPPED_TOTAL: u8 = 0x3C;
+pub const REG_GAP_INFO: u8 = 0x40;
+pub const REG_GAP_DELTA: u8 = 0x44;
+pub const REG_GAP_LEN: u8 = 0x48;
+
+/// One raw streaming overflow gap record popped from `dbg_mem_ctrl`'s gap queue.
+///
+/// `accepted_delta` is the exact number of raw pre-packing/pre-RLE capture samples accepted
+/// into the pipeline since the previous gap record (or stream start), and `dropped_cycles`
+/// is the exact number of raw capture sample ticks dropped while paused (`0` for a 32-bit
+/// accepted-sample rollover checkpoint).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawGapRecord {
+    pub accepted_delta: u32,
+    pub dropped_cycles: u32,
+}
 
 pub const CTRL_ARM: u32 = 1 << 0;
 pub const CTRL_FORCE_TRIGGER: u32 = 1 << 1;
 pub const CTRL_STOP: u32 = 1 << 2;
 pub const CTRL_STREAM_MODE: u32 = 1 << 3;
 pub const CTRL_RLE_ENABLE: u32 = 1 << 4;
-pub const CTRL_RAW_BYPASS: u32 = 1 << 5;
 
 pub const OP_STATUS: u8 = 0x00;
 pub const OP_STATUS_FLUSH: u8 = 0x20;
@@ -57,24 +71,15 @@ pub const STREAM_SYNC_BYTE: u8 = 0x5A;
 pub const MICRO_FRAME_BYTES: usize = 64;
 pub const SLOTS_PER_FRAME: usize = 15;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DebugProfile {
-    Simple,
-    Balanced,
-    Full,
-    Unknown(u8),
-}
+/// Inline trigger marker emitted by `dbg_rle_coalescer` (`RLE_LONG` with count == 0).
+pub const WORD_RLE_TRIG_MARKER: u32 = 0x8000_0000;
 
-impl From<u8> for DebugProfile {
-    fn from(value: u8) -> Self {
-        match value {
-            PROFILE_SIMPLE => Self::Simple,
-            PROFILE_BALANCED => Self::Balanced,
-            PROFILE_FULL => Self::Full,
-            other => Self::Unknown(other),
-        }
-    }
-}
+/// Byte-aligned RLE/delta stream opcodes (`dbg_delta_rle` + `dbg_byte_packer`).
+pub const BYTE_TOK_FULL: u8 = 0xD0;
+pub const BYTE_TOK_KEYFRAME: u8 = 0xE0;
+pub const BYTE_TOK_TRIG: u8 = 0xE1;
+pub const BYTE_TOK_KEYFRAME_PREV: u8 = 0xE2;
+pub const BYTE_TOK_PAD: u8 = 0xFF;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureState {
@@ -116,14 +121,14 @@ impl TriggerRule {
     }
 }
 
-/// Static Discovery ROM metadata reported by a synthesized debugger core.
+/// Static Discovery ROM metadata reported by a synthesized v2 debugger core.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoreInfo {
     pub protocol_version: u8,
     pub schema_hash: u64,
-    pub profile: DebugProfile,
     pub probe_width: u16,
     pub capture_width: u16,
+    pub trigger_width: u16,
     pub ram_width: u8,
     pub ram_depth: u16,
     pub page_words: u8,
@@ -138,6 +143,49 @@ impl CoreInfo {
     pub fn has_cap(&self, cap: u32) -> bool {
         (self.capabilities & cap) != 0
     }
+
+    pub fn has_compactor(&self) -> bool {
+        self.has_cap(CAP_FLEX_POW2) || self.has_cap(CAP_FLEX_BYTE)
+    }
+
+    pub fn has_rle(&self) -> bool {
+        self.has_cap(CAP_RLE_WORD) || self.has_cap(CAP_RLE_BYTE_STREAM)
+    }
+
+    pub fn has_streaming(&self) -> bool {
+        self.has_cap(CAP_STREAMING)
+    }
+
+    pub fn has_decimation(&self) -> bool {
+        self.has_cap(CAP_DECIMATION)
+    }
+
+    pub fn has_holdoff(&self) -> bool {
+        self.has_cap(CAP_HOLDOFF)
+    }
+
+    pub fn uses_byte_stream(&self) -> bool {
+        self.has_cap(CAP_RLE_BYTE_STREAM) || self.has_cap(CAP_FLEX_BYTE)
+    }
+
+    /// Concise human-readable description of the active `(Buffer, RLE)` hardware axes.
+    pub fn mode_summary(&self) -> String {
+        let buf = if self.has_cap(CAP_FLEX_BYTE) {
+            "Byte"
+        } else if self.has_cap(CAP_FLEX_POW2) {
+            "Pow2"
+        } else {
+            "Fixed"
+        };
+        let rle = if self.has_cap(CAP_RLE_DELTA) {
+            "Byte RLE"
+        } else if self.has_cap(CAP_RLE_WORD) || self.has_cap(CAP_RLE_BYTE_STREAM) {
+            "Word RLE"
+        } else {
+            "Raw"
+        };
+        format!("{buf} · {rle}")
+    }
 }
 
 /// Live status snapshot read from a debugger core's status/counter registers.
@@ -146,9 +194,8 @@ pub struct CoreStatus {
     pub state: CaptureState,
     pub wrapped: bool,
     pub overflow_seen: bool,
-    pub fifo_avail_words: u16,
+    pub has_data: bool,
     pub write_ptr: u16,
-    pub last_fill: u8,
     pub sample_count: u64,
     pub trigger_pos: u32,
     pub dropped_cycles: u32,
@@ -156,7 +203,7 @@ pub struct CoreStatus {
 
 impl CoreStatus {
     /// Builds a lightweight status snapshot synthesized from streaming micro-frame flags
-    /// and incremental counters without issuing a full 6-register JTAG status read.
+    /// and incremental counters without issuing a full 6-register status read.
     pub const fn streaming_snapshot(
         state: CaptureState,
         overflow_seen: bool,
@@ -167,9 +214,8 @@ impl CoreStatus {
             state,
             wrapped: false,
             overflow_seen,
-            fifo_avail_words: 0,
+            has_data: false,
             write_ptr: 0,
-            last_fill: 0,
             sample_count,
             trigger_pos: 0,
             dropped_cycles,
@@ -182,7 +228,7 @@ impl CoreStatus {
     }
 }
 
-/// One parsed 64-byte JTAG streaming micro-frame.
+/// One parsed 64-byte lockstep JTAG/SPI streaming micro-frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MicroFrame {
     pub words: Vec<u32>,
@@ -191,26 +237,26 @@ pub struct MicroFrame {
     pub seq: u8,
 }
 
-/// Packs an LSB-first serial bit sequence into bytes with leading zero padding so
-/// that right-shifting `8 * ceil(bits.len() / 8)` bits into a `bits.len()`-wide
-/// shift register lands `bits[0]` at bit 0 and `bits[len - 1]` at the MSB.
-pub fn pack_serial_config_bits(bits: &[bool]) -> Vec<u8> {
+/// Packs an LSB-first bit slice into byte-aligned little-endian bytes for byte-wide
+/// right-shift registers (`dbg_trigger_basic`, `dbg_compactor`).
+///
+/// Shifting `out[0], out[1], ..., out[N-1]` in order into a `ceil(bits.len()/8)*8`-bit
+/// byte-wide right-shift register places `bits[0]` at bit 0 and `bits[len - 1]` at bit
+/// `len - 1`, with zero-padding in the unused MSBs of the final byte.
+pub fn pack_byte_aligned_bits(bits: &[bool]) -> Vec<u8> {
     if bits.is_empty() {
         return Vec::new();
     }
-    let total_bytes = bits.len().div_ceil(8);
-    let pad_bits = total_bytes * 8 - bits.len();
-    let mut out = vec![0u8; total_bytes];
+    let mut out = vec![0u8; bits.len().div_ceil(8)];
     for (i, &bit) in bits.iter().enumerate() {
         if bit {
-            let pos = pad_bits + i;
-            out[pos / 8] |= 1u8 << (pos % 8);
+            out[i / 8] |= 1u8 << (i % 8);
         }
     }
     out
 }
 
-/// Encodes per-signal 3-bit trigger rules for `dbg_trigger_basic.luc`.
+/// Encodes per-signal 3-bit trigger rules for byte-wide `dbg_trigger_basic.luc`.
 pub fn encode_basic_trigger_rules(rules: &[TriggerRule]) -> Vec<u8> {
     let mut bits = Vec::with_capacity(rules.len() * 3);
     for rule in rules {
@@ -219,7 +265,7 @@ pub fn encode_basic_trigger_rules(rules: &[TriggerRule]) -> Vec<u8> {
         bits.push((code & 2) != 0);
         bits.push((code & 4) != 0);
     }
-    pack_serial_config_bits(&bits)
+    pack_byte_aligned_bits(&bits)
 }
 
 /// Parses a slice of concatenated 64-byte micro-frames returned by `OP_STREAM_BURST`.

@@ -3,7 +3,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use alchitry_project::{DebugProbeSignal, DebugProfileChoice, ResolvedDebugProfile};
+use alchitry_boards::Board;
+use alchitry_project::{
+    DebugProbeSignal, DebugRleMode, FlexibleBufferMode, estimate_debugger_resources,
+};
 use gpui_kit::{
     base::{Disableable as _, StyledExt as _, TestSupportExt as _},
     component::{
@@ -19,7 +22,7 @@ use gpui_kit::{
 use super::{
     DebuggerViewTab, HardwareDebuggerPanel, SignalTreeWidthTier,
     constraints_cache::{
-        build_timing_summary, format_clock_freq_hz, profile_max_probe_bits,
+        build_timing_summary, format_clock_freq_hz, format_logic_count, max_probe_bits_for_config,
         resolve_selected_clock_freq_hz,
     },
     debugger_toolbar_height,
@@ -33,8 +36,8 @@ use crate::{
     ui::{
         BoundsObserver, LabsButtonExt, LabsCheckbox as Checkbox, LabsDropdownMenu,
         MultiSliderOption, SmoothScrollExt, dropdown_button, ghost_button, icon_button,
-        labs_tooltip, multi_slider, popup_shadow, primary_button, sash_handle_appearance,
-        secondary_button, text_input,
+        labs_tooltip, multi_slider_compact, popup_shadow, primary_button, sash_handle_appearance,
+        secondary_button, text_input, toggle_button,
     },
     workspace::actions::BuildProject,
 };
@@ -286,19 +289,9 @@ impl HardwareDebuggerPanel {
         let theme = cx.theme().clone();
         let project_info = self.current_project_info();
         let project_board = project_info.as_ref().and_then(|(_, b)| *b);
-        let resolved_profile = project_board
-            .map(|b| self.config.profile.resolve_for_board(b))
-            .unwrap_or_else(|| match self.config.profile {
-                DebugProfileChoice::Simple => ResolvedDebugProfile::Simple,
-                DebugProfileChoice::Full => ResolvedDebugProfile::Full,
-                DebugProfileChoice::Auto | DebugProfileChoice::Balanced => {
-                    ResolvedDebugProfile::Balanced
-                }
-            });
-        let auto_profile_for_board = project_board
-            .map(|b| DebugProfileChoice::Auto.resolve_for_board(b))
-            .unwrap_or(ResolvedDebugProfile::Balanced);
-        let max_bits = profile_max_probe_bits(resolved_profile);
+        let flex_buffer = self.config.flex_buffer;
+        let rle_mode = self.config.rle_mode;
+        let max_bits = max_probe_bits_for_config(flex_buffer, rle_mode);
 
         // Build width lookup from design hierarchy so Selected Probes shows resolved bit widths.
         let mut width_map: HashMap<String, u32> = HashMap::new();
@@ -316,22 +309,54 @@ impl HardwareDebuggerPanel {
             selected_signals.iter().map(|s| s.path.clone()).collect();
 
         let mut has_unknown_width = false;
-        let total_selected_bits: u32 = selected_signals
-            .iter()
-            .map(
-                |sig| match sig.width.or_else(|| width_map.get(&sig.path).copied()) {
-                    Some(w) => w,
-                    None => {
-                        has_unknown_width = true;
-                        0
+        let mut has_unknown_trigger_width = false;
+        let mut total_selected_bits = 0u32;
+        let mut total_trigger_bits = 0u32;
+        for sig in &selected_signals {
+            match sig.width.or_else(|| width_map.get(&sig.path).copied()) {
+                Some(w) => {
+                    total_selected_bits += w;
+                    if sig.triggerable {
+                        total_trigger_bits += w;
                     }
-                },
-            )
-            .sum();
+                }
+                None => {
+                    has_unknown_width = true;
+                    if sig.triggerable {
+                        has_unknown_trigger_width = true;
+                    }
+                }
+            }
+        }
+        let any_triggerable = selected_signals.iter().any(|s| s.triggerable);
+        let all_triggerable = selected_signals.iter().all(|s| s.triggerable);
         let exceeds_cap = total_selected_bits > max_bits;
-        let full_capture_warn = resolved_profile == ResolvedDebugProfile::Full
+        let byte_capture_warn = flex_buffer == FlexibleBufferMode::ByteExact
             && !exceeds_cap
             && total_selected_bits > FULL_CAPTURE_WARN_BITS;
+        let features = self.config.features();
+        let est_probe_bits = total_selected_bits.max(1);
+        let est_trig_bits = if selected_signals.is_empty() {
+            est_probe_bits
+        } else if has_unknown_trigger_width && total_trigger_bits == 0 {
+            1
+        } else {
+            total_trigger_bits.min(est_probe_bits)
+        };
+        let resource_estimate = project_board.map(|board| {
+            estimate_debugger_resources(
+                board,
+                est_probe_bits,
+                est_trig_bits,
+                self.config.capture_width,
+                self.config.ram_depth,
+                self.config.page_words,
+                flex_buffer,
+                rle_mode,
+                self.config.transport,
+                features,
+            )
+        });
 
         let filter_lower = self.signal_filter.trim().to_ascii_lowercase();
         let mut visible_tree_rows = Vec::new();
@@ -530,44 +555,85 @@ impl HardwareDebuggerPanel {
             menu
         });
 
-        // 4. Profile MultiSlider with tradeoff tooltips (Auto tooltip shows board resolution)
-        let auto_tooltip = match project_board {
-            Some(b) => format!(
-                "Automatically picks the best profile for {} (resolves to {:?}). Cu → Simple, Au → Balanced, Au+/Pt → Full.",
-                b.name(),
-                auto_profile_for_board
-            ),
-            None => "Automatically picks the best profile for the project board (Cu → Simple, Au → Balanced, Au+/Pt → Full).".to_owned(),
-        };
-        let panel_for_profile = cx.weak_entity();
-        let profile_slider = multi_slider(
-            "dbg-prof-slider",
+        // 4. Independent Flexible Buffer MultiSlider (no presets)
+        let panel_for_buf = cx.weak_entity();
+        let buffer_slider = multi_slider_compact(
+            "dbg-buf-slider",
             vec![
-                MultiSliderOption::new(DebugProfileChoice::Auto, "Auto", "dbg-prof-auto")
-                    .tooltip(auto_tooltip),
-                MultiSliderOption::new(DebugProfileChoice::Simple, "Simple", "dbg-prof-simple")
-                    .tooltip("Lowest LUT usage. Fixed BRAM depth, up to 255 probe bits, basic triggers. No runtime signal masking or RLE. Best for tight iCE40 / Cu designs."),
-                MultiSliderOption::new(
-                    DebugProfileChoice::Balanced,
-                    "Balanced",
-                    "dbg-prof-balanced",
-                )
-                .tooltip("Moderate LUT usage. Up to 128 probe bits with runtime signal masking (power-of-2 depth boost) and RLE compression. Ideal for Artix-7 Au (35T)."),
-                MultiSliderOption::new(DebugProfileChoice::Full, "Full", "dbg-prof-full")
-                    .tooltip("Highest LUT usage. Up to 256 probe bits (128 active per capture), bit-exact packing, paged RLE + delta compression, and advanced triggers. Ideal for Au+ / Pt V2."),
+                MultiSliderOption::new(FlexibleBufferMode::None, "None", "dbg-buf-none")
+                    .tooltip("Fixed buffer width (lowest LUTs). Captures all probed bits at fixed BRAM depth."),
+                MultiSliderOption::new(FlexibleBufferMode::PowerOfTwo, "Pow2", "dbg-buf-pow2")
+                    .tooltip("Power-of-2 flexible buffer (up to 128b). Disabling signals at runtime boosts capture depth by 2x, 4x, 8x... with minimal LUT overhead."),
+                MultiSliderOption::new(FlexibleBufferMode::ByteExact, "Byte", "dbg-buf-byte")
+                    .tooltip("Byte-exact flexible buffer (up to 256 probe bits, 128 active per capture). Packs 1/2/4-bit subsets into bytes and >=5-bit subsets to exact byte width."),
             ],
-            self.config.profile,
+            self.config.flex_buffer,
             window,
             cx,
             move |choice, _window, cx| {
-                let _ = panel_for_profile.update(cx, |this, cx| {
-                    if this.config.profile != choice {
-                        this.config.profile = choice;
+                let _ = panel_for_buf.update(cx, |this, cx| {
+                    if this.config.flex_buffer != choice {
+                        this.config.flex_buffer = choice;
                         this.save_debug_config(cx);
                     }
                 });
             },
         );
+        let buffer_control = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(1.0))
+            .child(
+                div()
+                    .pl_0p5()
+                    .text_size(px(9.5))
+                    .line_height(px(10.0))
+                    .text_color(theme.muted_foreground)
+                    .child("Buffer"),
+            )
+            .child(buffer_slider);
+
+        // 5. Independent RLE Compression MultiSlider (no presets)
+        let panel_for_rle = cx.weak_entity();
+        let rle_slider = multi_slider_compact(
+            "dbg-rle-slider",
+            vec![
+                MultiSliderOption::new(DebugRleMode::Off, "Off", "dbg-rle-off")
+                    .tooltip("Uncompressed capture stream (lowest LUTs, deterministic cycle count)."),
+                MultiSliderOption::new(DebugRleMode::Word, "Word", "dbg-rle-word")
+                    .tooltip("Whole-sample run-length encoding. Compresses repeated identical samples with low LUT cost."),
+                MultiSliderOption::new(DebugRleMode::Byte, "Byte", "dbg-rle-byte")
+                    .tooltip("Byte-aligned RLE + Sparse-Byte Delta encoding. Only stores changed bytes when a few signals toggle on a wide bus."),
+            ],
+            self.config.rle_mode,
+            window,
+            cx,
+            move |choice, _window, cx| {
+                let _ = panel_for_rle.update(cx, |this, cx| {
+                    if this.config.rle_mode != choice {
+                        this.config.rle_mode = choice;
+                        this.save_debug_config(cx);
+                    }
+                });
+            },
+        );
+        let rle_control = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(1.0))
+            .child(
+                div()
+                    .pl_0p5()
+                    .text_size(px(9.5))
+                    .line_height(px(10.0))
+                    .text_color(theme.muted_foreground)
+                    .child("RLE"),
+            )
+            .child(rle_slider);
 
         let build_disabled = project_info.is_none()
             || !self.config.enabled
@@ -595,7 +661,8 @@ impl HardwareDebuggerPanel {
                     .gap_1p5()
                     .child(clock_picker)
                     .child(ram_depth_picker)
-                    .child(profile_slider),
+                    .child(buffer_control)
+                    .child(rle_control),
             )
             .child(
                 primary_button("dbg-build-project", "Build", cx)
@@ -1166,17 +1233,41 @@ impl HardwareDebuggerPanel {
                                 ),
                         )
                         .child(
-                            icon_button(
-                                ("dbg-cfg-remove", idx),
-                                Icon::default().path("alchitry/icons/close.svg"),
-                                "Remove Probe",
-                            )
-                            .small()
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.remove_probe_signal(idx, cx);
-                                },
-                            )),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .flex_shrink_0()
+                                .child(
+                                    toggle_button(
+                                        ("dbg-cfg-trig", idx),
+                                        "Trig",
+                                        sig.triggerable,
+                                        cx,
+                                    )
+                                    .xsmall()
+                                    .tooltip(if sig.triggerable {
+                                        "Signal can trigger capture — click to exclude from hardware trigger logic"
+                                    } else {
+                                        "Not a trigger — click to include in hardware trigger logic"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_probe_signal_triggerable(idx, cx);
+                                    })),
+                                )
+                                .child(
+                                    icon_button(
+                                        ("dbg-cfg-remove", idx),
+                                        Icon::default().path("alchitry/icons/close.svg"),
+                                        "Remove Probe",
+                                    )
+                                    .small()
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.remove_probe_signal(idx, cx);
+                                        },
+                                    )),
+                                ),
                         ),
                 );
             }
@@ -1194,9 +1285,13 @@ impl HardwareDebuggerPanel {
                     .text_xs()
                     .font_semibold()
                     .text_color(theme.danger)
-                    .child(format!("Exceeds {max_bits}b {resolved_profile:?} limit")),
+                    .child(format!(
+                        "Exceeds {max_bits}b ({}/{}) limit",
+                        flex_buffer.label(),
+                        rle_mode.label()
+                    )),
             )
-        } else if full_capture_warn {
+        } else if byte_capture_warn {
             Some(
                 div()
                     .id("dbg-probe-limit-warning")
@@ -1213,6 +1308,215 @@ impl HardwareDebuggerPanel {
         } else {
             None
         };
+
+        let resource_badge = resource_estimate.map(|est| {
+            let logic_label = est.board_resources.logic_unit_label;
+            let bram_label = est.board_resources.bram_label;
+            let logic_str = format_logic_count(est.total_logic_units);
+            let bram_str = est.format_bram_blocks();
+            let logic_pct = est.logic_percent.round() as u32;
+            let bram_pct = est.bram_percent.round() as u32;
+
+            let (badge_bg, badge_fg) = if est.logic_percent >= 85.0 || est.bram_percent > 100.0 {
+                (theme.danger.alpha(0.14), theme.danger)
+            } else if est.logic_percent >= 50.0 || est.bram_percent >= 60.0 {
+                (theme.warning.alpha(0.16), theme.warning)
+            } else {
+                (theme.secondary.alpha(0.65), theme.muted_foreground)
+            };
+
+            let board_name = project_board.map_or("Target FPGA", Board::name);
+            let mut active_opts = Vec::new();
+            if features.streaming {
+                active_opts.push("Streaming");
+            }
+            if features.decimation {
+                active_opts.push("Decimation");
+            }
+            if est.geometry.has_holdoff() {
+                active_opts.push("Holdoff");
+            } else if features.holdoff {
+                active_opts.push("Holdoff (inactive — 0b trig)");
+            }
+            let opts_label = if active_opts.is_empty() {
+                "None (lean)".to_owned()
+            } else {
+                active_opts.join(", ")
+            };
+            let tip = format!(
+                "Estimated Debugger Resources ({board_name})\n\
+                 Capacity: {} {logic_label}, {} {bram_label}\n\
+                 Geometry: {}b probe · {}b capture · {}b trig · {}b × {} RAM\n\
+                 Options: {opts_label}\n\
+                 Base & Transport: ~{} {logic_label}\n\
+                 Trigger ({}b): ~{} {logic_label}\n\
+                 Buffer ({}): ~{} {logic_label}\n\
+                 RLE ({}): ~{} {logic_label}\n\
+                 Total Logic: ~{} {logic_label} ({:.1}%)\n\
+                 Capture RAM: {bram_str} {bram_label} ({:.1}%)",
+                est.board_resources.logic_units,
+                est.board_resources.bram_blocks,
+                est.geometry.probe_width,
+                est.geometry.capture_width,
+                est.geometry.trigger_width,
+                est.geometry.ram_width,
+                est.geometry.ram_depth,
+                est.base_and_transport_logic,
+                est.geometry.trigger_width,
+                est.trigger_logic,
+                flex_buffer.label(),
+                est.flexible_buffer_logic,
+                rle_mode.label(),
+                est.compression_logic,
+                est.total_logic_units,
+                est.logic_percent,
+                est.bram_percent,
+            );
+
+            div()
+                .id("dbg-resource-estimate")
+                .test_support()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .bg(badge_bg)
+                .font_family(theme.mono_font_family.clone())
+                .text_xs()
+                .text_color(badge_fg)
+                .tooltip(move |window, cx| labs_tooltip(tip.clone(), window, cx))
+                .child(format!(
+                    "Est: ~{logic_str} {logic_label} ({logic_pct}%) · {bram_str} {bram_label} ({bram_pct}%)"
+                ))
+        });
+
+        let selected_summary_text = {
+            let plus = if has_unknown_width { "+" } else { "" };
+            if !selected_signals.is_empty() && total_trigger_bits < total_selected_bits {
+                format!(
+                    "({})[{total_selected_bits}{plus}b · {total_trigger_bits}b trig]",
+                    selected_signals.len()
+                )
+            } else {
+                format!("({})[{total_selected_bits}{plus}b]", selected_signals.len())
+            }
+        };
+
+        let feature_checkbox = |id: &'static str,
+                                check_id: &'static str,
+                                label: &'static str,
+                                tip: &'static str,
+                                checked: bool,
+                                on_toggle: fn(
+            &mut HardwareDebuggerPanel,
+            &mut Context<HardwareDebuggerPanel>,
+        )| {
+            div()
+                .id(id)
+                .test_support()
+                .px_1p5()
+                .py_0p5()
+                .rounded_sm()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .flex_shrink_0()
+                .tooltip(move |window, cx| labs_tooltip(tip, window, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    on_toggle(this, cx);
+                }))
+                .child(
+                    Checkbox::new(check_id)
+                        .checked(checked)
+                        .accessibility_label(label)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            on_toggle(this, cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .whitespace_nowrap()
+                        .text_color(if checked {
+                            theme.foreground
+                        } else {
+                            theme.muted_foreground
+                        })
+                        .child(label),
+                )
+        };
+
+        let options_bar = div()
+            .id("dbg-setup-options-bar")
+            .test_support()
+            .flex_none()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.secondary.alpha(0.14))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .whitespace_nowrap()
+                            .text_color(theme.muted_foreground)
+                            .child("Optional Features:"),
+                    )
+                    .child(feature_checkbox(
+                        "dbg-opt-streaming",
+                        "dbg-opt-streaming-check",
+                        "Streaming",
+                        "Include continuous elastic FIFO streaming & cycle-exact gap tracking",
+                        self.config.enable_streaming,
+                        |this, cx| {
+                            this.config.enable_streaming = !this.config.enable_streaming;
+                            this.save_debug_config(cx);
+                        },
+                    ))
+                    .child(feature_checkbox(
+                        "dbg-opt-decimation",
+                        "dbg-opt-decimation-check",
+                        "Decimation",
+                        "Include 24-bit clock divider (capture 1 of every N cycles)",
+                        self.config.enable_decimation,
+                        |this, cx| {
+                            this.config.enable_decimation = !this.config.enable_decimation;
+                            this.save_debug_config(cx);
+                        },
+                    ))
+                    .child(feature_checkbox(
+                        "dbg-opt-holdoff",
+                        "dbg-opt-holdoff-check",
+                        "Holdoff",
+                        "Include 16-bit match-skip counter before trigger fires",
+                        self.config.enable_holdoff,
+                        |this, cx| {
+                            this.config.enable_holdoff = !this.config.enable_holdoff;
+                            this.save_debug_config(cx);
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1p5()
+                    .children(resource_badge),
+            );
 
         let manual_add_disabled =
             project_info.is_none() || self.manual_probe_expr.trim().is_empty();
@@ -1251,17 +1555,7 @@ impl HardwareDebuggerPanel {
                                     .font_family(theme.mono_font_family.clone())
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child(if has_unknown_width {
-                                        format!(
-                                            "({})[{total_selected_bits}+b]",
-                                            selected_signals.len()
-                                        )
-                                    } else {
-                                        format!(
-                                            "({})[{total_selected_bits}b]",
-                                            selected_signals.len()
-                                        )
-                                    }),
+                                    .child(selected_summary_text),
                             ),
                     )
                     .child(
@@ -1269,15 +1563,33 @@ impl HardwareDebuggerPanel {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_2()
+                            .gap_1p5()
                             .min_w_0()
                             .children(limit_notice)
                             .when(!selected_signals.is_empty(), |el| {
-                                el.child(ghost_button("dbg-clear-probes", "Clear").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.clear_all_probes(cx);
-                                    }),
-                                ))
+                                el.child(
+                                    ghost_button("dbg-trigger-all-probes", "Trigger All")
+                                        .disabled_flat(all_triggerable)
+                                        .tooltip("Mark all selected probes as triggerable")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_all_probes_triggerable(true, cx);
+                                        })),
+                                )
+                                .child(
+                                    ghost_button("dbg-clear-all-triggers", "Clear Triggers")
+                                        .disabled_flat(!any_triggerable)
+                                        .tooltip("Mark all selected probes as non-triggerable")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.set_all_probes_triggerable(false, cx);
+                                        })),
+                                )
+                                .child(
+                                    ghost_button("dbg-clear-probes", "Clear")
+                                        .tooltip("Remove all selected probes")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_all_probes(cx);
+                                        })),
+                                )
                             }),
                     ),
             )
@@ -1334,6 +1646,7 @@ impl HardwareDebuggerPanel {
             .min_h_0()
             .w_full()
             .child(config_bar)
+            .child(options_bar)
             .children(clock_timing_warning_banner)
             .children(error_banner)
             .child(

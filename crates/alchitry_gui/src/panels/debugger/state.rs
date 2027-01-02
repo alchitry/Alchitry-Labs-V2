@@ -6,8 +6,8 @@
 use std::{collections::HashMap, sync::Arc};
 
 use alchitry_interface::debugger::{
-    CAP_ADV_TRIGGER, CAP_BIT_EXACT, CAP_BITSTREAM_RLE, CAP_COMPACTOR, CAP_POW2_PACK, CAP_STREAMING,
-    CAP_WORD_RLE, CoreInfo, DebugProfile, DecodedCapture, TriggerRule,
+    CAP_FLEX_BYTE, CAP_FLEX_POW2, CAP_RLE_BYTE_STREAM, CAP_STREAMING, CoreInfo, DecodedCapture,
+    TriggerRule,
 };
 use alchitry_project::{DebugManifest, ManifestSignal};
 use alchitry_waveform::{HardwareSignalSpec, LoadedWaveform, ValueRadix};
@@ -19,6 +19,8 @@ pub struct SignalRowState {
     pub lsb: u32,
     pub width: u32,
     pub enabled: bool,
+    /// Whether this signal is wired into the hardware trigger matcher (`trig_data_in`).
+    pub triggerable: bool,
     /// Per-bit hardware trigger rules (`len() == width.max(1)`), indexed by bit offset (`0..width`).
     pub bit_triggers: Vec<TriggerRule>,
     /// Base value display radix (`Hex`, `UnsignedDec` shown as "Dec", `Binary`, `Ascii`).
@@ -47,6 +49,9 @@ impl SignalRowState {
     }
 
     pub fn bit_trigger(&self, bit: usize) -> TriggerRule {
+        if !self.triggerable {
+            return TriggerRule::DontCare;
+        }
         self.bit_triggers
             .get(bit)
             .copied()
@@ -54,12 +59,17 @@ impl SignalRowState {
     }
 
     pub fn has_active_trigger(&self) -> bool {
-        self.bit_triggers
-            .iter()
-            .any(|&rule| rule != TriggerRule::DontCare)
+        self.triggerable
+            && self
+                .bit_triggers
+                .iter()
+                .any(|&rule| rule != TriggerRule::DontCare)
     }
 
     pub fn active_trigger_count(&self) -> usize {
+        if !self.triggerable {
+            return 0;
+        }
         self.bit_triggers
             .iter()
             .filter(|&&rule| rule != TriggerRule::DontCare)
@@ -78,7 +88,6 @@ pub struct HardwareDebuggerState {
     pub holdoff_count: u16,
     pub decim_div: u32,
     pub rle_enabled: bool,
-    pub delta_enabled: bool,
     pub streaming_mode: bool,
     pub status_message: String,
     pub last_waveform: Option<Arc<LoadedWaveform>>,
@@ -102,7 +111,6 @@ impl Default for HardwareDebuggerState {
             holdoff_count: 0,
             decim_div: 0,
             rle_enabled: true,
-            delta_enabled: false,
             streaming_mode: false,
             status_message: "Not connected — load a debug-instrumented bitstream and connect."
                 .to_owned(),
@@ -121,7 +129,7 @@ impl HardwareDebuggerState {
             .as_ref()
             .is_some_and(|m| m.schema_hash != info.schema_hash);
 
-        let max_capture_bits = if info.has_cap(CAP_COMPACTOR) {
+        let max_capture_bits = if info.has_compactor() {
             u32::from(info.capture_width).max(1)
         } else {
             u32::from(info.probe_width).max(1)
@@ -142,6 +150,7 @@ impl HardwareDebuggerState {
                         lsb: s.lsb,
                         width: s.width,
                         enabled: enable,
+                        triggerable: s.triggerable && info.trigger_width > 0,
                         bit_triggers: vec![TriggerRule::DontCare; s.width.max(1) as usize],
                         radix,
                         signed,
@@ -161,6 +170,7 @@ impl HardwareDebuggerState {
                         lsb: bit,
                         width: 1,
                         enabled: enable,
+                        triggerable: bit < u32::from(info.trigger_width),
                         bit_triggers: vec![TriggerRule::DontCare],
                         radix: ValueRadix::Binary,
                         signed: false,
@@ -170,7 +180,16 @@ impl HardwareDebuggerState {
                 .collect()
         };
 
-        self.rle_enabled = info.has_cap(CAP_WORD_RLE) || info.has_cap(CAP_BITSTREAM_RLE);
+        self.rle_enabled = info.has_rle();
+        if !info.has_streaming() {
+            self.streaming_mode = false;
+        }
+        if !info.has_decimation() {
+            self.decim_div = 0;
+        }
+        if !info.has_holdoff() || info.trigger_width == 0 {
+            self.holdoff_count = 0;
+        }
         self.status_message = if self.schema_mismatch {
             format!(
                 "Warning: bitstream schema 0x{:016X} does not match build manifest!",
@@ -178,8 +197,10 @@ impl HardwareDebuggerState {
             )
         } else {
             format!(
-                "Connected ({:?}, {} probe bits, {} BRAM words)",
-                info.profile, info.probe_width, info.ram_depth
+                "Connected ({}, {} probe bits, {} BRAM words)",
+                info.mode_summary(),
+                info.probe_width,
+                info.ram_depth
             )
         };
         self.connected_info = Some(info);
@@ -206,6 +227,7 @@ impl HardwareDebuggerState {
                     lsb: s.lsb,
                     width: s.width,
                     enabled: true,
+                    triggerable: s.triggerable,
                     bit_triggers: vec![TriggerRule::DontCare; s.width.max(1) as usize],
                     radix,
                     signed,
@@ -215,8 +237,11 @@ impl HardwareDebuggerState {
             .collect();
         self.schema_mismatch = false;
         self.status_message = format!(
-            "Manifest ready ({:?}, {} probe bits, {} BRAM words) — connect board to capture.",
-            manifest.profile, manifest.probe_width, manifest.ram_depth
+            "Manifest ready ({} · {}, {} probe bits, {} BRAM words) — connect board to capture.",
+            manifest.flex_buffer.label(),
+            manifest.rle_mode.label(),
+            manifest.probe_width,
+            manifest.ram_depth
         );
         self.manifest = Some(manifest);
     }
@@ -233,13 +258,11 @@ impl HardwareDebuggerState {
     pub fn supports_signal_masking(&self) -> bool {
         self.connected_info
             .as_ref()
-            .is_some_and(|info| info.has_cap(CAP_COMPACTOR))
+            .is_some_and(CoreInfo::has_compactor)
     }
 
     pub fn supports_rle(&self) -> bool {
-        self.connected_info
-            .as_ref()
-            .is_some_and(|info| info.has_cap(CAP_WORD_RLE) || info.has_cap(CAP_BITSTREAM_RLE))
+        self.connected_info.as_ref().is_some_and(CoreInfo::has_rle)
     }
 
     pub fn supports_streaming(&self) -> bool {
@@ -248,10 +271,16 @@ impl HardwareDebuggerState {
             .is_some_and(|info| info.has_cap(CAP_STREAMING))
     }
 
-    pub fn supports_adv_trigger(&self) -> bool {
+    pub fn supports_decimation(&self) -> bool {
         self.connected_info
             .as_ref()
-            .is_some_and(|info| info.has_cap(CAP_ADV_TRIGGER))
+            .is_some_and(CoreInfo::has_decimation)
+    }
+
+    pub fn supports_holdoff(&self) -> bool {
+        self.connected_info
+            .as_ref()
+            .is_some_and(|info| info.has_holdoff() && info.trigger_width > 0)
     }
 
     /// Toggles signal capture enablement (ignored in `Simple` mode, and enforces
@@ -283,9 +312,10 @@ impl HardwareDebuggerState {
     }
 
     /// Cycles the trigger rule for a specific bit (`0..row.width`) on row `index`
-    /// (`— -> 0 -> 1 -> ↑ -> ↓ -> ↕ -> —`).
+    /// (`— -> 0 -> 1 -> ↑ -> ↓ -> ↕ -> —`). Ignored when the row is not triggerable.
     pub fn cycle_bit_trigger_rule(&mut self, index: usize, bit: usize) {
         if let Some(row) = self.rows.get_mut(index)
+            && row.triggerable
             && let Some(rule) = row.bit_triggers.get_mut(bit)
         {
             *rule = next_trigger_rule(*rule);
@@ -394,66 +424,77 @@ impl HardwareDebuggerState {
         mask
     }
 
-    /// Builds the per-bit `TriggerRule` vector of length `PROBE_WIDTH`.
-    ///
-    /// Every individual bit of a signal has its own independent 3-bit hardware
-    /// trigger rule (`DontCare`, `Low`, `High`, `Rising`, `Falling`, `AnyEdge`).
+    /// Builds the per-bit `TriggerRule` vector of length `TRIGGER_WIDTH`, packing
+    /// only signals marked `triggerable` in manifest order (LSB-first, matching
+    /// `__alchitry_dbg_trig_bus`).
     pub fn build_trigger_rules(&self) -> Vec<TriggerRule> {
-        let probe_w = self
+        let trig_w = self
             .connected_info
             .as_ref()
-            .map_or(0, |i| usize::from(i.probe_width));
-        let mut rules = vec![TriggerRule::DontCare; probe_w];
+            .map_or(0, |i| usize::from(i.trigger_width));
+        if trig_w == 0 {
+            return Vec::new();
+        }
+        let mut rules = Vec::with_capacity(trig_w);
         for row in &self.rows {
-            for (bit_offset, &rule) in row.bit_triggers.iter().enumerate() {
-                if rule != TriggerRule::DontCare
-                    && let Some(slot) = rules.get_mut(row.lsb as usize + bit_offset)
-                {
-                    *slot = rule;
-                }
+            if !row.triggerable {
+                continue;
+            }
+            for bit_offset in 0..(row.width as usize) {
+                rules.push(row.bit_trigger(bit_offset));
             }
         }
+        rules.resize(trig_w, TriggerRule::DontCare);
         rules
     }
 
-    /// Calculates the live uncompressed sample depth given the active profile and
-    /// enabled signal subset (exact for `Simple`, power-of-2 steps for `Balanced`,
-    /// and bit-exact / paged-keyframe division for `Full`).
+    /// Calculates the live uncompressed sample depth given the active hardware
+    /// buffer/RLE capabilities and enabled signal subset.
     pub fn effective_uncompressed_depth(&self) -> usize {
         let Some(ref info) = self.connected_info else {
             return 0;
         };
         let depth = usize::from(info.ram_depth);
-        let probe_w = usize::from(info.probe_width).max(1);
+        let capture_w = usize::from(info.capture_width).max(1);
+        let ram_bytes = usize::from(info.ram_width) / 8;
         let k = self.enabled_bit_count();
         if k == 0 {
             return 0;
         }
-        if info.has_cap(CAP_BIT_EXACT) || info.profile == DebugProfile::Full {
-            let ram_w = usize::from(info.ram_width);
-            if self.rle_enabled && info.page_words > 0 {
-                let page_w = usize::from(info.page_words);
-                let page_bits = page_w * ram_w;
-                let kf_bits = 20 + k;
-                let samples_per_page = if page_bits < kf_bits {
-                    0
-                } else {
-                    1 + (page_bits - kf_bits) / (1 + k)
+        if info.has_cap(CAP_RLE_BYTE_STREAM) {
+            let (active_bytes, lanes) = if info.has_cap(CAP_FLEX_BYTE) {
+                let lanes = match k {
+                    1 => 8,
+                    2 => 4,
+                    3 | 4 => 2,
+                    _ => 1,
                 };
-                let full_pages = depth / page_w;
-                let rem_bits = (depth % page_w) * ram_w;
-                let rem_samples = if rem_bits < kf_bits {
-                    0
-                } else {
-                    1 + (rem_bits - kf_bits) / (1 + k)
-                };
-                full_pages * samples_per_page + rem_samples
+                (k.div_ceil(8), lanes)
+            } else if info.has_cap(CAP_FLEX_POW2) {
+                let k_pow2 = k.next_power_of_two().min(capture_w);
+                (capture_w.div_ceil(8), (capture_w / k_pow2).max(1))
             } else {
-                (depth * ram_w) / k
-            }
-        } else if info.has_cap(CAP_POW2_PACK) || info.profile == DebugProfile::Balanced {
-            let k_pow2 = k.next_power_of_two().min(probe_w);
-            depth * (probe_w / k_pow2)
+                (capture_w.div_ceil(8), 1)
+            };
+            let page_w = usize::from(info.page_words).max(1);
+            let page_bytes = page_w * ram_bytes;
+            let bytes_per_word = 1 + active_bytes;
+            let full_pages = depth / page_w;
+            let rem_bytes = (depth % page_w) * ram_bytes;
+            let words = full_pages * (page_bytes / bytes_per_word) + (rem_bytes / bytes_per_word);
+            words * lanes
+        } else if info.has_cap(CAP_FLEX_BYTE) {
+            let active_bytes = k.div_ceil(8);
+            let lanes = match k {
+                1 => 8,
+                2 => 4,
+                3 | 4 => 2,
+                _ => 1,
+            };
+            ((depth * ram_bytes) / active_bytes) * lanes
+        } else if info.has_cap(CAP_FLEX_POW2) {
+            let k_pow2 = k.next_power_of_two().min(capture_w);
+            depth * (capture_w / k_pow2).max(1)
         } else {
             depth
         }
@@ -569,7 +610,7 @@ impl HardwareDebuggerState {
         waveform: Arc<LoadedWaveform>,
         cycle_mode: bool,
         captured_samples: u64,
-        dropped_cycles: u32,
+        dropped_cycles: u64,
     ) {
         self.rebuild_waveform_signal_index(&waveform);
         self.last_waveform = Some(waveform);
@@ -636,6 +677,7 @@ pub fn manifest_signals_from_specs(specs: &[(&str, u32)]) -> Vec<ManifestSignal>
                 lsb,
                 width,
                 radix: None,
+                triggerable: true,
             };
             lsb += width;
             sig
@@ -646,58 +688,49 @@ pub fn manifest_signals_from_specs(specs: &[(&str, u32)]) -> Vec<ManifestSignal>
 #[cfg(test)]
 mod tests {
     use alchitry_interface::debugger::{
-        CAP_BIT_EXACT, CAP_COMPACTOR, CAP_POW2_PACK, CAP_PRETRIGGER, CAP_STREAMING, DecodedSample,
+        CAP_DECIMATION, CAP_FLEX_BYTE, CAP_FLEX_POW2, CAP_HOLDOFF, CAP_PRETRIGGER,
+        CAP_RLE_BYTE_STREAM, CAP_RLE_DELTA, CAP_RLE_WORD, CAP_STREAMING, DecodedSample,
+        PROTOCOL_VERSION,
     };
+    use alchitry_project::{DebugRleMode, FlexibleBufferMode};
 
     use super::*;
 
-    fn make_info(
-        profile: DebugProfile,
-        probe_w: u16,
-        ram_w: u8,
-        depth: u16,
-        caps: u32,
-    ) -> CoreInfo {
+    fn make_info(probe_w: u16, ram_w: u8, depth: u16, page_words: u8, caps: u32) -> CoreInfo {
         CoreInfo {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             schema_hash: 0xABCD,
-            profile,
             probe_width: probe_w,
             capture_width: probe_w,
+            trigger_width: probe_w,
             ram_width: ram_w,
             ram_depth: depth,
-            page_words: if profile == DebugProfile::Full { 16 } else { 0 },
+            page_words,
             capabilities: caps,
         }
     }
 
     #[test]
-    fn live_depth_scales_correctly_for_simple_balanced_and_full() {
+    fn live_depth_scales_correctly_for_fixed_pow2_and_byte_exact() {
         let mut st = HardwareDebuggerState::default();
 
-        // Simple: always fixed depth
+        // Fixed (None, Off): always fixed depth
         st.attach(
-            make_info(
-                DebugProfile::Simple,
-                16,
-                16,
-                1024,
-                CAP_STREAMING | CAP_PRETRIGGER,
-            ),
+            make_info(16, 16, 1024, 0, CAP_STREAMING | CAP_PRETRIGGER),
             None,
         );
         assert_eq!(st.effective_uncompressed_depth(), 1024);
-        st.toggle_signal_enabled(0); // locked in Simple
+        st.toggle_signal_enabled(0); // locked when compactor absent
         assert_eq!(st.effective_uncompressed_depth(), 1024);
 
-        // Balanced: power-of-2 scaling (16-bit -> 1 bit = 16x, 2 bits = 8x, 3 bits -> bucket 4 = 4x)
+        // Pow2: power-of-2 scaling (16-bit -> 1 bit = 16x, 2 bits = 8x, 3 bits -> bucket 4 = 4x)
         st.attach(
             make_info(
-                DebugProfile::Balanced,
                 16,
                 24,
                 1024,
-                CAP_COMPACTOR | CAP_POW2_PACK | CAP_STREAMING,
+                0,
+                CAP_FLEX_POW2 | CAP_RLE_WORD | CAP_STREAMING,
             ),
             None,
         );
@@ -713,15 +746,10 @@ mod tests {
         assert_eq!(st.enabled_bit_count(), 3);
         assert_eq!(st.effective_uncompressed_depth(), 4_096);
 
-        // Full: exact bit-level division (64 words * 32b = 2048 bits -> 2b = 1024, 1b = 2048, 3b = 682)
+        // Byte-Exact raw (64 words * 4 bytes = 256 bytes):
+        //   1b -> 8 lanes/byte = 2048, 2b -> 4 lanes/byte = 1024, 3b -> 2 lanes/byte = 512, 8b -> 256, 12b -> 128
         st.attach(
-            make_info(
-                DebugProfile::Full,
-                16,
-                32,
-                64,
-                CAP_COMPACTOR | CAP_BIT_EXACT | CAP_STREAMING,
-            ),
+            make_info(16, 32, 64, 0, CAP_FLEX_BYTE | CAP_STREAMING),
             None,
         );
         for i in 2..16 {
@@ -735,16 +763,13 @@ mod tests {
         st.toggle_signal_enabled(1);
         st.toggle_signal_enabled(2);
         assert_eq!(st.enabled_bit_count(), 3);
-        assert_eq!(st.effective_uncompressed_depth(), 682);
+        assert_eq!(st.effective_uncompressed_depth(), 512);
     }
 
     #[test]
     fn converts_decoded_capture_into_loaded_waveform_with_trigger_marker() {
         let mut st = HardwareDebuggerState::default();
-        st.attach(
-            make_info(DebugProfile::Simple, 8, 8, 64, CAP_STREAMING),
-            None,
-        );
+        st.attach(make_info(8, 8, 64, 0, CAP_STREAMING), None);
         let cap = DecodedCapture {
             probe_width: 8,
             samples: vec![
@@ -765,6 +790,7 @@ mod tests {
             total_samples: 13,
             wrapped: false,
             dropped_cycles: 0,
+            overflow_gaps: Vec::new(),
         };
         let wave = st.apply_decoded_capture(&cap);
         assert!(st.is_cycle_mode());
@@ -775,32 +801,36 @@ mod tests {
 
     #[test]
     fn enforces_capture_width_and_nonzero_mask_and_multibit_edge_trigger_and_signed_waveform() {
-        use alchitry_interface::debugger::{CAP_BITSTREAM_RLE, compute_compactor_routing};
+        use alchitry_interface::debugger::compute_compactor_routing;
 
-        // 1. Decoupled Full core (probe_width = 32 > capture_width = 16):
+        // 1. Decoupled Byte-Exact core (probe_width = 32 > capture_width = 16):
         //    attach() must not enable > 16 bits, and toggle_signal_enabled must keep 1 <= enabled <= 16.
         let mut st = HardwareDebuggerState::default();
+        let caps = CAP_FLEX_BYTE | CAP_RLE_BYTE_STREAM | CAP_RLE_DELTA | CAP_STREAMING;
         let decoupled_info = CoreInfo {
-            protocol_version: 1,
+            protocol_version: PROTOCOL_VERSION,
             schema_hash: 0x1234,
-            profile: DebugProfile::Full,
             probe_width: 32,
             capture_width: 16,
-            ram_width: 36,
+            trigger_width: 32,
+            ram_width: 32,
             ram_depth: 64,
             page_words: 16,
-            capabilities: CAP_COMPACTOR | CAP_BIT_EXACT | CAP_BITSTREAM_RLE | CAP_STREAMING,
+            capabilities: caps,
         };
         let manifest = DebugManifest {
             schema_hash: 0x1234,
             board: "Alchitry Pt V2".to_owned(),
-            profile: alchitry_project::ResolvedDebugProfile::Full,
+            flex_buffer: FlexibleBufferMode::ByteExact,
+            rle_mode: DebugRleMode::Byte,
             transport: alchitry_project::DebugTransportChoice::Jtag,
             probe_width: 32,
             capture_width: 16,
-            ram_width: 36,
+            trigger_width: 32,
+            ram_width: 32,
             ram_depth: 64,
             page_words: 16,
+            capabilities: caps,
             jtag_chain: 4,
             clock_signal: "clk".to_owned(),
             clock_freq_hz: Some(12_000_000),
@@ -810,18 +840,21 @@ mod tests {
                     lsb: 0,
                     width: 8,
                     radix: Some("signed".to_owned()),
+                    triggerable: true,
                 },
                 ManifestSignal {
                     lucid_path: "fsm".to_owned(),
                     lsb: 8,
                     width: 8,
                     radix: Some("enum".to_owned()),
+                    triggerable: true,
                 },
                 ManifestSignal {
                     lucid_path: "extra".to_owned(),
                     lsb: 16,
                     width: 16,
                     radix: None,
+                    triggerable: true,
                 },
             ],
         };
@@ -843,7 +876,7 @@ mod tests {
         st.toggle_signal_enabled(1);
         assert!(st.enabled_bit_count() > 0);
 
-        // Re-enable both 8-bit rows (`delta` + `fsm` = 16b)
+        // Re-enable both 8-bit rows (`delta` + `fsm` = 16b -> 2 active bytes -> 3B per full sample)
         if !st.rows[0].enabled {
             st.toggle_signal_enabled(0);
         }
@@ -851,14 +884,8 @@ mod tests {
             st.toggle_signal_enabled(1);
         }
 
-        // 2. Full paged mode (`rle_enabled = true`) depth must account for keyframe + 1-bit token prefix
-        let paged_depth = st.effective_uncompressed_depth();
-        st.rle_enabled = false;
-        let raw_depth = st.effective_uncompressed_depth();
-        assert!(
-            paged_depth < raw_depth,
-            "Full paged depth ({paged_depth}) must be less than raw bit-exact depth ({raw_depth})"
-        );
+        // 2. Paged byte-stream depth (4 pages * floor(64B / 3B) = 4 * 21 = 84 worst-case uncompressed samples)
+        assert_eq!(st.effective_uncompressed_depth(), 84);
 
         // 3. Per-bit triggers on an 8-bit signal map 1:1 to individual hardware trigger bits
         st.rows[0].bit_triggers[0] = TriggerRule::Rising;
@@ -903,6 +930,7 @@ mod tests {
             total_samples: 11,
             wrapped: false,
             dropped_cycles: 5,
+            overflow_gaps: Vec::new(),
         };
         let wave = st.apply_decoded_capture(&cap);
         assert_eq!(wave.clock_period_ps, Some(83_333_333));
@@ -917,5 +945,189 @@ mod tests {
             wave.overflow_gaps[0].end_time_ps, wave.end_time_ps,
             "OverflowGap end_time_ps must match actual cycle-based end_time_ps"
         );
+    }
+
+    #[test]
+    fn apply_decoded_capture_maps_exact_overflow_gaps_and_resumed_alignment() {
+        use alchitry_interface::debugger::DecodedOverflowGap;
+        use alchitry_waveform::{BitState, SignalValueKind};
+
+        let mut st = HardwareDebuggerState::default();
+        let manifest = DebugManifest {
+            schema_hash: 0xBEEF,
+            board: "Alchitry Au".to_owned(),
+            flex_buffer: FlexibleBufferMode::None,
+            rle_mode: DebugRleMode::Word,
+            transport: alchitry_project::DebugTransportChoice::Jtag,
+            probe_width: 8,
+            capture_width: 8,
+            trigger_width: 8,
+            ram_width: 16,
+            ram_depth: 256,
+            page_words: 0,
+            capabilities: CAP_RLE_WORD | CAP_STREAMING,
+            jtag_chain: 4,
+            clock_signal: "clk".to_owned(),
+            clock_freq_hz: Some(100_000_000), // 10 ns = 10_000 ps per cycle
+            signals: vec![ManifestSignal {
+                lucid_path: "pulse".to_owned(),
+                lsb: 0,
+                width: 1,
+                radix: None,
+                triggerable: true,
+            }],
+        };
+        st.load_manifest_preview(manifest);
+
+        let cap = DecodedCapture {
+            probe_width: 8,
+            samples: vec![
+                DecodedSample {
+                    cycle: 10,
+                    words: vec![1],
+                },
+                DecodedSample {
+                    cycle: 110,
+                    words: vec![1],
+                },
+                DecodedSample {
+                    cycle: 111,
+                    words: vec![0],
+                },
+            ],
+            trigger_index: None,
+            total_samples: 112,
+            wrapped: false,
+            dropped_cycles: 80,
+            overflow_gaps: vec![DecodedOverflowGap {
+                start_cycle: 30,
+                end_cycle: 110,
+                dropped_cycles: 80,
+            }],
+        };
+        let wave = st.apply_decoded_capture(&cap);
+        // Relative to first_cycle=10: gap [30..110) -> [200_000 ps .. 1_000_000 ps)
+        assert_eq!(wave.overflow_gaps.len(), 1);
+        assert_eq!(wave.overflow_gaps[0].start_time_ps, 200_000);
+        assert_eq!(wave.overflow_gaps[0].end_time_ps, 1_000_000);
+        assert_eq!(wave.overflow_gaps[0].dropped_cycles, 80);
+
+        let sig = &wave.groups[0].signals[0];
+        let transitions: Vec<_> = sig.transitions.iter().collect();
+        assert_eq!(transitions.len(), 4);
+        assert_eq!(
+            (transitions[0].time_ps, &transitions[0].value),
+            (0, &SignalValueKind::Bit(BitState::One))
+        );
+        assert_eq!(
+            (transitions[1].time_ps, &transitions[1].value),
+            (200_000, &SignalValueKind::Bit(BitState::X))
+        );
+        assert_eq!(
+            (transitions[2].time_ps, &transitions[2].value),
+            (1_000_000, &SignalValueKind::Bit(BitState::One))
+        );
+        assert_eq!(
+            (transitions[3].time_ps, &transitions[3].value),
+            (1_010_000, &SignalValueKind::Bit(BitState::Zero))
+        );
+    }
+
+    #[test]
+    fn partial_trigger_subset_packs_only_triggerable_signals_and_clamps_disabled_caps() {
+        let mut st = HardwareDebuggerState {
+            streaming_mode: true,
+            holdoff_count: 42,
+            decim_div: 99,
+            ..Default::default()
+        };
+
+        let info = CoreInfo {
+            protocol_version: PROTOCOL_VERSION,
+            schema_hash: 0x55AA,
+            probe_width: 14,
+            capture_width: 14,
+            trigger_width: 6,
+            ram_width: 14,
+            ram_depth: 256,
+            page_words: 0,
+            capabilities: CAP_PRETRIGGER, // no streaming, no decimation, no holdoff
+        };
+        let manifest = DebugManifest {
+            schema_hash: 0x55AA,
+            board: "Cu".to_owned(),
+            flex_buffer: FlexibleBufferMode::None,
+            rle_mode: DebugRleMode::Off,
+            transport: alchitry_project::DebugTransportChoice::Spi,
+            probe_width: 14,
+            capture_width: 14,
+            trigger_width: 6,
+            ram_width: 14,
+            ram_depth: 256,
+            page_words: 0,
+            capabilities: CAP_PRETRIGGER,
+            jtag_chain: 4,
+            clock_signal: "clk".to_owned(),
+            clock_freq_hz: Some(100_000_000),
+            signals: vec![
+                ManifestSignal {
+                    lucid_path: "data".to_owned(),
+                    lsb: 0,
+                    width: 8,
+                    radix: None,
+                    triggerable: false,
+                },
+                ManifestSignal {
+                    lucid_path: "sw".to_owned(),
+                    lsb: 8,
+                    width: 4,
+                    radix: None,
+                    triggerable: true,
+                },
+                ManifestSignal {
+                    lucid_path: "flags".to_owned(),
+                    lsb: 12,
+                    width: 2,
+                    radix: None,
+                    triggerable: true,
+                },
+            ],
+        };
+        st.attach(info, Some(manifest));
+        assert!(!st.streaming_mode);
+        assert_eq!(st.holdoff_count, 0);
+        assert_eq!(st.decim_div, 0);
+        assert!(!st.supports_streaming());
+        assert!(!st.supports_decimation());
+        assert!(!st.supports_holdoff());
+
+        // Non-triggerable row ignores trigger cycling
+        st.cycle_bit_trigger_rule(0, 0);
+        assert!(!st.rows[0].has_active_trigger());
+
+        // Triggerable rows map tightly to [0..4) and [4..6)
+        st.rows[1].bit_triggers[2] = TriggerRule::Rising;
+        st.rows[2].bit_triggers[1] = TriggerRule::High;
+        let rules = st.build_trigger_rules();
+        assert_eq!(rules.len(), 6);
+        assert_eq!(rules[2], TriggerRule::Rising);
+        assert_eq!(rules[5], TriggerRule::High);
+        assert_eq!(rules[0], TriggerRule::DontCare);
+
+        // Zero-trigger core returns empty trigger rule vector and hides holdoff even if CAP_HOLDOFF is set
+        let mut zero_info = st.connected_info.clone().unwrap();
+        zero_info.trigger_width = 0;
+        zero_info.capabilities |= CAP_DECIMATION | CAP_HOLDOFF;
+        st.attach(zero_info.clone(), st.manifest.clone());
+        assert!(st.supports_decimation());
+        assert!(!st.supports_holdoff());
+        assert!(st.build_trigger_rules().is_empty());
+        assert!(st.rows.iter().all(|r| !r.triggerable));
+
+        // Re-attaching with trigger_width > 0 and CAP_HOLDOFF enables holdoff support
+        let mut full_trig_info = zero_info;
+        full_trig_info.trigger_width = 6;
+        st.attach(full_trig_info, st.manifest.clone());
+        assert!(st.supports_holdoff());
     }
 }

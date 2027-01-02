@@ -5,7 +5,7 @@
 use std::{rc::Rc, sync::Arc};
 
 use alchitry_boards::FpgaFamily;
-use alchitry_interface::debugger::{CaptureState, DebugProfile, TriggerRule};
+use alchitry_interface::debugger::{CaptureState, TriggerRule};
 use alchitry_waveform::{MAX_EXPANDABLE_BIT_CHILDREN, ValueRadix, format_time_ps};
 use gpui_kit::{
     base::{StyledExt as _, TestSupportExt as _},
@@ -52,11 +52,11 @@ const RADIX_CHOICES: &[(ValueRadix, &str)] = &[
 enum DropState {
     Clean,
     Dropping {
-        dropped_cycles: u32,
+        dropped_cycles: u64,
         seq_gaps: u32,
     },
     Dropped {
-        dropped_cycles: u32,
+        dropped_cycles: u64,
         overflow_seen: bool,
         seq_gaps: u32,
     },
@@ -290,11 +290,9 @@ impl HardwareDebuggerPanel {
         let masking_enabled = self.state.supports_signal_masking();
         let supports_rle = self.state.supports_rle();
         let supports_stream = self.state.supports_streaming();
-        let is_full = self
-            .state
-            .connected_info
-            .as_ref()
-            .is_some_and(|i| i.profile == DebugProfile::Full);
+        let supports_decim = self.state.supports_decimation();
+        let supports_holdoff = self.state.supports_holdoff();
+        let supports_more = supports_decim || supports_holdoff;
         let has_wave = self.state.last_waveform.is_some();
         let manifest_cycle_mode = self.state.is_cycle_mode();
         let waveform_cycle_mode = self.state.last_waveform_cycle_mode;
@@ -698,28 +696,25 @@ impl HardwareDebuggerPanel {
                                 })),
                         )
                     })
-                    .when(is_full && supports_rle && self.state.rle_enabled, |el| {
-                        let delta_on = self.state.delta_enabled;
+                    .when(supports_more, |el| {
                         el.child(
-                            toggle_button("dbg-toggle-delta", "Delta", delta_on, cx)
+                            toggle_button("dbg-more-options", "More", self.show_more_options, cx)
                                 .small()
-                                .tooltip("Toggle sparse-byte delta compression (Full profile)")
+                                .tooltip(match (supports_holdoff, supports_decim) {
+                                    (true, true) => {
+                                        "Configure trigger match-skip holdoff and decimation divider"
+                                    }
+                                    (true, false) => "Configure trigger match-skip holdoff",
+                                    (false, true) => "Configure sample decimation divider",
+                                    (false, false) => "",
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.state.delta_enabled = !this.state.delta_enabled;
+                                    this.show_more_options = !this.show_more_options;
                                     cx.notify();
                                 })),
                         )
                     })
-                    .child(
-                        toggle_button("dbg-more-options", "More", self.show_more_options, cx)
-                            .small()
-                            .tooltip("Configure holdoff cycles and decimation divider")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_more_options = !this.show_more_options;
-                                cx.notify();
-                            })),
-                    )
-                    .when(self.show_more_options, |el| {
+                    .when(supports_more && self.show_more_options, |el| {
                         let holdoff_invalid = self
                             .holdoff_input
                             .read(cx)
@@ -739,29 +734,49 @@ impl HardwareDebuggerPanel {
                                 .flex()
                                 .items_center()
                                 .gap_1()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .child("Holdoff"),
-                                )
-                                .child(
-                                    div().w(px(64.)).child(
-                                        text_input(&self.holdoff_input)
-                                            .invalid(holdoff_invalid)
-                                            .small(),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .pl_1()
-                                        .child("Decim ÷"),
-                                )
-                                .child(div().w(px(60.)).child(
-                                    text_input(&self.decim_input).invalid(decim_invalid).small(),
-                                )),
+                                .when(supports_holdoff, |row| {
+                                    row.child(
+                                        div()
+                                            .id("dbg-holdoff-label")
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .tooltip(|window, cx| {
+                                                labs_tooltip(
+                                                    "Skip N trigger matches before firing (0 = fire on 1st match)",
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .child("Holdoff"),
+                                    )
+                                    .child(
+                                        div().w(px(64.)).child(
+                                            text_input(&self.holdoff_input)
+                                                .invalid(holdoff_invalid)
+                                                .small(),
+                                        ),
+                                    )
+                                })
+                                .when(supports_decim, |row| {
+                                    row.child(
+                                        div()
+                                            .id("dbg-decim-label")
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .when(supports_holdoff, |d| d.pl_1())
+                                            .tooltip(|window, cx| {
+                                                labs_tooltip(
+                                                    "Capture 1 out of every N clock cycles (1 = every cycle)",
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .child("Decim ÷"),
+                                    )
+                                    .child(div().w(px(60.)).child(
+                                        text_input(&self.decim_input).invalid(decim_invalid).small(),
+                                    ))
+                                }),
                         )
                     })
                     .child(div().w(px(1.)).h(px(16.)).bg(theme.border))
@@ -1084,7 +1099,18 @@ impl HardwareDebuggerPanel {
                         .into_any_element()
                 };
 
-                let trig_cell: AnyElement = if row.width <= 1 {
+                let trig_cell: AnyElement = if !row.triggerable {
+                    div()
+                        .id(("dbg-trig", idx))
+                        .test_support()
+                        .text_xs()
+                        .text_color(theme.muted_foreground.alpha(0.5))
+                        .tooltip(|window, cx| {
+                            labs_tooltip("Not marked triggerable in Probe Setup", window, cx)
+                        })
+                        .child("—")
+                        .into_any_element()
+                } else if row.width <= 1 {
                     let trig_label = trigger_rule_badge(row.bit_trigger(0));
                     compact_toggle_button(("dbg-trig", idx), trig_label, trig_active)
                         .tooltip("Cycle trigger rule (—, 0, 1, ↑, ↓, ↕)")
@@ -1370,22 +1396,35 @@ impl HardwareDebuggerPanel {
                                     .flex()
                                     .justify_center()
                                     .flex_shrink_0()
-                                    .child(
+                                    .child(if row.triggerable {
                                         compact_toggle_button(
                                             ("dbg-bit-trig", bit_elem_id),
                                             bit_trig_label,
                                             bit_trig_active,
                                         )
                                         .tooltip("Cycle per-bit trigger rule (—, 0, 1, ↑, ↓, ↕)")
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.state
-                                                    .cycle_bit_trigger_rule(idx, bit as usize);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.state.cycle_bit_trigger_rule(idx, bit as usize);
+                                            cx.notify();
+                                        }))
+                                        .into_any_element()
+                                    } else {
+                                        div()
+                                            .id(("dbg-bit-trig", bit_elem_id))
+                                            .test_support()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground.alpha(0.5))
+                                            .tooltip(|window, cx| {
+                                                labs_tooltip(
+                                                    "Not marked triggerable in Probe Setup",
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .child("—")
+                                            .into_any_element()
+                                    }),
                             )
                             .child(
                                 div()

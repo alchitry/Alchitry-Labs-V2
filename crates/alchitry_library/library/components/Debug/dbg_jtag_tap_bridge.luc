@@ -1,6 +1,7 @@
 /**
     "name": "Debugger JTAG TAP Bridge"
-    "description": "Portable JTAG BSCAN-to-debugger bridge with async_fifo CDC, register R/W, serial config loading, and 64-byte micro-framed streaming."
+    "description": "Portable JTAG BSCAN-to-debugger bridge using 2 async_fifos (h2d_fifo + stream_fifo), 2 toggle-handshake CDCs, and the shared dbg_proto_slave engine."
+    "internal": true
 **/
 /******************************************************************************
 
@@ -30,8 +31,7 @@
 
 module dbg_jtag_tap_bridge #(
     CORE_ID = 0 : CORE_ID >= 0 && CORE_ID <= 15,
-    CFG_FIFO_DEPTH = 64 : CFG_FIFO_DEPTH >= 16 && CFG_FIFO_DEPTH == $pow(2, $clog2(CFG_FIFO_DEPTH)),
-    STREAM_FIFO_DEPTH = 32 : STREAM_FIFO_DEPTH >= 16 && STREAM_FIFO_DEPTH == $pow(2, $clog2(STREAM_FIFO_DEPTH))
+    STREAM_FIFO_DEPTH = 16 : STREAM_FIFO_DEPTH >= 16 && STREAM_FIFO_DEPTH == $pow(2, $clog2(STREAM_FIFO_DEPTH))
 )(
     // Capture clock domain
     input clk,
@@ -54,72 +54,68 @@ module dbg_jtag_tap_bridge #(
     input stream_out<DbgDefs.stream_out>,
     output stream_ready
 ) {
-    // CDC FIFOs between TCK and capture_clk
-    async_fifo cmd_fifo    (#WIDTH(41), #ENTRIES(4),                 .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
-    async_fifo resp_fifo   (#WIDTH(32), #ENTRIES(4),                 .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
-    async_fifo cfg_fifo    (#WIDTH(8),  #ENTRIES(CFG_FIFO_DEPTH),    .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
-    async_fifo stream_fifo (#WIDTH(32), #ENTRIES(STREAM_FIFO_DEPTH), .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
+    // 2 CDC FIFOs between TCK and capture_clk:
+    //   h2d_fifo    : {is_cfg[1], write[1], addr_or_cfg_byte[8], wdata[32]} = 42 bits x 16
+    //   stream_fifo : 32-bit readout words
+    async_fifo h2d_fifo    (#WIDTH(42), #ENTRIES(16),                #SYNC_STAGES(2), .wclk(tck), .wrst(0), .rclk(clk), .rrst(0))
+    async_fifo stream_fifo (#WIDTH(32), #ENTRIES(STREAM_FIFO_DEPTH), #SYNC_STAGES(2), .wclk(clk), .wrst(0), .rclk(tck), .rrst(0))
 
-    // Glitch-free closed-loop toggle handshake CDC for 4-bit live status flags (clk -> tck)
+    dbg_proto_slave proto (#CORE_ID(CORE_ID), .clk(tck), .rst(jtag_reset))
+
+    // TCK clock domain registers
     .clk(tck) {
+        #[async_reg]
         dff flags_req_s0(#INIT(0))
+        #[async_reg]
         dff flags_req_s1(#INIT(0))
         dff flags_ack(#INIT(0))
         dff flags_tck[4](#INIT(0))
 
+        #[async_reg]
+        dff resp_req_s0(#INIT(0))
+        #[async_reg]
+        dff resp_req_s1(#INIT(0))
+        dff resp_ack(#INIT(0))
+        dff resp_tck[32](#INIT(0))
+        dff resp_ready_tck(#INIT(0))
+
         dff bit_idx[3](#INIT(0))
-        dff byte_idx[16](#INIT(0))
         dff rx_byte[8](#INIT(0))
         dff tx_byte[8](#INIT(0))
-
-        dff op[2](#INIT(0))
-        dff sub_op(#INIT(0))
-        dff cmd_match(#INIT(0))
-        dff cmd_addr[8](#INIT(0))
-        dff wdata_buf[24](#INIT(0))
-        dff rdata_buf[32](#INIT(0))
-
-        // 64-byte micro-frame state:
-        //   Byte 0      : 0x5A sync
-        //   Bytes 1..60 : 15 x 32-bit word slots
-        //   Bytes 61..62: 15-bit validity mask (LSB-first)
-        //   Byte 63     : {status_flags[3:0], mf_seq[3:0]}
-        dff mf_byte[6](#INIT(0))
-        dff mf_word[32](#INIT(0))
-        dff mf_valid_mask[15](#INIT(0))
-        dff mf_seq[4](#INIT(0))
     }
 
-    // Capture-clock config byte-to-bit unroller, reg_req pipeline stage & flags CDC launch registers
+    // Capture clock domain CDC launch registers (no user rst so JTAG CDC stays clean across resets)
+    .clk(clk) {
+        dff flags_hold[4](#INIT(0))
+        dff flags_req(#INIT(0))
+        #[async_reg]
+        dff flags_ack_s0(#INIT(0))
+        #[async_reg]
+        dff flags_ack_s1(#INIT(0))
+
+        dff resp_hold[32](#INIT(0))
+        dff resp_req(#INIT(0))
+    }
+
+    // Capture clock domain registered core outputs & 1-word stream staging buffer
     .clk(clk), .rst(rst) {
         dff req_valid_r(#INIT(0))
         dff req_write_r(#INIT(0))
         dff req_addr_r[8](#INIT(0))
         dff req_wdata_r[32](#INIT(0))
 
-        dff cfg_active(#INIT(0))
-        dff cfg_bit_rem[4](#INIT(0))
-        dff cfg_byte_shift[8](#INIT(0))
+        dff cfg_en_r(#INIT(0))
+        dff cfg_data_r[8](#INIT(0))
 
         dff sk_valid(#INIT(0))
         dff sk_data[32](#INIT(0))
-
-        dff flags_hold[4](#INIT(0))
-        dff flags_req(#INIT(0))
-        dff flags_ack_s0(#INIT(0))
-        dff flags_ack_s1(#INIT(0))
     }
 
-    sig sync_flags[4]
     sig next_rx[8]
-    sig id_matches
-    sig next_mf_byte[6]
-    sig slot_offset[6]
-    sig slot_idx[4]
-    sig slot_sub[2]
+    sig byte_done
 
     always {
-        // Capture-clock side of 4-bit flags CDC handshake
+        // --- Closed-loop 4-bit flags CDC handshake (clk -> tck) ---
         flags_ack_s0.d = flags_ack.q
         flags_ack_s1.d = flags_ack_s0.q
         if (flags_req.q == flags_ack_s1.q && stream_out.flags != flags_hold.q) {
@@ -127,63 +123,54 @@ module dbg_jtag_tap_bridge #(
             flags_req.d = ~flags_req.q
         }
 
-        // TCK side of 4-bit flags CDC handshake
         flags_req_s0.d = flags_req.q
         flags_req_s1.d = flags_req_s0.q
         if (flags_req_s1.q != flags_ack.q) {
             flags_tck.d = flags_hold.q
             flags_ack.d = flags_req_s1.q
         }
-        sync_flags = flags_tck.q
 
-        // --- Capture clock domain ---
-        // Command FIFO -> registered reg_req (isolates async_fifo SRL/RAM32M from core timing)
-        cmd_fifo.rget = 0
+        // --- 32-bit register read response toggle handshake (clk -> tck) ---
+        if (reg_resp.valid) {
+            resp_hold.d = reg_resp.rdata
+            resp_req.d = ~resp_req.q
+        }
+
+        resp_req_s0.d = resp_req.q
+        resp_req_s1.d = resp_req_s0.q
+        if (resp_req_s1.q != resp_ack.q) {
+            resp_tck.d = resp_hold.q
+            resp_ack.d = resp_req_s1.q
+            resp_ready_tck.d = 1
+        }
+        if (proto.resp_clear || proto.resp_consume) {
+            resp_ready_tck.d = 0
+        }
+
+        // --- Capture clock domain: unified h2d_fifo -> reg_req / byte-wide cfg_shift ---
+        h2d_fifo.rget = 0
         req_valid_r.d = 0
-        if (!cmd_fifo.empty) {
-            cmd_fifo.rget = 1
-            req_valid_r.d = 1
-            req_write_r.d = cmd_fifo.dout[40]
-            req_addr_r.d = cmd_fifo.dout[39:32]
-            req_wdata_r.d = cmd_fifo.dout[31:0]
+        cfg_en_r.d = 0
+        if (!h2d_fifo.empty) {
+            h2d_fifo.rget = 1
+            if (h2d_fifo.dout[41]) {
+                cfg_en_r.d = 1
+                cfg_data_r.d = h2d_fifo.dout[39:32]
+            } else {
+                req_valid_r.d = 1
+                req_write_r.d = h2d_fifo.dout[40]
+                req_addr_r.d = h2d_fifo.dout[39:32]
+                req_wdata_r.d = h2d_fifo.dout[31:0]
+            }
         }
         reg_req.valid = req_valid_r.q
         reg_req.write = req_write_r.q
         reg_req.addr = req_addr_r.q
         reg_req.wdata = req_wdata_r.q
+        cfg_shift.en = cfg_en_r.q
+        cfg_shift.data = cfg_data_r.q
 
-        // reg_resp -> Response FIFO
-        resp_fifo.din = reg_resp.rdata
-        resp_fifo.wput = reg_resp.valid && !resp_fifo.full
-
-        // Config FIFO -> registered 1-bit LSB-first serial shift strobe (8 cycles/byte back-to-back)
-        cfg_fifo.rget = 0
-        cfg_shift.en = cfg_active.q
-        cfg_shift.data = cfg_byte_shift.q[0]
-        if (cfg_active.q) {
-            if (cfg_bit_rem.q <= 4d1) {
-                if (!cfg_fifo.empty) {
-                    cfg_fifo.rget = 1
-                    cfg_byte_shift.d = cfg_fifo.dout
-                    cfg_bit_rem.d = 4d8
-                    cfg_active.d = 1
-                } else {
-                    cfg_active.d = 0
-                    cfg_bit_rem.d = 0
-                }
-            } else {
-                cfg_byte_shift.d = c{1b0, cfg_byte_shift.q[7:1]}
-                cfg_bit_rem.d = cfg_bit_rem.q - 4d1
-            }
-        } else if (!cfg_fifo.empty) {
-            cfg_fifo.rget = 1
-            cfg_byte_shift.d = cfg_fifo.dout
-            cfg_bit_rem.d = 4d8
-            cfg_active.d = 1
-        }
-
-        // Core stream_out -> 1-word registered staging buffer -> Stream FIFO
-        // Cuts both stream_fifo.full -> core and core stream_out -> stream_fifo.wput paths.
+        // --- Capture clock domain: stream_out -> 1-word staging buffer -> stream_fifo ---
         stream_ready = !sk_valid.q
         stream_fifo.din = sk_data.q
         stream_fifo.wput = sk_valid.q && !stream_fifo.full
@@ -196,180 +183,40 @@ module dbg_jtag_tap_bridge #(
             sk_data.d = stream_out.data
         }
 
-        // --- JTAG TCK domain ---
-        cmd_fifo.wput = 0
-        cmd_fifo.din = 41b0
-        resp_fifo.rget = 0
-        cfg_fifo.wput = 0
-        cfg_fifo.din = 8b0
-        stream_fifo.rget = 0
-
+        // --- JTAG TCK domain: 8-bit shift serializer + dbg_proto_slave ---
         tdo = tx_byte.q[0]
-
         next_rx = c{tdi, rx_byte.q[7:1]}
-        id_matches = (next_rx[3:0] == $resize(CORE_ID, 4))
-        next_mf_byte = (mf_byte.q == 6d63) ? 6d0 : (mf_byte.q + 1)
-        slot_offset = next_mf_byte - 6d1
-        slot_idx = slot_offset[5:2]
-        slot_sub = slot_offset[1:0]
+        byte_done = sel && !jtag_reset && !capture && shift && (bit_idx.q == 3d7)
+
+        proto.frame_reset = sel && capture
+        proto.rx_valid = byte_done
+        proto.rx_byte = next_rx
+        proto.flags_in = flags_tck.q
+        proto.resp_ready = resp_ready_tck.q
+        proto.resp_data = resp_tck.q
+        proto.stream_valid = !stream_fifo.empty
+        proto.stream_data = stream_fifo.dout
+
+        h2d_fifo.wput = proto.cmd_valid && !h2d_fifo.full
+        h2d_fifo.din = c{proto.cmd_is_cfg, proto.cmd_write, proto.cmd_addr, proto.cmd_wdata}
+
+        stream_fifo.rget = proto.stream_rget ||
+                           (sel && !jtag_reset && !capture && shift && proto.flush_stream && !stream_fifo.empty)
 
         if (jtag_reset) {
             bit_idx.d = 0
-            byte_idx.d = 0
-            op.d = 0
-            sub_op.d = 0
-            cmd_match.d = 0
-            mf_byte.d = 0
-            mf_valid_mask.d = 0
-            mf_seq.d = 0
         } else if (sel) {
             if (capture) {
                 bit_idx.d = 0
-                byte_idx.d = 0
-                cmd_match.d = 0
-                tx_byte.d = c{sync_flags, 4hA}
-                mf_byte.d = 0
-                mf_valid_mask.d = 0
-                mf_seq.d = 0
+                tx_byte.d = proto.tx_next
             } else if (shift) {
                 rx_byte.d = next_rx
-                tx_byte.d = c{1b0, tx_byte.q[7:1]}
-
-                // In OP_STATUS with sub_op=1 (flush), drain stream_fifo every TCK
-                if (byte_idx.q >= 1 && cmd_match.q && op.q == DbgDefs.OP_STATUS && sub_op.q && !stream_fifo.empty) {
-                    stream_fifo.rget = 1
-                }
-
                 if (bit_idx.q == 3d7) {
                     bit_idx.d = 0
-                    if (!(&byte_idx.q)) {
-                        byte_idx.d = byte_idx.q + 1
-                    }
-
-                    if (byte_idx.q == 0) {
-                        op.d = next_rx[7:6]
-                        sub_op.d = next_rx[5]
-                        cmd_match.d = id_matches
-
-                        if (!id_matches) {
-                            tx_byte.d = 8h00
-                        } else if (next_rx[7:5] == 3b111) {
-                            // Begin STREAM_BURST: Byte 0 of frame 0 is sync byte (no pop yet!)
-                            mf_byte.d = 0
-                            mf_valid_mask.d = 0
-                            mf_seq.d = 0
-                            tx_byte.d = DbgDefs.STREAM_SYNC_BYTE
-                        } else {
-                            // Drain any stale leftover response before a new OP_REG_READ starts
-                            if (next_rx[7:6] == DbgDefs.OP_REG_READ && !resp_fifo.empty) {
-                                resp_fifo.rget = 1
-                            }
-                            tx_byte.d = c{sync_flags, 4hA}
-                        }
-                    } else if (!cmd_match.q) {
-                        tx_byte.d = 8h00
-                    } else {
-                        case (op.q) {
-                            DbgDefs.OP_STATUS:
-                                tx_byte.d = c{sync_flags, 4hA}
-
-                            DbgDefs.OP_REG_READ:
-                                // Shift layout (8 bytes):
-                                //   [0]=cmd, [1]=addr, [2]=wait0, [3]=wait1, [4..7]=rdata
-                                if (byte_idx.q == 1) {
-                                    cmd_addr.d = next_rx
-                                    if (!cmd_fifo.full) {
-                                        cmd_fifo.wput = 1
-                                        cmd_fifo.din = c{1b0, next_rx, 32h0}
-                                    }
-                                    tx_byte.d = 8h00
-                                } else if (byte_idx.q == 3) {
-                                    if (!resp_fifo.empty) {
-                                        resp_fifo.rget = 1
-                                        rdata_buf.d = resp_fifo.dout
-                                        tx_byte.d = resp_fifo.dout[7:0]
-                                    } else {
-                                        rdata_buf.d = 32hDEADBEEF
-                                        tx_byte.d = 8hEF
-                                    }
-                                } else if (byte_idx.q == 4) {
-                                    tx_byte.d = rdata_buf.q[15:8]
-                                } else if (byte_idx.q == 5) {
-                                    tx_byte.d = rdata_buf.q[23:16]
-                                } else if (byte_idx.q == 6) {
-                                    tx_byte.d = rdata_buf.q[31:24]
-                                } else {
-                                    tx_byte.d = 8h00
-                                }
-
-                            DbgDefs.OP_REG_WRITE:
-                                // Shift layout (6 bytes):
-                                //   [0]=cmd, [1]=addr, [2..5]=wdata (LE)
-                                if (byte_idx.q == 1) {
-                                    cmd_addr.d = next_rx
-                                } else if (byte_idx.q == 2) {
-                                    wdata_buf.d[7:0] = next_rx
-                                } else if (byte_idx.q == 3) {
-                                    wdata_buf.d[15:8] = next_rx
-                                } else if (byte_idx.q == 4) {
-                                    wdata_buf.d[23:16] = next_rx
-                                } else if (byte_idx.q == 5) {
-                                    if (!cmd_fifo.full) {
-                                        cmd_fifo.wput = 1
-                                        cmd_fifo.din = c{1b1, cmd_addr.q, next_rx, wdata_buf.q}
-                                    }
-                                }
-                                tx_byte.d = 8h00
-
-                            DbgDefs.OP_EXT:
-                                if (!sub_op.q) {
-                                    // CFG_SHIFT: push every payload byte into cfg_fifo
-                                    if (!cfg_fifo.full) {
-                                        cfg_fifo.wput = 1
-                                        cfg_fifo.din = next_rx
-                                    }
-                                    tx_byte.d = 8h00
-                                } else {
-                                    // STREAM_BURST: advance 64-byte lossless micro-frame
-                                    mf_byte.d = next_mf_byte
-
-                                    if (next_mf_byte == 6d0) {
-                                        // End of frame (byte 63 finished): do NOT pop stream_fifo
-                                        mf_seq.d = mf_seq.q + 1
-                                        mf_valid_mask.d = 0
-                                        tx_byte.d = DbgDefs.STREAM_SYNC_BYTE
-                                    } else if (next_mf_byte <= 6d60) {
-                                        // Payload slots 0..14 (bytes 1..60)
-                                        if (slot_sub == 2d0) {
-                                            if (!stream_fifo.empty) {
-                                                stream_fifo.rget = 1
-                                                mf_word.d = stream_fifo.dout
-                                                tx_byte.d = stream_fifo.dout[7:0]
-                                                mf_valid_mask.d = mf_valid_mask.q | (15h0001 << slot_idx)
-                                            } else {
-                                                mf_word.d = 32h0
-                                                tx_byte.d = 8h00
-                                            }
-                                        } else if (slot_sub == 2d1) {
-                                            tx_byte.d = mf_word.q[15:8]
-                                        } else if (slot_sub == 2d2) {
-                                            tx_byte.d = mf_word.q[23:16]
-                                        } else {
-                                            tx_byte.d = mf_word.q[31:24]
-                                        }
-                                    } else if (next_mf_byte == 6d61) {
-                                        tx_byte.d = mf_valid_mask.q[7:0]
-                                    } else if (next_mf_byte == 6d62) {
-                                        tx_byte.d = c{1b0, mf_valid_mask.q[14:8]}
-                                    } else {
-                                        // next_mf_byte == 63
-                                        tx_byte.d = c{sync_flags, mf_seq.q}
-                                    }
-                                }
-                        }
-                    }
+                    tx_byte.d = proto.tx_next
                 } else {
                     bit_idx.d = bit_idx.q + 1
+                    tx_byte.d = c{1b0, tx_byte.q[7:1]}
                 }
             } else if (update) {
                 bit_idx.d = 0

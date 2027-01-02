@@ -1,9 +1,9 @@
 use alchitry_interface::debugger::{
-    CAP_COMPACTOR, CAP_POW2_PACK, CAP_PRETRIGGER, CaptureState, CoreInfo, CoreStatus, DebugProfile,
-    DecodedCapture, DecodedSample, TriggerRule,
+    CAP_FLEX_POW2, CAP_PRETRIGGER, CAP_RLE_WORD, CAP_STREAMING, CaptureState, CoreInfo, CoreStatus,
+    DecodedCapture, DecodedSample, PROTOCOL_VERSION, TriggerRule,
 };
 use alchitry_project::{
-    DebugConfig, DebugManifest, DebugProbeSignal, DebugProfileChoice, ResolvedDebugProfile,
+    DebugConfig, DebugManifest, DebugProbeSignal, DebugRleMode, FlexibleBufferMode,
 };
 use alchitry_waveform::ValueRadix;
 use gpui_kit::{
@@ -61,13 +61,18 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(window.try_find("dbg-tr-slider").is_none());
 
             // Probe Setup has split panes, design-signal clock picker (with no manual frequency
-            // text box), single-select RAM depth dropdown, and Profile MultiSlider.
+            // text box), single-select RAM depth dropdown, independent Buffer & RLE MultiSliders,
+            // and live estimated resource usage badge.
             assert!(window.try_find("dbg-setup-signals-pane").is_some());
             assert!(window.try_find("dbg-setup-selected-pane").is_some());
             assert!(window.try_find("dbg-clock-picker").is_some());
             assert!(window.try_find("dbg-freq-input").is_none());
             assert!(window.try_find("dbg-ram-depth-picker").is_some());
             assert!(window.try_find("dbg-include-in-build").is_some());
+            assert!(window.try_find("dbg-buf-slider").is_some());
+            assert!(window.try_find("dbg-rle-slider").is_some());
+            assert!(window.try_find("dbg-resource-estimate").is_some());
+            assert!(window.try_find("dbg-prof-slider").is_none());
 
             // Select RAM depth from the single-select dropdown.
             fast_click(window, "dbg-ram-depth-picker", cx);
@@ -91,8 +96,12 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             fast_click(window, ("dbg-clock-option", 0usize), cx);
             assert!(window.try_find("dbg-clock-popover").is_none());
 
-            // Select Balanced profile via the MultiSlider.
-            fast_click(window, "dbg-prof-balanced", cx);
+            // Independently select Buffer=Byte and RLE=Byte via the two MultiSliders.
+            fast_click(window, "dbg-buf-byte", cx);
+            fast_click(window, "dbg-rle-byte", cx);
+            // Switch back to Pow2 + Word to verify independent selection persistence.
+            fast_click(window, "dbg-buf-pow2", cx);
+            fast_click(window, "dbg-rle-word", cx);
             assert!(window.try_find(("dbg-tree-node", 0usize)).is_some());
             assert!(window.try_find(("dbg-signal-row", 0usize)).is_some());
 
@@ -110,7 +119,8 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             assert!(window.try_find(("dbg-cfg-radix", 0usize)).is_none());
             let saved_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert!(saved_cfg.enabled);
-            assert_eq!(saved_cfg.profile, DebugProfileChoice::Balanced);
+            assert_eq!(saved_cfg.flex_buffer, FlexibleBufferMode::PowerOfTwo);
+            assert_eq!(saved_cfg.rle_mode, DebugRleMode::Word);
             assert_eq!(saved_cfg.ram_depth, 2048);
             assert_eq!(saved_cfg.domains.len(), 1);
             assert_eq!(saved_cfg.domains[0].signals.len(), 1);
@@ -133,15 +143,50 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
             fast_click(window, ("dbg-signal-check", 0usize), cx);
             let rechecked_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
             assert_eq!(rechecked_cfg.domains[0].signals.len(), 1);
+            assert!(
+                rechecked_cfg.domains[0].signals[0].triggerable,
+                "newly added probe must default to triggerable"
+            );
 
-            // Verify Full profile >128b warning and >256b error notices in Selected Probes header.
+            // Toggle per-signal trigger off/on and verify bulk Clear Triggers / Trigger All buttons.
+            fast_click(window, ("dbg-cfg-trig", 0usize), cx);
+            let toggled_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
+            assert!(!toggled_cfg.domains[0].signals[0].triggerable);
+
+            fast_click(window, "dbg-trigger-all-probes", cx);
+            let all_trig_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
+            assert!(all_trig_cfg.domains[0].signals[0].triggerable);
+
+            fast_click(window, "dbg-clear-all-triggers", cx);
+            let cleared_trig_cfg =
+                DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
+            assert!(!cleared_trig_cfg.domains[0].signals[0].triggerable);
+
+            fast_click(window, "dbg-trigger-all-probes", cx);
+
+            // Toggle optional hardware feature flags (default false) via the Options bar and verify persistence.
+            assert!(!cleared_trig_cfg.enable_streaming);
+            assert!(!cleared_trig_cfg.enable_decimation);
+            assert!(!cleared_trig_cfg.enable_holdoff);
+            assert!(window.try_find("dbg-setup-options-bar").is_some());
+            fast_click(window, "dbg-opt-streaming", cx);
+            fast_click(window, "dbg-opt-decimation", cx);
+            fast_click(window, "dbg-opt-holdoff", cx);
+            let opts_cfg = DebugConfig::load_sidecar(&project_path).expect("debug.json saved");
+            assert!(opts_cfg.enable_streaming);
+            assert!(opts_cfg.enable_decimation);
+            assert!(opts_cfg.enable_holdoff);
+
+            // Verify Byte-Exact >128b warning and >256b error notices in Selected Probes header.
             let panel = shell.read(cx).hardware_debuggers[0].clone();
             panel.update(cx, |panel, cx| {
-                panel.config.profile = DebugProfileChoice::Full;
+                panel.config.flex_buffer = FlexibleBufferMode::ByteExact;
+                panel.config.rle_mode = DebugRleMode::Byte;
                 panel.config.domains[0].signals = vec![DebugProbeSignal {
                     path: "wide_a".into(),
                     width: Some(130),
                     radix: None,
+                    triggerable: true,
                 }];
                 cx.notify();
             });
@@ -154,6 +199,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                     path: "wide_b".into(),
                     width: Some(130),
                     radix: None,
+                    triggerable: true,
                 });
                 cx.notify();
             });
@@ -353,31 +399,35 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
         let panel = shell.read(cx).hardware_debuggers[0].clone();
         panel.update(cx, |panel, cx| {
             let sigs = manifest_signals_from_specs(&[("a", 1), ("bus", 8)]);
+            let caps = CAP_FLEX_POW2 | CAP_RLE_WORD | CAP_PRETRIGGER;
             let manifest = DebugManifest {
                 schema_hash: 0x1234_5678,
                 board: "Au".into(),
-                profile: ResolvedDebugProfile::Balanced,
+                flex_buffer: FlexibleBufferMode::PowerOfTwo,
+                rle_mode: DebugRleMode::Word,
                 transport: alchitry_project::DebugTransportChoice::Jtag,
                 probe_width: 16,
                 capture_width: 16,
+                trigger_width: 16,
                 ram_width: 24,
                 ram_depth: 1024,
                 page_words: 0,
+                capabilities: caps,
                 jtag_chain: 4,
                 clock_signal: "clk".into(),
                 clock_freq_hz: Some(100_000_000),
                 signals: sigs,
             };
             let info = CoreInfo {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 schema_hash: 0x1234_5678,
-                profile: DebugProfile::Balanced,
                 probe_width: 16,
                 capture_width: 16,
+                trigger_width: 16,
                 ram_width: 24,
                 ram_depth: 1024,
                 page_words: 0,
-                capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_PRETRIGGER,
+                capabilities: caps,
             };
             panel.state.attach(info, Some(manifest));
             assert_eq!(panel.state.effective_uncompressed_depth(), 1024);
@@ -408,6 +458,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                 wrapped: false,
                 total_samples: 3,
                 dropped_cycles: 0,
+                overflow_gaps: Vec::new(),
             };
             let had_waveform = panel.state.last_waveform.is_some();
             panel.state.apply_decoded_capture(&capture);
@@ -431,6 +482,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                 wrapped: false,
                 total_samples: 1_000_000_000,
                 dropped_cycles: 0,
+                overflow_gaps: Vec::new(),
             };
             panel.state.apply_decoded_capture(&grown_capture);
             panel.sync_viewport_for_capture(true, true);
@@ -497,6 +549,7 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                 wrapped: false,
                 total_samples: 2,
                 dropped_cycles: 0,
+                overflow_gaps: Vec::new(),
             };
             panel.state.apply_decoded_capture(&capture);
             panel.sync_viewport_for_capture(false, true);
@@ -521,9 +574,8 @@ fn hardware_debugger_redesigned_setup_and_embedded_capture_waveform(cx: &mut Tes
                 state: CaptureState::Armed,
                 wrapped: false,
                 overflow_seen: false,
-                fifo_avail_words: 0,
+                has_data: false,
                 write_ptr: 0,
-                last_fill: 0,
                 sample_count: 0,
                 trigger_pos: 0,
                 dropped_cycles: 0,
@@ -1537,31 +1589,35 @@ fn hardware_debugger_streaming_bandwidth_meter_drop_indicator_and_follow(cx: &mu
         // Attach a 100 MHz Balanced core with 1-bit `a` and 8-bit `bus`, and enable streaming + Follow.
         let specs = panel.update(cx, |panel, cx| {
             let sigs = manifest_signals_from_specs(&[("a", 1), ("bus", 8)]);
+            let caps = CAP_FLEX_POW2 | CAP_RLE_WORD | CAP_PRETRIGGER | CAP_STREAMING;
             let manifest = DebugManifest {
                 schema_hash: 0xABCD_1234,
                 board: "Au".into(),
-                profile: ResolvedDebugProfile::Balanced,
+                flex_buffer: FlexibleBufferMode::PowerOfTwo,
+                rle_mode: DebugRleMode::Word,
                 transport: alchitry_project::DebugTransportChoice::Jtag,
                 probe_width: 16,
                 capture_width: 16,
+                trigger_width: 16,
                 ram_width: 24,
                 ram_depth: 1024,
                 page_words: 0,
+                capabilities: caps,
                 jtag_chain: 4,
                 clock_signal: "clk".into(),
                 clock_freq_hz: Some(100_000_000),
                 signals: sigs,
             };
             let info = CoreInfo {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 schema_hash: 0xABCD_1234,
-                profile: DebugProfile::Balanced,
                 probe_width: 16,
                 capture_width: 16,
+                trigger_width: 16,
                 ram_width: 24,
                 ram_depth: 1024,
                 page_words: 0,
-                capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_PRETRIGGER,
+                capabilities: caps,
             };
             panel.state.attach(info, Some(manifest));
             panel.state.streaming_mode = true;
@@ -1796,31 +1852,35 @@ fn hardware_debugger_stream_slot_coalescing_pan_error_preservation_and_link_erro
         let panel = shell.read(cx).hardware_debuggers[0].clone();
         let specs = panel.update(cx, |panel, cx| {
             let sigs = manifest_signals_from_specs(&[("a", 1), ("bus", 8)]);
+            let caps = CAP_FLEX_POW2 | CAP_RLE_WORD | CAP_PRETRIGGER | CAP_STREAMING;
             let manifest = DebugManifest {
                 schema_hash: 0x1122_3344,
                 board: "Au".into(),
-                profile: ResolvedDebugProfile::Balanced,
+                flex_buffer: FlexibleBufferMode::PowerOfTwo,
+                rle_mode: DebugRleMode::Word,
                 transport: alchitry_project::DebugTransportChoice::Jtag,
                 probe_width: 16,
                 capture_width: 16,
+                trigger_width: 16,
                 ram_width: 24,
                 ram_depth: 1024,
                 page_words: 0,
+                capabilities: caps,
                 jtag_chain: 4,
                 clock_signal: "clk".into(),
                 clock_freq_hz: Some(100_000_000),
                 signals: sigs,
             };
             let info = CoreInfo {
-                protocol_version: 1,
+                protocol_version: PROTOCOL_VERSION,
                 schema_hash: 0x1122_3344,
-                profile: DebugProfile::Balanced,
                 probe_width: 16,
                 capture_width: 16,
+                trigger_width: 16,
                 ram_width: 24,
                 ram_depth: 1024,
                 page_words: 0,
-                capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_PRETRIGGER,
+                capabilities: caps,
             };
             panel.state.attach(info, Some(manifest));
             panel.state.streaming_mode = true;
@@ -2015,31 +2075,35 @@ fn debugger_waveform_canvas_drag_scrolls_both_axes_with_momentum(cx: &mut TestAp
                         .map(|(n, w)| (n.as_str(), *w))
                         .collect::<Vec<_>>(),
                 );
+                let caps = CAP_FLEX_POW2 | CAP_RLE_WORD | CAP_PRETRIGGER;
                 let manifest = DebugManifest {
                     schema_hash: 0xABCD_1234,
                     board: "Au".into(),
-                    profile: ResolvedDebugProfile::Balanced,
+                    flex_buffer: FlexibleBufferMode::PowerOfTwo,
+                    rle_mode: DebugRleMode::Word,
                     transport: alchitry_project::DebugTransportChoice::Jtag,
                     probe_width: 36,
                     capture_width: 36,
+                    trigger_width: 36,
                     ram_width: 48,
                     ram_depth: 1024,
                     page_words: 0,
+                    capabilities: caps,
                     jtag_chain: 4,
                     clock_signal: "clk".into(),
                     clock_freq_hz: Some(100_000_000),
                     signals: sigs,
                 };
                 let info = CoreInfo {
-                    protocol_version: 1,
+                    protocol_version: PROTOCOL_VERSION,
                     schema_hash: 0xABCD_1234,
-                    profile: DebugProfile::Balanced,
                     probe_width: 36,
                     capture_width: 36,
+                    trigger_width: 36,
                     ram_width: 48,
                     ram_depth: 1024,
                     page_words: 0,
-                    capabilities: CAP_COMPACTOR | CAP_POW2_PACK | CAP_PRETRIGGER,
+                    capabilities: caps,
                 };
                 panel.state.attach(info, Some(manifest));
                 let samples = (0..100u64)
@@ -2055,6 +2119,7 @@ fn debugger_waveform_canvas_drag_scrolls_both_axes_with_momentum(cx: &mut TestAp
                     wrapped: false,
                     total_samples: 100,
                     dropped_cycles: 0,
+                    overflow_gaps: Vec::new(),
                 };
                 panel.state.apply_decoded_capture(&capture);
                 panel.sync_viewport_for_capture(false, false);

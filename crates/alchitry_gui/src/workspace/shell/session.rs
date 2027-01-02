@@ -443,6 +443,7 @@ impl WorkspaceShell {
                 path: trimmed.to_owned(),
                 width: None,
                 radix: None,
+                triggerable: true,
             });
             if first_added.is_none() {
                 first_added = Some(trimmed.to_owned());

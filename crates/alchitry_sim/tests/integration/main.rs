@@ -1,11 +1,11 @@
-mod balanced;
-mod full;
+mod dbg_common;
+mod dbg_matrix;
+mod dbg_regressions;
+mod dbg_transports_and_throughput;
 mod hls_waveform_ergonomics;
 mod interactive;
 mod manifest;
 mod python_tests;
-mod regressions;
-mod simple;
 mod sv_bench;
 mod sv_parity;
 

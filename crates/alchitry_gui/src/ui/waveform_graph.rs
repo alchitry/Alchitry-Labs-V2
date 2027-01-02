@@ -903,9 +903,68 @@ pub(crate) struct WaveformOverlaySpec<'a> {
     pub(crate) colors: WaveformOverlayColors,
 }
 
+/// Paints special background shading for hardware debugger dropped-data intervals
+/// behind signal rows so resumed traces remain visually aligned and clearly separated.
+pub(crate) fn paint_overflow_gap_backgrounds<X>(
+    body_bounds: Bounds<Pixels>,
+    gaps: &[OverflowGap],
+    time_to_x: X,
+    danger_color: Hsla,
+    window: &mut Window,
+) where
+    X: Fn(f64) -> f32,
+{
+    if gaps.is_empty() {
+        return;
+    }
+    let width_px = f32::from(body_bounds.size.width);
+    if width_px <= 0.0 {
+        return;
+    }
+    for gap in gaps {
+        let raw_x0 = time_to_x(gap.start_time_ps as f64);
+        let raw_x1 = time_to_x(gap.end_time_ps as f64);
+        if raw_x1 <= 0.0 || raw_x0 >= width_px {
+            continue;
+        }
+        let x0 = raw_x0.clamp(0.0, width_px);
+        let x1 = raw_x1.clamp(0.0, width_px);
+        let band_w = (x1 - x0).max(2.0);
+        window.paint_quad(fill(
+            Bounds::new(
+                point(body_bounds.origin.x + px(x0), body_bounds.origin.y),
+                size(px(band_w), body_bounds.size.height),
+            ),
+            danger_color.alpha(0.16),
+        ));
+    }
+}
+
+fn dropped_gap_label_candidates(dropped_cycles: u64) -> Vec<String> {
+    let exact = dropped_cycles.to_string();
+    let compact = if dropped_cycles >= 1_000_000_000 {
+        Some(format!("{:.1}G", dropped_cycles as f64 / 1_000_000_000.0))
+    } else if dropped_cycles >= 1_000_000 {
+        Some(format!("{:.1}M", dropped_cycles as f64 / 1_000_000.0))
+    } else if dropped_cycles >= 10_000 {
+        Some(format!("{:.1}k", dropped_cycles as f64 / 1_000.0))
+    } else {
+        None
+    };
+    let mut labels = Vec::with_capacity(3);
+    labels.push(format!("Dropped {exact} cyc"));
+    if let Some(short) = compact {
+        labels.push(format!("Dropped {short} cyc"));
+        labels.push(format!("-{short} cyc"));
+    } else {
+        labels.push(format!("-{exact} cyc"));
+    }
+    labels
+}
+
 /// Paints clipped full-height waveform overlays in consistent z-order:
-/// overflow gaps, trigger marker, optional extra marker, hover crosshair,
-/// reference cursor B, and primary cursor A.
+/// overflow gap boundary hairlines/badges, trigger marker, optional extra marker,
+/// hover crosshair, reference cursor B, and primary cursor A.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_waveform_overlays<X, F>(
     bounds: Bounds<Pixels>,
@@ -925,20 +984,77 @@ pub(crate) fn paint_waveform_overlays<X, F>(
     let colors = spec.colors;
 
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
-        for gap in spec.overflow_gaps {
-            let x0 = time_to_x(gap.start_time_ps as f64).clamp(0.0, width_px);
-            let x1 = time_to_x(gap.end_time_ps as f64).clamp(0.0, width_px);
-            if x1 > x0 {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(
-                            bounds.origin.x + px(x0),
-                            bounds.origin.y + px(spec.ruler_height_px),
+        if width_px > 0.0 && body_h > 0.0 {
+            for gap in spec.overflow_gaps {
+                let raw_x0 = time_to_x(gap.start_time_ps as f64);
+                let raw_x1 = time_to_x(gap.end_time_ps as f64);
+                if raw_x1 <= 0.0 || raw_x0 >= width_px {
+                    continue;
+                }
+                let x0 = raw_x0.clamp(0.0, width_px);
+                let x1 = raw_x1.clamp(0.0, width_px);
+                let vis_w = x1 - x0;
+
+                if raw_x0 >= 0.0 && raw_x0 <= width_px {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(
+                                bounds.origin.x + px(raw_x0),
+                                bounds.origin.y + px(spec.ruler_height_px),
+                            ),
+                            size(px(1.0), px(body_h)),
                         ),
-                        size(px((x1 - x0).max(2.0)), px(body_h)),
-                    ),
-                    colors.danger.alpha(0.14),
-                ));
+                        colors.danger.alpha(0.55),
+                    ));
+                }
+                if raw_x1 >= 0.0 && raw_x1 <= width_px && vis_w >= 2.0 {
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(
+                                bounds.origin.x + px(raw_x1 - 1.0),
+                                bounds.origin.y + px(spec.ruler_height_px),
+                            ),
+                            size(px(1.0), px(body_h)),
+                        ),
+                        colors.danger.alpha(0.55),
+                    ));
+                }
+
+                if vis_w >= 46.0 {
+                    let candidates = dropped_gap_label_candidates(gap.dropped_cycles);
+                    let mut chosen = None;
+                    for label in candidates {
+                        let shaped =
+                            shape_cached_label(&label, px(10.0), mono_font, colors.danger, window);
+                        let pill_w = f32::from(shaped.width) + 10.0;
+                        if pill_w + 4.0 <= vis_w {
+                            chosen = Some((shaped, pill_w));
+                            break;
+                        }
+                    }
+                    if let Some((shaped, pill_w)) = chosen {
+                        let pill_x = x0 + (vis_w - pill_w) * 0.5;
+                        let pill_y = spec.ruler_height_px + 3.0;
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(bounds.origin.x + px(pill_x), bounds.origin.y + px(pill_y)),
+                                size(px(pill_w), px(15.0)),
+                            ),
+                            colors.background.alpha(0.88),
+                        ));
+                        let _ = shaped.paint(
+                            point(
+                                bounds.origin.x + px(pill_x + 5.0),
+                                bounds.origin.y + px(pill_y + 1.5),
+                            ),
+                            px(12.0),
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    }
+                }
             }
         }
 
