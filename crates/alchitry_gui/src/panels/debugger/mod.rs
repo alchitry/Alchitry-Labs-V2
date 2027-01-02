@@ -169,7 +169,7 @@ pub(crate) struct HardwareDebuggerPanel {
     pending_capture_mode: Option<bool>,
     pub(crate) last_error: Option<String>,
     last_capture_samples: Option<u64>,
-    last_capture_dropped: u32,
+    last_capture_dropped: u64,
     /// Real-time streaming link bandwidth utilization and drop telemetry from the worker thread.
     pub(crate) stream_telemetry: Option<StreamTelemetry>,
     /// Oscilloscope live-follow mode: rolls zoomed viewports smoothly with the live leading edge.
@@ -697,11 +697,36 @@ impl HardwareDebuggerPanel {
             path: trimmed.to_owned(),
             width: None,
             radix: None,
+            triggerable: true,
         });
         if !self.config.enabled {
             self.config.enabled = true;
         }
         self.save_debug_config(cx);
+    }
+
+    pub(super) fn toggle_probe_signal_triggerable(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(domain) = self.config.domains.first_mut()
+            && let Some(sig) = domain.signals.get_mut(index)
+        {
+            sig.triggerable = !sig.triggerable;
+            self.save_debug_config(cx);
+        }
+    }
+
+    pub(super) fn set_all_probes_triggerable(&mut self, triggerable: bool, cx: &mut Context<Self>) {
+        if let Some(domain) = self.config.domains.first_mut() {
+            let mut changed = false;
+            for sig in &mut domain.signals {
+                if sig.triggerable != triggerable {
+                    sig.triggerable = triggerable;
+                    changed = true;
+                }
+            }
+            if changed {
+                self.save_debug_config(cx);
+            }
+        }
     }
 
     fn remove_probe_signal(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -1145,7 +1170,7 @@ impl HardwareDebuggerPanel {
     fn handle_worker_event_inner(
         &mut self,
         event: DebuggerEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match event {
@@ -1156,6 +1181,16 @@ impl HardwareDebuggerPanel {
                         .and_then(|dir| load_debug_manifest(&dir).ok())
                 });
                 self.state.attach(info, manifest);
+                if !self.state.supports_holdoff() {
+                    self.holdoff_input.update(cx, |input, cx| {
+                        input.set_value("0", window, cx);
+                    });
+                }
+                if !self.state.supports_decimation() {
+                    self.decim_input.update(cx, |input, cx| {
+                        input.set_value("1", window, cx);
+                    });
+                }
                 self.live_status = Some(status);
                 self.notify_tab_group(cx);
             }
@@ -1210,30 +1245,38 @@ impl HardwareDebuggerPanel {
         self.last_capture_dropped = 0;
         self.live_status = None;
         self.stream_telemetry = None;
-        self.live_follow = self.state.streaming_mode;
+        self.live_follow = self.state.streaming_mode && self.state.supports_streaming();
     }
 
     fn arm_capture(&mut self, cx: &mut Context<Self>) {
         let Some(conn) = &self.connection else {
             return;
         };
+        let stream_mode = self.state.streaming_mode && self.state.supports_streaming();
         let req = ArmCaptureRequest {
             enable_mask: self.state.build_enable_mask(),
             trigger_rules: self.state.build_trigger_rules(),
             post_trigger_words: self.state.post_trigger_words(),
-            holdoff_count: self.state.holdoff_count,
-            decim_div: self.state.decim_div,
-            rle_enabled: self.state.rle_enabled,
-            delta_enabled: self.state.delta_enabled,
-            stream_mode: self.state.streaming_mode,
+            holdoff_count: if self.state.supports_holdoff() {
+                self.state.holdoff_count
+            } else {
+                0
+            },
+            decim_div: if self.state.supports_decimation() {
+                self.state.decim_div
+            } else {
+                0
+            },
+            rle_enabled: self.state.rle_enabled && self.state.supports_rle(),
+            stream_mode,
             signal_specs: self.state.build_hardware_signal_specs(),
             clock_period_ps: self.state.sample_period_ps(),
             cycle_mode: self.state.is_cycle_mode(),
         };
         let _ = conn.commands.try_send(DebuggerCommand::ArmCapture(req));
         self.reset_capture_session_state();
-        self.pending_capture_mode = Some(self.state.streaming_mode);
-        self.state.status_message = if self.state.streaming_mode {
+        self.pending_capture_mode = Some(stream_mode);
+        self.state.status_message = if stream_mode {
             "Streaming".to_owned()
         } else {
             "Armed — waiting for trigger".to_owned()

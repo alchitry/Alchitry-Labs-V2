@@ -240,7 +240,7 @@ fn semantic_checking_survives_every_prefix_truncation_of_corpus_files() -> Resul
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../alchitry_library/library/components");
     let cases = [
         (root.join("Conditioning/reset_conditioner.luc"), true),
-        (root.join("Debug/dbg_core_simple.luc"), false),
+        (root.join("Debug/dbg_mem_ctrl.luc"), false),
     ];
     std::thread::scope(|scope| {
         for (file_id, (path, include_mid_tokens)) in cases.into_iter().enumerate() {

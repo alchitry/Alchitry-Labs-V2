@@ -9,7 +9,7 @@ use alchitry_build::{
 };
 use alchitry_diagnostics::FileId;
 use alchitry_project::{
-    Language, ResolvedDebugProfile,
+    Language,
     constraints::{
         ConstraintFile, ConstraintSet, NativeClockConstraint, PortDirection, TopPorts, check_acf,
         parse_native_clock_constraints,
@@ -250,11 +250,28 @@ pub(super) fn format_clock_freq_hz(freq_hz: u64) -> String {
     }
 }
 
-pub(super) fn profile_max_probe_bits(profile: ResolvedDebugProfile) -> u32 {
-    match profile {
-        ResolvedDebugProfile::Simple => 255,
-        ResolvedDebugProfile::Balanced => 128,
-        ResolvedDebugProfile::Full => 256,
+pub(super) fn max_probe_bits_for_config(
+    flex_buffer: alchitry_project::FlexibleBufferMode,
+    rle_mode: alchitry_project::DebugRleMode,
+) -> u32 {
+    match flex_buffer {
+        alchitry_project::FlexibleBufferMode::None => match rle_mode {
+            alchitry_project::DebugRleMode::Off => 255,
+            alchitry_project::DebugRleMode::Word => 240,
+            alchitry_project::DebugRleMode::Byte => 128,
+        },
+        alchitry_project::FlexibleBufferMode::PowerOfTwo => 128,
+        alchitry_project::FlexibleBufferMode::ByteExact => 256,
+    }
+}
+
+pub(super) fn format_logic_count(units: u32) -> String {
+    if units >= 10_000 {
+        format!("{:.0}k", units as f64 / 1_000.0)
+    } else if units >= 1_000 {
+        format!("{:.1}k", units as f64 / 1_000.0)
+    } else {
+        units.to_string()
     }
 }
 

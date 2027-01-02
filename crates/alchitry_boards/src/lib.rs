@@ -276,6 +276,47 @@ impl Board {
         })
     }
 
+    /// Authoritative FPGA logic and block-RAM capacities for this board.
+    pub const fn resources(self) -> BoardResources {
+        match self {
+            Self::Cu | Self::CuV2 => BoardResources {
+                logic_units: 7_680,
+                logic_unit_label: "LCs",
+                bram_blocks: 32,
+                bram_label: "EBR",
+                bram_kbits: 128,
+            },
+            Self::Au | Self::AuV2T35 => BoardResources {
+                logic_units: 20_800,
+                logic_unit_label: "LUTs",
+                bram_blocks: 50,
+                bram_label: "BRAM",
+                bram_kbits: 1_800,
+            },
+            Self::AuV2T50 => BoardResources {
+                logic_units: 32_600,
+                logic_unit_label: "LUTs",
+                bram_blocks: 75,
+                bram_label: "BRAM",
+                bram_kbits: 2_700,
+            },
+            Self::AuPlus | Self::PtV2T100 => BoardResources {
+                logic_units: 63_400,
+                logic_unit_label: "LUTs",
+                bram_blocks: 135,
+                bram_label: "BRAM",
+                bram_kbits: 4_860,
+            },
+            Self::PtV2T200 => BoardResources {
+                logic_units: 134_600,
+                logic_unit_label: "LUTs",
+                bram_blocks: 365,
+                bram_label: "BRAM",
+                bram_kbits: 13_140,
+            },
+        }
+    }
+
     pub const fn converters(self) -> &'static [&'static PinConverter] {
         match self {
             Self::Au | Self::AuPlus => &pins::AU_CONVERTERS,
@@ -286,6 +327,21 @@ impl Board {
             Self::PtV2T200 => &pins::PT_200_CONVERTERS,
         }
     }
+}
+
+/// FPGA logic and block-RAM capacities for a target Alchitry board.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoardResources {
+    /// Total 6-input LUTs (Artix-7) or 4-input Logic Cells (iCE40).
+    pub logic_units: u32,
+    /// Display label for logic units (`"LUTs"` on Artix-7, `"LCs"` on iCE40).
+    pub logic_unit_label: &'static str,
+    /// Total block-RAM tiles (`RAMB36E1` on Artix-7, `SB_RAM40_4K` on iCE40).
+    pub bram_blocks: u32,
+    /// Display label for block-RAM tiles (`"BRAM"` on Artix-7, `"EBR"` on iCE40).
+    pub bram_label: &'static str,
+    /// Total block-RAM capacity in kilobits.
+    pub bram_kbits: u32,
 }
 
 impl std::fmt::Display for Board {

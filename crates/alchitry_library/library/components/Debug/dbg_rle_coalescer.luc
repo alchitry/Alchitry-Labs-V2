@@ -1,6 +1,7 @@
 /**
     "name": "Debugger RLE Readout Coalescer"
-    "description": "Merges consecutive standalone RLE run markers from BRAM into compact 32-bit RLE_LONG transport packets for low-bandwidth idle streaming."
+    "description": "Zero-bubble readout coalescer merging BRAM RLE markers into 32-bit RLE_LONG packets, emitting inline trigger markers, and sustaining 32 bits/clock @ 100 MHz."
+    "internal": true
 **/
 /******************************************************************************
 
@@ -30,12 +31,16 @@
 
 module dbg_rle_coalescer #(
     DATA_WIDTH = 16 : DATA_WIDTH >= 1 && DATA_WIDTH <= 240,
-    TAG_WIDTH = 8 : TAG_WIDTH >= 4 && TAG_WIDTH <= 16
+    TAG_WIDTH = 8 : TAG_WIDTH >= 4 && TAG_WIDTH <= 8
 )(
     input clk,
     input rst,
     input clear,
-    input flush_runs, // flush accumulated RLE_LONG when capture ends or heartbeat fires
+    input mem_done,      // 1 when mem.fsm_state == STATE_DONE
+    input streaming,     // 1 when mem.fsm_state == STATE_STREAMING
+    input mem_has_data,  // 1 when BRAM/prefetch still has unread entries
+    input rle_valid,     // 1 when upstream dbg_word_rle has an output in flight
+    input hb_tick,       // 1-cycle heartbeat tick from dbg_word_rle
 
     // Raw entry stream from dbg_mem_ctrl
     input entry_valid,
@@ -43,147 +48,269 @@ module dbg_rle_coalescer #(
     output entry_ready,
 
     // Live metadata pass-through
-    input avail_hint[16],
     input flags_in[4],
+    output has_data,
 
-    // 32-bit packetized transport stream:
-    //   Bit 31 = 1 -> RLE_LONG: [30:0] = repeated word count (1..2^31-1)
+    // Zero-bubble 32-bit packetized transport stream:
+    //   32h8000_0000 -> TRIG_MARKER: next DATA packet is the triggered word
+    //   Bit 31 = 1 (count >= 1) -> RLE_LONG: [30:0] = repeated word count (1..2^31-1)
     //   Bit 31 = 0 -> DATA:
     //     if DATA_WIDTH <= 24: single 32b word {1b0, inline_run[6:0], zero_pad, data[DATA_WIDTH-1:0]}
     //     if DATA_WIDTH >  24: header {1b0, inline_run[6:0], 24b0} followed by ceil(DATA_WIDTH/32) data words
     output stream_out<DbgDefs.stream_out>,
     input stream_ready
 ) {
-    const RUN_BITS = TAG_WIDTH - 1
+    const RUN_BITS = TAG_WIDTH - 2
     const INLINE_SINGLE = DATA_WIDTH <= 24 ? 1 : 0
     const EXTRA_WORDS = INLINE_SINGLE == 1 ? 0 : (DATA_WIDTH + 31) / 32
     const PADDED_DATA_W = EXTRA_WORDS == 0 ? 32 : EXTRA_WORDS * 32
     const REM_BITS = EXTRA_WORDS <= 1 ? 2 : $clog2(EXTRA_WORDS + 2)
 
-    enum State { IDLE, EMIT_LONG_THEN_DATA, EMIT_DATA_HDR, EMIT_DATA_WORDS }
+    enum State { IDLE, EMIT_LONG, EMIT_TRIG, EMIT_DATA_HDR, EMIT_DATA_WORDS }
 
-    .clk(clk), .rst(rst) {
-        dff state[$width(State)](#INIT(State.IDLE))
-        dff run_accum[31](#INIT(0))
-        dff run_nonzero(#INIT(0))
-        dff pending_run[7](#INIT(0))
-        dff pending_data[PADDED_DATA_W](#INIT(0))
-        dff words_rem[REM_BITS](#INIT(0))
-        dff emit_data_after_long(#INIT(0))
-        dff stream_avail_r[16](#INIT(0))
+    .clk(clk) {
+        .rst(rst) {
+            dff state[$width(State)](#INIT(State.IDLE))
+            dff state_idle_r(#INIT(1))
+            dff pkt_last_r(#INIT(0))
+            // Split 31-bit run_accum = {run_hi[16], run_lo[15]} with precomputed run_hi_p1
+            // so the critical addition path is only 15 bits (zero 31-bit carry chain).
+            dff run_lo[15](#INIT(0))
+            dff run_hi[16](#INIT(0))
+            dff run_hi_p1[16](#INIT(1))
+            dff run_hi_bump_r(#INIT(0))
+            dff run_nonzero(#INIT(0))
+            dff pending_run[7](#INIT(0))
+            dff words_rem[REM_BITS](#INIT(0))
+            dff emit_trig_after(#INIT(0))
+            dff emit_data_after(#INIT(0))
+            dff hb_flush_pending(#INIT(0))
+            dff flush_runs_r(#INIT(0))
+            dff has_data_r(#INIT(0))
+        }
+        dff pending_data[PADDED_DATA_W]
     }
 
     sig is_marker
+    sig is_trig
     sig tag_val[RUN_BITS]
-    sig tag_ext[31]
+    sig marker_add[RUN_BITS + 1]
+    sig add_val[RUN_BITS + 1]
     sig padded_in[PADDED_DATA_W]
-    sig run_7b[7]
-    sig marker_add[TAG_WIDTH]
-    sig in_flight[17]
+    sig finishing_packet
+    sig can_accept_next
+    sig base_lo[15]
+    sig base_hi[16]
+    sig base_nonzero
+    sig sum_lo[16]
 
     always {
         is_marker = entry_data[DATA_WIDTH + TAG_WIDTH - 1]
-        tag_val = entry_data[DATA_WIDTH + TAG_WIDTH - 2:DATA_WIDTH]
-        tag_ext = $resize(tag_val, 31)
-        marker_add = $resize(tag_val, TAG_WIDTH) + 1
-        run_7b = tag_ext[6:0]
+        is_trig = entry_data[DATA_WIDTH + TAG_WIDTH - 2]
+        tag_val = entry_data[DATA_WIDTH + TAG_WIDTH - 3:DATA_WIDTH]
+        marker_add = $resize(tag_val, RUN_BITS + 1) + 1
+        add_val = is_marker ? marker_add : $resize(tag_val, RUN_BITS + 1)
 
         padded_in = 0
         padded_in[DATA_WIDTH - 1:0] = entry_data[DATA_WIDTH - 1:0]
 
-        in_flight = $resize(avail_hint, 17) + ((state.q != State.IDLE || run_nonzero.q) ? 17d1 : 17d0)
-        stream_avail_r.d = clear ? 16d0 : ((in_flight > 17h0FFFF) ? 16hFFFF : in_flight[15:0])
+        if (clear || !streaming) {
+            hb_flush_pending.d = 0
+        } else if (hb_tick) {
+            hb_flush_pending.d = 1
+        } else if (!mem_has_data && !entry_valid && !rle_valid) {
+            hb_flush_pending.d = 0
+        }
 
-        entry_ready = 0
+        // Pre-register idle run flush (breaks flags_in/mem_done -> emit_trig_after.CEN 6-LUT4 path)
+        flush_runs_r.d = !clear && (
+            (mem_done && !mem_has_data) ||
+            (hb_flush_pending.q && !mem_has_data && !entry_valid)
+        )
+
+        // Single-LUT3 entry_ready using pre-registered state_idle_r & pkt_last_r
+        finishing_packet = stream_ready && pkt_last_r.q
+        can_accept_next = state_idle_r.q || finishing_packet
+        entry_ready = can_accept_next
+
+        // If finishing EMIT_LONG on this cycle, run_accum is being drained to 0 simultaneously.
+        // Because add_val <= 64, sum_lo[15] can only carry when base_lo == run_lo.q (never from 0),
+        // and consecutive carries are >= 512 cycles apart so run_hi_p1 updates safely 1 cycle later.
+        base_lo = (state.q == State.EMIT_LONG) ? 15d0 : run_lo.q
+        base_hi = (state.q == State.EMIT_LONG) ? 16d0 : run_hi.q
+        base_nonzero = (state.q == State.EMIT_LONG) ? 1b0 : run_nonzero.q
+        sum_lo = c{1b0, base_lo} + $resize(add_val, 16)
+
+        run_hi_bump_r.d = 0
+        if (run_hi_bump_r.q) {
+            run_hi_p1.d = run_hi_p1.q + 1
+        }
+
         stream_out.valid = 0
         stream_out.data = 32h0
-        stream_out.avail = stream_avail_r.q
         stream_out.flags = flags_in
+
+        // Drive combinational stream_out for active emit states
+        case (state.q) {
+            State.EMIT_LONG:
+                stream_out.valid = 1
+                stream_out.data = c{1b1, run_hi.q, run_lo.q}
+            State.EMIT_TRIG:
+                stream_out.valid = 1
+                stream_out.data = DbgDefs.WORD_RLE_TRIG_MARKER
+            State.EMIT_DATA_HDR:
+                stream_out.valid = 1
+                if (INLINE_SINGLE == 1) {
+                    stream_out.data = c{1b0, pending_run.q, pending_data.q[23:0]}
+                } else {
+                    stream_out.data = c{1b0, pending_run.q, 24b0}
+                }
+            State.EMIT_DATA_WORDS:
+                stream_out.valid = 1
+                stream_out.data = pending_data.q[31:0]
+        }
+
+        // Decouple 128-bit pending_data CE from entry_valid/is_marker/clear:
+        // pending_data is don't-care whenever can_accept_next doesn't enter EMIT_DATA_HDR/EMIT_TRIG.
+        if (can_accept_next) {
+            pending_data.d = padded_in
+        } else if (stream_ready && state.q == State.EMIT_DATA_WORDS) {
+            if (PADDED_DATA_W > 32) {
+                pending_data.d = pending_data.q >> 32
+            }
+        }
 
         if (clear) {
             state.d = State.IDLE
-            run_accum.d = 0
+            state_idle_r.d = 1
+            pkt_last_r.d = 0
+            run_lo.d = 0
+            run_hi.d = 0
+            run_hi_p1.d = 16d1
+            run_hi_bump_r.d = 0
             run_nonzero.d = 0
             pending_run.d = 0
-            pending_data.d = 0
             words_rem.d = 0
-            emit_data_after_long.d = 0
-        } else {
-            case (state.q) {
-                State.IDLE:
-                    if (entry_valid) {
-                        if (is_marker) {
-                            // Absorb consecutive standalone run markers immediately
-                            entry_ready = 1
-                            if (run_accum.q[30]) {
-                                // Near saturation (~1B cycles): flush before overflowing 31 bits
-                                state.d = State.EMIT_LONG_THEN_DATA
-                                emit_data_after_long.d = 0
+            emit_trig_after.d = 0
+            emit_data_after.d = 0
+        } else if (can_accept_next) {
+            // Unconditional next-stage flags (eliminates 6-LUT4 CEN cone on emit_trig_after/emit_data_after)
+            emit_trig_after.d = entry_valid && !is_marker && is_trig
+            emit_data_after.d = entry_valid && !is_marker && (is_trig || base_nonzero)
+
+            // Clear drained run_accum if we just finished EMIT_LONG
+            if (state.q == State.EMIT_LONG) {
+                run_lo.d = 0
+                run_hi.d = 0
+                run_hi_p1.d = 16d1
+                run_hi_bump_r.d = 0
+                run_nonzero.d = 0
+            }
+
+            if (entry_valid) {
+                if (is_marker) {
+                    // Absorb consecutive standalone run markers at 1 entry/cycle
+                    run_lo.d = sum_lo[14:0]
+                    if (sum_lo[15]) {
+                        run_hi.d = run_hi_p1.q
+                        run_hi_bump_r.d = 1
+                    }
+                    run_nonzero.d = 1
+                    if (base_hi[15]) {
+                        state.d = State.EMIT_LONG
+                        state_idle_r.d = 0
+                        pkt_last_r.d = 1
+                    } else {
+                        state.d = State.IDLE
+                        state_idle_r.d = 1
+                        pkt_last_r.d = 0
+                    }
+                } else {
+                    if (is_trig) {
+                        // Triggered word: emit any preceding run BEFORE the inline trigger marker
+                        pending_run.d = 7d0
+                        state_idle_r.d = 0
+                        pkt_last_r.d = 0
+                        if (base_nonzero || (tag_val != 0)) {
+                            run_lo.d = sum_lo[14:0]
+                            if (sum_lo[15]) {
+                                run_hi.d = run_hi_p1.q
+                                run_hi_bump_r.d = 1
                             }
-                            run_accum.d = run_accum.q + $resize(marker_add, 31)
                             run_nonzero.d = 1
+                            state.d = State.EMIT_LONG
                         } else {
-                            // Data entry arrived: preserve full RUN_BITS inline run even when TAG_WIDTH > 8
-                            entry_ready = 1
-                            pending_data.d = padded_in
-                            if (run_nonzero.q || tag_ext > 31d127) {
-                                run_accum.d = run_accum.q + tag_ext
-                                run_nonzero.d = 1
-                                pending_run.d = 7d0
-                                state.d = State.EMIT_LONG_THEN_DATA
-                                emit_data_after_long.d = 1
-                            } else {
-                                pending_run.d = run_7b
-                                state.d = State.EMIT_DATA_HDR
-                            }
+                            state.d = State.EMIT_TRIG
                         }
-                    } else if (flush_runs && run_nonzero.q) {
-                        state.d = State.EMIT_LONG_THEN_DATA
-                        emit_data_after_long.d = 0
+                    } else if (base_nonzero) {
+                        run_lo.d = sum_lo[14:0]
+                        if (sum_lo[15]) {
+                            run_hi.d = run_hi_p1.q
+                            run_hi_bump_r.d = 1
+                        }
+                        run_nonzero.d = 1
+                        pending_run.d = 7d0
+                        state.d = State.EMIT_LONG
+                        state_idle_r.d = 0
+                        pkt_last_r.d = 0
+                    } else {
+                        pending_run.d = $resize(tag_val, 7)
+                        state.d = State.EMIT_DATA_HDR
+                        state_idle_r.d = 0
+                        pkt_last_r.d = (INLINE_SINGLE == 1) ? 1b1 : 1b0
+                    }
+                }
+            } else if (flush_runs_r.q && base_nonzero) {
+                state.d = State.EMIT_LONG
+                state_idle_r.d = 0
+                pkt_last_r.d = 1
+            } else {
+                state.d = State.IDLE
+                state_idle_r.d = 1
+                pkt_last_r.d = 0
+            }
+        } else if (stream_ready) {
+            // Non-final cycle of multi-word packet emission (state != IDLE and pkt_last_r == 0 here)
+            case (state.q) {
+                State.EMIT_LONG:
+                    run_lo.d = 0
+                    run_hi.d = 0
+                    run_hi_p1.d = 16d1
+                    run_hi_bump_r.d = 0
+                    run_nonzero.d = 0
+                    if (emit_trig_after.q) {
+                        state.d = State.EMIT_TRIG
+                        state_idle_r.d = 0
+                        pkt_last_r.d = 0
+                    } else if (emit_data_after.q) {
+                        state.d = State.EMIT_DATA_HDR
+                        state_idle_r.d = 0
+                        pkt_last_r.d = (INLINE_SINGLE == 1) ? 1b1 : 1b0
+                    } else {
+                        state.d = State.IDLE
+                        state_idle_r.d = 1
+                        pkt_last_r.d = 0
                     }
 
-                State.EMIT_LONG_THEN_DATA:
-                    stream_out.valid = 1
-                    stream_out.data = c{1b1, run_accum.q}
-                    if (stream_ready) {
-                        run_accum.d = 0
-                        run_nonzero.d = 0
-                        if (emit_data_after_long.q) {
-                            state.d = State.EMIT_DATA_HDR
-                        } else {
-                            state.d = State.IDLE
-                        }
-                    }
+                State.EMIT_TRIG:
+                    state.d = State.EMIT_DATA_HDR
+                    state_idle_r.d = 0
+                    pkt_last_r.d = (INLINE_SINGLE == 1) ? 1b1 : 1b0
 
                 State.EMIT_DATA_HDR:
-                    stream_out.valid = 1
-                    if (INLINE_SINGLE == 1) {
-                        stream_out.data = c{1b0, pending_run.q, pending_data.q[23:0]}
-                        if (stream_ready) {
-                            state.d = State.IDLE
-                        }
-                    } else {
-                        stream_out.data = c{1b0, pending_run.q, 24b0}
-                        if (stream_ready) {
-                            words_rem.d = EXTRA_WORDS
-                            state.d = State.EMIT_DATA_WORDS
-                        }
-                    }
+                    // INLINE_SINGLE == 0 when not finishing_packet
+                    words_rem.d = EXTRA_WORDS
+                    state.d = State.EMIT_DATA_WORDS
+                    state_idle_r.d = 0
+                    pkt_last_r.d = (EXTRA_WORDS <= 1) ? 1b1 : 1b0
 
-                State.EMIT_DATA_WORDS:
-                    stream_out.valid = 1
-                    stream_out.data = pending_data.q[31:0]
-                    if (stream_ready) {
-                        if (words_rem.q <= 1) {
-                            state.d = State.IDLE
-                        } else {
-                            words_rem.d = words_rem.q - 1
-                            if (PADDED_DATA_W > 32) {
-                                pending_data.d = pending_data.q >> 32
-                            }
-                        }
-                    }
+                default: // State.EMIT_DATA_WORDS (words_rem.q >= 2 since pkt_last_r.q == 0)
+                    words_rem.d = words_rem.q - 1
+                    pkt_last_r.d = (words_rem.q == 2)
             }
         }
+
+        has_data_r.d = clear ? 1b0 : (mem_has_data || !state_idle_r.q || run_nonzero.q)
+        has_data = has_data_r.q
     }
 }

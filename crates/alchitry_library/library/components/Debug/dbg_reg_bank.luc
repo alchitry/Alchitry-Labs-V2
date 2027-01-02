@@ -1,6 +1,7 @@
 /**
     "name": "Debugger Register Bank"
-    "description": "Discovery ROM and control/status register bank for Alchitry in-chip hardware debugger cores."
+    "description": "Discovery ROM, control/status register bank, and 24-bit decimation divider for Alchitry in-chip hardware debugger pipelines."
+    "internal": true
 **/
 /******************************************************************************
 
@@ -29,15 +30,19 @@
 ******************************************************************************/
 
 module dbg_reg_bank #(
-    PROFILE = DbgDefs.PROFILE_SIMPLE : $width(PROFILE) <= 8,
-    PROBE_WIDTH = 8 : PROBE_WIDTH >= 1 && PROBE_WIDTH <= 4095,
-    CAPTURE_WIDTH = 8 : CAPTURE_WIDTH >= 1 && CAPTURE_WIDTH <= 4095,
+    PROBE_WIDTH = 8 : PROBE_WIDTH >= 1 && PROBE_WIDTH <= 256,
+    CAPTURE_WIDTH = 8 : CAPTURE_WIDTH >= 1 && CAPTURE_WIDTH <= 256,
+    TRIGGER_WIDTH = 8 : TRIGGER_WIDTH >= 0 && TRIGGER_WIDTH <= 256,
     RAM_WIDTH = 32 : RAM_WIDTH >= 1 && RAM_WIDTH <= 255,
     RAM_DEPTH = 256 : RAM_DEPTH >= 16 && RAM_DEPTH <= 65535,
     PAGE_WORDS = 0 : PAGE_WORDS >= 0 && PAGE_WORDS <= 255,
     SCHEMA_HASH_LO = 32h0 : $width(SCHEMA_HASH_LO) <= 32,
     SCHEMA_HASH_HI = 32h0 : $width(SCHEMA_HASH_HI) <= 32,
-    CAPS = 32h0 : $width(CAPS) <= 32
+    CAPS = 32h0 : $width(CAPS) <= 32,
+    HAS_FLEX = 1 : HAS_FLEX == 0 || HAS_FLEX == 1,
+    ENABLE_STREAMING = 1 : ENABLE_STREAMING == 0 || ENABLE_STREAMING == 1,
+    ENABLE_DECIMATION = 1 : ENABLE_DECIMATION == 0 || ENABLE_DECIMATION == 1,
+    ENABLE_HOLDOFF = 1 : ENABLE_HOLDOFF == 0 || ENABLE_HOLDOFF == 1
 )(
     input clk,
     input rst,
@@ -50,28 +55,30 @@ module dbg_reg_bank #(
     input fsm_state[3],
     input wrapped,
     input overflow_seen,
-    input fifo_avail[16],
+    input has_data,
     input wptr[16],
-    input last_fill[8],
     input sample_cnt_lo[32],
     input sample_cnt_hi[32],
     input trig_pos_lo[32],
     input dropped_total[32],
+    input gap_info[32],
+    input gap_delta[32],
+    input gap_len[32],
 
-    // Decoded control outputs
+    // Decoded control & decimation outputs
     output arm_pulse,
     output force_pulse,
     output stop_pulse,
     output clear_pulse,
+    output gap_pop,
     output stream_mode,
     output rle_enable,
-    output raw_bypass,
-    output k_active[12],
-    output log2_k_pow2[4],
+    output capturing,
+    output sample_ce,
+    output eff_k[12],
+    output eff_log2_k[4],
     output post_trigger_words[16],
-    output holdoff_count[16],
-    output decim_div[24],
-    output adv_term_combine[8]
+    output holdoff_count[16]
 ) {
     .clk(clk), .rst(rst) {
         dff resp_valid(#INIT(0))
@@ -79,27 +86,102 @@ module dbg_reg_bank #(
 
         dff ctrl_stream_mode(#INIT(0))
         dff ctrl_rle_enable(#INIT(0))
-        dff ctrl_raw_bypass(#INIT(0))
         dff arm_pulse_r(#INIT(0))
         dff force_pulse_r(#INIT(0))
         dff stop_pulse_r(#INIT(0))
         dff clear_pulse_r(#INIT(0))
+        dff gap_pop_r(#INIT(0))
 
-        dff reg_pack_cfg[32](#INIT(0))
-        dff reg_trig_cfg[32](#INIT(0))
-        dff reg_decim_cfg[32](#INIT(0))
+        dff reg_pack_cfg[16](#INIT(0))
+        dff reg_post_trig[16](#INIT(0))
+        dff reg_holdoff[16](#INIT(0))
+        dff reg_decim_cfg[24](#INIT(0))
+
+        // Pre-registered effective packing config (isolates reg bank from compactor/packer timing)
+        dff eff_k_r[12](#INIT(CAPTURE_WIDTH))
+        dff eff_log2_k_r[4](#INIT(4d15))
+
+        // 24-bit decimation divider split into 12b+12b halves with pre-registered flags
+        dff decim_lo[12](#INIT(0))
+        dff decim_hi[12](#INIT(0))
+        dff decim_lo_zero(#INIT(1))
+        dff decim_hi_zero(#INIT(1))
+        dff decim_zero(#INIT(1))
+        dff decim_cfg_zero(#INIT(1))
 
         dff sample_hi_shadow[32](#INIT(0))
         dff sample_hi_latched(#INIT(0))
     }
+
+    sig word_addr[5]
+    sig addr_ok
+    sig rb0[32]
+    sig rb1[32]
+    sig rb2[32]
+    sig rb3[32]
+    sig rb4[32]
+    sig bank_lo[32]
+    sig bank_hi[32]
+    sig bank0_15[32]
+    sig cap_active
+    sig ce_pulse
 
     always {
         arm_pulse_r.d = 0
         force_pulse_r.d = 0
         stop_pulse_r.d = 0
         clear_pulse_r.d = 0
+        if (ENABLE_STREAMING == 1) {
+            gap_pop_r.d = 0
+        }
 
-        resp_valid.d = 0
+        resp_valid.d = req.valid && !req.write
+
+        // Balanced 4-way banked read mux indexed by word_addr = req.addr[6:2] (3-4 LUT4 levels, zero CEN gate)
+        word_addr = req.addr[6:2]
+        addr_ok = (ENABLE_STREAMING == 1)
+            ? (!req.addr[7] && !(|req.addr[1:0]) && (!word_addr[4] || !(|word_addr[3:2])))
+            : (!req.addr[7] && !(|req.addr[1:0]) && !word_addr[4])
+
+        case (word_addr[1:0]) {
+            2d0: rb0 = DbgDefs.MAGIC_VER
+            2d1: rb0 = $resize(SCHEMA_HASH_LO, 32)
+            2d2: rb0 = $resize(SCHEMA_HASH_HI, 32)
+            default: rb0 = c{2b0, $resize(TRIGGER_WIDTH, 10), $resize(PROBE_WIDTH, 10), $resize(CAPTURE_WIDTH, 10)}
+        }
+        case (word_addr[1:0]) {
+            2d0: rb1 = c{$resize(RAM_WIDTH, 8), $resize(RAM_DEPTH, 16), $resize(PAGE_WORDS, 8)}
+            2d1: rb1 = $resize(CAPS, 32)
+            2d2: rb1 = c{27b0, ctrl_rle_enable.q, (ENABLE_STREAMING == 1) ? ctrl_stream_mode.q : 1b0, 3b0}
+            default: rb1 = (HAS_FLEX == 1) ? c{16b0, reg_pack_cfg.q} : 32h0
+        }
+        case (word_addr[1:0]) {
+            2d0: rb2 = c{(ENABLE_HOLDOFF == 1) ? reg_holdoff.q : 16h0, reg_post_trig.q}
+            2d1: rb2 = (ENABLE_DECIMATION == 1) ? c{8b0, reg_decim_cfg.q} : 32h0
+            2d2: rb2 = c{15b0, has_data, 11b0, (ENABLE_STREAMING == 1) ? overflow_seen : 1b0, wrapped, fsm_state}
+            default: rb2 = c{16b0, wptr}
+        }
+        case (word_addr[1:0]) {
+            2d0: rb3 = sample_cnt_lo
+            2d1: rb3 = sample_hi_latched.q ? sample_hi_shadow.q : sample_cnt_hi
+            2d2: rb3 = trig_pos_lo
+            default: rb3 = (ENABLE_STREAMING == 1) ? dropped_total : 32h0
+        }
+        if (ENABLE_STREAMING == 1) {
+            case (word_addr[1:0]) {
+                2d0: rb4 = gap_info
+                2d1: rb4 = gap_delta
+                2d2: rb4 = gap_len
+                default: rb4 = 32h0
+            }
+        } else {
+            rb4 = 32h0
+        }
+
+        bank_lo = word_addr[2] ? rb1 : rb0
+        bank_hi = word_addr[2] ? rb3 : rb2
+        bank0_15 = word_addr[3] ? bank_hi : bank_lo
+        resp_data.d = addr_ok ? ((ENABLE_STREAMING == 1 && word_addr[4]) ? rb4 : bank0_15) : 32h0
 
         if (req.valid) {
             if (req.write) {
@@ -109,61 +191,85 @@ module dbg_reg_bank #(
                         force_pulse_r.d = req.wdata[1]
                         stop_pulse_r.d = req.wdata[2]
                         clear_pulse_r.d = req.wdata[0] || req.wdata[2]
-                        ctrl_stream_mode.d = req.wdata[3]
-                        ctrl_rle_enable.d = req.wdata[4]
-                        ctrl_raw_bypass.d = req.wdata[5]
-                        if (req.wdata[0] || req.wdata[2]) {
-                            sample_hi_latched.d = 0
+                        if (ENABLE_STREAMING == 1) {
+                            ctrl_stream_mode.d = req.wdata[3]
                         }
+                        ctrl_rle_enable.d = req.wdata[4]
                     DbgDefs.REG_PACK_CFG:
-                        reg_pack_cfg.d = req.wdata
+                        if (HAS_FLEX == 1) {
+                            reg_pack_cfg.d = req.wdata[15:0]
+                        }
                     DbgDefs.REG_TRIG_CFG:
-                        reg_trig_cfg.d = req.wdata
+                        reg_post_trig.d = req.wdata[15:0]
+                        if (ENABLE_HOLDOFF == 1) {
+                            reg_holdoff.d = req.wdata[31:16]
+                        }
                     DbgDefs.REG_DECIM_CFG:
-                        reg_decim_cfg.d = req.wdata
+                        if (ENABLE_DECIMATION == 1) {
+                            reg_decim_cfg.d = req.wdata[23:0]
+                            decim_cfg_zero.d = (req.wdata[23:0] == 24d0)
+                        }
                 }
             } else {
-                resp_valid.d = 1
                 case (req.addr) {
-                    DbgDefs.REG_MAGIC_VER:
-                        resp_data.d = DbgDefs.MAGIC_VER
-                    DbgDefs.REG_SCHEMA_LO:
-                        resp_data.d = $resize(SCHEMA_HASH_LO, 32)
-                    DbgDefs.REG_SCHEMA_HI:
-                        resp_data.d = $resize(SCHEMA_HASH_HI, 32)
-                    DbgDefs.REG_GEOMETRY:
-                        resp_data.d = c{$resize(PROFILE, 8), $resize(PROBE_WIDTH, 12), $resize(CAPTURE_WIDTH, 12)}
-                    DbgDefs.REG_RAM_INFO:
-                        resp_data.d = c{$resize(RAM_WIDTH, 8), $resize(RAM_DEPTH, 16), $resize(PAGE_WORDS, 8)}
-                    DbgDefs.REG_CAPS:
-                        resp_data.d = $resize(CAPS, 32)
-                    DbgDefs.REG_CTRL:
-                        resp_data.d = c{26b0, ctrl_raw_bypass.q, ctrl_rle_enable.q, ctrl_stream_mode.q, 3b0}
-                    DbgDefs.REG_PACK_CFG:
-                        resp_data.d = reg_pack_cfg.q
-                    DbgDefs.REG_TRIG_CFG:
-                        resp_data.d = reg_trig_cfg.q
-                    DbgDefs.REG_DECIM_CFG:
-                        resp_data.d = reg_decim_cfg.q
-                    DbgDefs.REG_STATUS:
-                        resp_data.d = c{fifo_avail, 11b0, overflow_seen, wrapped, fsm_state}
-                    DbgDefs.REG_WRITE_PTR:
-                        resp_data.d = c{8b0, last_fill, wptr}
                     DbgDefs.REG_SAMPLE_CNT_LO:
-                        resp_data.d = sample_cnt_lo
                         sample_hi_shadow.d = sample_cnt_hi
-                        sample_hi_latched.d = 1
-                    DbgDefs.REG_SAMPLE_CNT_HI:
-                        resp_data.d = sample_hi_latched.q ? sample_hi_shadow.q : sample_cnt_hi
-                        sample_hi_latched.d = 0
-                    DbgDefs.REG_TRIG_POS_LO:
-                        resp_data.d = trig_pos_lo
-                    DbgDefs.REG_DROPPED_TOTAL:
-                        resp_data.d = dropped_total
-                    default:
-                        resp_data.d = 32h0
+                    DbgDefs.REG_GAP_LEN:
+                        if (ENABLE_STREAMING == 1) {
+                            gap_pop_r.d = 1
+                        }
                 }
             }
+        }
+
+        // Decoupled 2-LUT sample_hi_latched control (0x30 sets 1, 0x34 or clear_pulse_r clears 0)
+        if (clear_pulse_r.q) {
+            sample_hi_latched.d = 0
+        } else if (req.valid && !req.write && (req.addr[7:3] == 5d6) && !(|req.addr[1:0])) {
+            sample_hi_latched.d = !req.addr[2]
+        }
+
+        // Pre-register static k_active / log2_k (defaults to full width when REG_PACK_CFG == 0)
+        if (HAS_FLEX == 1) {
+            eff_k_r.d = (reg_pack_cfg.q[11:0] == 12d0) ? $resize(CAPTURE_WIDTH, 12) : reg_pack_cfg.q[11:0]
+            eff_log2_k_r.d = (reg_pack_cfg.q[11:0] == 12d0) ? 4d15 : reg_pack_cfg.q[15:12]
+        }
+
+        // Sample decimation divider (max 12-bit carry chain; bypassed when ENABLE_DECIMATION == 0)
+        cap_active = (fsm_state == DbgDefs.STATE_ARMED) ||
+                     (fsm_state == DbgDefs.STATE_POST_TRIGGER) ||
+                     ((ENABLE_STREAMING == 1) && (fsm_state == DbgDefs.STATE_STREAMING))
+
+        ce_pulse = 0
+        if (ENABLE_DECIMATION == 1) {
+            if (clear_pulse_r.q || !cap_active) {
+                decim_lo.d = 0
+                decim_hi.d = 0
+                decim_lo_zero.d = 1
+                decim_hi_zero.d = 1
+                decim_zero.d = 1
+            } else {
+                if (decim_zero.q) {
+                    ce_pulse = 1
+                    decim_lo.d = reg_decim_cfg.q[11:0]
+                    decim_hi.d = reg_decim_cfg.q[23:12]
+                    decim_lo_zero.d = (reg_decim_cfg.q[11:0] == 12d0)
+                    decim_hi_zero.d = (reg_decim_cfg.q[23:12] == 12d0)
+                    decim_zero.d = decim_cfg_zero.q
+                } else {
+                    decim_lo.d = decim_lo.q - 1
+                    decim_lo_zero.d = (decim_lo.q == 12d1)
+                    if (decim_lo_zero.q) {
+                        decim_hi.d = decim_hi.q - 1
+                        decim_hi_zero.d = (decim_hi.q == 12d1)
+                        decim_zero.d = 0
+                    } else {
+                        decim_zero.d = decim_hi_zero.q && (decim_lo.q == 12d1)
+                    }
+                }
+            }
+        } else {
+            ce_pulse = cap_active && !clear_pulse_r.q
         }
 
         resp.valid = resp_valid.q
@@ -173,15 +279,15 @@ module dbg_reg_bank #(
         force_pulse = force_pulse_r.q
         stop_pulse = stop_pulse_r.q
         clear_pulse = clear_pulse_r.q
-        stream_mode = ctrl_stream_mode.q
+        gap_pop = (ENABLE_STREAMING == 1) ? gap_pop_r.q : 1b0
+        stream_mode = (ENABLE_STREAMING == 1) ? ctrl_stream_mode.q : 1b0
         rle_enable = ctrl_rle_enable.q
-        raw_bypass = ctrl_raw_bypass.q
+        capturing = cap_active
+        sample_ce = ce_pulse
 
-        k_active = reg_pack_cfg.q[11:0]
-        log2_k_pow2 = reg_pack_cfg.q[15:12]
-        post_trigger_words = reg_trig_cfg.q[15:0]
-        holdoff_count = reg_trig_cfg.q[31:16]
-        decim_div = reg_decim_cfg.q[23:0]
-        adv_term_combine = reg_decim_cfg.q[31:24]
+        eff_k = (HAS_FLEX == 1) ? eff_k_r.q : $resize(CAPTURE_WIDTH, 12)
+        eff_log2_k = (HAS_FLEX == 1) ? eff_log2_k_r.q : 4d15
+        post_trigger_words = reg_post_trig.q
+        holdoff_count = (ENABLE_HOLDOFF == 1) ? reg_holdoff.q : 16d0
     }
 }

@@ -44,6 +44,7 @@ pub struct Component {
     pub name: String,
     pub description: String,
     pub supported_boards: Vec<String>,
+    pub internal: bool,
     pub text: String,
     pub origin: ComponentOrigin,
 }
@@ -69,6 +70,8 @@ struct Metadata {
     description: Option<String>,
     #[serde(default, rename = "supportedBoards")]
     supported_boards: Vec<String>,
+    #[serde(default)]
+    internal: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, Deserialize)]
@@ -890,6 +893,7 @@ fn component_from_bytes(path: &str, bytes: &[u8], origin: ComponentOrigin) -> Op
         name: metadata.name.unwrap_or_else(|| humanize(file_name)),
         description: metadata.description.unwrap_or_default(),
         supported_boards: metadata.supported_boards,
+        internal: metadata.internal,
         text,
         origin,
     })

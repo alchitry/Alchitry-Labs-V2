@@ -1,0 +1,249 @@
+/**
+    "name": "Debugger Byte Protocol Engine"
+    "description": "Shared byte-exchange command decoder and 64-byte lossless micro-frame streamer for lockstep JTAG and SPI hardware debugger transports."
+    "internal": true
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_proto_slave #(
+    CORE_ID = 0 : CORE_ID >= 0 && CORE_ID <= 15
+)(
+    input clk,
+    input rst,
+
+    // Lockstep byte-exchange interface (JTAG TCK or SPI clk domain)
+    input frame_reset,       // 1 = reset active transaction (JTAG capture or SPI cs_sync)
+    input rx_valid,          // 1-cycle strobe when rx_byte is complete
+    input rx_byte[8],        // received byte
+    output tx_next[8],       // combinational next byte to transmit
+
+    // Live status flags synchronized to this clock domain
+    input flags_in[4],
+
+    // Decoded register R/W and byte-wide config commands
+    output cmd_valid,
+    output cmd_is_cfg,       // 1 = CFG_SHIFT byte (in cmd_addr[7:0]), 0 = register R/W
+    output cmd_write,
+    output cmd_addr[8],
+    output cmd_wdata[32],
+
+    // Register read response handshake (in this clock domain)
+    output resp_clear,       // 1-cycle strobe on new OP_REG_READ start
+    input resp_ready,
+    input resp_data[32],
+    output resp_consume,     // 1-cycle strobe when OP_REG_READ latches resp_data
+
+    // 32-bit readout stream interface
+    input stream_valid,
+    input stream_data[32],
+    output stream_rget,      // 1-cycle pop strobe on payload slot_sub == 0
+    output flush_stream      // 1 while OP_STATUS_FLUSH is active
+) {
+    .clk(clk), .rst(rst) {
+        dff byte_idx[3](#INIT(0))
+        dff op[2](#INIT(0))
+        dff sub_op(#INIT(0))
+        dff cmd_match(#INIT(0))
+        dff in_stream_burst_r(#INIT(0))
+        dff cmd_addr_r[8](#INIT(0))
+        dff wdata_buf[24](#INIT(0))
+        dff rdata_buf[32](#INIT(0))
+
+        // 64-byte micro-frame state:
+        //   Byte 0      : 0x5A sync
+        //   Bytes 1..60 : 15 x 32-bit word slots
+        //   Bytes 61..62: 15-bit validity mask (LSB-first)
+        //   Byte 63     : {flags[3:0], mf_seq[3:0]}
+        dff mf_byte[6](#INIT(0))
+        dff mf_word[32](#INIT(0))
+        dff mf_valid_mask[15](#INIT(0))
+        dff mf_seq[4](#INIT(0))
+    }
+
+    sig id_matches
+    sig mf_is_last
+    sig mf_in_payload
+    sig slot_idx[4]
+    sig slot_sub[2]
+    sig mf_active
+    sig mf_pop_now
+
+    always {
+        id_matches = (rx_byte[3:0] == $resize(CORE_ID, 4))
+        mf_is_last = (&mf_byte.q)
+        mf_in_payload = !(&mf_byte.q[5:2])
+        slot_idx = mf_byte.q[5:2]
+        slot_sub = mf_byte.q[1:0]
+        mf_active = !frame_reset && rx_valid && in_stream_burst_r.q
+        mf_pop_now = mf_active && mf_in_payload && (slot_sub == 2d0) && stream_valid
+
+        cmd_valid = 0
+        cmd_is_cfg = 0
+        cmd_write = 0
+        cmd_addr = cmd_addr_r.q
+        // Always expose assembled 32-bit write payload (only consumed when cmd_valid && cmd_write)
+        cmd_wdata = c{rx_byte, wdata_buf.q}
+        resp_clear = 0
+        resp_consume = 0
+        stream_rget = mf_pop_now
+
+        flush_stream = (byte_idx.q != 3d0) && cmd_match.q && (op.q == DbgDefs.OP_STATUS) && sub_op.q
+        tx_next = c{flags_in, 4hA}
+
+        // Decoupled micro-frame state updates (2 LUT4 levels, zero rx_byte/id_matches dependency)
+        if (frame_reset || (byte_idx.q == 3d0)) {
+            mf_byte.d = 0
+            mf_valid_mask.d = 0
+            mf_seq.d = 0
+        } else if (mf_active) {
+            mf_byte.d = mf_byte.q + 1
+            if (mf_is_last) {
+                mf_seq.d = mf_seq.q + 1
+                mf_valid_mask.d = 0
+            } else if (mf_in_payload && (slot_sub == 2d0)) {
+                if (stream_valid) {
+                    mf_word.d = stream_data
+                    mf_valid_mask.d = mf_valid_mask.q | (15h0001 << slot_idx)
+                } else {
+                    mf_word.d = 32h0
+                }
+            }
+        }
+
+        if (frame_reset) {
+            byte_idx.d = 0
+            op.d = 0
+            sub_op.d = 0
+            cmd_match.d = 0
+            in_stream_burst_r.d = 0
+        } else if (rx_valid) {
+            if (!(&byte_idx.q)) {
+                byte_idx.d = byte_idx.q + 1
+            }
+
+            if (byte_idx.q == 3d0) {
+                op.d = rx_byte[7:6]
+                sub_op.d = rx_byte[5]
+                cmd_match.d = id_matches
+                in_stream_burst_r.d = id_matches && (rx_byte[7:5] == 3b111)
+
+                if (!id_matches) {
+                    tx_next = 8h00
+                } else if (rx_byte[7:5] == 3b111) {
+                    // Begin STREAM_BURST: byte 0 is sync byte (no pop yet)
+                    tx_next = DbgDefs.STREAM_SYNC_BYTE
+                } else {
+                    if (rx_byte[7:6] == DbgDefs.OP_REG_READ) {
+                        resp_clear = 1
+                    }
+                    tx_next = c{flags_in, 4hA}
+                }
+            } else if (!cmd_match.q) {
+                tx_next = 8h00
+            } else {
+                case (op.q) {
+                    DbgDefs.OP_STATUS:
+                        tx_next = c{flags_in, 4hA}
+
+                    DbgDefs.OP_REG_READ:
+                        // Shift layout (8 bytes): [0]=cmd, [1]=addr, [2]=wait0, [3]=wait1, [4..7]=rdata
+                        if (byte_idx.q == 1) {
+                            cmd_addr_r.d = rx_byte
+                            cmd_valid = 1
+                            cmd_addr = rx_byte
+                            tx_next = 8h00
+                        } else if (byte_idx.q == 3) {
+                            if (resp_ready) {
+                                resp_consume = 1
+                                rdata_buf.d = resp_data
+                                tx_next = resp_data[7:0]
+                            } else {
+                                rdata_buf.d = 32hDEADBEEF
+                                tx_next = 8hEF
+                            }
+                        } else if (byte_idx.q == 4) {
+                            tx_next = rdata_buf.q[15:8]
+                        } else if (byte_idx.q == 5) {
+                            tx_next = rdata_buf.q[23:16]
+                        } else if (byte_idx.q == 6) {
+                            tx_next = rdata_buf.q[31:24]
+                        } else {
+                            tx_next = 8h00
+                        }
+
+                    DbgDefs.OP_REG_WRITE:
+                        // Shift layout (6 bytes): [0]=cmd, [1]=addr, [2..5]=wdata (LE)
+                        if (byte_idx.q == 1) {
+                            cmd_addr_r.d = rx_byte
+                        } else if (byte_idx.q == 2) {
+                            wdata_buf.d[7:0] = rx_byte
+                        } else if (byte_idx.q == 3) {
+                            wdata_buf.d[15:8] = rx_byte
+                        } else if (byte_idx.q == 4) {
+                            wdata_buf.d[23:16] = rx_byte
+                        } else if (byte_idx.q == 5) {
+                            cmd_valid = 1
+                            cmd_write = 1
+                            cmd_addr = cmd_addr_r.q
+                            cmd_wdata = c{rx_byte, wdata_buf.q}
+                        }
+                        tx_next = 8h00
+
+                    DbgDefs.OP_EXT:
+                        if (!sub_op.q) {
+                            // CFG_SHIFT: forward payload byte directly to byte-wide cfg_shift
+                            cmd_valid = 1
+                            cmd_is_cfg = 1
+                            cmd_addr = rx_byte
+                            tx_next = 8h00
+                        } else {
+                            // STREAM_BURST: advance 64-byte lossless micro-frame (wraps 63 -> 0)
+                            if (mf_is_last) {
+                                tx_next = DbgDefs.STREAM_SYNC_BYTE
+                            } else if (mf_in_payload) {
+                                if (slot_sub == 2d0) {
+                                    tx_next = stream_valid ? stream_data[7:0] : 8h00
+                                } else if (slot_sub == 2d1) {
+                                    tx_next = mf_word.q[15:8]
+                                } else if (slot_sub == 2d2) {
+                                    tx_next = mf_word.q[23:16]
+                                } else {
+                                    tx_next = mf_word.q[31:24]
+                                }
+                            } else if (slot_sub == 2d0) {
+                                tx_next = mf_valid_mask.q[7:0]
+                            } else if (slot_sub == 2d1) {
+                                tx_next = c{1b0, mf_valid_mask.q[14:8]}
+                            } else {
+                                tx_next = c{flags_in, mf_seq.q}
+                            }
+                        }
+                }
+            }
+        }
+    }
+}

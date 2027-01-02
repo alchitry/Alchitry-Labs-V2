@@ -1,0 +1,447 @@
+/**
+    "name": "Debugger Byte-Lane Packer"
+    "description": "Zero-stall byte-lane packer into 32-bit-multiple BRAM words supporting raw byte-exact mode and byte-aligned paged keyframe framing with 0xFF NOP padding."
+    "internal": true
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_byte_packer #(
+    RAM_BYTES = 4 : RAM_BYTES >= 4 && RAM_BYTES <= 20 && (RAM_BYTES - ((RAM_BYTES / 4) * 4)) == 0,
+    NUM_BYTES = 2 : NUM_BYTES >= 1 && NUM_BYTES <= 16,
+    MAX_TOK_BYTES = 4 : MAX_TOK_BYTES >= 1 && MAX_TOK_BYTES <= RAM_BYTES,
+    PAGED = 1 : PAGED == 0 || PAGED == 1,
+    PAGE_WORDS = 16 : PAGE_WORDS >= 8 && PAGE_WORDS <= 255
+)(
+    input clk,
+    input rst,
+    input clear,
+    input armed,          // high in STATE_ARMED (flushes pending trigger if signals stay idle)
+    input flush_now,      // 1-cycle flush request (e.g., streaming heartbeat tick)
+    input active_bytes[5], // 1..NUM_BYTES active bytes per sample
+
+    input tok_valid,
+    input tok_is_rle,     // 1 = standalone RLE token (PAGED == 1 only)
+    input tok_bytes[MAX_TOK_BYTES * 8],
+    input tok_len[5],     // 1..MAX_TOK_BYTES
+    input tok_trig,
+    input tok_sample[NUM_BYTES * 8], // sample for keyframe 0xE0 or prev-baseline 0xE2 (PAGED == 1)
+
+    output word_valid,
+    output word_data[RAM_BYTES * 8],
+    output word_trig
+) {
+    const RAM_WIDTH = RAM_BYTES * 8
+    const SAMPLE_W = NUM_BYTES * 8
+    const TOK_W = MAX_TOK_BYTES * 8
+    const RLE_HEAD_W = TOK_W < 32 ? TOK_W : 32
+    const START_BYTES_MIN = NUM_BYTES + 6
+    const START_BYTES = (RAM_BYTES + 4) > START_BYTES_MIN ? (RAM_BYTES + 4) : START_BYTES_MIN
+    const START_W = START_BYTES * 8
+    const MAX_START_LEN = NUM_BYTES + 5
+    const ACC_BYTES_NEED = (PAGED == 1) ? (MAX_START_LEN + MAX_TOK_BYTES) : (2 * RAM_BYTES)
+    const ACC_BYTES_BASE = (ACC_BYTES_NEED > (2 * RAM_BYTES)) ? ACC_BYTES_NEED : (2 * RAM_BYTES)
+    const ACC_BYTES = (PAGED == 1 && START_BYTES > ACC_BYTES_BASE) ? START_BYTES : ACC_BYTES_BASE
+    const ACC_W = ACC_BYTES * 8
+    // Exact max retained accumulator bytes: RAM_BYTES-1 when PAGED==0 (fill < RAM_BYTES always),
+    // or max(MAX_START_LEN, ACC_BYTES - RAM_BYTES) when PAGED==1 (saves 128-152 FFs & ~200 LUTs).
+    const ACC_REG_PAGED = (MAX_START_LEN > (ACC_BYTES - RAM_BYTES)) ? MAX_START_LEN : (ACC_BYTES - RAM_BYTES)
+    const ACC_REG_BYTES = (PAGED == 1) ? ACC_REG_PAGED : (RAM_BYTES - 1)
+    const ACC_REG_W = ACC_REG_BYTES * 8
+    const MID_TOK_BYTES = (MAX_TOK_BYTES + 7) < ACC_BYTES ? (MAX_TOK_BYTES + 7) : ACC_BYTES
+    const MID_BYTES = (PAGED == 1 && START_BYTES > MID_TOK_BYTES) ? START_BYTES : MID_TOK_BYTES
+    const MID_W = MID_BYTES * 8
+    const NEED_SHIFT16 = (PAGED == 1 || RAM_BYTES > 16) ? 1 : 0
+    const PAGE_BYTES = PAGE_WORDS * RAM_BYTES
+    const PAGE_BIT_W = $clog2(PAGE_BYTES + 1)
+    const PAGE_LT64 = (PAGE_BYTES < 64) ? 1 : 0
+    const PAGE_HI_MSB = (PAGE_BIT_W > 6) ? (PAGE_BIT_W - 1) : 5
+    const PAGE_HI_LSB = (PAGE_BIT_W > 6) ? 6 : 5
+
+    .clk(clk) {
+        .rst(rst) {
+            // Stage 1 control registers (used when PAGED == 1; bypassed when PAGED == 0)
+            dff eff_ab_r[5](#INIT(NUM_BYTES))
+            dff rle_off_r[4](#INIT(NUM_BYTES - 1))
+            dff p_valid(#INIT(0))
+            dff p_tok_len[5](#INIT(0))
+            dff p_tok_trig(#INIT(0))
+            dff p_start_len[6](#INIT(0))
+            dff p_flush_req(#INIT(0))
+
+            // Stage 2a: Control FSM (fill & page tracking) + direct Stage 2b datapath controls
+            dff fill[6](#INIT(0))
+            dff page_started(#INIT(0))
+            dff page_bytes_left[PAGE_BIT_W](#INIT(PAGE_BYTES))
+            dff page_near_end_r(#INIT(PAGE_LT64))
+            dff trig_pending(#INIT(0))
+            dff flush_pending(#INIT(0))
+            dff armed_r(#INIT(0))
+            dff trig_idle_cnt[6](#INIT(0))
+            dff trig_idle_max_r(#INIT(0))
+
+            dff s2_acc_en(#INIT(0))
+            dff s2_use_acc(#INIT(0))
+            dff s2_shift_out(#INIT(0))
+            dff s2_out_valid(#INIT(0))
+            dff s2_out_pad(#INIT(0))
+            dff s2_out_trig(#INIT(0))
+            dff s2_shift_hi[2](#INIT(0))
+            dff s2_pad_mask[RAM_BYTES](#INIT(0))
+
+            // Stage 2b: Output control registers
+            dff out_valid_r(#INIT(0))
+            dff out_trig_r(#INIT(0))
+        }
+
+        // Pure datapath registers (gated by reset valid/enable/s2_use_acc FFs; un-reset for compact LC packing)
+        dff p_tok_bytes[TOK_W]
+        dff p_start_bytes[START_W]
+        dff s2_payload[MID_W]
+        dff acc[ACC_REG_W]
+        dff out_data_r[RAM_WIDTH]
+    }
+
+    sig eff_ab[5]
+    sig rle_head[32]
+    sig rs0[START_W]
+    sig rs1[START_W]
+    sig rs2[START_W]
+    sig rs3[START_W]
+    sig rle_shifted[START_W]
+    sig kf_prev_tok[START_W]
+    sig kf_sample_tok[START_W]
+    sig kf_sample_trig[START_W]
+    sig start_comb[START_W]
+    sig start_len_comb[6]
+
+    sig s1_valid
+    sig s1_tok_bytes[TOK_W]
+    sig s1_tok_len[5]
+    sig s1_tok_trig
+
+    sig ts0[MID_W]
+    sig ts1[MID_W]
+    sig ts2[MID_W]
+    sig ts3[MID_W]
+    sig start_ext[MID_W]
+    sig new_fill[6]
+    sig next_page_left[PAGE_BIT_W]
+    sig tok_hi_gt
+    sig tok_hi_eq
+    sig tok_lo_gt
+    sig tok_gt_left
+    sig need_rollover
+    sig trig_flush_fire
+    sig do_flush
+
+    sig sh_hi0[ACC_W]
+    sig sh_hi8[ACC_W]
+    sig tok_shifted[ACC_W]
+    sig acc_ext[ACC_W]
+    sig acc_masked[ACC_W]
+    sig next_vec[ACC_W]
+    sig shifted_vec[ACC_W]
+    sig pad_word[RAM_WIDTH]
+
+    always {
+        eff_ab = (active_bytes == 5d0 || active_bytes > NUM_BYTES) ? $resize(NUM_BYTES, 5) : active_bytes
+        eff_ab_r.d = eff_ab
+        rle_off_r.d = (eff_ab > 5d0) ? $resize(eff_ab - 5d1, 4) : 4d0
+
+        // --- Stage 1: Assemble page-start token using 4-stage binary byte shifter for RLE header ---
+        rle_head = 32h0
+        rle_head[RLE_HEAD_W - 1:0] = tok_bytes[RLE_HEAD_W - 1:0]
+
+        kf_prev_tok = 0
+        kf_prev_tok[7:0] = DbgDefs.BYTE_TOK_KEYFRAME_PREV
+        kf_prev_tok[SAMPLE_W + 7:8] = tok_sample
+
+        rs0 = 0
+        rs0[47:16] = rle_head
+        rs1 = rle_off_r.q[0] ? (rs0 << 8) : rs0
+        rs2 = rle_off_r.q[1] ? (rs1 << 16) : rs1
+        rs3 = rle_off_r.q[2] ? (rs2 << 32) : rs2
+        rle_shifted = rle_off_r.q[3] ? (rs3 << 64) : rs3
+
+        kf_sample_tok = 0
+        kf_sample_tok[7:0] = DbgDefs.BYTE_TOK_KEYFRAME
+        kf_sample_tok[SAMPLE_W + 7:8] = tok_sample
+
+        kf_sample_trig = 0
+        kf_sample_trig[7:0] = DbgDefs.BYTE_TOK_TRIG
+        kf_sample_trig[15:8] = DbgDefs.BYTE_TOK_KEYFRAME
+        kf_sample_trig[SAMPLE_W + 15:16] = tok_sample
+
+        if (PAGED == 1) {
+            if (tok_is_rle) {
+                start_comb = kf_prev_tok | rle_shifted
+                start_len_comb = $resize(eff_ab_r.q, 6) + 6d1 + $resize(tok_len, 6)
+            } else if (tok_trig) {
+                start_comb = kf_sample_trig
+                start_len_comb = $resize(eff_ab_r.q, 6) + 6d2
+            } else {
+                start_comb = kf_sample_tok
+                start_len_comb = $resize(eff_ab_r.q, 6) + 6d1
+            }
+        } else {
+            start_comb = 0
+            start_len_comb = 6d0
+        }
+
+        p_tok_bytes.d = (PAGED == 1) ? tok_bytes : 0
+        p_start_bytes.d = (PAGED == 1) ? start_comb : 0
+
+        if (clear || PAGED == 0) {
+            p_valid.d = 0
+            p_tok_len.d = 0
+            p_tok_trig.d = 0
+            p_start_len.d = 0
+            p_flush_req.d = 0
+        } else {
+            p_valid.d = tok_valid
+            p_tok_len.d = tok_len
+            p_tok_trig.d = tok_trig
+            p_start_len.d = start_len_comb
+            p_flush_req.d = flush_now
+        }
+
+        // Bypass Stage 1 registers completely when PAGED == 0 (saves 135+ FFs on raw byte-exact)
+        s1_valid = (PAGED == 1) ? p_valid.q : tok_valid
+        s1_tok_bytes = (PAGED == 1) ? p_tok_bytes.q : tok_bytes
+        s1_tok_len = (PAGED == 1) ? p_tok_len.q : eff_ab_r.q
+        s1_tok_trig = (PAGED == 1) ? p_tok_trig.q : tok_trig
+
+        // --- Stage 2a: Control FSM + binary low byte shift (fill[2:0] = 0..7 bytes) ---
+        ts0 = 0
+        ts0[TOK_W - 1:0] = s1_tok_bytes
+        ts1 = fill.q[0] ? (ts0 << 8) : ts0
+        ts2 = fill.q[1] ? (ts1 << 16) : ts1
+        ts3 = fill.q[2] ? (ts2 << 32) : ts2
+
+        start_ext = 0
+        if (PAGED == 1) {
+            start_ext[((START_W <= MID_W) ? START_W : MID_W) - 1:0] = p_start_bytes.q[((START_W <= MID_W) ? START_W : MID_W) - 1:0]
+        }
+
+        new_fill = fill.q + $resize(s1_tok_len, 6)
+
+        // Zero-carry 2b+3b LUT comparator for (s1_tok_len > page_bytes_left.q[4:0])
+        tok_hi_gt = (MAX_TOK_BYTES >= 8) && (s1_tok_len[4:3] > page_bytes_left.q[4:3])
+        tok_hi_eq = (MAX_TOK_BYTES >= 8) ? (s1_tok_len[4:3] == page_bytes_left.q[4:3]) : !(|page_bytes_left.q[4:3])
+        tok_lo_gt = (s1_tok_len[2] && !page_bytes_left.q[2])
+            || ((s1_tok_len[2] == page_bytes_left.q[2]) && (
+                (s1_tok_len[1] && !page_bytes_left.q[1])
+                || ((s1_tok_len[1] == page_bytes_left.q[1]) && s1_tok_len[0] && !page_bytes_left.q[0])
+            ))
+        tok_gt_left = tok_hi_gt || (tok_hi_eq && tok_lo_gt)
+
+        need_rollover = (PAGED == 1) && (!page_started.q || (page_near_end_r.q && !page_bytes_left.q[5] && tok_gt_left))
+        trig_flush_fire = (PAGED == 1) && armed_r.q && trig_pending.q && trig_idle_max_r.q
+        do_flush = (PAGED == 1) && (p_flush_req.q || flush_pending.q || trig_flush_fire)
+
+        repeat (b, RAM_BYTES) {
+            s2_pad_mask.d[b] = (PAGED == 1) && (b >= fill.q[4:0])
+        }
+
+        // Decoupled s2_payload mux: zeroing payload when PAGED==1 && !s1_valid eliminates the
+        // separate s2_use_tok FF and its 320-bit masking LUT level in Stage 2b.
+        s2_payload.d = (PAGED == 1 && !s1_valid)
+            ? 0
+            : ((PAGED == 1 && need_rollover) ? start_ext : ts3)
+
+        // Default Stage 2b controls (IDLE)
+        // s2_use_acc is only consumed when s2_acc_en == 1; decoupling it from (fill != 0) when
+        // PAGED == 1 eliminates fill[1:0] from its cone (RAM_BYTES is always a multiple of 4).
+        s2_acc_en.d = 0
+        s2_use_acc.d = (PAGED == 1)
+            ? (s1_valid ? !need_rollover : (!do_flush || (fill.q[5:2] >= (RAM_BYTES / 4))))
+            : 1b1
+        s2_shift_out.d = 0
+        s2_out_valid.d = 0
+        s2_out_pad.d = 0
+        s2_out_trig.d = 0
+        s2_shift_hi.d = 2d0
+
+        next_page_left = page_bytes_left.q
+        armed_r.d = armed
+
+        if (clear) {
+            fill.d = 0
+            page_started.d = 0
+            next_page_left = PAGE_BYTES
+            trig_pending.d = 0
+            flush_pending.d = 0
+            trig_idle_cnt.d = 0
+            trig_idle_max_r.d = 0
+        } else {
+            // Track idle cycles while a trigger is parked inside acc waiting for a BRAM word
+            if (PAGED == 0 || !armed_r.q || !trig_pending.q || s1_valid) {
+                trig_idle_cnt.d = 0
+                trig_idle_max_r.d = 0
+            } else if (!trig_idle_max_r.q) {
+                trig_idle_cnt.d = trig_idle_cnt.q + 1
+                trig_idle_max_r.d = (trig_idle_cnt.q == 6d62)
+            }
+
+            if (s1_valid) {
+                flush_pending.d = (PAGED == 1) && p_flush_req.q
+                if (PAGED == 1 && need_rollover) {
+                    page_started.d = 1
+                    next_page_left = PAGE_BYTES - $resize(p_start_len.q, PAGE_BIT_W)
+                    s2_acc_en.d = 1
+                    s2_shift_hi.d = 2d0
+
+                    if (page_started.q && (fill.q != 6d0)) {
+                        // Pad partial old page word and start fresh acc with keyframe
+                        s2_out_valid.d = 1
+                        s2_out_pad.d = 1
+                        s2_out_trig.d = trig_pending.q
+                        s2_shift_out.d = 0
+                        fill.d = p_start_len.q
+                        trig_pending.d = s1_tok_trig
+                    } else if (p_start_len.q >= RAM_BYTES) {
+                        // Keyframe fills >= 1 BRAM word immediately
+                        s2_out_valid.d = 1
+                        s2_out_pad.d = 0
+                        s2_out_trig.d = s1_tok_trig
+                        s2_shift_out.d = 1
+                        fill.d = p_start_len.q - RAM_BYTES
+                        trig_pending.d = 0
+                    } else {
+                        // Keyframe fits cleanly into acc
+                        s2_out_valid.d = 0
+                        s2_shift_out.d = 0
+                        fill.d = p_start_len.q
+                        trig_pending.d = s1_tok_trig
+                    }
+                } else {
+                    if (PAGED == 1) {
+                        next_page_left = page_bytes_left.q - $resize(s1_tok_len, PAGE_BIT_W)
+                    }
+                    s2_acc_en.d = 1
+                    s2_shift_hi.d = fill.q[4:3]
+                    if (new_fill >= RAM_BYTES) {
+                        s2_out_valid.d = 1
+                        s2_out_pad.d = 0
+                        s2_out_trig.d = trig_pending.q | s1_tok_trig
+                        s2_shift_out.d = 1
+                        fill.d = new_fill - RAM_BYTES
+                        trig_pending.d = 0
+                    } else {
+                        s2_out_valid.d = 0
+                        s2_shift_out.d = 0
+                        fill.d = new_fill
+                        trig_pending.d = trig_pending.q | s1_tok_trig
+                    }
+                }
+            } else if (PAGED == 1 && (fill.q[5:2] >= (RAM_BYTES / 4))) {
+                // Drain full word sitting in acc with zero incoming payload
+                s2_acc_en.d = 1
+                s2_shift_out.d = 1
+                s2_out_valid.d = 1
+                s2_out_pad.d = 0
+                s2_out_trig.d = trig_pending.q
+                s2_shift_hi.d = 2d0
+                fill.d = fill.q - RAM_BYTES
+                trig_pending.d = 0
+                if (p_flush_req.q) {
+                    flush_pending.d = 1
+                }
+            } else if (PAGED == 1 && do_flush && (fill.q != 6d0)) {
+                // Pad partial word with 0xFF and zero acc
+                s2_acc_en.d = 1
+                s2_shift_out.d = 0
+                s2_out_valid.d = 1
+                s2_out_pad.d = 1
+                s2_out_trig.d = trig_pending.q
+                s2_shift_hi.d = 2d0
+                fill.d = 0
+                trig_pending.d = 0
+                flush_pending.d = 0
+                next_page_left = page_bytes_left.q - $resize(RAM_BYTES - fill.q, PAGE_BIT_W)
+            } else if (PAGED == 1 && (fill.q == 6d0)) {
+                flush_pending.d = 0
+            }
+        }
+
+        page_bytes_left.d = next_page_left
+        // Sample registered page_bytes_left.q (< 64) to break the next_page_left carry chain.
+        // Max single-cycle decrement is <= 20 bytes, so if page_bytes_left >= 64 it cannot
+        // reach < 32 on the next cycle; reset to PAGE_LT64 on clear or page rollover.
+        if (clear || (PAGED == 1 && s1_valid && need_rollover)) {
+            page_near_end_r.d = PAGE_LT64
+        } else if (PAGE_BIT_W > 6) {
+            page_near_end_r.d = !(|page_bytes_left.q[PAGE_HI_MSB:PAGE_HI_LSB])
+        } else {
+            page_near_end_r.d = 1b1
+        }
+
+        // --- Stage 2b: High byte shift (0/8/16 bytes) + unified 2:1 acc merge & BRAM word emission ---
+        sh_hi0 = 0
+        sh_hi0[MID_W - 1:0] = s2_payload.q
+        sh_hi8 = s2_shift_hi.q[0] ? (sh_hi0 << 64) : sh_hi0
+        if (NEED_SHIFT16 == 1) {
+            tok_shifted = s2_shift_hi.q[1] ? (sh_hi8 << 128) : sh_hi8
+        } else {
+            tok_shifted = sh_hi8
+        }
+
+        acc_ext = 0
+        acc_ext[ACC_REG_W - 1:0] = acc.q
+        acc_masked = (PAGED == 1) ? (s2_use_acc.q ? acc_ext : 0) : acc_ext
+        next_vec = acc_masked | tok_shifted
+        shifted_vec = next_vec >> RAM_WIDTH
+
+        pad_word = acc_ext[RAM_WIDTH - 1:0]
+        if (PAGED == 1) {
+            repeat (b, RAM_BYTES) {
+                if (s2_pad_mask.q[b]) {
+                    pad_word[b * 8 +: 8] = DbgDefs.BYTE_TOK_PAD
+                }
+            }
+        }
+
+        out_data_r.d = (PAGED == 1 && s2_out_pad.q) ? pad_word : next_vec[RAM_WIDTH - 1:0]
+        if (PAGED == 0 && clear) {
+            acc.d = 0
+        } else if (s2_acc_en.q) {
+            acc.d = s2_shift_out.q ? shifted_vec[ACC_REG_W - 1:0] : next_vec[ACC_REG_W - 1:0]
+        }
+
+        if (clear) {
+            out_valid_r.d = 0
+            out_trig_r.d = 0
+        } else {
+            out_valid_r.d = s2_out_valid.q
+            out_trig_r.d = s2_out_valid.q ? s2_out_trig.q : 1b0
+        }
+
+        word_valid = out_valid_r.q
+        word_data = out_data_r.q
+        word_trig = out_trig_r.q
+    }
+}

@@ -1,6 +1,7 @@
 /**
     "name": "Debugger Butterfly Compactor"
-    "description": "Pipelined LSB-first inverse-butterfly bit compactor packing any enabled subset of signals contiguously to LSB with zero collisions."
+    "description": "Pipelined LSB-first inverse-butterfly bit compactor packing any enabled subset of signals contiguously to LSB with byte-wide config loading."
+    "internal": true
 **/
 /******************************************************************************
 
@@ -41,106 +42,167 @@ module dbg_compactor #(
     input trig_in,
     input k_active[12],
 
-    // Serial config chain (daisy-chained ahead of trigger config)
+    // Byte-wide config chain (daisy-chained ahead of trigger config)
     input cfg_shift_en,
-    input cfg_shift_in,
-    output cfg_shift_out,
+    input cfg_shift_in[8],
+    output cfg_shift_out[8],
 
-    // 2-cycle pipelined compacted output
+    // 3-cycle pipelined compacted output
     output valid_out,
     output data_out[OUT_WIDTH],
     output trig_out
 ) {
     const STAGES = $clog2(IN_WIDTH)
-    const MID_STAGE = $resize(STAGES / 2, 16)
-    const HALF1_LOOPS = MID_STAGE > 0 ? MID_STAGE : 16d1
-    const REM_STAGES = $resize(STAGES - (STAGES / 2), 16)
+    const S3_CNT = (STAGES >= 6) ? 16d2 : 16d1
+    const REM_CNT = $resize(STAGES, 16) - S3_CNT
+    const S1_CNT = REM_CNT / 2
+    const S2_CNT = REM_CNT - S1_CNT
+    const S1_LOOPS = S1_CNT > 0 ? S1_CNT : 16d1
+    const S2_LOOPS = S2_CNT > 0 ? S2_CNT : 16d1
+    const NUM_GROUPS = (OUT_WIDTH + 7) / 8
     const CFG_BITS = STAGES * IN_WIDTH - ((32d1 << STAGES) - 1)
-    const SHIFT_HI_LSB = CFG_BITS > 1 ? 1 : 0
+    const CFG_BYTES = (CFG_BITS + 7) / 8
+    const CFG_PAD_BITS = CFG_BYTES * 8
+    const SHIFT_LO = CFG_PAD_BITS > 8 ? 8 : 0
 
-    .clk(clk), .rst(rst) {
-        dff sel_cfg[CFG_BITS](#INIT(0))
-        dff mid_valid(#INIT(0))
-        dff mid_data[IN_WIDTH](#INIT(0))
-        dff mid_trig(#INIT(0))
+    .clk(clk) {
+        .rst(rst) {
+            dff sel_cfg[CFG_PAD_BITS](#INIT(0))
 
-        dff out_valid_reg(#INIT(0))
-        dff out_data_reg[OUT_WIDTH](#INIT(0))
-        dff out_trig_reg(#INIT(0))
-        dff k_mask_r[OUT_WIDTH](#INIT(0))
+            dff p1_valid(#INIT(0))
+            dff p1_trig(#INIT(0))
+
+            dff p2_valid(#INIT(0))
+            dff p2_trig(#INIT(0))
+
+            dff out_valid_reg(#INIT(0))
+            dff out_trig_reg(#INIT(0))
+            dff k_mask_r[OUT_WIDTH](#INIT(0))
+        }
+        dff p1_data[IN_WIDTH]
+        dff p2_data[IN_WIDTH]
+        dff out_data_reg[OUT_WIDTH]
     }
 
-    sig half1[HALF1_LOOPS + 1][IN_WIDTH]
-    sig half2[REM_STAGES + 1][IN_WIDTH]
+    sig k_all_ones
+    sig k_hi[5]
+    sig k_lo[3]
+    sig lo_mask[8]
+    sig grp_gt[NUM_GROUPS]
+    sig grp_eq[NUM_GROUPS]
+
+    sig s1_wire[S1_LOOPS + 1][IN_WIDTH]
+    sig s2_wire[S2_LOOPS + 1][IN_WIDTH]
+    sig s3_wire[S3_CNT + 1][IN_WIDTH]
     sig masked_out[OUT_WIDTH]
 
     always {
-        cfg_shift_out = sel_cfg.q[0]
+        cfg_shift_out = sel_cfg.q[7:0]
         if (cfg_shift_en) {
-            if (CFG_BITS > 1) {
-                sel_cfg.d = c{cfg_shift_in, sel_cfg.q[CFG_BITS - 1:SHIFT_HI_LSB]}
+            if (CFG_PAD_BITS > 8) {
+                sel_cfg.d = c{cfg_shift_in, sel_cfg.q[CFG_PAD_BITS - 1:SHIFT_LO]}
             } else {
                 sel_cfg.d = cfg_shift_in
             }
         }
 
+        // Zero-carry hierarchical 8-bit group thermometer for k_mask_r[i] = (i < k_active)
+        k_all_ones = |k_active[11:8]
+        k_hi = k_active[7:3]
+        k_lo = k_active[2:0]
+        lo_mask[0] = |k_lo
+        lo_mask[1] = k_lo[2] || k_lo[1]
+        lo_mask[2] = k_lo[2] || (k_lo[1] && k_lo[0])
+        lo_mask[3] = k_lo[2]
+        lo_mask[4] = k_lo[2] && (k_lo[1] || k_lo[0])
+        lo_mask[5] = k_lo[2] && k_lo[1]
+        lo_mask[6] = k_lo[2] && k_lo[1] && k_lo[0]
+        lo_mask[7] = 1b0
+        repeat (g, NUM_GROUPS) {
+            grp_gt[g] = k_all_ones || (k_hi > g)
+            grp_eq[g] = !k_all_ones && (k_hi == g)
+        }
         repeat (i, OUT_WIDTH) {
-            k_mask_r.d[i] = (i < k_active)
+            k_mask_r.d[i] = grp_gt[i / 8] || (grp_eq[i / 8] && lo_mask[i - (i / 8) * 8])
         }
 
-        // First pipeline half: stages 0 .. MID_STAGE - 1
-        repeat (k, HALF1_LOOPS + 1) {
-            half1[k] = data_in
+        // Pipeline slice 1: stages 0 .. S1_CNT - 1
+        repeat (k, S1_LOOPS + 1) {
+            s1_wire[k] = data_in
         }
-        if (MID_STAGE > 0) {
-            repeat (s, HALF1_LOOPS) {
+        if (S1_CNT > 0) {
+            repeat (s, S1_LOOPS) {
                 repeat (i, IN_WIDTH) {
                     if (i + (32d1 << s) < IN_WIDTH) {
-                        half1[s + 1][i] = sel_cfg.q[(i + (32d1 << s) < IN_WIDTH) ? (s * IN_WIDTH - ((32d1 << s) - 1) + i) : 0]
-                            ? half1[s][(i + (32d1 << s) < IN_WIDTH) ? (i + (32d1 << s)) : i]
-                            : half1[s][i]
+                        s1_wire[s + 1][i] = sel_cfg.q[(i + (32d1 << s) < IN_WIDTH) ? (s * IN_WIDTH - ((32d1 << s) - 1) + i) : 0]
+                            ? s1_wire[s][(i + (32d1 << s) < IN_WIDTH) ? (i + (32d1 << s)) : i]
+                            : s1_wire[s][i]
                     } else {
-                        half1[s + 1][i] = half1[s][i]
+                        s1_wire[s + 1][i] = s1_wire[s][i]
                     }
                 }
             }
         }
 
-        // Second pipeline half: stages MID_STAGE .. STAGES - 1
-        repeat (k, REM_STAGES + 1) {
-            half2[k] = mid_data.q
+        // Pipeline slice 2: stages S1_CNT .. S1_CNT + S2_CNT - 1
+        repeat (k, S2_LOOPS + 1) {
+            s2_wire[k] = p1_data.q
         }
-        repeat (r, REM_STAGES) {
+        if (S2_CNT > 0) {
+            repeat (r, S2_LOOPS) {
+                repeat (i, IN_WIDTH) {
+                    if (i + (32d1 << (S1_CNT + r)) < IN_WIDTH) {
+                        s2_wire[r + 1][i] = sel_cfg.q[(i + (32d1 << (S1_CNT + r)) < IN_WIDTH) ? ((S1_CNT + r) * IN_WIDTH - ((32d1 << (S1_CNT + r)) - 1) + i) : 0]
+                            ? s2_wire[r][(i + (32d1 << (S1_CNT + r)) < IN_WIDTH) ? (i + (32d1 << (S1_CNT + r))) : i]
+                            : s2_wire[r][i]
+                    } else {
+                        s2_wire[r + 1][i] = s2_wire[r][i]
+                    }
+                }
+            }
+        }
+
+        // Pipeline slice 3: stages S1_CNT + S2_CNT .. STAGES - 1 + upper-bit mask
+        repeat (k, S3_CNT + 1) {
+            s3_wire[k] = p2_data.q
+        }
+        repeat (r, S3_CNT) {
             repeat (i, IN_WIDTH) {
-                if (i + (32d1 << (MID_STAGE + r)) < IN_WIDTH) {
-                    half2[r + 1][i] = sel_cfg.q[(i + (32d1 << (MID_STAGE + r)) < IN_WIDTH) ? ((MID_STAGE + r) * IN_WIDTH - ((32d1 << (MID_STAGE + r)) - 1) + i) : 0]
-                        ? half2[r][(i + (32d1 << (MID_STAGE + r)) < IN_WIDTH) ? (i + (32d1 << (MID_STAGE + r))) : i]
-                        : half2[r][i]
+                if (i + (32d1 << (S1_CNT + S2_CNT + r)) < IN_WIDTH) {
+                    s3_wire[r + 1][i] = sel_cfg.q[(i + (32d1 << (S1_CNT + S2_CNT + r)) < IN_WIDTH) ? ((S1_CNT + S2_CNT + r) * IN_WIDTH - ((32d1 << (S1_CNT + S2_CNT + r)) - 1) + i) : 0]
+                        ? s3_wire[r][(i + (32d1 << (S1_CNT + S2_CNT + r)) < IN_WIDTH) ? (i + (32d1 << (S1_CNT + S2_CNT + r))) : i]
+                        : s3_wire[r][i]
                 } else {
-                    half2[r + 1][i] = half2[r][i]
+                    s3_wire[r + 1][i] = s3_wire[r][i]
                 }
             }
         }
 
         // Mask off inactive upper bits (i >= k_active) via pre-registered mask
         repeat (i, OUT_WIDTH) {
-            masked_out[i] = half2[REM_STAGES][i] & k_mask_r.q[i]
+            masked_out[i] = s3_wire[S3_CNT][i] & k_mask_r.q[i]
         }
 
+        p1_data.d = (S1_CNT > 0) ? s1_wire[S1_CNT] : data_in
+        p2_data.d = (S2_CNT > 0) ? s2_wire[S2_CNT] : p1_data.q
+        out_data_reg.d = masked_out
+
         if (clear) {
-            mid_valid.d = 0
-            mid_data.d = 0
-            mid_trig.d = 0
+            p1_valid.d = 0
+            p1_trig.d = 0
+            p2_valid.d = 0
+            p2_trig.d = 0
             out_valid_reg.d = 0
-            out_data_reg.d = 0
             out_trig_reg.d = 0
         } else {
-            mid_valid.d = valid_in
-            mid_data.d = half1[MID_STAGE]
-            mid_trig.d = trig_in
-            out_valid_reg.d = mid_valid.q
-            out_data_reg.d = masked_out
-            out_trig_reg.d = mid_trig.q
+            p1_valid.d = valid_in
+            p1_trig.d = trig_in
+
+            p2_valid.d = p1_valid.q
+            p2_trig.d = p1_trig.q
+
+            out_valid_reg.d = p2_valid.q
+            out_trig_reg.d = p2_trig.q
         }
 
         valid_out = out_valid_reg.q

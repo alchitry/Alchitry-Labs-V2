@@ -1,0 +1,552 @@
+/**
+    "name": "Debugger Byte-Aligned Delta & RLE Encoder"
+    "description": "Zero-stall 3-stage byte-aligned RLE (1B short / 4B long) and optional Sparse-Byte Delta encoder with inline trigger markers and 1-cycle lookahead."
+    "internal": true
+**/
+/******************************************************************************
+
+    The MIT License (MIT)
+
+    Copyright (c) 2026 Alchitry
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in
+    all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+    THE SOFTWARE.
+
+******************************************************************************/
+
+module dbg_delta_rle #(
+    CAPTURE_WIDTH = 16 : CAPTURE_WIDTH >= 1 && CAPTURE_WIDTH <= 128,
+    ENABLE_DELTA = 1 : ENABLE_DELTA == 0 || ENABLE_DELTA == 1
+)(
+    input clk,
+    input rst,
+    input clear,
+    input rle_enable,   // 1 = enable RLE suppression (and sparse-byte delta if ENABLE_DELTA == 1)
+    input streaming,    // 1 in STATE_STREAMING (65,536-cycle idle heartbeat flush)
+    input post_trigger, // 1 in STATE_POST_TRIGGER (4,096-cycle idle run cap so capture completes promptly)
+    input k_active[12], // number of active bits in sample_data[k_active-1:0]
+
+    input sample_valid,
+    input sample_data[CAPTURE_WIDTH],
+    input sample_trig,
+
+    // Whole-byte LSB-first atomic tokens (guaranteed tok_len <= MAX_TOK_BYTES <= RAM_BYTES):
+    //   0xxx_xxxx                  (1B): Short RLE (1..128 repeats)
+    //   10xx_xxxx + 3B             (4B): Long RLE (1..2^30 repeats)
+    //   1100_xxxx + C*B         (1+C B): Sparse-Byte Delta (NUM_BYTES <= 4, ENABLE_DELTA == 1)
+    //   1100_0000 + mask + C*B (2/3+C B): Sparse-Byte Delta (NUM_BYTES 5..16, ENABLE_DELTA == 1)
+    //   1101_0000 + B_a*B     (1+B_a B): Full sample
+    //   1110_0001 + sample_tok (+1 B)  : Inline trigger marker preceding triggered sample token
+    output tok_valid,
+    output tok_is_rle,
+    output tok_bytes[((CAPTURE_WIDTH + 7) / 8 + 2 > 4 ? ((CAPTURE_WIDTH + 7) / 8 + 2) : 4) * 8],
+    output tok_len[5],
+    output tok_trig,
+    output tok_sample[((CAPTURE_WIDTH + 7) / 8) * 8],
+    output active_bytes[5],
+    output hb_tick
+) {
+    const NUM_BYTES = (CAPTURE_WIDTH + 7) / 8
+    const SAMPLE_PAD_W = NUM_BYTES * 8
+    const MASK_BYTES = (NUM_BYTES <= 4) ? 0 : ((NUM_BYTES <= 8) ? 1 : 2)
+    const DELTA_HDR_BYTES = 1 + MASK_BYTES
+    const DELTA_PAY_BYTES = (NUM_BYTES > DELTA_HDR_BYTES) ? (NUM_BYTES - DELTA_HDR_BYTES) : 1
+    const MAX_TOK_BYTES = (NUM_BYTES + 2) > 4 ? (NUM_BYTES + 2) : 4
+    const TOK_W = MAX_TOK_BYTES * 8
+
+    .clk(clk) {
+        .rst(rst) {
+            // Pre-registered static active-byte geometry
+            dff active_bytes_r[5](#INIT(NUM_BYTES))
+            dff byte_mask_r[NUM_BYTES](#INIT((NUM_BYTES)x{1b1}))
+
+            // Periodic idle heartbeat / post-trigger cap counter & pre-registered fire pulse
+            dff hb_cnt[16](#INIT(0))
+            dff hb_fire_r(#INIT(0))
+
+            // Stage 0 control registers
+            dff have_prev(#INIT(0))
+            dff s0_valid(#INIT(0))
+            dff s0_trig(#INIT(0))
+            dff s0_rle_en(#INIT(0))
+            dff s0_have_prev(#INIT(0))
+            dff s0_any_changed(#INIT(0))
+
+            // Stage 1: 1-cycle lookahead RLE state machine (guarantees s1_emit == 1 => run_nonzero == 0)
+            // Stores run_m1 = (buffered_dups - 1) in split 15b + 15b halves (zero 30-bit subtractor/carry).
+            dff run_lo[15](#INIT(0))
+            dff run_hi[15](#INIT(0))
+            dff run_lo_all1(#INIT(0))
+            dff run_at_max(#INIT(0))
+            dff run_nonzero(#INIT(0))
+            dff s1_emit(#INIT(0))
+            dff s1_trig(#INIT(0))
+
+            // Stage 2 control registers
+            dff s2_valid(#INIT(0))
+            dff s2_is_rle(#INIT(0))
+            dff s2_is_sample(#INIT(0))
+            dff s2_rle_long(#INIT(0))
+            dff s2_trig(#INIT(0))
+            dff s2_hb_tick(#INIT(0))
+
+            // Stage 3 control outputs
+            dff out_valid_r(#INIT(0))
+            dff out_is_rle_r(#INIT(0))
+            dff out_len_r[5](#INIT(0))
+            dff out_trig_r(#INIT(0))
+            dff out_hb_tick_r(#INIT(0))
+        }
+
+        // Pure datapath & valid-gated metadata registers (never read when valid==0; un-reset cuts clear_pulse fanout)
+        dff prev_sample[SAMPLE_PAD_W]
+        dff s0_sample[SAMPLE_PAD_W]
+        dff s0_byte_changed[NUM_BYTES]
+        dff rle_sample[SAMPLE_PAD_W]
+        dff s1_sample[SAMPLE_PAD_W]
+        dff s1_use_delta
+        dff s1_delta_len[5]
+        dff s1_byte_changed[NUM_BYTES]
+        dff s1_z_dist[NUM_BYTES][4]
+        dff s2_rle_m1[30]
+        dff s2_sample[SAMPLE_PAD_W]
+        dff s2_use_delta
+        dff s2_delta_len[5]
+        dff s2_byte_changed[NUM_BYTES]
+        dff s2_comp_data[SAMPLE_PAD_W]
+        dff s2_comp_act[NUM_BYTES]
+        dff s2_comp_sh2[NUM_BYTES]
+        dff s2_comp_sh3[NUM_BYTES]
+        dff out_bytes_r[TOK_W]
+        dff out_sample_r[SAMPLE_PAD_W]
+    }
+
+    sig eff_k[8]
+    sig eff_bytes[5]
+    sig sample_padded[SAMPLE_PAD_W]
+    sig sample_masked[SAMPLE_PAD_W]
+    sig diff_bits[SAMPLE_PAD_W]
+    sig byte_changed_comb[NUM_BYTES]
+
+    sig s0_is_dup
+    sig s0_allow_delta
+    sig hb_fire
+    sig hb_lo_next_max
+    sig hb_hi_all1
+    sig s1_advancing
+    sig emit_rle_now
+
+    sig bc16[16]
+    sig nib_pre[4][4][2]
+    sig nib_tot[4][3]
+    sig sum01[4]
+    sig sum23[4]
+    sig nib_base[4][5]
+    sig prefix_cnt[NUM_BYTES][5]
+    sig changed_cnt[5]
+    sig delta_bytes_comb[5]
+    sig raw_bytes_comb[5]
+    sig use_delta_comb
+
+    // 4-stage inverse-butterfly byte compactor signals (Passes 0-1 in Stage 1->2, Passes 2-3 in Stage 2->3)
+    sig z_dist[NUM_BYTES][4]
+    sig b0_data[NUM_BYTES][8]
+    sig b0_act[NUM_BYTES]
+    sig b0_sh[NUM_BYTES][4]
+    sig b1_data[NUM_BYTES][8]
+    sig b1_act[NUM_BYTES]
+    sig b1_sh[NUM_BYTES][3]
+    sig b2_data[NUM_BYTES][8]
+    sig b2_act[NUM_BYTES]
+    sig b2_sh[NUM_BYTES][2]
+    sig p2_in_data[NUM_BYTES][8]
+    sig b3_data[NUM_BYTES][8]
+    sig b3_act[NUM_BYTES]
+    sig b3_sh3[NUM_BYTES]
+    sig b4_data[NUM_BYTES][8]
+    sig take_r0[NUM_BYTES]
+    sig take_r1[NUM_BYTES]
+    sig take_r2[NUM_BYTES]
+    sig take_r3[NUM_BYTES]
+
+    sig delta_packed[DELTA_PAY_BYTES * 8]
+    sig mask16[16]
+    sig sample_tok[TOK_W]
+    sig base_tok[TOK_W]
+    sig base_len[5]
+    sig trig_tok[TOK_W]
+
+    always {
+        // Pre-register static active byte count & mask from k_active
+        eff_k = (k_active == 12d0 || k_active > CAPTURE_WIDTH) ? $resize(CAPTURE_WIDTH, 8) : k_active[7:0]
+        eff_bytes = $resize((eff_k + 8d7) >> 3, 5)
+        active_bytes_r.d = (eff_bytes == 5d0) ? 5d1 : eff_bytes
+        repeat (b, NUM_BYTES) {
+            byte_mask_r.d[b] = (b < active_bytes_r.q)
+        }
+
+        // Mask incoming sample to active bytes (inactive upper bytes forced to 0)
+        sample_padded = 0
+        sample_padded[CAPTURE_WIDTH - 1:0] = sample_data
+        sample_masked = 0
+        repeat (b, NUM_BYTES) {
+            if (byte_mask_r.q[b]) {
+                sample_masked[b * 8 +: 8] = sample_padded[b * 8 +: 8]
+            }
+        }
+
+        // Stage 0: Parallel 8-bit XOR pre-reduction (2 LUT levels)
+        diff_bits = sample_masked ^ prev_sample.q
+        repeat (b, NUM_BYTES) {
+            byte_changed_comb[b] = byte_mask_r.q[b] && (|diff_bits[b * 8 +: 8])
+        }
+
+        if (sample_valid) {
+            s0_sample.d = sample_masked
+            s0_byte_changed.d = byte_changed_comb
+            prev_sample.d = sample_masked
+        }
+
+        if (clear) {
+            have_prev.d = 0
+            s0_valid.d = 0
+            s0_trig.d = 0
+            s0_rle_en.d = 0
+            s0_have_prev.d = 0
+            s0_any_changed.d = 0
+        } else {
+            s0_valid.d = sample_valid
+            s0_trig.d = sample_trig
+            s0_rle_en.d = rle_enable
+            if (sample_valid) {
+                s0_have_prev.d = have_prev.q
+                s0_any_changed.d = |byte_changed_comb
+                have_prev.d = 1
+            }
+        }
+
+        // Stage 1: 1-cycle lookahead RLE FSM
+        // Invariant: whenever s1_emit.q == 1, run_nonzero.q == 0 (never emits RLE + sample simultaneously).
+        s0_is_dup = s0_valid.q && s0_rle_en.q && s0_have_prev.q && !s0_any_changed.q && !s0_trig.q
+        s0_allow_delta = s0_rle_en.q && s0_have_prev.q && s0_any_changed.q
+        hb_fire = hb_fire_r.q
+        hb_lo_next_max = (hb_cnt.q[11:0] == 12hFFE)
+        hb_hi_all1 = (&hb_cnt.q[15:12])
+
+        emit_rle_now = 0
+        s1_advancing = s1_emit.q
+
+        // Parallel 4-bit nibble prefix-sum tree computed 1 cycle early on s0_byte_changed.q (3 LUT levels)
+        bc16 = 16h0
+        bc16[NUM_BYTES - 1:0] = s0_byte_changed.q
+        repeat (n, 4) {
+            nib_pre[n][0] = 2d0
+            nib_pre[n][1] = c{1b0, bc16[4 * n]}
+            nib_pre[n][2] = c{1b0, bc16[4 * n]} + c{1b0, bc16[4 * n + 1]}
+            nib_pre[n][3] = c{1b0, bc16[4 * n]} + c{1b0, bc16[4 * n + 1]} + c{1b0, bc16[4 * n + 2]}
+            nib_tot[n] = c{2b0, bc16[4 * n]} + c{2b0, bc16[4 * n + 1]} + c{2b0, bc16[4 * n + 2]} + c{2b0, bc16[4 * n + 3]}
+        }
+        sum01 = c{1b0, nib_tot[0]} + c{1b0, nib_tot[1]}
+        sum23 = c{1b0, nib_tot[2]} + c{1b0, nib_tot[3]}
+        nib_base[0] = 5d0
+        nib_base[1] = c{2b0, nib_tot[0]}
+        nib_base[2] = c{1b0, sum01}
+        nib_base[3] = c{1b0, sum01} + c{2b0, nib_tot[2]}
+        changed_cnt = c{1b0, sum01} + c{1b0, sum23}
+        repeat (b, NUM_BYTES) {
+            prefix_cnt[b] = nib_base[b / 4] + c{3b0, nib_pre[b / 4][b - (b / 4) * 4]}
+            z_dist[b] = $resize(b, 4) - prefix_cnt[b][3:0]
+        }
+        delta_bytes_comb = $resize(DELTA_HDR_BYTES, 5) + changed_cnt
+        raw_bytes_comb = active_bytes_r.q + 5d1
+        use_delta_comb = (ENABLE_DELTA == 1) && (NUM_BYTES > 1) && s0_allow_delta && (delta_bytes_comb < raw_bytes_comb)
+
+        // Inverse-butterfly byte compaction Passes 0 (stride 1) & 1 (stride 2) from registered s1_z_dist.q (2 LUT levels!)
+        repeat (b, NUM_BYTES) {
+            b0_data[b] = s1_sample.q[b * 8 +: 8]
+            b0_act[b] = s1_byte_changed.q[b]
+            b0_sh[b] = s1_z_dist.q[b]
+        }
+        repeat (b, NUM_BYTES) {
+            if (ENABLE_DELTA == 1 && NUM_BYTES > 1 && (b + 1) < NUM_BYTES) {
+                take_r0[b] = b0_act[(b + 1 < NUM_BYTES) ? (b + 1) : 0] && b0_sh[(b + 1 < NUM_BYTES) ? (b + 1) : 0][0]
+                b1_data[b] = take_r0[b] ? b0_data[(b + 1 < NUM_BYTES) ? (b + 1) : 0] : b0_data[b]
+                b1_act[b] = take_r0[b] || (b0_act[b] && !b0_sh[b][0])
+                b1_sh[b] = take_r0[b] ? b0_sh[(b + 1 < NUM_BYTES) ? (b + 1) : 0][3:1] : b0_sh[b][3:1]
+            } else {
+                take_r0[b] = 1b0
+                b1_data[b] = b0_data[b]
+                b1_act[b] = b0_act[b] && !b0_sh[b][0]
+                b1_sh[b] = b0_sh[b][3:1]
+            }
+        }
+        repeat (b, NUM_BYTES) {
+            if (ENABLE_DELTA == 1 && NUM_BYTES > 1 && (b + 2) < NUM_BYTES) {
+                take_r1[b] = b1_act[(b + 2 < NUM_BYTES) ? (b + 2) : 0] && b1_sh[(b + 2 < NUM_BYTES) ? (b + 2) : 0][0]
+                b2_data[b] = take_r1[b] ? b1_data[(b + 2 < NUM_BYTES) ? (b + 2) : 0] : b1_data[b]
+                b2_act[b] = take_r1[b] || (b1_act[b] && !b1_sh[b][0])
+                b2_sh[b] = take_r1[b] ? b1_sh[(b + 2 < NUM_BYTES) ? (b + 2) : 0][2:1] : b1_sh[b][2:1]
+            } else {
+                take_r1[b] = 1b0
+                b2_data[b] = b1_data[b]
+                b2_act[b] = b1_act[b] && !b1_sh[b][0]
+                b2_sh[b] = b1_sh[b][2:1]
+            }
+        }
+
+        // Unconditional datapath & metadata muxing into Stage 1 & Stage 2 (eliminates wide clear/CE fanouts)
+        s1_z_dist.d = z_dist
+        s1_use_delta.d = use_delta_comb
+        s1_delta_len.d = delta_bytes_comb
+        s1_byte_changed.d = s0_byte_changed.q
+        s2_sample.d = s1_advancing ? s1_sample.q : rle_sample.q
+        s2_use_delta.d = s1_use_delta.q
+        s2_delta_len.d = s1_delta_len.q
+        s2_byte_changed.d = s1_byte_changed.q
+        // When run_nonzero==0, {run_hi, run_lo}==0; when run_at_max==1, {run_hi, run_lo}==30h3FFFFFFE
+        // (2^30-1 buffered dups), so adding 1 only when an arriving dup hits run_at_max gives 30h3FFFFFFF.
+        s2_rle_m1.d = c{run_hi.q, run_lo.q[14:1], run_lo.q[0] || (s0_valid.q && s0_is_dup && run_at_max.q)}
+        repeat (b, NUM_BYTES) {
+            if (ENABLE_DELTA == 1 && NUM_BYTES > 1) {
+                s2_comp_data.d[b * 8 +: 8] = b2_data[b]
+                s2_comp_act.d[b] = b2_act[b]
+                s2_comp_sh2.d[b] = b2_sh[b][0]
+                s2_comp_sh3.d[b] = b2_sh[b][1]
+            } else {
+                s2_comp_data.d[b * 8 +: 8] = 8h00
+                s2_comp_act.d[b] = 1b0
+                s2_comp_sh2.d[b] = 1b0
+                s2_comp_sh3.d[b] = 1b0
+            }
+        }
+
+        if (clear) {
+            hb_cnt.d = 0
+            hb_fire_r.d = 0
+            run_lo.d = 0
+            run_hi.d = 0
+            run_lo_all1.d = 0
+            run_at_max.d = 0
+            run_nonzero.d = 0
+            s1_emit.d = 0
+            s1_trig.d = 0
+
+            s2_valid.d = 0
+            s2_is_rle.d = 0
+            s2_is_sample.d = 0
+            s2_rle_long.d = 0
+            s2_trig.d = 0
+            s2_hb_tick.d = 0
+        } else {
+            // Update Stage 1 sample buffer & split 15b+15b run_m1 accumulator from s0
+            if (s0_valid.q) {
+                if (s0_is_dup) {
+                    s1_emit.d = 0
+                    if (!run_nonzero.q) {
+                        if (!s1_emit.q && hb_fire) {
+                            emit_rle_now = 1
+                        } else {
+                            run_nonzero.d = 1
+                            run_lo.d = 0
+                            run_hi.d = 0
+                            run_lo_all1.d = 0
+                            run_at_max.d = 0
+                        }
+                    } else if (run_at_max.q) {
+                        // Buffered 2^30-1 dups + arriving dup = 2^30 repeats (MAX_RUN_M1)
+                        emit_rle_now = 1
+                        run_nonzero.d = 0
+                        run_lo.d = 0
+                        run_hi.d = 0
+                        run_lo_all1.d = 0
+                        run_at_max.d = 0
+                    } else if (!s1_emit.q && hb_fire) {
+                        // Flush already-buffered run and keep arriving dup as fresh 1-dup run
+                        emit_rle_now = 1
+                        run_nonzero.d = 1
+                        run_lo.d = 0
+                        run_hi.d = 0
+                        run_lo_all1.d = 0
+                        run_at_max.d = 0
+                    } else {
+                        run_lo.d = run_lo.q + 1
+                        run_lo_all1.d = (run_lo.q == 15h7FFE)
+                        if (run_lo_all1.q) {
+                            run_hi.d = run_hi.q + 1
+                        }
+                        run_at_max.d = (run_lo.q == 15h7FFD) && (&run_hi.q)
+                    }
+                } else {
+                    // Changed, first, triggered, or RLE-disabled sample: flush any pending run now
+                    if (run_nonzero.q) {
+                        emit_rle_now = 1
+                        run_nonzero.d = 0
+                        run_lo.d = 0
+                        run_hi.d = 0
+                        run_lo_all1.d = 0
+                        run_at_max.d = 0
+                    }
+                    s1_emit.d = 1
+                    s1_trig.d = s0_trig.q
+                    s1_sample.d = s0_sample.q
+                    rle_sample.d = s0_sample.q
+                }
+            } else {
+                s1_emit.d = 0
+                if (!s1_emit.q && hb_fire && run_nonzero.q) {
+                    emit_rle_now = 1
+                    run_nonzero.d = 0
+                    run_lo.d = 0
+                    run_hi.d = 0
+                    run_lo_all1.d = 0
+                    run_at_max.d = 0
+                }
+            }
+
+            // Heartbeat counter resets whenever a token advances into Stage 2 (registered s2_valid.q
+            // breaks the 6-LUT4 emit_rle_now path into hb_cnt.SR while keeping exact idle cap behavior).
+            if ((!streaming && !post_trigger) || s2_valid.q || hb_fire) {
+                hb_cnt.d = 0
+                hb_fire_r.d = 0
+            } else {
+                hb_cnt.d = hb_cnt.q + 1
+                hb_fire_r.d = (streaming && hb_hi_all1 && hb_lo_next_max) || (post_trigger && hb_lo_next_max)
+            }
+
+            // Feed Stage 2: either s1 sample OR standalone RLE (mutually exclusive by invariant)
+            s2_hb_tick.d = streaming && hb_fire
+            if (s1_advancing) {
+                s2_valid.d = 1
+                s2_is_rle.d = 0
+                s2_is_sample.d = 1
+                s2_rle_long.d = 0
+                s2_trig.d = s1_trig.q
+            } else if (emit_rle_now) {
+                s2_valid.d = 1
+                s2_is_rle.d = 1
+                s2_is_sample.d = 0
+                s2_rle_long.d = run_at_max.q || (run_nonzero.q && ((|run_hi.q) || (|run_lo.q[14:7])))
+                s2_trig.d = 0
+            } else {
+                s2_valid.d = 0
+                s2_is_rle.d = 0
+                s2_is_sample.d = 0
+                s2_trig.d = 0
+            }
+        }
+
+        // Stage 3: Inverse-butterfly Passes 2 (stride 4) & 3 (stride 8) + constant-offset token assembly
+        repeat (b, NUM_BYTES) {
+            p2_in_data[b] = s2_comp_data.q[b * 8 +: 8]
+        }
+        repeat (b, NUM_BYTES) {
+            if (ENABLE_DELTA == 1 && NUM_BYTES > 1 && (b + 4) < NUM_BYTES) {
+                take_r2[b] = s2_comp_act.q[(b + 4 < NUM_BYTES) ? (b + 4) : 0] && s2_comp_sh2.q[(b + 4 < NUM_BYTES) ? (b + 4) : 0]
+                b3_data[b] = take_r2[b] ? p2_in_data[(b + 4 < NUM_BYTES) ? (b + 4) : 0] : p2_in_data[b]
+                b3_act[b] = take_r2[b] || (s2_comp_act.q[b] && !s2_comp_sh2.q[b])
+                b3_sh3[b] = take_r2[b] ? s2_comp_sh3.q[(b + 4 < NUM_BYTES) ? (b + 4) : 0] : s2_comp_sh3.q[b]
+            } else {
+                take_r2[b] = 1b0
+                b3_data[b] = p2_in_data[b]
+                b3_act[b] = s2_comp_act.q[b] && !s2_comp_sh2.q[b]
+                b3_sh3[b] = s2_comp_sh3.q[b]
+            }
+        }
+        repeat (b, NUM_BYTES) {
+            if (ENABLE_DELTA == 1 && NUM_BYTES > 1 && (b + 8) < NUM_BYTES) {
+                take_r3[b] = b3_act[(b + 8 < NUM_BYTES) ? (b + 8) : 0] && b3_sh3[(b + 8 < NUM_BYTES) ? (b + 8) : 0]
+                b4_data[b] = take_r3[b] ? b3_data[(b + 8 < NUM_BYTES) ? (b + 8) : 0] : b3_data[b]
+            } else {
+                take_r3[b] = 1b0
+                b4_data[b] = b3_data[b]
+            }
+        }
+        delta_packed = 0
+        repeat (s, DELTA_PAY_BYTES) {
+            if (ENABLE_DELTA == 1 && NUM_BYTES > 1) {
+                delta_packed[s * 8 +: 8] = b4_data[s]
+            }
+        }
+
+        mask16 = 16h0
+        mask16[NUM_BYTES - 1:0] = s2_byte_changed.q
+
+        // Split sample_tok (gated by s2_is_sample) from RLE [31:0] (gated by s2_is_rle) so
+        // s2_is_rle only fans out to 32 bits instead of the full 144-bit token bus.
+        sample_tok = 0
+        if (ENABLE_DELTA == 1 && NUM_BYTES > 1 && s2_use_delta.q) {
+            if (NUM_BYTES <= 4) {
+                sample_tok[7:0] = c{4b1100, mask16[3:0]}
+            } else if (NUM_BYTES <= 8) {
+                sample_tok[15:0] = c{mask16[7:0], 8hC0}
+            } else {
+                sample_tok[23:0] = c{mask16[15:8], mask16[7:0], 8hC0}
+            }
+            sample_tok[(DELTA_HDR_BYTES + DELTA_PAY_BYTES) * 8 - 1:DELTA_HDR_BYTES * 8] = delta_packed[DELTA_PAY_BYTES * 8 - 1:0]
+        } else {
+            sample_tok[7:0] = DbgDefs.BYTE_TOK_FULL
+            sample_tok[SAMPLE_PAD_W + 7:8] = s2_sample.q
+        }
+
+        base_tok = s2_is_sample.q ? sample_tok : 0
+        if (s2_is_rle.q) {
+            if (!s2_rle_long.q) {
+                base_tok[7:0] = c{1b0, s2_rle_m1.q[6:0]}
+                base_len = 5d1
+            } else {
+                base_tok[31:0] = c{s2_rle_m1.q[29:22], s2_rle_m1.q[21:14], s2_rle_m1.q[13:6], 2b10, s2_rle_m1.q[5:0]}
+                base_len = 5d4
+            }
+        } else if (ENABLE_DELTA == 1 && NUM_BYTES > 1 && s2_use_delta.q) {
+            base_len = s2_delta_len.q
+        } else {
+            base_len = active_bytes_r.q + 5d1
+        }
+
+        // Optional 1-byte inline trigger prefix (constant 8-bit shift, 1 LUT mux)
+        trig_tok = 0
+        trig_tok[7:0] = DbgDefs.BYTE_TOK_TRIG
+        trig_tok[TOK_W - 1:8] = base_tok[TOK_W - 9:0]
+
+        out_bytes_r.d = s2_trig.q ? trig_tok : base_tok
+        out_sample_r.d = s2_sample.q
+
+        if (clear) {
+            out_valid_r.d = 0
+            out_is_rle_r.d = 0
+            out_len_r.d = 0
+            out_trig_r.d = 0
+            out_hb_tick_r.d = 0
+        } else {
+            out_valid_r.d = s2_valid.q
+            out_is_rle_r.d = s2_is_rle.q
+            out_len_r.d = base_len + (s2_trig.q ? 5d1 : 5d0)
+            out_trig_r.d = s2_trig.q
+            out_hb_tick_r.d = s2_hb_tick.q
+        }
+
+        tok_valid = out_valid_r.q
+        tok_is_rle = out_is_rle_r.q
+        tok_bytes = out_bytes_r.q
+        tok_len = out_len_r.q
+        tok_trig = out_trig_r.q
+        tok_sample = out_sample_r.q
+        active_bytes = active_bytes_r.q
+        hb_tick = out_hb_tick_r.q
+    }
+}

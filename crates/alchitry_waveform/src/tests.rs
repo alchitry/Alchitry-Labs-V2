@@ -1412,6 +1412,87 @@ fn loaded_waveform_from_hardware_capture_builds_transitions_trigger_and_overflow
 }
 
 #[test]
+fn hardware_capture_marks_dropped_gap_as_unknown_and_resumes_aligned() {
+    let specs = vec![
+        HardwareSignalSpec {
+            name: "bit0".to_owned(),
+            full_path: "top.bit0".to_owned(),
+            lsb: 0,
+            width: 1,
+            signed: false,
+            default_radix: ValueRadix::Binary,
+        },
+        HardwareSignalSpec {
+            name: "bus".to_owned(),
+            full_path: "top.bus".to_owned(),
+            lsb: 0,
+            width: 4,
+            signed: false,
+            default_radix: ValueRadix::Hex,
+        },
+    ];
+    // Pre-drop sample at cycle 0 (0x5), gap across [10..60), resumed sample at cycle 60 ALSO 0x5!
+    let s_same = [0x05u32];
+    let s_next = [0x0Au32];
+    let samples: Vec<(u64, &[u32])> = vec![(0, &s_same), (60, &s_same), (61, &s_next)];
+    let gaps = vec![OverflowGap {
+        start_time_ps: 10 * 10_000,
+        end_time_ps: 60 * 10_000,
+        dropped_cycles: 50,
+    }];
+
+    let wf = LoadedWaveform::from_hardware_capture(&specs, &samples, 10_000, None, gaps.clone());
+    assert_eq!(wf.end_time_ps, 62 * 10_000);
+    let bit0 = wf.groups[0].signals[0].transitions.raw_view();
+    assert_eq!(bit0.len(), 4);
+    assert_eq!(
+        (bit0.time_at(0), bit0.value_at(0)),
+        (Some(0), Some(SignalValueKind::Bit(BitState::One)))
+    );
+    assert_eq!(
+        (bit0.time_at(1), bit0.value_at(1)),
+        (Some(100_000), Some(SignalValueKind::Bit(BitState::X)))
+    );
+    assert_eq!(
+        (bit0.time_at(2), bit0.value_at(2)),
+        (Some(600_000), Some(SignalValueKind::Bit(BitState::One)))
+    );
+    assert_eq!(
+        (bit0.time_at(3), bit0.value_at(3)),
+        (Some(610_000), Some(SignalValueKind::Bit(BitState::Zero)))
+    );
+    let bus = wf.groups[0].signals[1].transitions.raw_view();
+    assert_eq!(bus.len(), 4);
+    assert_eq!(
+        (bus.time_at(1), bus.value_at(1)),
+        (Some(100_000), Some(SignalValueKind::bits("XXXX")))
+    );
+    assert_eq!(
+        (bus.time_at(2), bus.value_at(2)),
+        (Some(600_000), Some(SignalValueKind::bits("0101")))
+    );
+
+    // StreamingWaveformBuilder must produce the exact same transitions with push_unknown_gap.
+    let mut sb = StreamingWaveformBuilder::new(specs, 10_000, 1024);
+    sb.push_sample(0, &s_same);
+    sb.push_unknown_gap(10, 60);
+    sb.push_sample(60, &s_same);
+    sb.push_sample(61, &s_next);
+    let swf = sb.snapshot(&[], None, gaps);
+    assert_eq!(swf.end_time_ps, 62 * 10_000);
+    let sbit0 = swf.groups[0].signals[0].transitions.raw_view();
+    assert_eq!(sbit0.len(), 4);
+    assert_eq!(
+        (sbit0.time_at(1), sbit0.value_at(1)),
+        (Some(100_000), Some(SignalValueKind::Bit(BitState::X)))
+    );
+    assert_eq!(
+        (sbit0.time_at(2), sbit0.value_at(2)),
+        (Some(600_000), Some(SignalValueKind::Bit(BitState::One)))
+    );
+}
+
+#[test]
 fn from_hardware_capture_handles_u64_max_span_out_of_window_trigger_and_unsorted_samples() {
     let specs = vec![HardwareSignalSpec {
         name: "sig".to_owned(),

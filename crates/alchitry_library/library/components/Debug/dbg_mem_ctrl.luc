@@ -1,6 +1,7 @@
 /**
     "name": "Debugger Memory Controller"
-    "description": "Unified circular pre/post-trigger capture buffer and elastic streaming FIFO wrapping simple_dual_port_ram with 32-bit readout stream."
+    "description": "Unified circular pre/post-trigger capture buffer and elastic streaming FIFO wrapping simple_dual_port_ram with zero-bubble 32-bit/clock FWFT readout."
+    "internal": true
 **/
 /******************************************************************************
 
@@ -29,10 +30,11 @@
 ******************************************************************************/
 
 module dbg_mem_ctrl #(
-    RAM_WIDTH = 32 : RAM_WIDTH >= 1 && RAM_WIDTH <= 256,
+    RAM_WIDTH = 32 : RAM_WIDTH >= 1 && RAM_WIDTH <= 255,
     RAM_DEPTH = 256 : RAM_DEPTH >= 16 && RAM_DEPTH == $pow(2, $clog2(RAM_DEPTH)),
     HYSTERESIS = 4 : HYSTERESIS >= 1 && HYSTERESIS < RAM_DEPTH,
-    USE_RAW_ENTRY = 0 : USE_RAW_ENTRY == 0 || USE_RAW_ENTRY == 1
+    USE_RAW_ENTRY = 0 : USE_RAW_ENTRY == 0 || USE_RAW_ENTRY == 1,
+    ENABLE_STREAMING = 1 : ENABLE_STREAMING == 0 || ENABLE_STREAMING == 1
 )(
     input clk,
     input rst,
@@ -49,11 +51,19 @@ module dbg_mem_ctrl #(
     input wr_data[RAM_WIDTH],
     input trigger_fire,
 
-    // Readout 32-bit stream to transport (used when USE_RAW_ENTRY == 0)
+    // Front-end streaming pause gate & exact cycle-accurate gap event queue
+    input sample_in_valid,   // raw pre-packing/pre-RLE capture sample tick (trig.valid_out)
+    output sample_accept,    // 1 normally; 0 while paused in STATE_STREAMING
+    input gap_pop,           // 1-cycle strobe when host reads REG_GAP_LEN
+    output gap_info[32],     // [15:0]=pending gap pairs, [16]=front_valid, [17]=stream_paused
+    output gap_delta[32],    // front gap: accepted raw samples since previous gap/checkpoint
+    output gap_len[32],      // front gap: dropped raw sample cycles
+
+    // Zero-bubble 32-bit readout stream (used when USE_RAW_ENTRY == 0)
     output stream_out<DbgDefs.stream_out>,
     input stream_ready,
 
-    // Raw full-width BRAM entry readout (used when USE_RAW_ENTRY == 1)
+    // Zero-bubble raw full-width BRAM entry readout (used when USE_RAW_ENTRY == 1)
     output raw_entry_valid,
     output raw_entry_data[RAM_WIDTH],
     input raw_entry_ready,
@@ -62,7 +72,7 @@ module dbg_mem_ctrl #(
     output fsm_state[3],
     output wrapped,
     output overflow_seen,
-    output fifo_avail[16],
+    output has_data,
     output wptr_out[16],
     output sample_cnt_lo[32],
     output sample_cnt_hi[32],
@@ -71,131 +81,378 @@ module dbg_mem_ctrl #(
 ) {
     const ADDR_BITS = $clog2(RAM_DEPTH)
     const WORDS_PER_ENTRY = (RAM_WIDTH + 31) / 32
-    const PADDED_WIDTH = WORDS_PER_ENTRY * 32
     const SUB_BITS = $clog2(WORDS_PER_ENTRY + 2)
+    const OUT_SHIFT_W = (WORDS_PER_ENTRY == 1 || USE_RAW_ENTRY == 1) ? RAM_WIDTH : (WORDS_PER_ENTRY * 32)
+    const OUT_LO_MSB = (OUT_SHIFT_W >= 32) ? 31 : (OUT_SHIFT_W - 1)
+    const SHIFT_LO_MSB = (OUT_SHIFT_W > 32) ? (OUT_SHIFT_W - 33) : 0
+    const SHIFT_HI_LSB = (OUT_SHIFT_W > 32) ? 32 : 0
+    const SHIFT_HI_MSB = (OUT_SHIFT_W > 32) ? (OUT_SHIFT_W - 1) : 0
+
+    // Reserve headroom for in-flight pipeline/packer/RLE BRAM writes when pausing streaming
+    // so downstream packers and RLE encoders drain cleanly without dropping or corrupting tokens.
+    const PAUSE_HEADROOM = (RAM_DEPTH >= 64) ? 20 : ((RAM_DEPTH >= 32) ? 16 : (RAM_DEPTH - 2))
+    const PAUSE_HIGH_WATER = RAM_DEPTH - PAUSE_HEADROOM
+    const RESUME_LOW_WATER = (PAUSE_HIGH_WATER > HYSTERESIS) ? (PAUSE_HIGH_WATER - HYSTERESIS) : 0
+
+    // Compact 16-bit x 64 gap queue = 16 complete 64-bit (delta[32], len[32]) gap pairs
+    // (1 EBR on Lattice iCE40, ~16 LUTRAMs / 0 BRAMs on Xilinx Artix-7; swept when ENABLE_STREAMING == 0).
+    const GAP_PAIRS = 16
+    const GAP_WORDS = GAP_PAIRS * 4
+    const GAP_ADDR_BITS = $clog2(GAP_WORDS)
+    const GAP_PAIR_W = $clog2(GAP_PAIRS + 2)
+
+    enum GapWrState { GW_IDLE, GW_D0, GW_D1, GW_L0, GW_L1 }
+    enum GapWrMode  { GM_RESUME, GM_CHK, GM_SPLIT }
+    enum GapPfState { PF_IDLE, PF_RD0, PF_RD1, PF_RD2, PF_RD3 }
 
     simple_dual_port_ram ram (#WIDTH(RAM_WIDTH), #ENTRIES(RAM_DEPTH), .wclk(clk), .rclk(clk))
+    simple_dual_port_ram gap_ram (#WIDTH(16), #ENTRIES(GAP_WORDS), .wclk(clk), .rclk(clk))
 
     .clk(clk), .rst(rst) {
         dff state[3](#INIT(DbgDefs.STATE_IDLE))
+        dff in_streaming_r(#INIT(0))
+        dff in_circ_r(#INIT(0))
+        dff in_done_r(#INIT(0))
+        dff gw_idle_r(#INIT(1))
+        dff arm_d1(#INIT(0))
         dff wptr[ADDR_BITS + 1](#INIT(0))
         dff rptr[ADDR_BITS + 1](#INIT(0))
         dff fifo_used_r[ADDR_BITS + 1](#INIT(0))
+        dff fifo_last_r(#INIT(0))
         dff fifo_not_full(#INIT(1))
         dff has_avail_r(#INIT(0))
+        dff pause_hw_r(#INIT(0))
+        dff resume_lw_r(#INIT(1))
         dff drain_rem[ADDR_BITS + 1](#INIT(0))
+        dff drain_last_r(#INIT(0))
         dff post_rem[16](#INIT(0))
+        dff post_last_r(#INIT(0))
         dff eff_post_words_r[16](#INIT(0))
         dff post_is_zero_r(#INIT(1))
+        dff post_is_one_r(#INIT(0))
 
         dff wrapped_reg(#INIT(0))
         dff overflow_reg(#INIT(0))
-        dff overflow_wait(#INIT(0))
         dff force_pending(#INIT(0))
 
-        dff sample_cnt_lo_r[32](#INIT(0))
-        dff sample_cnt_hi_r[32](#INIT(0))
-        dff sample_lo_all1(#INIT(0))
-        dff sample_carry_r(#INIT(0))
-        dff trig_pos[32](#INIT(0))
-        dff dropped_cnt[32](#INIT(0))
+        // Front-end streaming pause gate & exact cycle-accurate gap event queue
+        // Split 16b+16b counters with pre-registered carries & boundary flags keep every carry <= 16b.
+        dff stream_pause_r(#INIT(0))
+        dff acc_lo[16](#INIT(0))
+        dff acc_hi[16](#INIT(0))
+        dff acc_lo_all1(#INIT(0))
+        dff acc_hi_all1(#INIT(0))
+        dff acc_at_fffe(#INIT(0))
+        dff gap_lo[16](#INIT(0))
+        dff gap_hi[16](#INIT(0))
+        dff gap_lo_all1(#INIT(0))
+        dff gap_hi_all1(#INIT(0))
+        dff gap_ge_fffc(#INIT(0))
+        dff gap_nonzero(#INIT(0))
 
-        // 1-entry readout prefetch & 32-bit serializer
+        dff gap_wptr[GAP_ADDR_BITS](#INIT(0))
+        dff gap_rptr[GAP_ADDR_BITS](#INIT(0))
+        dff gap_ram_pairs[GAP_PAIR_W](#INIT(0))
+        dff gap_ram_has_room_r(#INIT(1))
+        dff gw_state[$width(GapWrState)](#INIT(GapWrState.GW_IDLE))
+        dff gw_mode[$width(GapWrMode)](#INIT(GapWrMode.GM_RESUME))
+        // Registered gap_ram write port (eliminates combinational path into gap_ram DI/WE)
+        dff gw_ram_we(#INIT(0))
+        dff gw_ram_addr[GAP_ADDR_BITS](#INIT(0))
+        dff gw_ram_data[16](#INIT(0))
+        dff gw_push_r(#INIT(0))
+
+        dff pf_state[$width(GapPfState)](#INIT(GapPfState.PF_IDLE))
+        dff gap_front_valid(#INIT(0))
+
+        // 64-bit sample counter split into 4 x 16-bit halves with pre-registered carries
+        dff sc0[16](#INIT(0))
+        dff sc1[16](#INIT(0))
+        dff sc2[16](#INIT(0))
+        dff sc3[16](#INIT(0))
+        dff sc0_all1(#INIT(0))
+        dff sc1_all1(#INIT(0))
+        dff sc2_all1(#INIT(0))
+        dff sc_hi_carry(#INIT(0))
+        dff trig_pos[32](#INIT(0))
+
+        // 32-bit saturating dropped-cycle counter split into 16b+16b halves (1-cycle registered increment)
+        dff drop_inc_r(#INIT(0))
+        dff drop_lo[16](#INIT(0))
+        dff drop_hi[16](#INIT(0))
+        dff drop_lo_all1(#INIT(0))
+        dff drop_hi_all1(#INIT(0))
+
+        // 2-slot FWFT BRAM readout pipeline (1-entry skid + output serializer = 0-bubble 100% throughput)
         dff ram_rd_pending(#INIT(0))
+        dff sk_valid(#INIT(0))
         dff has_entry(#INIT(0))
         dff sub_rem[SUB_BITS](#INIT(0))
-        dff read_shift[PADDED_WIDTH](#INIT(0))
+        dff sub_last_r(#INIT(0))
 
-        // Registered fifo_avail output (breaks multi-adder path into coalescer/gearbox/reg_bank)
-        dff fifo_avail_r[16](#INIT(0))
+        // Registered 1-bit has_data indicator
+        dff has_data_r(#INIT(0))
     }
 
-    sig avail_entries[ADDR_BITS + 1]
+    .clk(clk) {
+        dff gw_split_lo2[2]
+        dff gw_len_hi[16]
+        dff gap_front_delta[32]
+        dff gap_front_len[32]
+        dff sk_data[RAM_WIDTH]
+        dff read_shift[OUT_SHIFT_W]
+    }
+
+    sig eff_stream_mode
     sig next_wptr[ADDR_BITS + 1]
     sig next_wrapped
-    sig padded_rdata[PADDED_WIDTH]
-    sig can_write_stream
-    sig scaled_avail[24]
-    sig total_words_32[24]
     sig capped_post[16]
+    sig ready_now
+    sig shift_now
     sig entry_consumed
+    sig need_entry
+    sig rd_avail_free
+    sig rd_avail_ready
+    sig issue_rd
+    sig next_entry_raw[RAM_WIDTH]
+    sig next_entry_padded[OUT_SHIFT_W]
+    sig load_next_entry
+    sig circ_wr
     sig sample_inc
     sig stream_wr_inc
     sig stream_rd_inc
     sig entering_done
+    sig set_avail
+    sig clr_avail
+    sig any_buffered
+
+    // Gap queue internal signals
+    sig is_streaming
+    sig sample_accepted
+    sig sample_dropped
+    sig acc_all1
+    sig acc_inc_ok
+    sig acc_chk_reset
+    sig acc_reset_now
+    sig gap_all1
+    sig gap_inc_ok
+    sig gap_reset_now
+    sig next_gap_lo[16]
+    sig next_gap_hi[16]
+    sig next_gap_nonzero
+    sig gap_ram_has_room
+    sig can_resume
+    sig gap_pair_push
+    sig gap_pair_pop
+    sig gap_inflight[GAP_PAIR_W]
+    sig gap_total[GAP_PAIR_W]
+    sig drop_inc
 
     always {
+        eff_stream_mode = (ENABLE_STREAMING == 1) && stream_mode
+
+        // Direct 1-LUT sample_inc using pre-registered state flags.
+        // Also drives ram.write_enable directly: when stop_pulse/arm_pulse fire, wptr/rptr/
+        // drain_rem/fifo_used_r all reset to 0, so any write on the abort/re-arm cycle is unread.
+        sample_inc = (ENABLE_STREAMING == 1)
+            ? (wr_valid && (in_circ_r.q || (in_streaming_r.q && fifo_not_full.q)))
+            : (wr_valid && in_circ_r.q)
+
         ram.waddr = wptr.q[ADDR_BITS - 1:0]
         ram.write_data = wr_data
-        ram.write_enable = 0
+        ram.write_enable = sample_inc
         ram.raddr = rptr.q[ADDR_BITS - 1:0]
-        can_write_stream = 0
-        entry_consumed = 0
-        sample_inc = 0
+
+        if (ENABLE_STREAMING == 1) {
+            gap_ram.waddr = gw_ram_addr.q
+            gap_ram.write_data = gw_ram_data.q
+            gap_ram.write_enable = gw_ram_we.q
+            gap_ram.raddr = gap_rptr.q
+        } else {
+            gap_ram.waddr = 0
+            gap_ram.write_data = 0
+            gap_ram.write_enable = 0
+            gap_ram.raddr = 0
+        }
+
+        circ_wr = 0
         stream_wr_inc = 0
         stream_rd_inc = 0
         entering_done = 0
-        sample_carry_r.d = 0
+        set_avail = 0
+        clr_avail = 0
+        sc_hi_carry.d = 0
+        gap_pair_push = (ENABLE_STREAMING == 1) ? gw_push_r.q : 1b0
+        gap_pair_pop = 0
+        drop_inc = 0
+
+        if (ENABLE_STREAMING == 1) {
+            gw_ram_we.d = 0
+            gw_ram_addr.d = gap_wptr.q
+            gw_push_r.d = 0
+        }
+        arm_d1.d = arm_pulse && !stop_pulse
 
         next_wptr = wptr.q + 1
         next_wrapped = wrapped_reg.q | (wptr.q[ADDR_BITS - 1:0] == RAM_DEPTH - 1)
 
-        // Pre-register clamped post_trigger_words & zero flag (static register config)
+        // Pre-register clamped post_trigger_words & zero/one flags (static register config)
         capped_post = (post_trigger_words >= RAM_DEPTH) ? (RAM_DEPTH - 1) : post_trigger_words
         eff_post_words_r.d = capped_post
         post_is_zero_r.d = (capped_post == 16d0)
+        post_is_one_r.d = (capped_post == 16d1)
 
-        // Pad RAM read data up to a multiple of 32 bits cleanly
-        padded_rdata = 0
-        padded_rdata[RAM_WIDTH - 1:0] = ram.read_data
+        // Determine if current output entry completes consumption on this cycle
+        ready_now = (USE_RAW_ENTRY == 1) ? raw_entry_ready
+            : ((WORDS_PER_ENTRY == 1) ? stream_ready : (stream_ready && sub_last_r.q))
+        shift_now = (USE_RAW_ENTRY == 0) && (WORDS_PER_ENTRY > 1) && has_entry.q && stream_ready && !sub_last_r.q
+        entry_consumed = has_entry.q && ready_now
+        need_entry = !has_entry.q || entry_consumed
 
-        // Registered available entry count (used for registered fifo_avail_r hint)
-        avail_entries = 0
-        if (state.q == DbgDefs.STATE_DONE) {
-            avail_entries = drain_rem.q
-        } else if (state.q == DbgDefs.STATE_STREAMING) {
-            avail_entries = fifo_used_r.q
-        }
+        // Fold has_avail_r into 1-LUT4 rd_avail_free and 1-LUT3 rd_avail_ready in parallel with
+        // ready_now so issue_rd is a single LUT3 after ready_now (cuts 3 LUT4 levels on Word RLE).
+        rd_avail_free = has_avail_r.q && ((!sk_valid.q && !ram_rd_pending.q)
+            || (!(sk_valid.q && ram_rd_pending.q) && !has_entry.q))
+        rd_avail_ready = has_avail_r.q && !(sk_valid.q && ram_rd_pending.q)
+        issue_rd = rd_avail_free || (rd_avail_ready && ready_now)
+
+        // Select next entry to load into output stage (skid has priority over arriving BRAM read)
+        load_next_entry = need_entry && (sk_valid.q || ram_rd_pending.q)
+        next_entry_raw = sk_valid.q ? sk_data.q : ram.read_data
+        next_entry_padded = 0
+        next_entry_padded[RAM_WIDTH - 1:0] = next_entry_raw
+
+        // Streaming sample-gate signals (all <= 16-bit arithmetic, pre-registered state flags)
+        is_streaming = (ENABLE_STREAMING == 1) && in_streaming_r.q
+        sample_accepted = is_streaming && sample_in_valid && !stream_pause_r.q
+        sample_dropped = is_streaming && sample_in_valid && stream_pause_r.q
+        acc_all1 = acc_lo_all1.q && acc_hi_all1.q
+        acc_inc_ok = sample_accepted && !acc_all1
+        acc_chk_reset = gw_idle_r.q && !pause_hw_r.q && sample_accepted && acc_at_fffe.q && gap_ram_has_room_r.q
+        // GM_SPLIT & GM_RESUME only run while paused (acc frozen through GW_D0 and GW_D1),
+        // so clearing acc in GW_D1 lets GW_D0/GW_D1 read acc_lo/acc_hi directly without staging FFs.
+        acc_reset_now = acc_chk_reset
+            || (gw_state.q == GapWrState.GW_D1 && gw_mode.q != GapWrMode.GM_CHK)
+        gap_all1 = gap_lo_all1.q && gap_hi_all1.q
+        gap_inc_ok = sample_dropped && !gap_all1
+        gap_reset_now = !stream_pause_r.q
+            || (gw_idle_r.q && gap_ge_fffc.q && gap_ram_has_room_r.q)
+            || (gw_state.q == GapWrState.GW_L0 && gw_mode.q == GapWrMode.GM_RESUME)
+        next_gap_lo = gap_inc_ok ? (gap_lo.q + 1) : gap_lo.q
+        next_gap_hi = (gap_inc_ok && gap_lo_all1.q) ? (gap_hi.q + 1) : gap_hi.q
+        next_gap_nonzero = gap_nonzero.q || sample_dropped
+        gap_ram_has_room = gap_ram_has_room_r.q
+        can_resume = resume_lw_r.q && gap_ram_has_room
 
         // Capture / FIFO write FSM
         if (stop_pulse) {
             state.d = DbgDefs.STATE_IDLE
+            in_circ_r.d = 0
+            in_done_r.d = 0
             wptr.d = 0
             rptr.d = 0
-            fifo_used_r.d = 0
-            fifo_not_full.d = 1
             has_avail_r.d = 0
             drain_rem.d = 0
+            drain_last_r.d = 0
             post_rem.d = 0
+            post_last_r.d = 0
             wrapped_reg.d = 0
-            overflow_reg.d = 0
-            overflow_wait.d = 0
             force_pending.d = 0
             ram_rd_pending.d = 0
+            sk_valid.d = 0
             has_entry.d = 0
-            sub_rem.d = 0
+            if (WORDS_PER_ENTRY > 1) {
+                sub_rem.d = 0
+                sub_last_r.d = 0
+            }
+            if (ENABLE_STREAMING == 1) {
+                in_streaming_r.d = 0
+                gw_idle_r.d = 1
+                fifo_used_r.d = 0
+                fifo_last_r.d = 0
+                fifo_not_full.d = 1
+                pause_hw_r.d = 0
+                resume_lw_r.d = 1
+                stream_pause_r.d = 0
+                gw_state.d = GapWrState.GW_IDLE
+                gap_lo.d = 0
+                gap_hi.d = 0
+                gap_lo_all1.d = 0
+                gap_hi_all1.d = 0
+                gap_ge_fffc.d = 0
+                gap_nonzero.d = 0
+            }
         } else if (arm_pulse) {
-            state.d = stream_mode ? DbgDefs.STATE_STREAMING : DbgDefs.STATE_ARMED
+            state.d = eff_stream_mode ? DbgDefs.STATE_STREAMING : DbgDefs.STATE_ARMED
+            in_circ_r.d = !eff_stream_mode
+            in_done_r.d = 0
             wptr.d = 0
             rptr.d = 0
-            fifo_used_r.d = 0
-            fifo_not_full.d = 1
             has_avail_r.d = 0
             drain_rem.d = 0
+            drain_last_r.d = 0
             post_rem.d = 0
+            post_last_r.d = 0
             wrapped_reg.d = 0
-            overflow_reg.d = 0
-            overflow_wait.d = 0
             force_pending.d = 0
-            sample_cnt_lo_r.d = 0
-            sample_cnt_hi_r.d = 0
-            sample_lo_all1.d = 0
-            trig_pos.d = 0
-            dropped_cnt.d = 0
+            sc0.d = 0
+            sc0_all1.d = 0
+            sc1_all1.d = 0
+            sc2_all1.d = 0
             ram_rd_pending.d = 0
+            sk_valid.d = 0
             has_entry.d = 0
-            sub_rem.d = 0
+            if (WORDS_PER_ENTRY > 1) {
+                sub_rem.d = 0
+                sub_last_r.d = 0
+            }
+            if (ENABLE_STREAMING == 1) {
+                in_streaming_r.d = eff_stream_mode
+                gw_idle_r.d = 1
+                fifo_used_r.d = 0
+                fifo_last_r.d = 0
+                fifo_not_full.d = 1
+                pause_hw_r.d = 0
+                resume_lw_r.d = 1
+                overflow_reg.d = 0
+                stream_pause_r.d = 0
+                acc_lo.d = 0
+                acc_lo_all1.d = 0
+                acc_hi_all1.d = 0
+                acc_at_fffe.d = 0
+                gap_lo.d = 0
+                gap_lo_all1.d = 0
+                gap_hi_all1.d = 0
+                gap_ge_fffc.d = 0
+                gap_nonzero.d = 0
+                gap_wptr.d = 0
+                gap_rptr.d = 0
+                gap_ram_pairs.d = 0
+                gap_ram_has_room_r.d = 1
+                gw_state.d = GapWrState.GW_IDLE
+                gw_mode.d = GapWrMode.GM_RESUME
+                pf_state.d = GapPfState.PF_IDLE
+                gap_front_valid.d = 0
+                drop_inc_r.d = 0
+                drop_lo.d = 0
+                drop_lo_all1.d = 0
+                drop_hi_all1.d = 0
+            }
         } else {
+            // Clear upper 16-bit counter halves 1 cycle after arm_pulse (cannot carry for >= 65536 cycles),
+            // cutting arm_pulse routing fanout by >60%.
+            if (arm_d1.q) {
+                sc1.d = 0
+                sc2.d = 0
+                sc3.d = 0
+                trig_pos.d = 0
+                if (ENABLE_STREAMING == 1) {
+                    acc_hi.d = 0
+                    gap_hi.d = 0
+                    drop_hi.d = 0
+                }
+            }
+
             if (force_pulse && state.q == DbgDefs.STATE_ARMED) {
                 force_pending.d = 1
             }
@@ -203,168 +460,390 @@ module dbg_mem_ctrl #(
             case (state.q) {
                 DbgDefs.STATE_ARMED:
                     if (wr_valid) {
-                        ram.write_enable = 1
-                        wptr.d = next_wptr
-                        wrapped_reg.d = next_wrapped
-                        sample_inc = 1
-                        // Track readout start & count eagerly on every write (decouples rptr.CEN from trigger logic)
-                        rptr.d = next_wrapped ? c{1b0, next_wptr[ADDR_BITS - 1:0]} : 0
-                        drain_rem.d = next_wrapped ? RAM_DEPTH : c{1b0, next_wptr[ADDR_BITS - 1:0]}
-
+                        circ_wr = 1
                         if (trigger_fire || force_pending.q || force_pulse) {
                             force_pending.d = 0
-                            trig_pos.d = sample_cnt_lo_r.q
+                            trig_pos.d = c{arm_d1.q ? 16d0 : sc1.q, sc0.q}
                             if (post_is_zero_r.q) {
                                 state.d = DbgDefs.STATE_DONE
+                                in_circ_r.d = 0
+                                in_done_r.d = 1
                                 entering_done = 1
-                                has_avail_r.d = 1
                             } else {
                                 state.d = DbgDefs.STATE_POST_TRIGGER
                                 post_rem.d = eff_post_words_r.q
+                                post_last_r.d = post_is_one_r.q
                             }
                         }
                     }
 
                 DbgDefs.STATE_POST_TRIGGER:
                     if (wr_valid) {
-                        ram.write_enable = 1
-                        wptr.d = next_wptr
-                        wrapped_reg.d = next_wrapped
-                        sample_inc = 1
-                        rptr.d = next_wrapped ? c{1b0, next_wptr[ADDR_BITS - 1:0]} : 0
-                        drain_rem.d = next_wrapped ? RAM_DEPTH : c{1b0, next_wptr[ADDR_BITS - 1:0]}
-
-                        if (post_rem.q <= 1) {
+                        circ_wr = 1
+                        if (post_last_r.q) {
                             state.d = DbgDefs.STATE_DONE
+                            in_circ_r.d = 0
+                            in_done_r.d = 1
                             entering_done = 1
-                            has_avail_r.d = 1
                         } else {
                             post_rem.d = post_rem.q - 1
+                            post_last_r.d = (post_rem.q == 16d2)
                         }
                     }
 
                 DbgDefs.STATE_STREAMING:
-                    if (overflow_wait.q && fifo_used_r.q <= (RAM_DEPTH - HYSTERESIS)) {
-                        overflow_wait.d = 0
-                    }
-
-                    can_write_stream = !overflow_wait.q && fifo_not_full.q
-                    if (wr_valid) {
-                        if (can_write_stream) {
-                            ram.write_enable = 1
-                            wptr.d = next_wptr
-                            sample_inc = 1
-                            stream_wr_inc = 1
-                        } else {
+                    if (ENABLE_STREAMING == 1) {
+                        // Record dropped raw sample cycles immediately while paused
+                        if (sample_dropped) {
                             overflow_reg.d = 1
-                            overflow_wait.d = 1
-                            if (!(&dropped_cnt.q)) {
-                                dropped_cnt.d = dropped_cnt.q + 1
+                            drop_inc = 1
+                        }
+
+                        // Split 16b+16b accepted & dropped gap counters decoupled from GW_IDLE resume/split trees
+                        if (acc_reset_now) {
+                            acc_lo.d = 0
+                            acc_hi.d = 0
+                            acc_lo_all1.d = 0
+                            acc_hi_all1.d = 0
+                            acc_at_fffe.d = 0
+                        } else if (acc_inc_ok) {
+                            acc_lo.d = acc_lo.q + 1
+                            acc_lo_all1.d = (acc_lo.q == 16hFFFE)
+                            if (acc_lo_all1.q) {
+                                acc_hi.d = acc_hi.q + 1
+                                acc_hi_all1.d = (acc_hi.q == 16hFFFE)
+                            }
+                            acc_at_fffe.d = acc_hi_all1.q && (acc_lo.q == 16hFFFD)
+                        }
+                        if (gap_reset_now) {
+                            gap_lo.d = 0
+                            gap_hi.d = 0
+                            gap_lo_all1.d = 0
+                            gap_hi_all1.d = 0
+                            gap_ge_fffc.d = 0
+                            gap_nonzero.d = 0
+                        } else if (gap_inc_ok) {
+                            gap_lo.d = gap_lo.q + 1
+                            gap_lo_all1.d = (gap_lo.q == 16hFFFE)
+                            if (gap_lo_all1.q) {
+                                gap_hi.d = gap_hi.q + 1
+                                gap_hi_all1.d = (gap_hi.q == 16hFFFE)
+                            }
+                            gap_ge_fffc.d = gap_hi_all1.q && (gap_lo.q >= 16hFFFB)
+                            gap_nonzero.d = 1
+                        }
+
+                        // Decoupled gap_ram write enable & write pointer (only active in GW_D0..GW_L1)
+                        if (!gw_idle_r.q) {
+                            gw_ram_we.d = 1
+                            gap_wptr.d = gap_wptr.q + 1
+                        }
+
+                        // Front-end streaming pause gate & 5-state registered gap_ram commit FSM
+                        case (gw_state.q) {
+                            GapWrState.GW_IDLE:
+                                if (!stream_pause_r.q) {
+                                    if (pause_hw_r.q) {
+                                        // Freeze accepted sample count (including this cycle if accepted) and pause front-end
+                                        stream_pause_r.d = 1
+                                    } else if (sample_accepted && acc_at_fffe.q) {
+                                        if (gap_ram_has_room) {
+                                            // 43-second gapless rollover checkpoint (delta=0xFFFFFFFF, len=0)
+                                            gw_mode.d = GapWrMode.GM_CHK
+                                            gw_state.d = GapWrState.GW_D0
+                                            gw_idle_r.d = 0
+                                        } else {
+                                            // Prevent 32-bit delta wrap until host drains gap_ram
+                                            stream_pause_r.d = 1
+                                        }
+                                    }
+                                } else {
+                                    // Currently paused: split >= 0xFFFFFFFC first so GM_RESUME can never saturate
+                                    // during its 4-cycle commit window (max 0xFFFFFFFB + 4 = 0xFFFFFFFF).
+                                    if (gap_ge_fffc.q && gap_ram_has_room) {
+                                        // gap_ge_fffc guarantees next_gap_hi == 0xFFFF and next_gap_lo in 0xFFFC..=0xFFFF
+                                        gw_split_lo2.d = next_gap_lo[1:0]
+                                        gw_mode.d = GapWrMode.GM_SPLIT
+                                        gw_state.d = GapWrState.GW_D0
+                                        gw_idle_r.d = 0
+                                    } else if (can_resume && !gap_ge_fffc.q) {
+                                        if (!next_gap_nonzero && !acc_all1) {
+                                            // Zero raw samples actually dropped during pause; resume cleanly
+                                            stream_pause_r.d = 0
+                                        } else {
+                                            gw_mode.d = GapWrMode.GM_RESUME
+                                            gw_state.d = GapWrState.GW_D0
+                                            gw_idle_r.d = 0
+                                        }
+                                    }
+                                }
+
+                            GapWrState.GW_D0:
+                                gw_ram_data.d = (gw_mode.q == GapWrMode.GM_CHK) ? 16hFFFF : acc_lo.q
+                                gw_state.d = GapWrState.GW_D1
+                                if (!stream_pause_r.q && pause_hw_r.q) {
+                                    stream_pause_r.d = 1
+                                }
+
+                            GapWrState.GW_D1:
+                                gw_ram_data.d = (gw_mode.q == GapWrMode.GM_CHK) ? 16hFFFF : acc_hi.q
+                                gw_state.d = GapWrState.GW_L0
+                                if (!stream_pause_r.q && pause_hw_r.q) {
+                                    stream_pause_r.d = 1
+                                }
+
+                            GapWrState.GW_L0:
+                                gw_state.d = GapWrState.GW_L1
+                                if (gw_mode.q == GapWrMode.GM_CHK) {
+                                    gw_ram_data.d = 16h0000
+                                    gw_len_hi.d = 16h0000
+                                    if (!stream_pause_r.q && pause_hw_r.q) {
+                                        stream_pause_r.d = 1
+                                    }
+                                } else if (gw_mode.q == GapWrMode.GM_SPLIT) {
+                                    gw_ram_data.d = c{14h3FFF, gw_split_lo2.q}
+                                    gw_len_hi.d = 16hFFFF
+                                } else {
+                                    // GM_RESUME: latch final exact dropped count and unpause front-end on next cycle
+                                    gw_ram_data.d = next_gap_lo
+                                    gw_len_hi.d = next_gap_hi
+                                    stream_pause_r.d = 0
+                                }
+
+                            GapWrState.GW_L1:
+                                gw_ram_data.d = gw_len_hi.q
+                                gw_push_r.d = 1
+                                gw_state.d = GapWrState.GW_IDLE
+                                gw_idle_r.d = 1
+                                if (!stream_pause_r.q && pause_hw_r.q) {
+                                    stream_pause_r.d = 1
+                                }
+                        }
+
+                        // Accept all in-flight BRAM writes into reserved headroom; keep full guard as safety net
+                        if (wr_valid) {
+                            if (fifo_not_full.q) {
+                                wptr.d = next_wptr
+                                stream_wr_inc = 1
+                            } else {
+                                overflow_reg.d = 1
+                                if (!sample_dropped) {
+                                    drop_inc = 1
+                                }
                             }
                         }
                     }
             }
 
+            // Shared circular write + eager readout start/count tracking
+            if (circ_wr) {
+                wptr.d = next_wptr
+                wrapped_reg.d = next_wrapped
+                rptr.d = next_wrapped ? c{1b0, next_wptr[ADDR_BITS - 1:0]} : 0
+                drain_rem.d = next_wrapped ? RAM_DEPTH : c{1b0, next_wptr[ADDR_BITS - 1:0]}
+                drain_last_r.d = !next_wrapped && (wptr.q[ADDR_BITS - 1:0] == 0)
+            }
+
+            // 64-bit sample counter in parallel 16-bit halves (max 16-bit carry chain)
             if (sample_inc) {
-                sample_cnt_lo_r.d = sample_cnt_lo_r.q + 1
-                sample_lo_all1.d = (sample_cnt_lo_r.q == 32hFFFFFFFE)
-                sample_carry_r.d = sample_lo_all1.q
+                sc0.d = sc0.q + 1
+                sc0_all1.d = (sc0.q == 16hFFFE)
+                if (sc0_all1.q) {
+                    sc1.d = sc1.q + 1
+                    sc1_all1.d = (sc1.q == 16hFFFE)
+                    sc_hi_carry.d = sc1_all1.q
+                }
             }
-            if (sample_carry_r.q) {
-                sample_cnt_hi_r.d = sample_cnt_hi_r.q + 1
+            if (sc_hi_carry.q) {
+                sc2.d = sc2.q + 1
+                sc2_all1.d = (sc2.q == 16hFFFE)
+                if (sc2_all1.q) {
+                    sc3.d = sc3.q + 1
+                }
             }
 
-            // Consume current entry or 32-bit sub-word when accepted downstream
-            entry_consumed = 0
-            if (USE_RAW_ENTRY == 1) {
-                if (has_entry.q && raw_entry_ready) {
-                    has_entry.d = 0
-                    sub_rem.d = 0
-                    entry_consumed = 1
-                }
-            } else if (has_entry.q && stream_ready) {
-                if (sub_rem.q > 1) {
+            // --- Zero-bubble 2-slot FWFT readout pipeline control ---
+            if (shift_now) {
+                if (WORDS_PER_ENTRY > 1) {
                     sub_rem.d = sub_rem.q - 1
-                    if (WORDS_PER_ENTRY > 1) {
-                        read_shift.d = read_shift.q >> 32
-                    }
-                } else {
-                    has_entry.d = 0
+                    sub_last_r.d = (sub_rem.q == 2)
+                }
+            } else if (load_next_entry) {
+                has_entry.d = 1
+                if (WORDS_PER_ENTRY > 1) {
+                    sub_rem.d = WORDS_PER_ENTRY
+                    sub_last_r.d = 1b0
+                }
+            } else if (entry_consumed) {
+                has_entry.d = 0
+                if (WORDS_PER_ENTRY > 1) {
                     sub_rem.d = 0
-                    entry_consumed = 1
+                    sub_last_r.d = 0
                 }
             }
 
-            // Latch completed BRAM read (1-cycle latency)
-            if (ram_rd_pending.q) {
-                ram_rd_pending.d = 0
-                read_shift.d = padded_rdata
-                has_entry.d = 1
-                sub_rem.d = WORDS_PER_ENTRY
-            }
+            // Update skid valid with arriving BRAM read data (unconditional sk_valid eliminates CEN;
+            // ram_rd_pending == 1 whenever a new BRAM word arrives, and is guaranteed 0 while sk_valid holds).
+            sk_valid.d = (sk_valid.q || ram_rd_pending.q) && (!need_entry || (sk_valid.q && ram_rd_pending.q))
 
-            // Issue next BRAM read when buffer is empty or being emptied on this cycle (0-LUT has_avail_r)
-            if (!ram_rd_pending.q && (!has_entry.q || entry_consumed) && has_avail_r.q) {
+            // Issue next BRAM read whenever at least 1 output/skid slot will be free next cycle.
+            // Assigning stream_rd_inc = issue_rd unconditionally avoids gating fifo_used_r on in_done_r
+            // on the critical path; fifo_used_r/fifo_last_r/watermarks are unused in STATE_DONE and reset on arm/stop.
+            ram_rd_pending.d = issue_rd
+            stream_rd_inc = issue_rd
+            if (issue_rd) {
                 ram.raddr = rptr.q[ADDR_BITS - 1:0]
                 rptr.d = rptr.q + 1
-                if (state.q == DbgDefs.STATE_DONE) {
+                if (ENABLE_STREAMING == 0 || in_done_r.q) {
                     drain_rem.d = drain_rem.q - 1
-                    if (drain_rem.q == 1) {
-                        has_avail_r.d = 0
+                    drain_last_r.d = (drain_rem.q == 2)
+                }
+            }
+
+            if (ENABLE_STREAMING == 1) {
+                if (stream_wr_inc && !stream_rd_inc) {
+                    fifo_used_r.d = fifo_used_r.q + 1
+                    fifo_last_r.d = (fifo_used_r.q == 0)
+                    if (fifo_used_r.q == (RAM_DEPTH - 1)) {
+                        fifo_not_full.d = 0
                     }
-                } else {
-                    stream_rd_inc = 1
+                } else if (!stream_wr_inc && stream_rd_inc) {
+                    fifo_used_r.d = fifo_used_r.q - 1
+                    fifo_last_r.d = (fifo_used_r.q == 2)
+                    fifo_not_full.d = 1
                 }
-                ram_rd_pending.d = 1
+
+                // Watermarks registered purely from fifo_used_r.q (zero combinational path from stream_ready/wr_valid)
+                pause_hw_r.d = (fifo_used_r.q >= PAUSE_HIGH_WATER)
+                resume_lw_r.d = (fifo_used_r.q <= RESUME_LOW_WATER)
             }
 
-            if (stream_wr_inc && !stream_rd_inc) {
-                fifo_used_r.d = fifo_used_r.q + 1
-                has_avail_r.d = 1
-                if (fifo_used_r.q == (RAM_DEPTH - 1)) {
-                    fifo_not_full.d = 0
+            // Unconditional 1-LUT4 update after issue_rd (eliminates multi-branch CEN + 9-bit comparators)
+            set_avail = (ENABLE_STREAMING == 1) ? (entering_done || stream_wr_inc) : entering_done
+            clr_avail = (ENABLE_STREAMING == 1) ? (in_done_r.q ? drain_last_r.q : fifo_last_r.q) : drain_last_r.q
+            has_avail_r.d = set_avail || (has_avail_r.q && !(issue_rd && clr_avail))
+        }
+
+        // Datapath registers (read_shift, sk_data) sit outside stop_pulse/arm_pulse so their wide
+        // clock-enables do not depend on cross-module stop/arm pulses (has_entry/sk_valid clear cleanly).
+        if (shift_now) {
+            if (OUT_SHIFT_W > 32) {
+                read_shift.d[SHIFT_LO_MSB:0] = read_shift.q[SHIFT_HI_MSB:SHIFT_HI_LSB]
+            }
+        } else if (load_next_entry) {
+            read_shift.d = next_entry_padded
+        }
+        if (ram_rd_pending.q) {
+            sk_data.d = ram.read_data
+        }
+
+        // Gap queue prefetch FSM & registered dropped-cycle counter (runs in both STATE_STREAMING and STATE_IDLE so host can drain after STOP)
+        if (ENABLE_STREAMING == 1 && !arm_pulse) {
+            drop_inc_r.d = drop_inc
+            if (drop_inc_r.q && !(drop_lo_all1.q && drop_hi_all1.q)) {
+                drop_lo.d = drop_lo.q + 1
+                drop_lo_all1.d = (drop_lo.q == 16hFFFE)
+                if (drop_lo_all1.q) {
+                    drop_hi.d = drop_hi.q + 1
+                    drop_hi_all1.d = (drop_hi.q == 16hFFFE)
                 }
-            } else if (!stream_wr_inc && stream_rd_inc) {
-                fifo_used_r.d = fifo_used_r.q - 1
-                fifo_not_full.d = 1
-                if (fifo_used_r.q == 1) {
-                    has_avail_r.d = 0
+            }
+
+            case (pf_state.q) {
+                GapPfState.PF_IDLE:
+                    if (gap_pop && gap_front_valid.q) {
+                        gap_front_valid.d = 0
+                    }
+                    if ((!gap_front_valid.q || gap_pop) && (gap_ram_pairs.q > 0)) {
+                        gap_ram.raddr = gap_rptr.q
+                        gap_rptr.d = gap_rptr.q + 1
+                        gap_pair_pop = 1
+                        pf_state.d = GapPfState.PF_RD0
+                    }
+
+                GapPfState.PF_RD0:
+                    gap_front_delta.d[15:0] = gap_ram.read_data
+                    gap_ram.raddr = gap_rptr.q
+                    gap_rptr.d = gap_rptr.q + 1
+                    pf_state.d = GapPfState.PF_RD1
+
+                GapPfState.PF_RD1:
+                    gap_front_delta.d[31:16] = gap_ram.read_data
+                    gap_ram.raddr = gap_rptr.q
+                    gap_rptr.d = gap_rptr.q + 1
+                    pf_state.d = GapPfState.PF_RD2
+
+                GapPfState.PF_RD2:
+                    gap_front_len.d[15:0] = gap_ram.read_data
+                    gap_ram.raddr = gap_rptr.q
+                    gap_rptr.d = gap_rptr.q + 1
+                    pf_state.d = GapPfState.PF_RD3
+
+                GapPfState.PF_RD3:
+                    gap_front_len.d[31:16] = gap_ram.read_data
+                    gap_front_valid.d = 1
+                    pf_state.d = GapPfState.PF_IDLE
+            }
+
+            if (gap_pair_push && !gap_pair_pop) {
+                gap_ram_pairs.d = gap_ram_pairs.q + 1
+                if (gap_ram_pairs.q == (GAP_PAIRS - 3)) {
+                    gap_ram_has_room_r.d = 0
+                }
+            } else if (!gap_pair_push && gap_pair_pop) {
+                gap_ram_pairs.d = gap_ram_pairs.q - 1
+                if (gap_ram_pairs.q == (GAP_PAIRS - 2)) {
+                    gap_ram_has_room_r.d = 1
                 }
             }
         }
 
-        // Compute available 32-bit readout words without inferring a DSP multiplier and register output
-        scaled_avail = (((WORDS_PER_ENTRY & 1) != 0) ? $resize(avail_entries, 24) : 24d0)
-                     + (((WORDS_PER_ENTRY & 2) != 0) ? ($resize(avail_entries, 24) << 1) : 24d0)
-                     + (((WORDS_PER_ENTRY & 4) != 0) ? ($resize(avail_entries, 24) << 2) : 24d0)
-                     + (((WORDS_PER_ENTRY & 8) != 0) ? ($resize(avail_entries, 24) << 3) : 24d0)
-        total_words_32 = scaled_avail + (has_entry.q ? $resize(sub_rem.q, 24) : 24d0) + (ram_rd_pending.q ? $resize(WORDS_PER_ENTRY, 24) : 24d0)
+        any_buffered = has_avail_r.q || has_entry.q || sk_valid.q || ram_rd_pending.q
         if (stop_pulse || arm_pulse) {
-            fifo_avail_r.d = 16d0
+            has_data_r.d = 0
         } else if (entering_done) {
-            // Ensure fifo_avail is immediately non-zero on cycle 0 of STATE_DONE so flush never glitches
-            fifo_avail_r.d = 16d1
+            has_data_r.d = 1
         } else {
-            fifo_avail_r.d = (total_words_32 > 24hFFFF) ? 16hFFFF : total_words_32[15:0]
+            has_data_r.d = any_buffered
         }
 
-        fifo_avail = fifo_avail_r.q
+        if (ENABLE_STREAMING == 1) {
+            gap_inflight = (pf_state.q != GapPfState.PF_IDLE) ? $resize(1, GAP_PAIR_W) : $resize(0, GAP_PAIR_W)
+            gap_total = gap_ram_pairs.q + (gap_front_valid.q ? $resize(1, GAP_PAIR_W) : $resize(0, GAP_PAIR_W)) + gap_inflight
+
+            sample_accept = !stream_pause_r.q
+            gap_info = c{14b0, stream_pause_r.q, gap_front_valid.q, $resize(gap_total, 16)}
+            gap_delta = gap_front_valid.q ? gap_front_delta.q : 32h0
+            gap_len = gap_front_valid.q ? gap_front_len.q : 32h0
+            overflow_seen = overflow_reg.q
+            dropped_total = c{drop_hi.q, drop_lo.q}
+            stream_out.flags = c{overflow_reg.q, state.q}
+        } else {
+            gap_inflight = 0
+            gap_total = 0
+
+            sample_accept = 1b1
+            gap_info = 32h0
+            gap_delta = 32h0
+            gap_len = 32h0
+            overflow_seen = 1b0
+            dropped_total = 32h0
+            stream_out.flags = c{1b0, state.q}
+        }
+
+        has_data = has_data_r.q
 
         raw_entry_valid = has_entry.q
         raw_entry_data = read_shift.q[RAM_WIDTH - 1:0]
 
         stream_out.valid = has_entry.q
-        stream_out.data = read_shift.q[31:0]
-        stream_out.avail = fifo_avail_r.q
-        stream_out.flags = c{overflow_reg.q, state.q}
+        stream_out.data = $resize(read_shift.q[OUT_LO_MSB:0], 32)
 
         fsm_state = state.q
         wrapped = wrapped_reg.q
-        overflow_seen = overflow_reg.q
         wptr_out = $resize(wptr.q[ADDR_BITS - 1:0], 16)
-        sample_cnt_lo = sample_cnt_lo_r.q
-        sample_cnt_hi = sample_cnt_hi_r.q
+        sample_cnt_lo = c{sc1.q, sc0.q}
+        sample_cnt_hi = c{sc3.q, sc2.q}
         trig_pos_lo = trig_pos.q
-        dropped_total = dropped_cnt.q
     }
 }

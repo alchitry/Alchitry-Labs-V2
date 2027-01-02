@@ -27,8 +27,11 @@ pub use alp::{IP_PART_MISMATCH, IpCoreInfo, ProjectFileInfo, ProjectInfo, UNSUPP
 pub use code_actions::{CodeActionKind, WorkspaceCodeAction};
 pub use completion::{CompletionKind, WorkspaceCompletion};
 pub use debug_config::{
-    DebugConfig, DebugManifest, DebugProbeDomain, DebugProbeSignal, DebugProfileChoice,
-    DebugTransportChoice, ManifestSignal, ResolvedDebugProfile,
+    CAP_DECIMATION, CAP_FLEX_BYTE, CAP_FLEX_POW2, CAP_HOLDOFF, CAP_INLINE_TRIG, CAP_PRETRIGGER,
+    CAP_RLE_BYTE_STREAM, CAP_RLE_DELTA, CAP_RLE_WORD, CAP_STREAMING, DebugConfig, DebugManifest,
+    DebugProbeDomain, DebugProbeSignal, DebugRleMode, DebugTransportChoice, DebuggerFeatures,
+    DebuggerGeometry, DebuggerResourceEstimate, FlexibleBufferMode, ManifestSignal,
+    estimate_capture_bram_x2, estimate_debugger_resources,
 };
 pub use hierarchy::{
     DesignHierarchy, HierarchyLocation, HierarchyModuleOrigin, HierarchyNode, HierarchySignal,

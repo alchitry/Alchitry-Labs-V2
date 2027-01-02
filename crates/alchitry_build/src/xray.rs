@@ -462,7 +462,6 @@ fn nextpnr_args(
         routed_json.to_string_lossy().into_owned(),
         "--report".to_owned(),
         report.to_string_lossy().into_owned(),
-        "--opt-timing".to_owned(),
         "--timing-allow-fail".to_owned(),
         "-o".to_owned(),
         format!("xdc={}", xdc.display()),
@@ -568,6 +567,7 @@ mod tests {
         );
         assert!(args.iter().any(|arg| arg == "xdc=constraints.xdc"));
         assert!(args.iter().any(|arg| arg == "fasm=design.fasm"));
+        assert!(!args.iter().any(|arg| arg == "--opt-timing"));
 
         assert_eq!(
             chipdb_path(Path::new("openxc7"), Board::Au),

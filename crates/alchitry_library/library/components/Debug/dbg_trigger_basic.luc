@@ -1,6 +1,7 @@
 /**
     "name": "Debugger Basic Trigger"
-    "description": "Single-stage per-bit trigger matcher with 3-bit rule encoding (X/0/1/Rise/Fall/Any) and configurable holdoff counter."
+    "description": "Pipelined per-bit trigger matcher with 3-bit rule encoding (X/0/1/Rise/Fall/Any), 16-bit holdoff, and byte-wide config loading."
+    "internal": true
 **/
 /******************************************************************************
 
@@ -29,57 +30,81 @@
 ******************************************************************************/
 
 module dbg_trigger_basic #(
-    WIDTH = 8 : WIDTH >= 1 && WIDTH <= 256
+    WIDTH = 8 : WIDTH >= 1 && WIDTH <= 256,
+    TRIG_WIDTH = 8 : TRIG_WIDTH >= 1 && TRIG_WIDTH <= WIDTH,
+    ENABLE_HOLDOFF = 1 : ENABLE_HOLDOFF == 0 || ENABLE_HOLDOFF == 1
 )(
     input clk,
     input rst,
     input data_in[WIDTH],
-    input armed,            // high while waiting for trigger
-    input sample_ce,        // high on cycles where a sample is evaluated
-    input holdoff[16],      // number of matches to skip before firing (0 = fire on first)
-    input cfg_shift_en,     // serial config shift strobe
-    input cfg_shift_in,     // serial config bit (LSB-first: bit 0 shifted first)
-    output valid_out,       // registered sample_ce aligned with data_out and triggered
-    output data_out[WIDTH], // registered sample aligned with triggered
-    output triggered        // registered pulse high on the sample that triggers capture
+    input trig_data_in[TRIG_WIDTH],
+    input armed,              // high while waiting for trigger
+    input sample_ce,          // high on cycles where a sample is evaluated
+    input holdoff[16],        // number of matches to skip before firing (0 = fire on first)
+    input cfg_shift_en,       // byte-wide config shift strobe
+    input cfg_shift_in[8],    // byte shifted into MSB of config chain
+    output valid_out,         // registered sample_ce aligned with data_out and triggered
+    output data_out[WIDTH],   // registered sample aligned with triggered
+    output triggered          // registered pulse high on the sample that triggers capture
 ) {
-    const CFG_BITS = 3 * WIDTH
+    const CFG_BITS = 3 * TRIG_WIDTH
+    const CFG_BYTES = (CFG_BITS + 7) / 8
+    const CFG_PAD_BITS = CFG_BYTES * 8
+    const SHIFT_LO = CFG_PAD_BITS > 8 ? 8 : 0
+    const NUM_GRPS = (TRIG_WIDTH + 15) / 16
 
     .clk(clk) {
         .rst(rst) {
-            dff trig_cfg[CFG_BITS](#INIT(0))
+            dff trig_cfg[CFG_PAD_BITS](#INIT(0))
             dff prev_valid(#INIT(0))
             dff holdoff_cnt[16](#INIT(0))
+            dff holdoff_zero_r(#INIT(1))
+            dff holdoff_m1_r[16](#INIT(0))
+            dff holdoff_done_r(#INIT(1))
             dff fired(#INIT(0))
 
-            // Stage 1 -> Stage 2 pipeline registers (breaks wide rule tree from holdoff/mem_ctrl)
+            // Stage 1 -> Stage 2 pipeline registers (16-bit group matches balance Stage 1 & Stage 2)
             dff s1_armed(#INIT(0))
             dff s1_ce(#INIT(0))
-            dff s1_match(#INIT(0))
+            dff s1_grp_match[NUM_GRPS](#INIT(0))
 
             // Stage 2 registered outputs
             dff out_valid_r(#INIT(0))
             dff out_trig_r(#INIT(0))
         }
         dff data_reg[WIDTH]
-        dff data_prev[WIDTH]
+        dff trig_reg[TRIG_WIDTH]
+        dff trig_prev[TRIG_WIDTH]
         dff s1_data[WIDTH]
         dff out_data_r[WIDTH]
     }
 
-    sig rule[WIDTH][3]
-    sig match
+    sig rule[TRIG_WIDTH][3]
+    sig bit_ok[TRIG_WIDTH]
+    sig grp_ok[NUM_GRPS]
+    sig s1_match
 
     always {
         if (cfg_shift_en) {
-            trig_cfg.d = c{cfg_shift_in, trig_cfg.q[CFG_BITS - 1:1]}
+            if (CFG_PAD_BITS > 8) {
+                trig_cfg.d = c{cfg_shift_in, trig_cfg.q[CFG_PAD_BITS - 1:SHIFT_LO]}
+            } else {
+                trig_cfg.d = cfg_shift_in
+            }
         }
 
-        // Stage 1: Capture sample & evaluate per-bit rule AND-reduction tree
+        // Pre-register static holdoff decode (avoids 16-bit comparator in Stage 2 critical path)
+        if (ENABLE_HOLDOFF == 1) {
+            holdoff_zero_r.d = (holdoff == 16d0)
+            holdoff_m1_r.d = (holdoff == 16d0) ? 16d0 : (holdoff - 16d1)
+        }
+
+        // Stage 1: Capture sample & evaluate per-bit rules on triggerable subset into 16-bit group ANDs
         data_reg.d = data_in
+        trig_reg.d = trig_data_in
 
         if (sample_ce) {
-            data_prev.d = data_reg.q
+            trig_prev.d = trig_reg.q
         }
 
         if (!armed) {
@@ -88,40 +113,52 @@ module dbg_trigger_basic #(
             prev_valid.d = 1
         }
 
-        rule = $build(trig_cfg.q, WIDTH)
-        match = 1
-
-        repeat (i, WIDTH) {
-            match = match & (
+        rule = $build(trig_cfg.q[CFG_BITS - 1:0], TRIG_WIDTH)
+        repeat (i, TRIG_WIDTH) {
+            bit_ok[i] =
                 (rule[i] == DbgDefs.TRIG_X) ||
-                (rule[i] == DbgDefs.TRIG_LOW  && data_reg.q[i] == 0) ||
-                (rule[i] == DbgDefs.TRIG_HIGH && data_reg.q[i] == 1) ||
-                (rule[i] == DbgDefs.TRIG_RISE && prev_valid.q && data_prev.q[i] == 0 && data_reg.q[i] == 1) ||
-                (rule[i] == DbgDefs.TRIG_FALL && prev_valid.q && data_prev.q[i] == 1 && data_reg.q[i] == 0) ||
-                (rule[i] == DbgDefs.TRIG_ANY  && prev_valid.q && data_prev.q[i] != data_reg.q[i]) ||
+                (rule[i] == DbgDefs.TRIG_LOW  && !trig_reg.q[i]) ||
+                (rule[i] == DbgDefs.TRIG_HIGH && trig_reg.q[i]) ||
+                (rule[i] == DbgDefs.TRIG_RISE && prev_valid.q && !trig_prev.q[i] && trig_reg.q[i]) ||
+                (rule[i] == DbgDefs.TRIG_FALL && prev_valid.q && trig_prev.q[i] && !trig_reg.q[i]) ||
+                (rule[i] == DbgDefs.TRIG_ANY  && prev_valid.q && (trig_prev.q[i] != trig_reg.q[i])) ||
                 (rule[i] >= 3d6)
-            )
+        }
+
+        repeat (g, NUM_GRPS) {
+            grp_ok[g] = 1b1
+            repeat (k, 16) {
+                if ((g * 16 + k) < TRIG_WIDTH) {
+                    grp_ok[g] = grp_ok[g] & bit_ok[(g * 16 + k < TRIG_WIDTH) ? (g * 16 + k) : 0]
+                }
+            }
         }
 
         s1_data.d = data_reg.q
         s1_armed.d = armed
         s1_ce.d = sample_ce
-        s1_match.d = match
+        s1_grp_match.d = grp_ok
 
-        // Stage 2: Holdoff counter & registered outputs aligned with data_out
+        // Stage 2: Final group-AND (<=16 bits) + optional holdoff & registered outputs aligned with data_out
+        s1_match = &s1_grp_match.q
+
         out_data_r.d = s1_data.q
         out_valid_r.d = s1_ce.q
         out_trig_r.d = 0
 
         if (!s1_armed.q) {
-            holdoff_cnt.d = 0
+            if (ENABLE_HOLDOFF == 1) {
+                holdoff_cnt.d = 0
+                holdoff_done_r.d = holdoff_zero_r.q
+            }
             fired.d = 0
-        } else if (!fired.q && s1_ce.q && s1_match.q) {
-            if (holdoff_cnt.q >= holdoff) {
+        } else if (!fired.q && s1_ce.q && s1_match) {
+            if (ENABLE_HOLDOFF == 0 || holdoff_done_r.q) {
                 out_trig_r.d = 1
                 fired.d = 1
             } else {
                 holdoff_cnt.d = holdoff_cnt.q + 1
+                holdoff_done_r.d = (holdoff_cnt.q == holdoff_m1_r.q)
             }
         }
 

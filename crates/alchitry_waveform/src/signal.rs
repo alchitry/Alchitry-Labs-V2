@@ -607,14 +607,14 @@ pub struct TriggerMarker {
 pub struct OverflowGap {
     pub start_time_ps: u64,
     pub end_time_ps: u64,
-    pub dropped_cycles: u32,
+    pub dropped_cycles: u64,
 }
 
 /// Builds the trailing [`OverflowGap`] marker for a hardware capture when cycles were dropped.
 pub fn hardware_overflow_gap(
     end_time_ps: u64,
     clock_period_ps: u64,
-    dropped_cycles: u32,
+    dropped_cycles: u64,
 ) -> Vec<OverflowGap> {
     if dropped_cycles == 0 {
         return Vec::new();
@@ -688,6 +688,15 @@ pub fn extract_hardware_signal_value(words: &[u32], lsb: usize, width: u32) -> S
         }
     }
     SignalValueKind::Bits(PackedBits::from_packed_vec(width_u32, data))
+}
+
+/// Constructs an all-unknown (`X`) [`SignalValueKind`] for the given signal bit width.
+pub(crate) fn unknown_signal_value(width: u32) -> SignalValueKind {
+    if width <= 1 {
+        SignalValueKind::Bit(BitState::X)
+    } else {
+        SignalValueKind::Bits(PackedBits::from_bit_str(&"X".repeat(width as usize)))
+    }
 }
 
 /// Parsed, Lucid-mapped waveform ready for GUI rendering (from simulation traces or hardware captures).
@@ -767,20 +776,59 @@ impl LoadedWaveform {
 
         let first_cycle = ordered.first().map_or(0, |(c, _)| *c);
         let last_cycle = ordered.last().map_or(first_cycle, |(c, _)| *c);
+        let max_gap_end = overflow_gaps
+            .iter()
+            .map(|g| g.end_time_ps)
+            .max()
+            .unwrap_or(0);
         let cycle_span = last_cycle.saturating_sub(first_cycle);
         let end_time_ps = cycle_span
             .saturating_add(1)
             .saturating_mul(period)
+            .max(max_gap_end)
             .max(period);
+
+        // Sort valid non-empty gaps chronologically so we can inject unknown `X` intervals
+        // in a single pass without losing resumed values that match pre-drop values.
+        let mut sorted_gaps: Vec<&OverflowGap> = overflow_gaps
+            .iter()
+            .filter(|g| g.end_time_ps > g.start_time_ps)
+            .collect();
+        sorted_gaps.sort_by_key(|g| g.start_time_ps);
 
         let mut wave_signals = Vec::with_capacity(signals.len());
         for spec in signals {
+            let x_value = unknown_signal_value(spec.width);
             let mut transitions: Vec<Transition> = Vec::new();
+            let mut gap_idx = 0usize;
+            let mut last_real_value: Option<SignalValueKind> = None;
+
             for &(cycle, words) in ordered {
                 let time_ps = cycle.saturating_sub(first_cycle).saturating_mul(period);
+                while gap_idx < sorted_gaps.len() && sorted_gaps[gap_idx].start_time_ps <= time_ps {
+                    let g = sorted_gaps[gap_idx];
+                    // Only inject `X` if this gap starts strictly before the sample at `time_ps`;
+                    // a sample sitting at `g.start_time_ps` overwrites it below cleanly.
+                    push_dedup_transition(&mut transitions, g.start_time_ps, x_value.clone(), None);
+                    if g.end_time_ps < time_ps
+                        && let Some(prev) = last_real_value.clone()
+                    {
+                        push_dedup_transition(&mut transitions, g.end_time_ps, prev, None);
+                    }
+                    gap_idx += 1;
+                }
+
                 let value = extract_hardware_signal_value(words, spec.lsb, spec.width);
+                last_real_value = Some(value.clone());
                 push_dedup_transition(&mut transitions, time_ps, value, None);
             }
+
+            while gap_idx < sorted_gaps.len() {
+                let g = sorted_gaps[gap_idx];
+                push_dedup_transition(&mut transitions, g.start_time_ps, x_value.clone(), None);
+                gap_idx += 1;
+            }
+
             wave_signals.push(WaveSignal {
                 id: format!("hw_{}_{}", spec.lsb, spec.full_path),
                 name: spec.name.clone(),
@@ -795,8 +843,11 @@ impl LoadedWaveform {
             });
         }
 
-        let rising_edges = if cycle_span <= 65_535 {
-            (0..=cycle_span).map(|c| c.saturating_mul(period)).collect()
+        let total_cycles = end_time_ps / period;
+        let rising_edges = if total_cycles <= 65_536 {
+            (0..total_cycles)
+                .map(|c| c.saturating_mul(period))
+                .collect()
         } else {
             Vec::new()
         };

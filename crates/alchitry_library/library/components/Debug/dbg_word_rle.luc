@@ -1,6 +1,7 @@
 /**
     "name": "Debugger Word-Aligned RLE Encoder"
-    "description": "Zero-stall word-aligned RLE encoder packing inline run counts and periodic idle markers into BRAM tag/parity bits."
+    "description": "Zero-stall 2-stage word-aligned RLE encoder packing inline run counts, trigger bit, and periodic idle markers into BRAM tag bits."
+    "internal": true
 **/
 /******************************************************************************
 
@@ -30,13 +31,13 @@
 
 module dbg_word_rle #(
     DATA_WIDTH = 16 : DATA_WIDTH >= 1 && DATA_WIDTH <= 240,
-    TAG_WIDTH = 8 : TAG_WIDTH >= 4 && TAG_WIDTH <= 16
+    TAG_WIDTH = 8 : TAG_WIDTH >= 4 && TAG_WIDTH <= 8
 )(
     input clk,
     input rst,
     input clear,
     input rle_enable,
-    input flush, // emit any pending idle run as a standalone marker
+    input streaming, // high in STATE_STREAMING to enable periodic 65,536-cycle idle heartbeat flush
 
     input in_valid,
     input in_data[DATA_WIDTH],
@@ -44,42 +45,60 @@ module dbg_word_rle #(
 
     // Encoded BRAM word:
     //   [DATA_WIDTH + TAG_WIDTH - 1]              = is_marker (0 = data + inline run, 1 = standalone run marker)
-    //   [DATA_WIDTH + TAG_WIDTH - 2 : DATA_WIDTH] = run_count (0..MAX_RUN-1 for data; count-1 for marker)
+    //   [DATA_WIDTH + TAG_WIDTH - 2]              = is_trig   (1 = triggered data word; always 0 for marker)
+    //   [DATA_WIDTH + TAG_WIDTH - 3 : DATA_WIDTH] = run_count (0..MAX_RUN-1 for data; count-1 for marker)
     //   [DATA_WIDTH - 1 : 0]                      = data word (0 for marker)
     output out_valid,
     output out_word[DATA_WIDTH + TAG_WIDTH],
-    output out_trig
+    output out_trig,
+    output hb_tick
 ) {
-    const RUN_BITS = TAG_WIDTH - 1
+    const RUN_BITS = TAG_WIDTH - 2
     const MAX_RUN_MINUS_1 = (32d1 << RUN_BITS) - 1
     const NUM_CHUNKS = (DATA_WIDTH + 7) / 8
 
-    .clk(clk), .rst(rst) {
-        // Stage 1: Unconditional prev_word tracking and per-byte equality pre-reduction
-        dff have_prev(#INIT(0))
-        dff prev_word[DATA_WIDTH](#INIT(0))
-        dff s1_valid(#INIT(0))
-        dff s1_rle_en(#INIT(0))
-        dff s1_have_prev(#INIT(0))
-        dff s1_data[DATA_WIDTH](#INIT(0))
-        dff s1_trig(#INIT(0))
-        dff s1_flush(#INIT(0))
-        dff s1_chunk_diff[NUM_CHUNKS](#INIT(0))
+    .clk(clk) {
+        .rst(rst) {
+            // Periodic heartbeat counter in streaming mode
+            dff heartbeat_cnt[16](#INIT(0))
+            dff hb_tick_r(#INIT(0))
 
-        // Stage 2: Fast RLE state machine and registered output
-        dff run_cnt[RUN_BITS](#INIT(0))
-        dff run_is_max(#INIT(0))
-        dff run_nonzero(#INIT(0))
-        dff out_valid_r(#INIT(0))
-        dff out_word_r[DATA_WIDTH + TAG_WIDTH](#INIT(0))
-        dff out_trig_r(#INIT(0))
+            // Stage 1 control registers
+            dff have_prev(#INIT(0))
+            dff s1_valid(#INIT(0))
+            dff s1_rle_en(#INIT(0))
+            dff s1_have_prev(#INIT(0))
+            dff s1_trig(#INIT(0))
+            dff s1_flush(#INIT(0))
+            dff s1_chunk_diff[NUM_CHUNKS](#INIT(0))
+
+            // Stage 2: Fast RLE state machine and registered control outputs
+            dff run_cnt[RUN_BITS](#INIT(0))
+            dff run_is_max(#INIT(0))
+            dff run_nonzero(#INIT(0))
+            dff out_valid_r(#INIT(0))
+            dff out_trig_r(#INIT(0))
+        }
+        dff prev_word[DATA_WIDTH]
+        dff s1_data[DATA_WIDTH]
+        dff out_word_r[DATA_WIDTH + TAG_WIDTH]
     }
 
     sig diff[DATA_WIDTH]
     sig chunk_diff[NUM_CHUNKS]
     sig same_word
+    sig hb_fire
 
     always {
+        hb_fire = streaming && (&heartbeat_cnt.q)
+        if (clear || !streaming) {
+            heartbeat_cnt.d = 0
+            hb_tick_r.d = 0
+        } else {
+            heartbeat_cnt.d = heartbeat_cnt.q + 1
+            hb_tick_r.d = hb_fire
+        }
+
         // Stage 1: Compare 8-bit chunks in parallel (2 LUT levels) and update prev_word unconditionally
         diff = in_data ^ prev_word.q
         repeat (c, NUM_CHUNKS) {
@@ -93,9 +112,15 @@ module dbg_word_rle #(
             }
         }
 
+        if (in_valid) {
+            s1_data.d = in_data
+            if (rle_enable) {
+                prev_word.d = in_data
+            }
+        }
+
         if (clear) {
             have_prev.d = 0
-            prev_word.d = 0
             s1_valid.d = 0
             s1_rle_en.d = 0
             s1_have_prev.d = 0
@@ -106,32 +131,30 @@ module dbg_word_rle #(
             s1_valid.d = in_valid
             s1_rle_en.d = rle_enable
             s1_trig.d = in_trig
-            s1_flush.d = flush
+            s1_flush.d = hb_fire
             if (in_valid) {
-                s1_data.d = in_data
                 s1_have_prev.d = have_prev.q
                 s1_chunk_diff.d = chunk_diff
                 if (rle_enable) {
                     have_prev.d = 1
-                    prev_word.d = in_data
                 }
             }
         }
 
-        // Stage 2: Narrow chunk-diff NOR (1-2 LUT levels) drives RLE FSM and registered output
+        // Stage 2: Narrow chunk-diff NOR drives RLE FSM and registered output
         same_word = (s1_chunk_diff.q == 0)
 
-        // Unconditional out_word_r mux (avoids high-fanout 80-bit CEN / global CE buffer on iCE40)
+        // Unconditional out_word_r mux (avoids high-fanout CEN on iCE40)
         if (s1_valid.q) {
             if (!s1_rle_en.q || !s1_have_prev.q) {
-                out_word_r.d = c{1b0, (RUN_BITS)x{1b0}, s1_data.q}
+                out_word_r.d = c{1b0, s1_trig.q, (RUN_BITS)x{1b0}, s1_data.q}
             } else if (same_word && !s1_trig.q) {
-                out_word_r.d = c{1b1, run_cnt.q, (DATA_WIDTH)x{1b0}}
+                out_word_r.d = c{1b1, 1b0, run_cnt.q, (DATA_WIDTH)x{1b0}}
             } else {
-                out_word_r.d = c{1b0, run_cnt.q, s1_data.q}
+                out_word_r.d = c{1b0, s1_trig.q, run_cnt.q, s1_data.q}
             }
         } else {
-            out_word_r.d = c{1b1, $resize(run_cnt.q - 1, RUN_BITS), (DATA_WIDTH)x{1b0}}
+            out_word_r.d = c{1b1, 1b0, $resize(run_cnt.q - 1, RUN_BITS), (DATA_WIDTH)x{1b0}}
         }
 
         out_valid_r.d = 0
@@ -150,7 +173,6 @@ module dbg_word_rle #(
                 run_nonzero.d = 0
             } else if (same_word && !s1_trig.q) {
                 if (run_is_max.q || s1_flush.q) {
-                    // Emit standalone marker (count = run_cnt.q + 1, including current word)
                     out_valid_r.d = 1
                     out_trig_r.d = 0
                     run_cnt.d = 0
@@ -162,7 +184,6 @@ module dbg_word_rle #(
                     run_nonzero.d = 1
                 }
             } else {
-                // Changed word (or trigger fired): emit inline preceding run + new data word in 1 cycle
                 out_valid_r.d = 1
                 out_trig_r.d = s1_trig.q
                 run_cnt.d = 0
@@ -180,5 +201,6 @@ module dbg_word_rle #(
         out_valid = out_valid_r.q
         out_word = out_word_r.q
         out_trig = out_trig_r.q
+        hb_tick = hb_tick_r.q
     }
 }

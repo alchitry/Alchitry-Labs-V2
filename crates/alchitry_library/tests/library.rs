@@ -96,11 +96,19 @@ fn component_supports_board_filters_by_supported_boards_and_defaults_to_all() {
     assert!(!dbg_jtag.supports_board(Board::Cu));
 
     for portable_dbg in [
-        "Debug/dbg_core_simple.luc",
-        "Debug/dbg_core_balanced.luc",
-        "Debug/dbg_core_full.luc",
+        "Debug/dbg_defs.luc",
+        "Debug/dbg_reg_bank.luc",
+        "Debug/dbg_trigger_basic.luc",
+        "Debug/dbg_compactor.luc",
+        "Debug/dbg_packer_pow2.luc",
+        "Debug/dbg_sub_byte_packer.luc",
+        "Debug/dbg_word_rle.luc",
+        "Debug/dbg_rle_coalescer.luc",
+        "Debug/dbg_delta_rle.luc",
+        "Debug/dbg_byte_packer.luc",
+        "Debug/dbg_mem_ctrl.luc",
+        "Debug/dbg_proto_slave.luc",
         "Debug/dbg_transport_spi.luc",
-        "Debug/dbg_transport_ft.luc",
     ] {
         let comp = library
             .find(portable_dbg)
@@ -109,9 +117,22 @@ fn component_supports_board_filters_by_supported_boards_and_defaults_to_all() {
             BOARDS.into_iter().all(|board| comp.supports_board(board)),
             "{portable_dbg} should support all boards"
         );
+        assert!(
+            comp.internal,
+            "{portable_dbg} should be marked internal so it is hidden from Component Library"
+        );
     }
 
+    assert!(dbg_jtag.internal);
+    assert!(
+        library
+            .find("Debug/dbg_jtag_tap_bridge.luc")
+            .unwrap()
+            .internal
+    );
+
     let fifo = library.find("Memory/fifo.luc").unwrap();
+    assert!(!fifo.internal);
     assert!(BOARDS.into_iter().all(|board| fifo.supports_board(board)));
 }
 

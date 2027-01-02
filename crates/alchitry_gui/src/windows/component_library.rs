@@ -45,7 +45,13 @@ static BUILTIN_COMPONENT_CATALOG: OnceLock<Vec<LibraryComponent>> = OnceLock::ne
 
 fn builtin_component_catalog() -> &'static [LibraryComponent] {
     BUILTIN_COMPONENT_CATALOG
-        .get_or_init(|| ComponentLibrary::default().catalog())
+        .get_or_init(|| {
+            ComponentLibrary::default()
+                .catalog()
+                .into_iter()
+                .filter(|item| !item.component.internal)
+                .collect()
+        })
         .as_slice()
 }
 
@@ -53,7 +59,11 @@ pub(crate) fn component_catalog_for(library: &ComponentLibrary) -> Vec<LibraryCo
     if library.component_directories().is_empty() {
         builtin_component_catalog().to_vec()
     } else {
-        library.catalog()
+        library
+            .catalog()
+            .into_iter()
+            .filter(|item| !item.component.internal)
+            .collect()
     }
 }
 
@@ -1381,6 +1391,7 @@ mod tests {
                 name: name.to_owned(),
                 description: description.to_owned(),
                 supported_boards: Vec::new(),
+                internal: false,
                 text: String::new(),
                 origin: ComponentOrigin::Builtin,
             },
@@ -1612,5 +1623,22 @@ mod tests {
         assert_eq!(language_id_for_file("Custom/defs.vh"), "systemverilog");
         assert_eq!(language_id_for_file("Constraints/alchitry.acf"), "acf");
         assert_eq!(language_id_for_file("README.md"), "text");
+    }
+
+    #[test]
+    fn builtin_component_catalog_hides_internal_debugger_components() {
+        let catalog = super::builtin_component_catalog();
+        assert!(
+            catalog.iter().all(|item| !item.file.starts_with("Debug/")),
+            "internal Debug/* components must be hidden from the Component Library picker"
+        );
+        assert!(
+            catalog.iter().all(|item| !item.component.internal),
+            "no internal component should appear in the Component Library catalog"
+        );
+        assert!(
+            catalog.iter().any(|item| item.file == "Memory/fifo.luc"),
+            "non-internal components must still appear in the Component Library catalog"
+        );
     }
 }

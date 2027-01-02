@@ -1,9 +1,9 @@
-//! Background USB/JTAG/SPI worker for live Hardware Debugger sessions.
+//! Background USB/JTAG/SPI worker for live Hardware Debugger sessions (Protocol v2).
 //!
-//! Performs all USB/JTAG I/O, stream decoding, incremental waveform construction,
-//! and link bandwidth / overflow telemetry completely off the UI thread, publishing
-//! ready-to-render `Arc<LoadedWaveform>` frames through a latest-slot mailbox at
-//! up to 144 Hz oscilloscope cadence.
+//! Performs all USB/JTAG I/O, stream decoding, cycle-exact overflow gap alignment,
+//! incremental waveform construction, and link bandwidth / overflow telemetry
+//! completely off the UI thread, publishing ready-to-render `Arc<LoadedWaveform>`
+//! frames through a latest-slot mailbox at up to 144 Hz oscilloscope cadence.
 
 use std::{
     collections::VecDeque,
@@ -19,24 +19,23 @@ use alchitry_boards::{Board, FpgaFamily};
 use alchitry_interface::{
     XilinxInstruction, XilinxJtag,
     debugger::{
-        CAP_BIT_EXACT, CAP_BITSTREAM_RLE, CAP_COMPACTOR, CAP_POW2_PACK, CAP_WORD_RLE, CaptureState,
-        CoreInfo, CoreStatus, DEFAULT_MAX_SPARSE_TRANSITIONS, DebugClient, DebugProfile,
-        DebugTransport, DecodedCapture, DecodedSample, JtagDebugTransport, MICRO_FRAME_BYTES,
-        SLOTS_PER_FRAME, StreamBurst, StreamingCaptureDecoder, TriggerRule,
-        decode_balanced_stream_sparse, decode_full_paged_bitstream_sparse,
-        decode_full_raw_bitstream_sparse, decode_simple_raw_sparse,
+        CaptureState, CoreInfo, CoreStatus, DEFAULT_MAX_SPARSE_TRANSITIONS, DebugClient,
+        DebugTransport, DecodedCapture, DecodedOverflowGap, DecodedSample, JtagDebugTransport,
+        MAX_JTAG_BURST_FRAMES, MICRO_FRAME_BYTES, SLOTS_PER_FRAME, StreamBurst,
+        StreamingCaptureDecoder, TriggerRule, decode_capture_sparse,
     },
 };
 use alchitry_waveform::{
-    HardwareSignalSpec, LoadedWaveform, StreamingWaveformBuilder, ValueRadix, hardware_overflow_gap,
+    HardwareSignalSpec, LoadedWaveform, OverflowGap, StreamingWaveformBuilder, ValueRadix,
+    hardware_overflow_gap,
 };
 
 use crate::services::board_connections::{BoardConnectionsHandle, UsbChannel, UsbChannelLease};
 
-/// 63 micro-frames = 4,033 bytes (1 cmd + 4,032 payload), fitting inside a
-/// single 4,080-byte FT2232H MPSSE burst (~2.3 ms at 15 MHz TCK, up to 945
+/// Up to 63 JTAG micro-frames = 4,033 bytes (1 cmd + 4,032 payload), fitting inside
+/// a single 4,080-byte FT2232H MPSSE burst (~2.3 ms at 15 MHz TCK, up to 945
 /// 32-bit stream words per poll).
-const STREAM_POLL_FRAMES: usize = 63;
+const STREAM_POLL_WORDS: usize = MAX_JTAG_BURST_FRAMES * SLOTS_PER_FRAME;
 /// Target ~144 Hz oscilloscope refresh cadence for live streaming frames.
 const STREAM_UI_UPDATE_INTERVAL: Duration = Duration::from_millis(7);
 /// Periodic telemetry refresh while streaming is idle so bandwidth decays smoothly to 0%.
@@ -68,8 +67,8 @@ impl DebuggerTransportMode {
             Self::Jtag { tck_hz, .. } => f64::from(tck_hz.max(MIN_JTAG_TCK_HZ)),
             Self::Spi => SPI_CLOCK_HZ,
         };
-        let wire_bytes_per_burst = (1 + STREAM_POLL_FRAMES * MICRO_FRAME_BYTES) as f64;
-        let payload_bytes_per_burst = (STREAM_POLL_FRAMES * SLOTS_PER_FRAME * 4) as f64;
+        let wire_bytes_per_burst = (1 + MAX_JTAG_BURST_FRAMES * MICRO_FRAME_BYTES) as f64;
+        let payload_bytes_per_burst = (MAX_JTAG_BURST_FRAMES * SLOTS_PER_FRAME * 4) as f64;
         (clock_hz / 8.0) * (payload_bytes_per_burst / wire_bytes_per_burst)
     }
 }
@@ -93,10 +92,10 @@ pub(crate) struct StreamTelemetry {
     /// Latched indicator that the FPGA FIFO reported an overflow (`MicroFrame.flags[3]`) or
     /// dropped cycles at any point during this session.
     pub(crate) overflow_seen: bool,
-    /// Active drop indicator held briefly after an overflow rising edge or `REG_DROPPED_TOTAL` increment.
+    /// Active drop indicator held briefly after an overflow rising edge or drop counter increment.
     pub(crate) dropping_now: bool,
-    /// Exact dropped cycle count from `REG_DROPPED_TOTAL` (polled at low rate after overflow and on stop).
-    pub(crate) dropped_cycles: u32,
+    /// Exact dropped cycle count from resolved gap records / `REG_DROPPED_TOTAL`.
+    pub(crate) dropped_cycles: u64,
     /// Number of micro-frame sequence discontinuities detected within bursts (wire/framing integrity).
     pub(crate) seq_gaps: u32,
     /// True while actively streaming from the hardware core.
@@ -162,7 +161,7 @@ pub(crate) struct StreamBandwidthTracker {
     total_words: u64,
     overflow_seen: bool,
     last_drop_event_at: Option<Instant>,
-    last_dropped_cycles: u32,
+    last_dropped_cycles: u64,
     total_seq_gaps: u32,
 }
 
@@ -239,7 +238,7 @@ impl StreamBandwidthTracker {
         &mut self,
         now: Instant,
         streaming: bool,
-        dropped_cycles: u32,
+        dropped_cycles: u64,
         just_overflowed: bool,
     ) -> StreamTelemetry {
         self.prune(now);
@@ -307,7 +306,7 @@ impl StreamBandwidthTracker {
         }
 
         // MicroFrame.flags[3] (`overflow_reg`) is sticky until re-arm, so drive `dropping_now`
-        // strictly from recent drop events (initial rising edge or `REG_DROPPED_TOTAL` growth)
+        // strictly from recent drop events (initial rising edge or drop count growth)
         // held for `DROP_HOLD_DURATION` rather than latching forever.
         let dropping_now = streaming
             && self
@@ -338,7 +337,6 @@ pub(crate) struct ArmCaptureRequest {
     pub(crate) holdoff_count: u16,
     pub(crate) decim_div: u32,
     pub(crate) rle_enabled: bool,
-    pub(crate) delta_enabled: bool,
     pub(crate) stream_mode: bool,
     pub(crate) signal_specs: Vec<HardwareSignalSpec>,
     pub(crate) clock_period_ps: u64,
@@ -352,7 +350,7 @@ pub(crate) struct StreamingFrame {
     pub(crate) waveform: Arc<LoadedWaveform>,
     pub(crate) cycle_mode: bool,
     pub(crate) captured_samples: u64,
-    pub(crate) dropped_cycles: u32,
+    pub(crate) dropped_cycles: u64,
     pub(crate) telemetry: Option<StreamTelemetry>,
     pub(crate) streaming_update: bool,
 }
@@ -517,14 +515,38 @@ pub(crate) fn build_waveform_from_decoded(
     let trigger_cycle = capture
         .trigger_index
         .and_then(|idx| capture.samples.get(idx).map(|s| s.cycle));
+    let first_cycle = capture.samples.iter().map(|s| s.cycle).min().unwrap_or(0);
+    let exact_gaps: Vec<OverflowGap> = capture
+        .overflow_gaps
+        .iter()
+        .filter_map(|g| {
+            let start_ps = g
+                .start_cycle
+                .saturating_sub(first_cycle)
+                .saturating_mul(period);
+            let end_ps = g
+                .end_cycle
+                .saturating_sub(first_cycle)
+                .saturating_mul(period);
+            (end_ps > start_ps).then_some(OverflowGap {
+                start_time_ps: start_ps,
+                end_time_ps: end_ps,
+                dropped_cycles: g.dropped_cycles,
+            })
+        })
+        .collect();
+    let has_exact_gaps = !exact_gaps.is_empty();
     let mut wave = LoadedWaveform::from_hardware_capture(
         specs,
         &sample_slices,
         period,
         trigger_cycle,
-        Vec::new(),
+        exact_gaps,
     );
-    wave.overflow_gaps = hardware_overflow_gap(wave.end_time_ps, period, capture.dropped_cycles);
+    if !has_exact_gaps && capture.dropped_cycles > 0 {
+        wave.overflow_gaps =
+            hardware_overflow_gap(wave.end_time_ps, period, capture.dropped_cycles);
+    }
     Arc::new(wave)
 }
 
@@ -598,6 +620,9 @@ struct ActiveCapture {
     stream_decoder: Option<StreamingCaptureDecoder>,
     waveform_builder: Option<StreamingWaveformBuilder>,
     pending_delta: Vec<DecodedSample>,
+    pending_gaps: Vec<DecodedOverflowGap>,
+    resolved_gaps: Vec<DecodedOverflowGap>,
+    saw_exact_gap: bool,
     bandwidth: StreamBandwidthTracker,
     last_emit: Instant,
     last_telemetry_emit: Instant,
@@ -606,7 +631,8 @@ struct ActiveCapture {
     emitted_any: bool,
     dirty: bool,
     overflow_seen: bool,
-    dropped_cycles: u32,
+    dropped_cycles: u64,
+    last_checkpoint_poll_cycles: u64,
 }
 
 impl ActiveCapture {
@@ -617,18 +643,54 @@ impl ActiveCapture {
             return;
         };
         self.pending_delta.clear();
+        self.pending_gaps.clear();
         let latest_cycle = decoder.drain_incremental(&mut self.pending_delta);
-        for sample in &self.pending_delta {
-            builder.push_sample(sample.cycle, &sample.words);
+        decoder.drain_incremental_gaps(&mut self.pending_gaps);
+
+        // Interleave newly decoded samples and resolved overflow gaps in chronological
+        // cycle order so unknown (`X`) spans are written before resumed samples.
+        let mut si = 0usize;
+        let mut gi = 0usize;
+        while si < self.pending_delta.len() || gi < self.pending_gaps.len() {
+            let take_sample = match (self.pending_delta.get(si), self.pending_gaps.get(gi)) {
+                (Some(s), Some(g)) => s.cycle < g.start_cycle,
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_sample {
+                let sample = &self.pending_delta[si];
+                builder.push_sample(sample.cycle, &sample.words);
+                si += 1;
+            } else {
+                let gap = self.pending_gaps[gi];
+                if gap.end_cycle > gap.start_cycle {
+                    self.saw_exact_gap = true;
+                }
+                builder.push_unknown_gap(gap.start_cycle, gap.end_cycle);
+                if let Some(last) = self.resolved_gaps.last_mut()
+                    && last.end_cycle == gap.start_cycle
+                {
+                    last.end_cycle = gap.end_cycle;
+                    last.dropped_cycles = last.dropped_cycles.saturating_add(gap.dropped_cycles);
+                } else {
+                    self.resolved_gaps.push(gap);
+                }
+                gi += 1;
+            }
         }
         if let Some(end_c) = latest_cycle {
             builder.advance_to_cycle(end_c);
+        }
+        let resolved_total = decoder.resolved_dropped_cycles();
+        if resolved_total > self.dropped_cycles {
+            self.dropped_cycles = resolved_total;
         }
     }
 
     fn build_streaming_snapshot(
         &mut self,
-        dropped_cycles: u32,
+        dropped_cycles: u64,
     ) -> Option<(Arc<LoadedWaveform>, u64)> {
         let (Some(decoder), Some(builder)) =
             (self.stream_decoder.as_ref(), self.waveform_builder.as_mut())
@@ -644,11 +706,33 @@ impl ActiveCapture {
             .map(|s| (s.cycle, s.words.as_slice()))
             .collect();
         let period = self.req.clock_period_ps.max(1);
-        let mut wave = builder.snapshot(&partial_slices, partial_end, Vec::new());
+        let origin = builder.origin_cycle().unwrap_or(0);
+        let exact_gaps: Vec<OverflowGap> = self
+            .resolved_gaps
+            .iter()
+            .filter_map(|g| {
+                let start_ps = g.start_cycle.saturating_sub(origin).saturating_mul(period);
+                let end_ps = g.end_cycle.saturating_sub(origin).saturating_mul(period);
+                (end_ps > start_ps).then_some(OverflowGap {
+                    start_time_ps: start_ps,
+                    end_time_ps: end_ps,
+                    dropped_cycles: g.dropped_cycles,
+                })
+            })
+            .collect();
+        let has_exact_gaps = !exact_gaps.is_empty();
+        let mut wave = builder.snapshot(&partial_slices, partial_end, exact_gaps);
         if wave.groups.is_empty() {
             return None;
         }
-        wave.overflow_gaps = hardware_overflow_gap(wave.end_time_ps, period, dropped_cycles);
+        if wave.start_time_ps > 0 && !self.resolved_gaps.is_empty() {
+            let min_retained_cycle = origin.saturating_add(wave.start_time_ps / period);
+            self.resolved_gaps
+                .retain(|g| g.end_cycle > min_retained_cycle);
+        }
+        if !self.saw_exact_gap && !has_exact_gaps && dropped_cycles > 0 {
+            wave.overflow_gaps = hardware_overflow_gap(wave.end_time_ps, period, dropped_cycles);
+        }
         let captured_samples = builder
             .cycle_span()
             .max(wave.duration_ps().div_ceil(period));
@@ -678,16 +762,14 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
         while let Ok(cmd) = commands.try_recv() {
             handled_command = true;
             match cmd {
-                DebuggerCommand::ArmCapture(req) => {
+                DebuggerCommand::ArmCapture(mut req) => {
                     frame_slot.clear();
+                    req.stream_mode &= info.has_streaming();
                     let signal_specs = resolve_signal_specs(&info, &req);
                     let (stream_decoder, waveform_builder) = if req.stream_mode {
-                        let use_rle = req.rle_enabled
-                            && (info.has_cap(CAP_WORD_RLE) || info.has_cap(CAP_BITSTREAM_RLE));
                         match StreamingCaptureDecoder::new(
                             &info,
                             &req.enable_mask,
-                            use_rle,
                             DEFAULT_MAX_SPARSE_TRANSITIONS,
                         ) {
                             Ok(dec) => {
@@ -727,6 +809,9 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                             stream_decoder,
                             waveform_builder,
                             pending_delta: Vec::with_capacity(1024),
+                            pending_gaps: Vec::with_capacity(16),
+                            resolved_gaps: Vec::new(),
+                            saw_exact_gap: false,
                             bandwidth,
                             last_emit: now,
                             last_telemetry_emit: now,
@@ -736,6 +821,7 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                             dirty: false,
                             overflow_seen: false,
                             dropped_cycles: 0,
+                            last_checkpoint_poll_cycles: 0,
                         });
                     }
                 }
@@ -763,6 +849,23 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                             && cap.req.stream_mode
                         {
                             let now = Instant::now();
+                            if (cap.overflow_seen
+                                || pre_stop_status.as_ref().is_some_and(|s| s.overflow_seen))
+                                && let Some(decoder) = cap.stream_decoder.as_mut()
+                            {
+                                match client.drain_gap_events() {
+                                    Ok((records, _)) => {
+                                        if !records.is_empty() {
+                                            decoder.push_gap_events(&records);
+                                            cap.dirty = true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        let _ = events
+                                            .send_blocking(DebuggerEvent::Error(err.to_string()));
+                                    }
+                                }
+                            }
                             cap.drain_decoder_into_builder();
                             let committed_cycles = cap
                                 .stream_decoder
@@ -778,15 +881,14 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                                     final_status.dropped_cycles.max(pre.dropped_cycles);
                                 final_status.overflow_seen |= pre.overflow_seen;
                             }
+                            let total_dropped = cap
+                                .dropped_cycles
+                                .max(u64::from(final_status.dropped_cycles));
                             final_status.dropped_cycles =
-                                final_status.dropped_cycles.max(cap.dropped_cycles);
-                            final_status.overflow_seen |= cap.overflow_seen;
-                            let telemetry = cap.bandwidth.snapshot(
-                                now,
-                                false,
-                                final_status.dropped_cycles,
-                                false,
-                            );
+                                total_dropped.min(u64::from(u32::MAX)) as u32;
+                            final_status.overflow_seen |= cap.overflow_seen || total_dropped > 0;
+                            let telemetry =
+                                cap.bandwidth.snapshot(now, false, total_dropped, false);
 
                             let has_data = cap
                                 .stream_decoder
@@ -797,12 +899,10 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                                     .as_ref()
                                     .is_some_and(StreamingWaveformBuilder::has_samples);
 
-                            if (cap.dirty
-                                || discarded_frame.is_some()
-                                || final_status.dropped_cycles > 0)
+                            if (cap.dirty || discarded_frame.is_some() || total_dropped > 0)
                                 && has_data
                                 && let Some((waveform, captured_samples)) =
-                                    cap.build_streaming_snapshot(final_status.dropped_cycles)
+                                    cap.build_streaming_snapshot(total_dropped)
                             {
                                 let _ = events.send_blocking(DebuggerEvent::CaptureReady(
                                     StreamingFrame {
@@ -810,7 +910,7 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                                         waveform,
                                         cycle_mode: cap.req.cycle_mode,
                                         captured_samples,
-                                        dropped_cycles: final_status.dropped_cycles,
+                                        dropped_cycles: total_dropped,
                                         telemetry: Some(telemetry),
                                         streaming_update: cap.emitted_any
                                             && discarded_frame
@@ -835,26 +935,66 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
         if let Some(cap) = active.as_mut() {
             if cap.req.stream_mode {
                 let poll_start = Instant::now();
-                match client.poll_stream_burst(STREAM_POLL_FRAMES) {
+                match client.poll_stream_burst(STREAM_POLL_WORDS) {
                     Ok(burst) => {
                         let now = Instant::now();
                         let word_count = burst.words.len();
                         let continuous_poll = word_count >= SLOTS_PER_FRAME;
                         let live_state = CaptureState::from(burst.last_flags & 0x07);
+                        let first_overflow = burst.any_overflow && !cap.overflow_seen;
                         cap.overflow_seen |= burst.any_overflow;
                         let just_overflowed =
                             cap.bandwidth
                                 .record_burst(&burst, poll_start, now, continuous_poll);
+
+                        // Drain hardware overflow gap records strictly BEFORE feeding newly
+                        // received words so post-gap samples land at exact wall-clock cycles.
+                        let mut gap_drain_err: Option<String> = None;
+                        let mut drained_gap_records = false;
+                        if let Some(decoder) = cap.stream_decoder.as_mut() {
+                            let checkpoint_due = decoder
+                                .committed_cycles()
+                                .saturating_sub(cap.last_checkpoint_poll_cycles)
+                                >= 2_000_000_000;
+                            if (cap.overflow_seen && word_count > 0)
+                                || first_overflow
+                                || checkpoint_due
+                            {
+                                match client.drain_gap_events() {
+                                    Ok((records, _)) => {
+                                        if checkpoint_due {
+                                            cap.last_checkpoint_poll_cycles =
+                                                decoder.committed_cycles();
+                                        }
+                                        if !records.is_empty() {
+                                            decoder.push_gap_events(&records);
+                                            drained_gap_records = true;
+                                            cap.dirty = true;
+                                        }
+                                    }
+                                    Err(err) => {
+                                        gap_drain_err = Some(err.to_string());
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(err) = gap_drain_err {
+                            let _ = events.send_blocking(DebuggerEvent::Error(err));
+                            active = None;
+                            continue;
+                        }
 
                         if cap.overflow_seen
                             && (just_overflowed
                                 || cap.last_dropped_poll.elapsed() >= DROPPED_CYCLES_POLL_INTERVAL)
                         {
                             if let Ok(dropped) = client.read_dropped_cycles() {
-                                if dropped > cap.dropped_cycles {
+                                let dropped_u64 = u64::from(dropped);
+                                if dropped_u64 > cap.dropped_cycles {
                                     cap.dirty = true;
                                 }
-                                cap.dropped_cycles = cap.dropped_cycles.max(dropped);
+                                cap.dropped_cycles = cap.dropped_cycles.max(dropped_u64);
                             }
                             cap.last_dropped_poll = now;
                         }
@@ -863,8 +1003,10 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                             && let Some(decoder) = cap.stream_decoder.as_mut()
                         {
                             decoder.push_words(&burst.words);
-                            cap.drain_decoder_into_builder();
                             cap.dirty = true;
+                        }
+                        if word_count > 0 || drained_gap_records {
+                            cap.drain_decoder_into_builder();
                         }
 
                         let has_samples = cap
@@ -902,7 +1044,7 @@ pub(crate) fn run_client_loop<T: DebugTransport>(
                                 },
                                 cap.overflow_seen,
                                 committed_cycles,
-                                cap.dropped_cycles,
+                                cap.dropped_cycles.min(u64::from(u32::MAX)) as u32,
                             );
                             if let Some((waveform, captured_samples)) =
                                 cap.build_streaming_snapshot(cap.dropped_cycles)
@@ -1034,64 +1176,30 @@ fn program_and_arm<T: DebugTransport>(
     req: &ArmCaptureRequest,
 ) -> Result<(), String> {
     let probe_w = usize::from(info.probe_width).max(1);
+    let trig_w = usize::from(info.trigger_width);
     let mut rules = req.trigger_rules.clone();
-    rules.resize(probe_w, TriggerRule::DontCare);
+    rules.resize(trig_w, TriggerRule::DontCare);
     let mut mask = req.enable_mask.clone();
     mask.resize(probe_w, false);
 
-    let use_rle =
-        req.rle_enabled && (info.has_cap(CAP_WORD_RLE) || info.has_cap(CAP_BITSTREAM_RLE));
-
-    if info.profile == DebugProfile::Full || info.has_cap(CAP_BIT_EXACT) {
-        let capture_w = usize::from(info.capture_width).max(1);
-        let term1 = vec![TriggerRule::DontCare; probe_w];
-        let qual = vec![TriggerRule::DontCare; probe_w];
-        let combine_mode = 0u8;
-        client
-            .configure_full_capture(
-                &rules,
-                &term1,
-                &qual,
-                &mask,
-                capture_w,
-                combine_mode,
-                req.delta_enabled && use_rle,
-                req.post_trigger_words,
-                req.holdoff_count,
-                req.decim_div,
-            )
-            .map_err(|e| e.to_string())?;
-        client
-            .arm_with_options(req.stream_mode, use_rle, !use_rle)
-            .map_err(|e| e.to_string())
-    } else if info.profile == DebugProfile::Balanced
-        || (info.has_cap(CAP_COMPACTOR) && info.has_cap(CAP_POW2_PACK))
-    {
-        client
-            .configure_balanced_capture(
-                &rules,
-                &mask,
-                req.post_trigger_words,
-                req.holdoff_count,
-                req.decim_div,
-            )
-            .map_err(|e| e.to_string())?;
-        client
-            .arm_with_options(req.stream_mode, use_rle, false)
-            .map_err(|e| e.to_string())
+    let holdoff = if info.has_holdoff() && info.trigger_width > 0 {
+        req.holdoff_count
     } else {
-        client
-            .configure_basic_capture(
-                &rules,
-                req.post_trigger_words,
-                req.holdoff_count,
-                req.decim_div,
-            )
-            .map_err(|e| e.to_string())?;
-        client
-            .arm_with_options(req.stream_mode, false, false)
-            .map_err(|e| e.to_string())
-    }
+        0
+    };
+    let decim = if info.has_decimation() {
+        req.decim_div
+    } else {
+        0
+    };
+    client
+        .configure_capture(info, &rules, &mask, req.post_trigger_words, holdoff, decim)
+        .map_err(|e| e.to_string())?;
+    let use_rle = req.rle_enabled && info.has_rle();
+    let stream_mode = req.stream_mode && info.has_streaming();
+    client
+        .arm_with_options(stream_mode, use_rle)
+        .map_err(|e| e.to_string())
 }
 
 fn decode_capture(
@@ -1103,47 +1211,7 @@ fn decode_capture(
     let probe_w = usize::from(info.probe_width).max(1);
     let mut mask = req.enable_mask.clone();
     mask.resize(probe_w, false);
-
-    let use_rle =
-        req.rle_enabled && (info.has_cap(CAP_WORD_RLE) || info.has_cap(CAP_BITSTREAM_RLE));
-
-    if info.profile == DebugProfile::Full || info.has_cap(CAP_BIT_EXACT) {
-        if use_rle && info.page_words > 0 {
-            decode_full_paged_bitstream_sparse(
-                probe_w,
-                usize::from(info.ram_width),
-                usize::from(info.page_words),
-                &mask,
-                raw_words,
-                status,
-            )
-            .map_err(|e| e.to_string())
-        } else {
-            let entries = if req.stream_mode {
-                (raw_words.len() * 32) / usize::from(info.ram_width).max(1)
-            } else if status.wrapped {
-                usize::from(info.ram_depth)
-            } else {
-                usize::from(status.write_ptr)
-            };
-            let ram_w = usize::from(info.ram_width).max(1);
-            let total_valid_bits = if entries == 0 {
-                0
-            } else if !req.stream_mode && status.last_fill > 0 {
-                ((entries - 1) * ram_w + usize::from(status.last_fill)).min(raw_words.len() * 32)
-            } else {
-                (entries * ram_w).min(raw_words.len() * 32)
-            };
-            decode_full_raw_bitstream_sparse(probe_w, &mask, total_valid_bits, raw_words, status)
-                .map_err(|e| e.to_string())
-        }
-    } else if info.profile == DebugProfile::Balanced
-        || (info.has_cap(CAP_COMPACTOR) && info.has_cap(CAP_POW2_PACK))
-    {
-        decode_balanced_stream_sparse(probe_w, &mask, raw_words, status).map_err(|e| e.to_string())
-    } else {
-        decode_simple_raw_sparse(probe_w, raw_words, status).map_err(|e| e.to_string())
-    }
+    decode_capture_sparse(info, &mask, raw_words, status).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1159,48 +1227,61 @@ mod tests {
     };
 
     use alchitry_interface::debugger::{
-        CAP_COMPACTOR, CAP_POW2_PACK, CAP_STREAMING, CAP_WORD_RLE, DEFAULT_DEBUG_TCK_HZ,
-        DebugClient, DebugTransport, MAGIC_VER, MicroFrame, PROFILE_BALANCED, PROFILE_SIMPLE,
-        REG_CAPS, REG_CTRL, REG_DROPPED_TOTAL, REG_GEOMETRY, REG_MAGIC_VER, REG_RAM_INFO,
-        REG_SAMPLE_CNT_HI, REG_SAMPLE_CNT_LO, REG_STATUS, SLOTS_PER_FRAME, StreamBurst,
-        TriggerRule,
+        CAP_FLEX_POW2, CAP_INLINE_TRIG, CAP_PRETRIGGER, CAP_RLE_WORD, CAP_STREAMING,
+        DEFAULT_DEBUG_TCK_HZ, DebugClient, DebugTransport, MAGIC_VER, REG_CAPS, REG_CTRL,
+        REG_DECIM_CFG, REG_DROPPED_TOTAL, REG_GAP_DELTA, REG_GAP_INFO, REG_GAP_LEN, REG_GEOMETRY,
+        REG_MAGIC_VER, REG_RAM_INFO, REG_SAMPLE_CNT_HI, REG_SAMPLE_CNT_LO, REG_STATUS,
+        REG_TRIG_CFG, RawGapRecord, StreamBurst, TriggerRule,
     };
-    use alchitry_waveform::{BitState, HardwareSignalSpec, SignalValueKind, ValueRadix};
+    use alchitry_waveform::{
+        BitState, HardwareSignalSpec, OverflowGap, SignalValueKind, ValueRadix,
+    };
 
     use super::{
         ArmCaptureRequest, DROP_HOLD_DURATION, DebuggerCommand, DebuggerEvent,
         DebuggerTransportMode, StreamBandwidthTracker, StreamingFrameSlot, format_bandwidth_bps,
-        run_client_loop, run_worker_guarded,
+        program_and_arm, run_client_loop, run_worker_guarded,
     };
 
     struct MockStreamingTransport {
-        profile: u8,
-        caps: u32,
         running: bool,
         stream_words: VecDeque<u32>,
+        gap_records: VecDeque<RawGapRecord>,
         total_cycles: u64,
         dropped_total: u32,
         frame_flags: u8,
         reg_reads_while_streaming: usize,
+        fail_gap_reads: bool,
+        probe_width: u16,
+        capture_width: u16,
+        trigger_width: u16,
+        caps: u32,
+        reg_writes: Vec<(u8, u32)>,
+        cfg_shifts: Vec<Vec<u8>>,
     }
 
     impl MockStreamingTransport {
         fn new(words: Vec<u32>, total_cycles: u64) -> Self {
             Self {
-                profile: PROFILE_BALANCED,
-                caps: CAP_COMPACTOR | CAP_POW2_PACK | CAP_WORD_RLE | CAP_STREAMING,
                 running: false,
                 stream_words: words.into(),
+                gap_records: VecDeque::new(),
                 total_cycles,
                 dropped_total: 0,
                 frame_flags: 4, // CaptureState::Streaming, overflow=0
                 reg_reads_while_streaming: 0,
+                fail_gap_reads: false,
+                probe_width: 16,
+                capture_width: 16,
+                trigger_width: 16,
+                caps: CAP_FLEX_POW2 | CAP_RLE_WORD | CAP_INLINE_TRIG | CAP_STREAMING,
+                reg_writes: Vec::new(),
+                cfg_shifts: Vec::new(),
             }
         }
 
         fn simple(words: Vec<u32>, total_cycles: u64) -> Self {
             Self {
-                profile: PROFILE_SIMPLE,
                 caps: CAP_STREAMING,
                 ..Self::new(words, total_cycles)
             }
@@ -1218,9 +1299,18 @@ mod tests {
             if self.running {
                 self.reg_reads_while_streaming += 1;
             }
+            if self.fail_gap_reads && matches!(addr, REG_GAP_INFO | REG_GAP_DELTA | REG_GAP_LEN) {
+                return Err(alchitry_interface::InterfaceError::Io(
+                    std::io::Error::other("simulated gap read error"),
+                ));
+            }
             let val = match addr {
                 REG_MAGIC_VER => MAGIC_VER,
-                REG_GEOMETRY => (u32::from(self.profile) << 24) | (16 << 12) | 16,
+                REG_GEOMETRY => {
+                    (u32::from(self.trigger_width) << 20)
+                        | (u32::from(self.probe_width) << 10)
+                        | u32::from(self.capture_width)
+                }
                 REG_RAM_INFO => (24 << 24) | (256 << 8),
                 REG_CAPS => self.caps,
                 REG_STATUS => {
@@ -1233,11 +1323,19 @@ mod tests {
                 REG_SAMPLE_CNT_LO => self.total_cycles as u32,
                 REG_SAMPLE_CNT_HI => (self.total_cycles >> 32) as u32,
                 REG_DROPPED_TOTAL => self.dropped_total,
+                REG_GAP_INFO => {
+                    let count = self.gap_records.len() as u32;
+                    let valid = if count > 0 { 1u32 << 16 } else { 0 };
+                    count | valid
+                }
+                REG_GAP_DELTA => self.gap_records.front().map_or(0, |r| r.accepted_delta),
+                REG_GAP_LEN => self.gap_records.pop_front().map_or(0, |r| r.dropped_cycles),
                 _ => 0,
             };
             Ok(val)
         }
         fn write_reg(&mut self, addr: u8, value: u32) -> alchitry_interface::Result<()> {
+            self.reg_writes.push((addr, value));
             if addr == REG_CTRL {
                 if (value & 0x04) != 0 {
                     self.running = false;
@@ -1247,41 +1345,30 @@ mod tests {
             }
             Ok(())
         }
-        fn shift_config(&mut self, _bytes: &[u8]) -> alchitry_interface::Result<()> {
+        fn shift_config(&mut self, bytes: &[u8]) -> alchitry_interface::Result<()> {
+            self.cfg_shifts.push(bytes.to_vec());
             Ok(())
         }
-        fn read_stream_frames(
+        fn read_stream_words(
             &mut self,
-            frame_count: usize,
-        ) -> alchitry_interface::Result<Vec<MicroFrame>> {
-            let mut frames = Vec::new();
-            for seq in 0..frame_count {
-                let mut words = Vec::new();
-                let mut mask = 0u16;
-                for slot in 0..SLOTS_PER_FRAME {
-                    if let Some(w) = self.stream_words.pop_front() {
-                        words.push(w);
-                        mask |= 1u16 << slot;
-                    }
-                }
-                if !words.is_empty() {
-                    frames.push(MicroFrame {
-                        words,
-                        valid_mask: mask,
-                        flags: self.frame_flags,
-                        seq: (seq as u8) & 0x0F,
-                    });
+            max_words: usize,
+        ) -> alchitry_interface::Result<(Vec<u32>, u8)> {
+            let mut words = Vec::with_capacity(max_words.min(self.stream_words.len()));
+            for _ in 0..max_words {
+                if let Some(w) = self.stream_words.pop_front() {
+                    words.push(w);
+                } else {
+                    break;
                 }
             }
-            Ok(frames)
+            Ok((words, self.frame_flags))
         }
     }
 
     #[test]
     fn streaming_worker_builds_waveform_off_thread_with_rle_and_overflow_telemetry() {
         // 1 initial word + 124,999,999 repeated packed words (8 lanes/word = 1,000,000,000 cycles = 10s @ 100 MHz).
-        let mut words = vec![0x0000_FFFF];
-        words.push(0x8000_0000 | 124_999_999);
+        let words = vec![0x0000_FFFF, 0x8000_0000 | 124_999_999];
         let mut transport = MockStreamingTransport::new(words, 1_000_000_000);
         // Bit 3 = overflow_seen, bits 2:0 = 4 (Streaming).
         transport.frame_flags = 0x08 | 0x04;
@@ -1328,7 +1415,6 @@ mod tests {
                 holdoff_count: 0,
                 decim_div: 0,
                 rle_enabled: true,
-                delta_enabled: false,
                 stream_mode: true,
                 signal_specs: vec![
                     HardwareSignalSpec {
@@ -1373,7 +1459,7 @@ mod tests {
             frame.status.overflow_seen && telem.overflow_seen,
             "overflow flag must propagate from micro-frame flags into status and telemetry"
         );
-        // B16: exact REG_DROPPED_TOTAL is polled on overflow edge and reported live mid-stream.
+        // Exact REG_DROPPED_TOTAL is polled on overflow edge and reported live mid-stream.
         assert_eq!(frame.dropped_cycles, 42);
         assert_eq!(frame.status.dropped_cycles, 42);
         assert_eq!(telem.dropped_cycles, 42);
@@ -1422,13 +1508,215 @@ mod tests {
         let reg_reads = handle.join().unwrap();
         assert!(
             reg_reads <= 14,
-            "live streaming should only issue low-rate REG_DROPPED_TOTAL reads after overflow (got {reg_reads} reg reads)"
+            "live streaming should only issue low-rate gap/dropped reads after overflow (got {reg_reads} reg reads)"
         );
     }
 
     #[test]
+    fn streaming_worker_drains_gap_queue_and_aligns_resumed_samples() {
+        // 8 lanes/word (k=2 into CW=16):
+        //   Word 0 = 0xFFFF (8 samples of 0b11 at cycles 0..7)
+        //   Gap at decoded sample 8: 250 dropped cycles -> [8..258)
+        //   Word 1 = 0x0000 (8 samples of 0b00 at cycles 258..265)
+        let mut transport = MockStreamingTransport::new(vec![0x0000_FFFF, 0x0000_0000], 266);
+        transport.frame_flags = 0x08 | 0x04;
+        transport.gap_records.push_back(RawGapRecord {
+            accepted_delta: 8,
+            dropped_cycles: 250,
+        });
+        let mut client = DebugClient::new(transport);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let frame_slot = Arc::new(StreamingFrameSlot::default());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (evt_tx, evt_rx) = async_channel::unbounded();
+
+        let worker_stop = stop.clone();
+        let worker_slot = frame_slot.clone();
+        let handle = thread::spawn(move || {
+            run_client_loop(
+                &mut client,
+                1_750_000.0,
+                &worker_stop,
+                &worker_slot,
+                &cmd_rx,
+                &evt_tx,
+            )
+            .unwrap();
+        });
+
+        assert!(matches!(
+            evt_rx.recv_blocking().expect("Connected"),
+            DebuggerEvent::Connected { .. }
+        ));
+
+        let mut mask = vec![false; 16];
+        mask[0] = true;
+        mask[1] = true;
+        cmd_tx
+            .send_blocking(DebuggerCommand::ArmCapture(ArmCaptureRequest {
+                enable_mask: mask,
+                trigger_rules: vec![TriggerRule::DontCare; 16],
+                post_trigger_words: 128,
+                holdoff_count: 0,
+                decim_div: 0,
+                rle_enabled: true,
+                stream_mode: true,
+                signal_specs: vec![
+                    HardwareSignalSpec {
+                        name: "a".to_owned(),
+                        full_path: "top.a".to_owned(),
+                        lsb: 0,
+                        width: 1,
+                        signed: false,
+                        default_radix: ValueRadix::Binary,
+                    },
+                    HardwareSignalSpec {
+                        name: "b".to_owned(),
+                        full_path: "top.b".to_owned(),
+                        lsb: 1,
+                        width: 1,
+                        signed: false,
+                        default_radix: ValueRadix::Binary,
+                    },
+                ],
+                clock_period_ps: 10_000,
+                cycle_mode: false,
+            }))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_frame = None;
+        while Instant::now() < deadline {
+            if let Ok(ev) = evt_rx.try_recv() {
+                if matches!(ev, DebuggerEvent::StreamFrameReady)
+                    && let Some(frame) = frame_slot.take()
+                {
+                    got_frame = Some(frame);
+                    break;
+                }
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        let frame = got_frame.expect("expected streaming frame with aligned gap");
+        assert_eq!(
+            frame.waveform.overflow_gaps,
+            vec![OverflowGap {
+                start_time_ps: 80_000,
+                end_time_ps: 2_580_000,
+                dropped_cycles: 250,
+            }]
+        );
+        assert_eq!(frame.dropped_cycles, 250);
+        assert_eq!(frame.captured_samples, 266);
+        assert_eq!(frame.waveform.end_time_ps, 2_660_000);
+        let sig_a = &frame.waveform.groups[0].signals[0];
+        assert_eq!(sig_a.value_at(0), Some(SignalValueKind::Bit(BitState::One)));
+        assert_eq!(
+            sig_a.value_at(80_000),
+            Some(SignalValueKind::Bit(BitState::X))
+        );
+        assert_eq!(
+            sig_a.value_at(2_570_000),
+            Some(SignalValueKind::Bit(BitState::X))
+        );
+        assert_eq!(
+            sig_a.value_at(2_580_000),
+            Some(SignalValueKind::Bit(BitState::Zero))
+        );
+
+        cmd_tx.send_blocking(DebuggerCommand::Stop).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn streaming_worker_aborts_and_emits_error_when_gap_drain_fails() {
+        let mut transport = MockStreamingTransport::new(vec![0x0000_FFFF, 0x0000_0000], 266);
+        transport.frame_flags = 0x08 | 0x04;
+        transport.fail_gap_reads = true;
+        let mut client = DebugClient::new(transport);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let frame_slot = Arc::new(StreamingFrameSlot::default());
+        let (cmd_tx, cmd_rx) = async_channel::unbounded();
+        let (evt_tx, evt_rx) = async_channel::unbounded();
+
+        let worker_stop = stop.clone();
+        let worker_slot = frame_slot.clone();
+        let handle = thread::spawn(move || {
+            run_client_loop(
+                &mut client,
+                1_750_000.0,
+                &worker_stop,
+                &worker_slot,
+                &cmd_rx,
+                &evt_tx,
+            )
+            .unwrap();
+        });
+
+        assert!(matches!(
+            evt_rx.recv_blocking().expect("Connected"),
+            DebuggerEvent::Connected { .. }
+        ));
+
+        let mut mask = vec![false; 16];
+        mask[0] = true;
+        mask[1] = true;
+        cmd_tx
+            .send_blocking(DebuggerCommand::ArmCapture(ArmCaptureRequest {
+                enable_mask: mask,
+                trigger_rules: vec![TriggerRule::DontCare; 16],
+                post_trigger_words: 128,
+                holdoff_count: 0,
+                decim_div: 0,
+                rle_enabled: true,
+                stream_mode: true,
+                signal_specs: Vec::new(),
+                clock_period_ps: 10_000,
+                cycle_mode: false,
+            }))
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut got_error = None;
+        let mut got_capture = false;
+        while Instant::now() < deadline {
+            if let Ok(ev) = evt_rx.try_recv() {
+                match ev {
+                    DebuggerEvent::Error(msg) => {
+                        got_error = Some(msg);
+                        break;
+                    }
+                    DebuggerEvent::StreamFrameReady | DebuggerEvent::CaptureReady(_) => {
+                        got_capture = true;
+                    }
+                    _ => {}
+                }
+            } else {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert!(
+            !got_capture && !frame_slot.is_pending(),
+            "worker must not emit misaligned streaming frame when gap drain fails"
+        );
+        let err = got_error.expect("expected DebuggerEvent::Error on gap drain failure");
+        assert!(
+            err.contains("simulated gap read error"),
+            "unexpected error message: {err}"
+        );
+
+        stop.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn stop_emits_idle_status_when_partial_stream_snapshot_is_empty() {
-        // Balanced stream containing only an orphan RLE_LONG (no DATA word yet -> empty snapshot).
+        // Word-RLE stream containing only an orphan RLE_LONG (no DATA word yet -> empty snapshot).
         let transport = MockStreamingTransport::new(vec![0x8000_0010], 0);
         let mut client = DebugClient::new(transport);
 
@@ -1464,7 +1752,6 @@ mod tests {
                 holdoff_count: 0,
                 decim_div: 0,
                 rle_enabled: true,
-                delta_enabled: false,
                 stream_mode: true,
                 signal_specs: Vec::new(),
                 clock_period_ps: 10_000,
@@ -1513,7 +1800,7 @@ mod tests {
         let mut tracker = StreamBandwidthTracker::new(theoretical, t0);
 
         // Simulate 100 ms of 50% full bursts (each 2.5 ms, 472/945 valid slots).
-        // B20: verify burst start-to-end windowing avoids fencepost rate bias.
+        // Verify burst start-to-end windowing avoids fencepost rate bias.
         let mut now = t0;
         let burst_dt = Duration::from_micros(2_500);
         for _ in 0..40 {
@@ -1544,7 +1831,7 @@ mod tests {
         assert!(!mid.has_drops());
         assert!(!mid.has_link_errors());
 
-        // B17: intra-burst sequence gaps are link integrity errors, NOT FIFO drops / dropping_now.
+        // Intra-burst sequence gaps are link integrity errors, NOT FIFO drops / dropping_now.
         let gap_start = now;
         now += burst_dt;
         let gap_burst = StreamBurst {
@@ -1588,7 +1875,7 @@ mod tests {
         assert!(sat.has_drops());
         assert!(sat.dropping_now);
 
-        // B6: Continue streaming past DROP_HOLD_DURATION with sticky `any_overflow == true`
+        // Continue streaming past DROP_HOLD_DURATION with sticky `any_overflow == true`
         // (MicroFrame.flags[3] never clears until re-arm) while `dropped_cycles` stops growing.
         // `dropping_now` MUST clear once the hold window elapses even at high link utilization!
         for _ in 0..450 {
@@ -1611,7 +1898,7 @@ mod tests {
             "sticky overflow flag must not latch dropping_now forever when dropped_cycles is static"
         );
 
-        // If REG_DROPPED_TOTAL increments again, `dropping_now` immediately re-arms for DROP_HOLD_DURATION.
+        // If dropped_cycles increments again, `dropping_now` immediately re-arms for DROP_HOLD_DURATION.
         let new_drop = tracker.snapshot(now, true, 25, false);
         assert!(new_drop.dropping_now);
         assert_eq!(new_drop.dropped_cycles, 25);
@@ -1631,7 +1918,7 @@ mod tests {
 
     #[test]
     fn streaming_worker_skips_snapshot_builds_while_frame_slot_is_occupied() {
-        // B5: While `frame_slot` still holds an unconsumed frame, the worker must continue
+        // While `frame_slot` still holds an unconsumed frame, the worker must continue
         // draining JTAG words into the incremental builder WITHOUT building/overwriting
         // frames until the UI consumes the slot.
         let mut words = Vec::with_capacity(200);
@@ -1672,7 +1959,6 @@ mod tests {
                 holdoff_count: 0,
                 decim_div: 0,
                 rle_enabled: true,
-                delta_enabled: false,
                 stream_mode: true,
                 signal_specs: vec![HardwareSignalSpec {
                     name: "a".to_owned(),
@@ -1716,7 +2002,7 @@ mod tests {
 
     #[test]
     fn streaming_worker_emits_telemetry_when_snapshot_has_no_signal_specs() {
-        // B15: Simple profile with all-false enable_mask yields empty signal specs, so
+        // Fixed (no-compactor) core with all-false enable_mask yields empty signal specs, so
         // `build_streaming_snapshot` returns `None`. Telemetry events must still be emitted
         // rather than starving behind an `else if`.
         let mut transport = MockStreamingTransport::simple(vec![0x1234, 0x5678], 2);
@@ -1752,7 +2038,6 @@ mod tests {
                 holdoff_count: 0,
                 decim_div: 0,
                 rle_enabled: false,
-                delta_enabled: false,
                 stream_mode: true,
                 signal_specs: Vec::new(),
                 clock_period_ps: 10_000,
@@ -1786,7 +2071,7 @@ mod tests {
 
     #[test]
     fn run_worker_guarded_converts_panic_into_error_and_closed_events() {
-        // B19: A worker panic must never leave the UI stuck connected.
+        // A worker panic must never leave the UI stuck connected.
         let (evt_tx, evt_rx) = async_channel::unbounded();
         run_worker_guarded(|| panic!("simulated decoder panic"), &evt_tx);
 
@@ -1806,7 +2091,7 @@ mod tests {
 
     #[test]
     fn stop_flushes_unconsumed_streaming_frame_when_dropped_cycles_is_zero() {
-        // Balanced stream with 1 DATA word (0x0003) and 0 dropped cycles.
+        // Word-RLE stream with 1 DATA word (0x0003) and 0 dropped cycles.
         let transport = MockStreamingTransport::new(vec![0x0000_0003], 0);
         let mut client = DebugClient::new(transport);
 
@@ -1843,7 +2128,6 @@ mod tests {
                 holdoff_count: 0,
                 decim_div: 0,
                 rle_enabled: true,
-                delta_enabled: false,
                 stream_mode: true,
                 signal_specs: vec![HardwareSignalSpec {
                     name: "a".to_owned(),
@@ -1951,5 +2235,237 @@ mod tests {
         assert!(!slot.is_pending());
         assert_eq!(next.captured_samples, 30);
         assert!(next.streaming_update);
+    }
+
+    #[test]
+    fn program_and_arm_handles_partial_and_zero_trigger_widths_and_clamps_disabled_caps() {
+        // 1. Partial trigger subset (TW=6 on PW=16 Pow2 core, no streaming/decim/holdoff/RLE).
+        let mut t_partial = MockStreamingTransport::new(Vec::new(), 0);
+        t_partial.trigger_width = 6;
+        t_partial.caps = CAP_PRETRIGGER | CAP_FLEX_POW2;
+        let mut client = DebugClient::new(t_partial);
+        let info = client.discover().expect("discover partial-trigger core");
+        assert_eq!(info.probe_width, 16);
+        assert_eq!(info.trigger_width, 6);
+
+        let req_partial = ArmCaptureRequest {
+            enable_mask: vec![true; 16],
+            trigger_rules: vec![TriggerRule::High; 6],
+            post_trigger_words: 64,
+            holdoff_count: 15,
+            decim_div: 9,
+            rle_enabled: true,
+            stream_mode: true,
+            signal_specs: Vec::new(),
+            clock_period_ps: 10_000,
+            cycle_mode: false,
+        };
+        program_and_arm(&mut client, &info, &req_partial)
+            .expect("partial-trigger program_and_arm must succeed");
+        let t_partial = client.into_inner();
+        assert_eq!(t_partial.cfg_shifts.len(), 1);
+        // ceil(3*6/8) = 3 trigger bytes + 7 16-bit compactor bytes = 10 bytes.
+        assert_eq!(t_partial.cfg_shifts[0].len(), 10);
+        assert!(
+            !t_partial
+                .reg_writes
+                .iter()
+                .any(|(addr, _)| *addr == REG_DECIM_CFG),
+            "must not write REG_DECIM_CFG when decimation is unsupported"
+        );
+        let trig_cfg = t_partial
+            .reg_writes
+            .iter()
+            .rev()
+            .find(|(addr, _)| *addr == REG_TRIG_CFG)
+            .map(|(_, v)| *v)
+            .expect("REG_TRIG_CFG written");
+        assert_eq!(
+            trig_cfg, 64,
+            "holdoff bits [31:16] must stay 0 when unsupported"
+        );
+        let arm_ctrl = t_partial
+            .reg_writes
+            .iter()
+            .rev()
+            .find(|(addr, v)| *addr == REG_CTRL && (*v & 0x01) != 0)
+            .map(|(_, v)| *v)
+            .expect("ARM write to REG_CTRL");
+        assert_eq!(
+            arm_ctrl, 0x01,
+            "STREAM_MODE and RLE_ENABLE must be clamped off when unsupported"
+        );
+
+        // 2. Zero trigger bits (TW=0) on fixed (no compactor) core: must skip shift_config entirely.
+        let mut t_zero_fixed = MockStreamingTransport::new(Vec::new(), 0);
+        t_zero_fixed.trigger_width = 0;
+        t_zero_fixed.caps = CAP_PRETRIGGER;
+        let mut client = DebugClient::new(t_zero_fixed);
+        let info = client.discover().expect("discover zero-trigger fixed core");
+        assert_eq!(info.trigger_width, 0);
+        let req_zero = ArmCaptureRequest {
+            enable_mask: vec![true; 16],
+            trigger_rules: Vec::new(),
+            post_trigger_words: 32,
+            holdoff_count: 5,
+            decim_div: 0,
+            rle_enabled: false,
+            stream_mode: false,
+            signal_specs: Vec::new(),
+            clock_period_ps: 10_000,
+            cycle_mode: false,
+        };
+        program_and_arm(&mut client, &info, &req_zero)
+            .expect("zero-trigger fixed program_and_arm must succeed");
+        let t_zero_fixed = client.into_inner();
+        assert!(
+            t_zero_fixed.cfg_shifts.is_empty(),
+            "shift_config must be skipped when TW == 0 and no compactor exists"
+        );
+
+        // 3. Zero trigger bits (TW=0) on Pow2 core: must shift compactor-only bytes (7 bytes for 16b).
+        let mut t_zero_pow2 = MockStreamingTransport::new(Vec::new(), 0);
+        t_zero_pow2.trigger_width = 0;
+        t_zero_pow2.caps = CAP_PRETRIGGER | CAP_FLEX_POW2;
+        let mut client = DebugClient::new(t_zero_pow2);
+        let info = client.discover().expect("discover zero-trigger Pow2 core");
+        program_and_arm(&mut client, &info, &req_zero)
+            .expect("zero-trigger Pow2 program_and_arm must succeed");
+        let t_zero_pow2 = client.into_inner();
+        assert_eq!(t_zero_pow2.cfg_shifts.len(), 1);
+        assert_eq!(t_zero_pow2.cfg_shifts[0].len(), 7);
+    }
+
+    #[test]
+    fn build_streaming_snapshot_does_not_resurrect_evicted_exact_gap_as_trailing_fallback() {
+        use alchitry_interface::debugger::{CoreInfo, PROTOCOL_VERSION, StreamingCaptureDecoder};
+        use alchitry_waveform::StreamingWaveformBuilder;
+
+        use super::ActiveCapture;
+
+        let info = CoreInfo {
+            protocol_version: PROTOCOL_VERSION,
+            schema_hash: 0xDEAD,
+            probe_width: 16,
+            capture_width: 16,
+            trigger_width: 16,
+            ram_width: 24,
+            ram_depth: 256,
+            page_words: 0,
+            capabilities: CAP_FLEX_POW2 | CAP_RLE_WORD | CAP_INLINE_TRIG | CAP_STREAMING,
+        };
+        let mut mask = vec![false; 16];
+        mask[0] = true;
+        mask[1] = true;
+
+        let specs = vec![HardwareSignalSpec {
+            name: "a".to_owned(),
+            full_path: "top.a".to_owned(),
+            lsb: 0,
+            width: 1,
+            signed: false,
+            default_radix: ValueRadix::Binary,
+        }];
+        let now = Instant::now();
+        let req = ArmCaptureRequest {
+            enable_mask: mask.clone(),
+            trigger_rules: vec![TriggerRule::DontCare; 16],
+            post_trigger_words: 128,
+            holdoff_count: 0,
+            decim_div: 0,
+            rle_enabled: true,
+            stream_mode: true,
+            signal_specs: specs.clone(),
+            clock_period_ps: 10_000,
+            cycle_mode: false,
+        };
+        let decoder = StreamingCaptureDecoder::new(&info, &mask, 8_192).unwrap();
+        // Keep only 1 frozen TransitionBlock (1024 transitions) so pushing ~2,200 alternating
+        // samples evicts the initial block containing the [8..258) gap.
+        let builder = StreamingWaveformBuilder::new(specs.clone(), 10_000, 1024);
+
+        let mut cap = ActiveCapture {
+            req,
+            signal_specs: specs,
+            stream_decoder: Some(decoder),
+            waveform_builder: Some(builder),
+            pending_delta: Vec::new(),
+            pending_gaps: Vec::new(),
+            resolved_gaps: Vec::new(),
+            saw_exact_gap: false,
+            bandwidth: StreamBandwidthTracker::new(1_750_000.0, now),
+            last_emit: now,
+            last_telemetry_emit: now,
+            last_dropped_poll: now,
+            first_emit_pending: false,
+            emitted_any: true,
+            dirty: true,
+            overflow_seen: true,
+            dropped_cycles: 0,
+            last_checkpoint_poll_cycles: 0,
+        };
+
+        // 1. Push initial word (8 samples), exact 250-cycle gap [8..258), and resumed word.
+        {
+            let dec = cap.stream_decoder.as_mut().unwrap();
+            dec.push_gap_events(&[RawGapRecord {
+                accepted_delta: 8,
+                dropped_cycles: 250,
+            }]);
+            dec.push_words(&[0x0000_FFFF, 0x0000_0000]);
+        }
+        cap.drain_decoder_into_builder();
+        assert!(cap.saw_exact_gap);
+        assert_eq!(cap.dropped_cycles, 250);
+
+        let (wave_before_eviction, _) = cap
+            .build_streaming_snapshot(cap.dropped_cycles)
+            .expect("snapshot before eviction");
+        assert_eq!(
+            wave_before_eviction.overflow_gaps,
+            vec![OverflowGap {
+                start_time_ps: 80_000,
+                end_time_ps: 2_580_000,
+                dropped_cycles: 250,
+            }]
+        );
+
+        // 2. Push 300 words of alternating 2-bit lanes (0xCCCC -> 8 alternating transitions/word = 2,400 transitions)
+        // so StreamingWaveformBuilder evicts the first frozen block and advances start_time_ps past 2_580_000 ps.
+        {
+            let dec = cap.stream_decoder.as_mut().unwrap();
+            // 0xCCCC in 2-bit lanes: [0b00, 0b11, 0b00, 0b11, 0b00, 0b11, 0b00, 0b11] -> bit 0 toggles every cycle!
+            let words = vec![0x0000_CCCCu32; 300];
+            dec.push_words(&words);
+        }
+        cap.drain_decoder_into_builder();
+
+        let (wave_after_eviction, _) = cap
+            .build_streaming_snapshot(cap.dropped_cycles)
+            .expect("snapshot immediately after eviction");
+        assert!(
+            wave_after_eviction.start_time_ps > 2_580_000,
+            "expected rolling window eviction past the gap end (start_time_ps = {})",
+            wave_after_eviction.start_time_ps
+        );
+        assert!(
+            wave_after_eviction.overflow_gaps.is_empty(),
+            "evicted gap must be pruned from wave.overflow_gaps"
+        );
+        assert!(
+            cap.resolved_gaps.is_empty(),
+            "evicted gap must be pruned from ActiveCapture.resolved_gaps"
+        );
+
+        // 3. Subsequent snapshot (and Stop) with session-cumulative dropped_cycles == 250
+        // MUST NOT fabricate a phantom trailing fallback gap at the live leading edge.
+        let (wave_next, _) = cap
+            .build_streaming_snapshot(cap.dropped_cycles)
+            .expect("subsequent snapshot after eviction");
+        assert!(
+            wave_next.overflow_gaps.is_empty(),
+            "evicted exact gap must not resurrect as a phantom trailing fallback band"
+        );
+        assert_eq!(cap.dropped_cycles, 250);
     }
 }

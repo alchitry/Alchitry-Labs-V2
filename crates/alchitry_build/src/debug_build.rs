@@ -8,13 +8,14 @@ use std::{
 
 use alchitry_boards::{Board, FpgaFamily};
 use alchitry_project::{
-    DebugConfig, DebugManifest, DebugTransportChoice, ManifestSignal, ResolvedDebugProfile,
+    DebugConfig, DebugManifest, DebugRleMode, DebugTransportChoice, DebuggerGeometry,
+    FlexibleBufferMode, ManifestSignal,
 };
 use lucid_sv::{
-    DebugInstrumentSpec, InstrumentProfile, InstrumentTransport, InstrumentedResult, TappedSignal,
-    Translation,
+    DebugInstrumentSpec, InstrumentFlexBuffer, InstrumentRleMode, InstrumentTransport,
+    InstrumentedResult, TappedSignal, Translation,
     debug_instrument::{
-        debugger_external_instances, recommended_cfg_fifo_depth, required_debugger_components,
+        debugger_external_instances, required_debugger_components,
         resolve_sv_signal_in_module_with_sv,
     },
     generate_vivado_debugger_xdc,
@@ -397,13 +398,18 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         return Err("hardware debugger domain has no tapped signals".to_owned());
     }
 
-    let profile = config.profile.resolve_for_board(board);
     let transport = config.transport.resolve_for_board(board);
     if board.family() == FpgaFamily::Ice40 && matches!(transport, DebugTransportChoice::Jtag) {
         return Err(format!(
             "JTAG BSCAN hardware debugger transport is not supported on iCE40 board `{}`",
             board.name()
         ));
+    }
+    if matches!(transport, DebugTransportChoice::Ft) {
+        return Err(
+            "FT600/FT601 (Ft/Ft+) hardware debugger transport is not implemented yet; use JTAG or SPI"
+                .to_owned(),
+        );
     }
 
     // Build unified staged SV pool: [0..user_sv_len) are user/library SV files,
@@ -474,6 +480,7 @@ pub(crate) fn stage_debug_instrumentation_with_library(
             lsb,
             width,
             radix,
+            triggerable: sig.triggerable,
         });
         tapped_signals.push(TappedSignal {
             lucid_path: sig.path.clone(),
@@ -485,72 +492,48 @@ pub(crate) fn stage_debug_instrumentation_with_library(
     }
 
     let raw_total = lsb.max(1);
-    let probe_width = match profile {
-        ResolvedDebugProfile::Balanced => {
-            if raw_total > 128 {
-                return Err(format!(
-                    "Balanced profile total tapped width ({raw_total}) exceeds maximum 128 bits"
-                ));
-            }
-            raw_total.max(2).next_power_of_two()
-        }
-        ResolvedDebugProfile::Full => {
-            if raw_total > 256 {
-                return Err(format!(
-                    "Full profile total tapped width ({raw_total}) exceeds maximum 256 bits"
-                ));
-            }
-            raw_total.max(2)
-        }
-        ResolvedDebugProfile::Simple => {
-            if raw_total > 255 {
-                return Err(format!(
-                    "Simple profile total tapped width ({raw_total}) exceeds maximum 255 bits"
-                ));
-            }
-            raw_total
-        }
-    };
-    let capture_width = match profile {
-        ResolvedDebugProfile::Full => config
-            .capture_width
-            .unwrap_or(probe_width)
-            .clamp(1, probe_width.min(128)),
-        _ => probe_width,
-    };
-    let ram_width = profile.recommended_ram_width(board.family(), capture_width);
-    let ram_depth = config
-        .ram_depth
-        .clamp(16, 32_768)
-        .next_power_of_two()
-        .min(32_768);
-    let page_words = match profile {
-        ResolvedDebugProfile::Full => {
-            let max_pw = ram_depth.min(128);
-            config
-                .page_words
-                .clamp(4, max_pw)
-                .next_power_of_two()
-                .min(max_pw)
-        }
-        _ => 0,
-    };
+    let trigger_width: u32 = manifest_signals
+        .iter()
+        .filter(|s| s.triggerable)
+        .map(|s| s.width)
+        .sum();
+    let features = config.features();
+    let geom = DebuggerGeometry::resolve_with_options(
+        board,
+        raw_total,
+        trigger_width,
+        config.capture_width,
+        config.ram_depth,
+        config.page_words,
+        config.flex_buffer,
+        config.rle_mode,
+        features,
+    )?;
     let clock_freq_hz = resolved_clock_freq_hz.filter(|&hz| hz > 0);
 
     let schema_hash = DebugManifest::compute_schema_hash(
-        profile,
-        probe_width,
-        capture_width,
-        ram_width,
-        ram_depth,
+        geom.flex_buffer,
+        geom.rle_mode,
+        geom.probe_width,
+        geom.capture_width,
+        geom.trigger_width,
+        geom.ram_width,
+        geom.ram_depth,
+        geom.page_words,
+        geom.capabilities,
         &domain.clock,
         &manifest_signals,
     );
 
-    let inst_profile = match profile {
-        ResolvedDebugProfile::Simple => InstrumentProfile::Simple,
-        ResolvedDebugProfile::Balanced => InstrumentProfile::Balanced,
-        ResolvedDebugProfile::Full => InstrumentProfile::Full,
+    let inst_flex = match geom.flex_buffer {
+        FlexibleBufferMode::None => InstrumentFlexBuffer::None,
+        FlexibleBufferMode::PowerOfTwo => InstrumentFlexBuffer::PowerOfTwo,
+        FlexibleBufferMode::ByteExact => InstrumentFlexBuffer::ByteExact,
+    };
+    let inst_rle = match geom.rle_mode {
+        DebugRleMode::Off => InstrumentRleMode::Off,
+        DebugRleMode::Word => InstrumentRleMode::Word,
+        DebugRleMode::Byte => InstrumentRleMode::Byte,
     };
     let inst_transport = match transport {
         DebugTransportChoice::Auto | DebugTransportChoice::Jtag => InstrumentTransport::Jtag {
@@ -564,18 +547,27 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         top_module: top_module.to_owned(),
         clock_lucid: domain.clock.clone(),
         reset_lucid: domain.reset.clone(),
-        profile: inst_profile,
+        flex_buffer: inst_flex,
+        rle_mode: inst_rle,
         transport: inst_transport,
-        capture_width: Some(capture_width),
-        ram_width,
-        ram_depth,
-        page_words,
+        probe_width: geom.probe_width,
+        capture_width: geom.capture_width,
+        trigger_width: geom.trigger_width,
+        ram_width: geom.ram_width,
+        ram_depth: geom.ram_depth,
+        page_words: geom.page_words,
+        tag_width: geom.tag_width,
+        capabilities: geom.capabilities,
+        enable_streaming: geom.has_streaming(),
+        enable_decimation: geom.has_decimation(),
+        enable_holdoff: geom.has_holdoff(),
         schema_hash,
         signals: tapped_signals,
     };
 
-    let required = required_debugger_components(inst_profile, inst_transport);
-    let external_instances = debugger_external_instances(&spec, probe_width, capture_width);
+    let required =
+        required_debugger_components(inst_flex, inst_rle, inst_transport, geom.trigger_width > 0);
+    let external_instances = debugger_external_instances(&spec);
     merge_debugger_components_into_translation(
         translation,
         staged_sv_files,
@@ -591,65 +583,24 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         .any(|f| f.name == "lucid_globals.sv" && f.text.contains("T_DbgDefs_reg_req"));
 
     let build_top_glue = |ctx: &SvTopGlueContext<'_>| -> Result<String, String> {
-        let bus_expr = if probe_width > raw_total {
-            let pad = probe_width - raw_total;
-            if ctx.bus_expr.starts_with('{') && ctx.bus_expr.ends_with('}') {
-                format!("{{{pad}'d0, {}}}", &ctx.bus_expr[1..ctx.bus_expr.len() - 1])
-            } else {
-                format!("{{{pad}'d0, {}}}", ctx.bus_expr)
-            }
-        } else {
-            ctx.bus_expr.to_owned()
-        };
-
-        let hash_lo = (schema_hash & 0xFFFF_FFFF) as u32;
-        let hash_hi = ((schema_hash >> 32) & 0xFFFF_FFFF) as u32;
-        let clk_sv = ctx.clk_sv;
-        let rst_sv = ctx.rst_sv;
-
-        let core_inst = match inst_profile {
-            InstrumentProfile::Simple => format!(
-                "    dbg_core_simple #(\n        .PROBE_WIDTH({probe_width}),\n        .RAM_DEPTH({ram_depth}),\n        .SCHEMA_HASH_LO(32'h{hash_lo:08X}),\n        .SCHEMA_HASH_HI(32'h{hash_hi:08X})\n    ) __alchitry_dbg_core (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .data(__alchitry_dbg_bus),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
-            ),
-            InstrumentProfile::Balanced => format!(
-                "    dbg_core_balanced #(\n        .PROBE_WIDTH({probe_width}),\n        .RAM_DEPTH({ram_depth}),\n        .TAG_WIDTH({}),\n        .SCHEMA_HASH_LO(32'h{hash_lo:08X}),\n        .SCHEMA_HASH_HI(32'h{hash_hi:08X})\n    ) __alchitry_dbg_core (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .data(__alchitry_dbg_bus),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n",
-                ram_width.saturating_sub(probe_width).clamp(4, 16)
-            ),
-            InstrumentProfile::Full => format!(
-                "    dbg_core_full #(\n        .PROBE_WIDTH({probe_width}),\n        .CAPTURE_WIDTH({capture_width}),\n        .RAM_WIDTH({ram_width}),\n        .RAM_DEPTH({ram_depth}),\n        .PAGE_WORDS({page_words}),\n        .SCHEMA_HASH_LO(32'h{hash_lo:08X}),\n        .SCHEMA_HASH_HI(32'h{hash_hi:08X})\n    ) __alchitry_dbg_core (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .data(__alchitry_dbg_bus),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
-            ),
-        };
-
-        let cfg_fifo_depth = recommended_cfg_fifo_depth(inst_profile, probe_width);
-        let transport_inst = match inst_transport {
-            InstrumentTransport::Jtag { chain } => format!(
-                "    dbg_transport_jtag #(\n        .JTAG_CHAIN({chain}),\n        .CFG_FIFO_DEPTH({cfg_fifo_depth})\n    ) __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
-            ),
-            InstrumentTransport::Spi => format!(
-                "    dbg_transport_spi __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .sck(dbg_sck),\n        .mosi(dbg_mosi),\n        .miso(dbg_miso),\n        .cs_n(dbg_cs_n),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
-            ),
-            InstrumentTransport::Ft => format!(
-                "    dbg_transport_ft __alchitry_dbg_transport (\n        .clk({clk_sv}),\n        .rst({rst_sv}),\n        .ft_rxf_n(ft_rxf_n),\n        .ft_txe_n(ft_txe_n),\n        .ft_rd_n(ft_rd_n),\n        .ft_wr_n(ft_wr_n),\n        .ft_data_in(ft_data_in),\n        .ft_data_out(ft_data_out),\n        .ft_oe(ft_oe),\n        .reg_req(__alchitry_dbg_reg_req),\n        .reg_resp(__alchitry_dbg_reg_resp),\n        .cfg_shift(__alchitry_dbg_cfg_shift),\n        .stream_out(__alchitry_dbg_stream_out),\n        .stream_ready(__alchitry_dbg_stream_ready)\n    );\n"
-            ),
-        };
-
-        let (t_req, t_resp, t_cfg, t_stream) = if has_dbg_globals && !ctx.top_is_dot_v {
-            (
-                "lucid_globals::T_DbgDefs_reg_req",
-                "lucid_globals::T_DbgDefs_reg_resp",
-                "lucid_globals::T_DbgDefs_cfg_shift",
-                "lucid_globals::T_DbgDefs_stream_out",
-            )
-        } else {
-            ("wire [41:0]", "wire [32:0]", "wire [1:0]", "wire [52:0]")
-        };
-
-        Ok(format!(
-            "\n    // --- Alchitry In-Chip Hardware Debugger Auto-Instrumentation ---\n    wire [{probe_width}-1:0] __alchitry_dbg_bus;\n    assign __alchitry_dbg_bus = {bus_expr};\n    {t_req} __alchitry_dbg_reg_req;\n    {t_resp} __alchitry_dbg_reg_resp;\n    {t_cfg} __alchitry_dbg_cfg_shift;\n    {t_stream} __alchitry_dbg_stream_out;\n    wire __alchitry_dbg_stream_ready;\n{core_inst}{transport_inst}"
+        Ok(emit_composable_debugger_glue(
+            ctx,
+            &geom,
+            &manifest_signals,
+            inst_transport,
+            raw_total,
+            schema_hash,
+            has_dbg_globals,
         ))
     };
 
     apply_sv_instrumentation(&mut unified_files, &plan, &build_top_glue)?;
+
+    let injected_spi_ports = if matches!(inst_transport, InstrumentTransport::Spi) {
+        inject_top_spi_ports(&mut unified_files, top_module)
+    } else {
+        Vec::new()
+    };
 
     // Write mutated texts back to `staged_sv_files` and `translation.files`.
     for (dst, src) in staged_sv_files
@@ -669,8 +620,8 @@ pub(crate) fn stage_debug_instrumentation_with_library(
     }
 
     let instrumented = InstrumentedResult {
-        probe_width,
-        capture_width,
+        probe_width: geom.probe_width,
+        capture_width: geom.capture_width,
         required_components: required,
     };
 
@@ -678,13 +629,16 @@ pub(crate) fn stage_debug_instrumentation_with_library(
     let manifest = DebugManifest {
         schema_hash,
         board: board.name().to_owned(),
-        profile,
+        flex_buffer: geom.flex_buffer,
+        rle_mode: geom.rle_mode,
         transport,
-        probe_width: instrumented.probe_width,
-        capture_width: instrumented.capture_width,
-        ram_width,
-        ram_depth,
-        page_words,
+        probe_width: geom.probe_width,
+        capture_width: geom.capture_width,
+        trigger_width: geom.trigger_width,
+        ram_width: geom.ram_width,
+        ram_depth: geom.ram_depth,
+        page_words: geom.page_words,
+        capabilities: geom.capabilities,
         jtag_chain: config.jtag_chain.clamp(1, 4),
         clock_signal: domain.clock.clone(),
         clock_freq_hz,
@@ -711,12 +665,987 @@ pub(crate) fn stage_debug_instrumentation_with_library(
         None
     };
 
+    if matches!(transport, DebugTransportChoice::Spi) && !injected_spi_ports.is_empty() {
+        write_spi_debug_pin_constraints(board, build_dir, &injected_spi_ports)?;
+    }
+
     Ok(Some(StagedDebugArtifacts {
         manifest,
         manifest_path,
         xdc_path,
         instrumented,
     }))
+}
+
+const SPI_DEBUG_PORTS: &[(&str, &str)] = &[
+    ("input wire", "dbg_sck"),
+    ("input wire", "dbg_mosi"),
+    ("output wire", "dbg_miso"),
+    ("input wire", "dbg_cs_n"),
+];
+
+/// Appends any missing `dbg_sck`/`dbg_mosi`/`dbg_miso`/`dbg_cs_n` ports to `top_module`'s
+/// ANSI port list so `dbg_transport_spi` connects to real top-level pins instead of implicit wires.
+fn inject_top_spi_ports(files: &mut [StagedSvFile], top_module: &str) -> Vec<&'static str> {
+    let header_needle = format!("module {top_module}");
+    for file in files.iter_mut() {
+        let Some(mod_pos) = find_module_decl(&file.text, &header_needle, top_module) else {
+            continue;
+        };
+        let rest = &file.text[mod_pos..];
+        let Some(semi_rel) = rest.find(';') else {
+            continue;
+        };
+        let header = &rest[..semi_rel];
+        // Skip optional `#(...)` parameter list to locate the `(...)` port list.
+        let mut scan = header_needle.len();
+        let bytes = header.as_bytes();
+        while scan < bytes.len() && bytes[scan].is_ascii_whitespace() {
+            scan += 1;
+        }
+        if scan < bytes.len() && bytes[scan] == b'#' {
+            if let Some(rel_open) = header[scan..].find('(') {
+                if let Some(rel_close) = find_matching_paren(header, scan + rel_open) {
+                    scan = rel_close + 1;
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        }
+        let Some(open_rel) = header[scan..].find('(') else {
+            continue;
+        };
+        let open_idx = scan + open_rel;
+        let Some(close_idx) = find_matching_paren(header, open_idx) else {
+            continue;
+        };
+        let port_body = &header[open_idx + 1..close_idx];
+        let missing: Vec<(&'static str, &'static str)> = SPI_DEBUG_PORTS
+            .iter()
+            .copied()
+            .filter(|(_, name)| !contains_ident(port_body, name))
+            .collect();
+        if missing.is_empty() {
+            return Vec::new();
+        }
+        let trimmed = port_body.trim();
+        let needs_leading_comma = !trimmed.is_empty() && !trimmed.ends_with(',');
+        let mut insertion = String::new();
+        for (i, (dir, name)) in missing.iter().enumerate() {
+            if (i == 0 && needs_leading_comma) || i > 0 {
+                insertion.push(',');
+            }
+            insertion.push_str(&format!("\n    {dir} {name}"));
+        }
+        insertion.push('\n');
+        let insert_at = mod_pos + close_idx;
+        file.text.insert_str(insert_at, &insertion);
+        return missing.into_iter().map(|(_, name)| name).collect();
+    }
+    Vec::new()
+}
+
+fn find_module_decl(text: &str, needle: &str, top_module: &str) -> Option<usize> {
+    if top_module.is_empty() {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i..].starts_with(needle.as_bytes()) {
+            let before_ok =
+                i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+            let after = i + needle.len();
+            let after_ok = after >= bytes.len()
+                || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_');
+            if before_ok && after_ok {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_paren(text: &str, open_idx: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (rel, b) in text[open_idx..].bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(open_idx + rel);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn contains_ident(haystack: &str, ident: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(ident) {
+        let idx = start + rel;
+        let before_ok = idx == 0
+            || (!haystack.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && haystack.as_bytes()[idx - 1] != b'_');
+        let after = idx + ident.len();
+        let after_ok = after >= haystack.len()
+            || (!haystack.as_bytes()[after].is_ascii_alphanumeric()
+                && haystack.as_bytes()[after] != b'_');
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
+fn write_spi_debug_pin_constraints(
+    board: Board,
+    build_dir: &Path,
+    injected_ports: &[&str],
+) -> Result<(), String> {
+    let constraint_dir = build_dir.join(CONSTRAINT_DIR);
+    fs::create_dir_all(&constraint_dir)
+        .map_err(|e| format!("failed to create {}: {e}", constraint_dir.display()))?;
+    let converter = board.converters().first().copied();
+    match board.family() {
+        FpgaFamily::Ice40 => {
+            let mappings = [
+                ("dbg_sck", "SPI_SCK"),
+                ("dbg_mosi", "SPI_MOSI"),
+                ("dbg_miso", "SPI_MISO"),
+                ("dbg_cs_n", "SPI_SS"),
+            ];
+            let mut pcf = String::from("# Auto-generated Alchitry hardware debugger SPI pins\n");
+            let mut any = false;
+            for (port, board_pin_name) in mappings {
+                if injected_ports.contains(&port)
+                    && let Some(pin) = converter.and_then(|c| c.pin(board_pin_name))
+                {
+                    pcf.push_str(&format!("set_io {port} {}\n", pin.fpga_pin));
+                    any = true;
+                }
+            }
+            if any {
+                let path = constraint_dir.join("alchitry_debug_spi.pcf");
+                fs::write(&path, pcf)
+                    .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            }
+        }
+        FpgaFamily::Artix7 => {
+            let mappings = [
+                ("dbg_sck", "SPI_SCK"),
+                ("dbg_mosi", "SPI_D0"),
+                ("dbg_miso", "SPI_D1"),
+                ("dbg_cs_n", "SPI_SS"),
+            ];
+            let mut xdc = String::from("# Auto-generated Alchitry hardware debugger SPI pins\n");
+            let mut any = false;
+            for (port, board_pin_name) in mappings {
+                if injected_ports.contains(&port)
+                    && let Some(pin) = converter.and_then(|c| c.pin(board_pin_name))
+                {
+                    xdc.push_str(&format!(
+                        "set_property PACKAGE_PIN {} [get_ports {{{port}}}]\n\
+                         set_property IOSTANDARD LVCMOS33 [get_ports {{{port}}}]\n",
+                        pin.fpga_pin
+                    ));
+                    any = true;
+                }
+            }
+            if any {
+                let path = constraint_dir.join("alchitry_debug_spi.xdc");
+                fs::write(&path, xdc)
+                    .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Emits composable SystemVerilog/Verilog top-level glue wiring only the stages
+/// required by `geom` and `transport` (zero monolithic `dbg_core_*` wrappers).
+fn emit_composable_debugger_glue(
+    ctx: &SvTopGlueContext<'_>,
+    geom: &DebuggerGeometry,
+    manifest_signals: &[ManifestSignal],
+    transport: InstrumentTransport,
+    raw_total: u32,
+    schema_hash: u64,
+    has_dbg_globals: bool,
+) -> String {
+    use std::fmt::Write as _;
+
+    let pw = geom.probe_width;
+    let cw = geom.capture_width;
+    let tw = geom.trigger_width;
+    let rw = geom.ram_width;
+    let rd = geom.ram_depth;
+    let page_words = geom.page_words;
+    let tag_width = geom.tag_width;
+    let caps = geom.capabilities;
+    let has_flex = u32::from(geom.has_flex_buffer());
+    let en_stream = u32::from(geom.has_streaming());
+    let en_decim = u32::from(geom.has_decimation());
+    let en_holdoff = u32::from(geom.has_holdoff());
+    let hash_lo = (schema_hash & 0xFFFF_FFFF) as u32;
+    let hash_hi = ((schema_hash >> 32) & 0xFFFF_FFFF) as u32;
+    let clk_sv = ctx.clk_sv;
+    let rst_sv = ctx.rst_sv;
+    let uses_word_rle = geom.uses_word_rle();
+    let uses_delta_rle = geom.uses_delta_rle();
+    let uses_byte_packer = geom.uses_byte_packer();
+    let hysteresis = if page_words > 0 && page_words < rd {
+        page_words
+    } else {
+        4
+    };
+
+    let bus_expr = if pw > raw_total {
+        let pad = pw - raw_total;
+        if ctx.bus_expr.starts_with('{') && ctx.bus_expr.ends_with('}') {
+            format!("{{{pad}'d0, {}}}", &ctx.bus_expr[1..ctx.bus_expr.len() - 1])
+        } else {
+            format!("{{{pad}'d0, {}}}", ctx.bus_expr)
+        }
+    } else {
+        ctx.bus_expr.to_owned()
+    };
+
+    let use_typed_structs = has_dbg_globals && !ctx.top_is_dot_v;
+    let (t_req, t_resp, t_cfg, t_stream) = if use_typed_structs {
+        (
+            "lucid_globals::T_DbgDefs_reg_req",
+            "lucid_globals::T_DbgDefs_reg_resp",
+            "lucid_globals::T_DbgDefs_cfg_shift",
+            "lucid_globals::T_DbgDefs_stream_out",
+        )
+    } else {
+        ("wire [41:0]", "wire [32:0]", "wire [8:0]", "wire [36:0]")
+    };
+
+    let mut out = String::with_capacity(4096);
+    writeln!(
+        out,
+        "\n    // --- Alchitry In-Chip Hardware Debugger Auto-Instrumentation (v2) ---"
+    )
+    .unwrap();
+    writeln!(out, "    wire [{pw}-1:0] __alchitry_dbg_bus;").unwrap();
+    writeln!(out, "    assign __alchitry_dbg_bus = {bus_expr};").unwrap();
+    writeln!(out, "    {t_req} __alchitry_dbg_reg_req;").unwrap();
+    writeln!(out, "    {t_resp} __alchitry_dbg_reg_resp;").unwrap();
+    writeln!(out, "    {t_cfg} __alchitry_dbg_cfg_shift;").unwrap();
+    writeln!(out, "    {t_stream} __alchitry_dbg_stream_out;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_stream_ready;").unwrap();
+
+    // Unpack byte-wide cfg_shift fields compatibly for both .sv structs and .v raw vectors
+    writeln!(out, "    wire __alchitry_dbg_cfg_en;").unwrap();
+    writeln!(out, "    wire [7:0] __alchitry_dbg_cfg_data;").unwrap();
+    if use_typed_structs {
+        writeln!(
+            out,
+            "    assign __alchitry_dbg_cfg_en = __alchitry_dbg_cfg_shift.en;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    assign __alchitry_dbg_cfg_data = __alchitry_dbg_cfg_shift.data;"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "    assign __alchitry_dbg_cfg_en = __alchitry_dbg_cfg_shift[8];"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    assign __alchitry_dbg_cfg_data = __alchitry_dbg_cfg_shift[7:0];"
+        )
+        .unwrap();
+    }
+
+    // Core status & control wires
+    writeln!(out, "    wire [2:0] __alchitry_dbg_fsm_state;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_wrapped;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_overflow;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_has_data;").unwrap();
+    writeln!(out, "    wire [15:0] __alchitry_dbg_wptr;").unwrap();
+    writeln!(out, "    wire [31:0] __alchitry_dbg_sample_cnt_lo;").unwrap();
+    writeln!(out, "    wire [31:0] __alchitry_dbg_sample_cnt_hi;").unwrap();
+    writeln!(out, "    wire [31:0] __alchitry_dbg_trig_pos_lo;").unwrap();
+    writeln!(out, "    wire [31:0] __alchitry_dbg_dropped_total;").unwrap();
+    writeln!(out, "    wire [31:0] __alchitry_dbg_gap_info;").unwrap();
+    writeln!(out, "    wire [31:0] __alchitry_dbg_gap_delta;").unwrap();
+    writeln!(out, "    wire [31:0] __alchitry_dbg_gap_len;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_sample_accept;").unwrap();
+
+    writeln!(out, "    wire __alchitry_dbg_arm_pulse;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_force_pulse;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_stop_pulse;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_clear_pulse;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_gap_pop;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_stream_mode;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_rle_enable;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_capturing;").unwrap();
+    writeln!(out, "    wire __alchitry_dbg_sample_ce;").unwrap();
+    writeln!(out, "    wire [11:0] __alchitry_dbg_eff_k;").unwrap();
+    writeln!(out, "    wire [3:0] __alchitry_dbg_eff_log2_k;").unwrap();
+    writeln!(out, "    wire [15:0] __alchitry_dbg_post_words;").unwrap();
+    writeln!(out, "    wire [15:0] __alchitry_dbg_holdoff;").unwrap();
+
+    writeln!(
+        out,
+        "    wire __alchitry_dbg_armed = (__alchitry_dbg_fsm_state == 3'd1) && !__alchitry_dbg_clear_pulse;"
+    )
+    .unwrap();
+    if uses_word_rle || uses_delta_rle {
+        writeln!(
+            out,
+            "    wire __alchitry_dbg_streaming = (__alchitry_dbg_fsm_state == 3'd4);"
+        )
+        .unwrap();
+    }
+    if uses_delta_rle {
+        writeln!(
+            out,
+            "    wire __alchitry_dbg_post_trig = (__alchitry_dbg_fsm_state == 3'd2);"
+        )
+        .unwrap();
+    }
+    if uses_word_rle {
+        writeln!(
+            out,
+            "    wire __alchitry_dbg_mem_done = (__alchitry_dbg_fsm_state == 3'd3);"
+        )
+        .unwrap();
+    }
+
+    // 1. Register bank (discovery ROM + control + optional decimation divider)
+    writeln!(
+        out,
+        "    dbg_reg_bank #(\n\
+         \x20       .PROBE_WIDTH({pw}),\n\
+         \x20       .CAPTURE_WIDTH({cw}),\n\
+         \x20       .TRIGGER_WIDTH({tw}),\n\
+         \x20       .RAM_WIDTH({rw}),\n\
+         \x20       .RAM_DEPTH({rd}),\n\
+         \x20       .PAGE_WORDS({page_words}),\n\
+         \x20       .SCHEMA_HASH_LO(32'h{hash_lo:08X}),\n\
+         \x20       .SCHEMA_HASH_HI(32'h{hash_hi:08X}),\n\
+         \x20       .CAPS(32'h{caps:08X}),\n\
+         \x20       .HAS_FLEX({has_flex}),\n\
+         \x20       .ENABLE_STREAMING({en_stream}),\n\
+         \x20       .ENABLE_DECIMATION({en_decim}),\n\
+         \x20       .ENABLE_HOLDOFF({en_holdoff})\n\
+         \x20   ) __alchitry_dbg_regs (\n\
+         \x20       .clk({clk_sv}),\n\
+         \x20       .rst({rst_sv}),\n\
+         \x20       .req(__alchitry_dbg_reg_req),\n\
+         \x20       .resp(__alchitry_dbg_reg_resp),\n\
+         \x20       .fsm_state(__alchitry_dbg_fsm_state),\n\
+         \x20       .wrapped(__alchitry_dbg_wrapped),\n\
+         \x20       .overflow_seen(__alchitry_dbg_overflow),\n\
+         \x20       .has_data(__alchitry_dbg_has_data),\n\
+         \x20       .wptr(__alchitry_dbg_wptr),\n\
+         \x20       .sample_cnt_lo(__alchitry_dbg_sample_cnt_lo),\n\
+         \x20       .sample_cnt_hi(__alchitry_dbg_sample_cnt_hi),\n\
+         \x20       .trig_pos_lo(__alchitry_dbg_trig_pos_lo),\n\
+         \x20       .dropped_total(__alchitry_dbg_dropped_total),\n\
+         \x20       .gap_info(__alchitry_dbg_gap_info),\n\
+         \x20       .gap_delta(__alchitry_dbg_gap_delta),\n\
+         \x20       .gap_len(__alchitry_dbg_gap_len),\n\
+         \x20       .arm_pulse(__alchitry_dbg_arm_pulse),\n\
+         \x20       .force_pulse(__alchitry_dbg_force_pulse),\n\
+         \x20       .stop_pulse(__alchitry_dbg_stop_pulse),\n\
+         \x20       .clear_pulse(__alchitry_dbg_clear_pulse),\n\
+         \x20       .gap_pop(__alchitry_dbg_gap_pop),\n\
+         \x20       .stream_mode(__alchitry_dbg_stream_mode),\n\
+         \x20       .rle_enable(__alchitry_dbg_rle_enable),\n\
+         \x20       .capturing(__alchitry_dbg_capturing),\n\
+         \x20       .sample_ce(__alchitry_dbg_sample_ce),\n\
+         \x20       .eff_k(__alchitry_dbg_eff_k),\n\
+         \x20       .eff_log2_k(__alchitry_dbg_eff_log2_k),\n\
+         \x20       .post_trigger_words(__alchitry_dbg_post_words),\n\
+         \x20       .holdoff_count(__alchitry_dbg_holdoff)\n\
+         \x20   );"
+    )
+    .unwrap();
+
+    // 2. Per-bit pipelined trigger matcher (daisy-chained after compactor if present;
+    //    bypassed completely with zero LUTs/FFs when trigger_width == 0).
+    let comp_cfg_out = if tw > 0 && !matches!(geom.flex_buffer, FlexibleBufferMode::None) {
+        writeln!(out, "    wire [7:0] __alchitry_dbg_comp_cfg_out;").unwrap();
+        "__alchitry_dbg_comp_cfg_out"
+    } else {
+        ""
+    };
+    let trig_cfg_in = if matches!(geom.flex_buffer, FlexibleBufferMode::None) {
+        "__alchitry_dbg_cfg_data"
+    } else {
+        comp_cfg_out
+    };
+    if tw > 0 {
+        let trig_slices: Vec<String> = manifest_signals
+            .iter()
+            .filter(|s| s.triggerable)
+            .rev()
+            .map(|s| {
+                if s.width == 1 {
+                    format!("__alchitry_dbg_bus[{}]", s.lsb)
+                } else {
+                    format!("__alchitry_dbg_bus[{}:{}]", s.lsb + s.width - 1, s.lsb)
+                }
+            })
+            .collect();
+        let trig_bus_expr = if trig_slices.len() == 1 {
+            trig_slices[0].clone()
+        } else {
+            format!("{{{}}}", trig_slices.join(", "))
+        };
+        writeln!(
+            out,
+            "    wire [{tw}-1:0] __alchitry_dbg_trig_bus = {trig_bus_expr};"
+        )
+        .unwrap();
+        writeln!(out, "    wire __alchitry_dbg_trig_valid;").unwrap();
+        writeln!(out, "    wire [{pw}-1:0] __alchitry_dbg_trig_data;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_trig_fire;").unwrap();
+        writeln!(
+            out,
+            "    dbg_trigger_basic #(\n\
+             \x20       .WIDTH({pw}),\n\
+             \x20       .TRIG_WIDTH({tw}),\n\
+             \x20       .ENABLE_HOLDOFF({en_holdoff})\n\
+             \x20   ) __alchitry_dbg_trig (\n\
+             \x20       .clk({clk_sv}),\n\
+             \x20       .rst({rst_sv}),\n\
+             \x20       .data_in(__alchitry_dbg_bus),\n\
+             \x20       .trig_data_in(__alchitry_dbg_trig_bus),\n\
+             \x20       .armed(__alchitry_dbg_armed),\n\
+             \x20       .sample_ce(__alchitry_dbg_sample_ce),\n\
+             \x20       .holdoff(__alchitry_dbg_holdoff),\n\
+             \x20       .cfg_shift_en(__alchitry_dbg_cfg_en),\n\
+             \x20       .cfg_shift_in({trig_cfg_in}),\n\
+             \x20       .valid_out(__alchitry_dbg_trig_valid),\n\
+             \x20       .data_out(__alchitry_dbg_trig_data),\n\
+             \x20       .triggered(__alchitry_dbg_trig_fire)\n\
+             \x20   );"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "    wire __alchitry_dbg_trig_valid = __alchitry_dbg_sample_ce;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    wire [{pw}-1:0] __alchitry_dbg_trig_data = __alchitry_dbg_bus;"
+        )
+        .unwrap();
+        writeln!(out, "    wire __alchitry_dbg_trig_fire = 1'b0;").unwrap();
+    }
+    writeln!(
+        out,
+        "    wire __alchitry_dbg_gated_valid = __alchitry_dbg_trig_valid & __alchitry_dbg_sample_accept;"
+    )
+    .unwrap();
+
+    // 3. Optional flexible buffer front-end -> (stage_valid, stage_data[cw-1:0], stage_trig)
+    let (stage_valid, stage_data, stage_trig) = match geom.flex_buffer {
+        FlexibleBufferMode::None => (
+            "__alchitry_dbg_gated_valid",
+            "__alchitry_dbg_trig_data",
+            "__alchitry_dbg_trig_fire",
+        ),
+        FlexibleBufferMode::PowerOfTwo => {
+            writeln!(out, "    wire __alchitry_dbg_comp_valid;").unwrap();
+            writeln!(out, "    wire [{cw}-1:0] __alchitry_dbg_comp_data;").unwrap();
+            writeln!(out, "    wire __alchitry_dbg_comp_trig;").unwrap();
+            writeln!(
+                out,
+                "    dbg_compactor #(\n\
+                 \x20       .IN_WIDTH({pw}),\n\
+                 \x20       .OUT_WIDTH({cw})\n\
+                 \x20   ) __alchitry_dbg_comp (\n\
+                 \x20       .clk({clk_sv}),\n\
+                 \x20       .rst({rst_sv}),\n\
+                 \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+                 \x20       .valid_in(__alchitry_dbg_gated_valid),\n\
+                 \x20       .data_in(__alchitry_dbg_trig_data),\n\
+                 \x20       .trig_in(__alchitry_dbg_trig_fire),\n\
+                 \x20       .k_active(__alchitry_dbg_eff_k),\n\
+                 \x20       .cfg_shift_en(__alchitry_dbg_cfg_en),\n\
+                 \x20       .cfg_shift_in(__alchitry_dbg_cfg_data),\n\
+                 \x20       .cfg_shift_out({comp_cfg_out}),\n\
+                 \x20       .valid_out(__alchitry_dbg_comp_valid),\n\
+                 \x20       .data_out(__alchitry_dbg_comp_data),\n\
+                 \x20       .trig_out(__alchitry_dbg_comp_trig)\n\
+                 \x20   );"
+            )
+            .unwrap();
+
+            writeln!(out, "    wire __alchitry_dbg_flex_valid;").unwrap();
+            writeln!(out, "    wire [{cw}-1:0] __alchitry_dbg_flex_data;").unwrap();
+            writeln!(out, "    wire __alchitry_dbg_flex_trig;").unwrap();
+            writeln!(
+                out,
+                "    dbg_packer_pow2 #(\n\
+                 \x20       .WIDTH({cw})\n\
+                 \x20   ) __alchitry_dbg_pow2 (\n\
+                 \x20       .clk({clk_sv}),\n\
+                 \x20       .rst({rst_sv}),\n\
+                 \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+                 \x20       .sample_valid(__alchitry_dbg_comp_valid),\n\
+                 \x20       .sample_data(__alchitry_dbg_comp_data),\n\
+                 \x20       .sample_trig(__alchitry_dbg_comp_trig),\n\
+                 \x20       .log2_k(__alchitry_dbg_eff_log2_k),\n\
+                 \x20       .word_valid(__alchitry_dbg_flex_valid),\n\
+                 \x20       .word_data(__alchitry_dbg_flex_data),\n\
+                 \x20       .word_trig(__alchitry_dbg_flex_trig)\n\
+                 \x20   );"
+            )
+            .unwrap();
+
+            (
+                "__alchitry_dbg_flex_valid",
+                "__alchitry_dbg_flex_data",
+                "__alchitry_dbg_flex_trig",
+            )
+        }
+        FlexibleBufferMode::ByteExact => {
+            writeln!(out, "    wire __alchitry_dbg_comp_valid;").unwrap();
+            writeln!(out, "    wire [{cw}-1:0] __alchitry_dbg_comp_data;").unwrap();
+            writeln!(out, "    wire __alchitry_dbg_comp_trig;").unwrap();
+            writeln!(
+                out,
+                "    dbg_compactor #(\n\
+                 \x20       .IN_WIDTH({pw}),\n\
+                 \x20       .OUT_WIDTH({cw})\n\
+                 \x20   ) __alchitry_dbg_comp (\n\
+                 \x20       .clk({clk_sv}),\n\
+                 \x20       .rst({rst_sv}),\n\
+                 \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+                 \x20       .valid_in(__alchitry_dbg_gated_valid),\n\
+                 \x20       .data_in(__alchitry_dbg_trig_data),\n\
+                 \x20       .trig_in(__alchitry_dbg_trig_fire),\n\
+                 \x20       .k_active(__alchitry_dbg_eff_k),\n\
+                 \x20       .cfg_shift_en(__alchitry_dbg_cfg_en),\n\
+                 \x20       .cfg_shift_in(__alchitry_dbg_cfg_data),\n\
+                 \x20       .cfg_shift_out({comp_cfg_out}),\n\
+                 \x20       .valid_out(__alchitry_dbg_comp_valid),\n\
+                 \x20       .data_out(__alchitry_dbg_comp_data),\n\
+                 \x20       .trig_out(__alchitry_dbg_comp_trig)\n\
+                 \x20   );"
+            )
+            .unwrap();
+
+            writeln!(out, "    wire __alchitry_dbg_flex_valid;").unwrap();
+            writeln!(out, "    wire [{cw}-1:0] __alchitry_dbg_flex_data;").unwrap();
+            writeln!(out, "    wire __alchitry_dbg_flex_trig;").unwrap();
+            writeln!(
+                out,
+                "    dbg_sub_byte_packer #(\n\
+                 \x20       .WIDTH({cw})\n\
+                 \x20   ) __alchitry_dbg_sub_byte (\n\
+                 \x20       .clk({clk_sv}),\n\
+                 \x20       .rst({rst_sv}),\n\
+                 \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+                 \x20       .sample_valid(__alchitry_dbg_comp_valid),\n\
+                 \x20       .sample_data(__alchitry_dbg_comp_data),\n\
+                 \x20       .sample_trig(__alchitry_dbg_comp_trig),\n\
+                 \x20       .k_active(__alchitry_dbg_eff_k),\n\
+                 \x20       .word_valid(__alchitry_dbg_flex_valid),\n\
+                 \x20       .word_data(__alchitry_dbg_flex_data),\n\
+                 \x20       .word_trig(__alchitry_dbg_flex_trig)\n\
+                 \x20   );"
+            )
+            .unwrap();
+
+            (
+                "__alchitry_dbg_flex_valid",
+                "__alchitry_dbg_flex_data",
+                "__alchitry_dbg_flex_trig",
+            )
+        }
+    };
+
+    // 4. Optional compression / byte-lane packing -> (wr_valid, wr_data[rw-1:0], wr_trig)
+    let (wr_valid, wr_data, wr_trig) = if uses_word_rle {
+        writeln!(out, "    wire __alchitry_dbg_wr_valid;").unwrap();
+        writeln!(out, "    wire [{rw}-1:0] __alchitry_dbg_wr_data;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_wr_trig;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_hb_tick;").unwrap();
+        writeln!(
+            out,
+            "    dbg_word_rle #(\n\
+             \x20       .DATA_WIDTH({cw}),\n\
+             \x20       .TAG_WIDTH({tag_width})\n\
+             \x20   ) __alchitry_dbg_word_rle (\n\
+             \x20       .clk({clk_sv}),\n\
+             \x20       .rst({rst_sv}),\n\
+             \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+             \x20       .rle_enable(__alchitry_dbg_rle_enable),\n\
+             \x20       .streaming(__alchitry_dbg_streaming),\n\
+             \x20       .in_valid({stage_valid}),\n\
+             \x20       .in_data({stage_data}),\n\
+             \x20       .in_trig({stage_trig}),\n\
+             \x20       .out_valid(__alchitry_dbg_wr_valid),\n\
+             \x20       .out_word(__alchitry_dbg_wr_data),\n\
+             \x20       .out_trig(__alchitry_dbg_wr_trig),\n\
+             \x20       .hb_tick(__alchitry_dbg_hb_tick)\n\
+             \x20   );"
+        )
+        .unwrap();
+        (
+            "__alchitry_dbg_wr_valid",
+            "__alchitry_dbg_wr_data",
+            "__alchitry_dbg_wr_trig",
+        )
+    } else if uses_delta_rle {
+        let num_bytes = cw.div_ceil(8);
+        let sample_w = num_bytes * 8;
+        let ram_bytes = rw / 8;
+        let max_tok_bytes = (num_bytes + 2).max(4);
+        let tok_w = max_tok_bytes * 8;
+        let enable_delta = u32::from(geom.enable_delta());
+        // For None and PowerOfTwo, all CAPTURE_WIDTH bits of the incoming word are active
+        // (dbg_packer_pow2 always outputs full CAPTURE_WIDTH packed words). Only ByteExact
+        // narrows the active byte count dynamically via eff_k.
+        let delta_k_expr = if matches!(geom.flex_buffer, FlexibleBufferMode::ByteExact) {
+            "__alchitry_dbg_eff_k".to_owned()
+        } else {
+            format!("12'd{cw}")
+        };
+
+        writeln!(out, "    wire __alchitry_dbg_tok_valid;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_tok_is_rle;").unwrap();
+        writeln!(out, "    wire [{tok_w}-1:0] __alchitry_dbg_tok_bytes;").unwrap();
+        writeln!(out, "    wire [4:0] __alchitry_dbg_tok_len;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_tok_trig;").unwrap();
+        writeln!(out, "    wire [{sample_w}-1:0] __alchitry_dbg_tok_sample;").unwrap();
+        writeln!(out, "    wire [4:0] __alchitry_dbg_active_bytes;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_hb_tick;").unwrap();
+        writeln!(
+            out,
+            "    dbg_delta_rle #(\n\
+             \x20       .CAPTURE_WIDTH({cw}),\n\
+             \x20       .ENABLE_DELTA({enable_delta})\n\
+             \x20   ) __alchitry_dbg_delta_rle (\n\
+             \x20       .clk({clk_sv}),\n\
+             \x20       .rst({rst_sv}),\n\
+             \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+             \x20       .rle_enable(__alchitry_dbg_rle_enable),\n\
+             \x20       .streaming(__alchitry_dbg_streaming),\n\
+             \x20       .post_trigger(__alchitry_dbg_post_trig),\n\
+             \x20       .k_active({delta_k_expr}),\n\
+             \x20       .sample_valid({stage_valid}),\n\
+             \x20       .sample_data({stage_data}),\n\
+             \x20       .sample_trig({stage_trig}),\n\
+             \x20       .tok_valid(__alchitry_dbg_tok_valid),\n\
+             \x20       .tok_is_rle(__alchitry_dbg_tok_is_rle),\n\
+             \x20       .tok_bytes(__alchitry_dbg_tok_bytes),\n\
+             \x20       .tok_len(__alchitry_dbg_tok_len),\n\
+             \x20       .tok_trig(__alchitry_dbg_tok_trig),\n\
+             \x20       .tok_sample(__alchitry_dbg_tok_sample),\n\
+             \x20       .active_bytes(__alchitry_dbg_active_bytes),\n\
+             \x20       .hb_tick(__alchitry_dbg_hb_tick)\n\
+             \x20   );"
+        )
+        .unwrap();
+
+        writeln!(out, "    wire __alchitry_dbg_wr_valid;").unwrap();
+        writeln!(out, "    wire [{rw}-1:0] __alchitry_dbg_wr_data;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_wr_trig;").unwrap();
+        writeln!(
+            out,
+            "    dbg_byte_packer #(\n\
+             \x20       .RAM_BYTES({ram_bytes}),\n\
+             \x20       .NUM_BYTES({num_bytes}),\n\
+             \x20       .MAX_TOK_BYTES({max_tok_bytes}),\n\
+             \x20       .PAGED(1),\n\
+             \x20       .PAGE_WORDS({page_words})\n\
+             \x20   ) __alchitry_dbg_byte_packer (\n\
+             \x20       .clk({clk_sv}),\n\
+             \x20       .rst({rst_sv}),\n\
+             \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+             \x20       .armed(__alchitry_dbg_armed),\n\
+             \x20       .flush_now(__alchitry_dbg_hb_tick),\n\
+             \x20       .active_bytes(__alchitry_dbg_active_bytes),\n\
+             \x20       .tok_valid(__alchitry_dbg_tok_valid),\n\
+             \x20       .tok_is_rle(__alchitry_dbg_tok_is_rle),\n\
+             \x20       .tok_bytes(__alchitry_dbg_tok_bytes),\n\
+             \x20       .tok_len(__alchitry_dbg_tok_len),\n\
+             \x20       .tok_trig(__alchitry_dbg_tok_trig),\n\
+             \x20       .tok_sample(__alchitry_dbg_tok_sample),\n\
+             \x20       .word_valid(__alchitry_dbg_wr_valid),\n\
+             \x20       .word_data(__alchitry_dbg_wr_data),\n\
+             \x20       .word_trig(__alchitry_dbg_wr_trig)\n\
+             \x20   );"
+        )
+        .unwrap();
+        (
+            "__alchitry_dbg_wr_valid",
+            "__alchitry_dbg_wr_data",
+            "__alchitry_dbg_wr_trig",
+        )
+    } else if uses_byte_packer {
+        // (ByteExact, Off): raw continuous byte-exact packer into 32-bit-multiple BRAM words
+        let num_bytes = cw.div_ceil(8);
+        let sample_w = num_bytes * 8;
+        let ram_bytes = rw / 8;
+        let padded_data_expr = if sample_w > cw {
+            let pad = sample_w - cw;
+            format!("{{{pad}'d0, {stage_data}}}")
+        } else {
+            stage_data.to_owned()
+        };
+
+        writeln!(
+            out,
+            "    wire [7:0] __alchitry_dbg_eff_k_clamped = (__alchitry_dbg_eff_k == 12'd0 || __alchitry_dbg_eff_k > 12'd{cw}) ? 8'd{cw} : __alchitry_dbg_eff_k[7:0];"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    wire [8:0] __alchitry_dbg_ab_sum = {{1'b0, __alchitry_dbg_eff_k_clamped}} + 9'd7;"
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    wire [4:0] __alchitry_dbg_active_bytes = __alchitry_dbg_ab_sum[7:3];"
+        )
+        .unwrap();
+        writeln!(out, "    wire [{sample_w}-1:0] __alchitry_dbg_raw_tok;").unwrap();
+        writeln!(
+            out,
+            "    assign __alchitry_dbg_raw_tok = {padded_data_expr};"
+        )
+        .unwrap();
+        writeln!(out, "    wire __alchitry_dbg_wr_valid;").unwrap();
+        writeln!(out, "    wire [{rw}-1:0] __alchitry_dbg_wr_data;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_wr_trig;").unwrap();
+        writeln!(
+            out,
+            "    dbg_byte_packer #(\n\
+             \x20       .RAM_BYTES({ram_bytes}),\n\
+             \x20       .NUM_BYTES({num_bytes}),\n\
+             \x20       .MAX_TOK_BYTES({num_bytes}),\n\
+             \x20       .PAGED(0),\n\
+             \x20       .PAGE_WORDS(8)\n\
+             \x20   ) __alchitry_dbg_byte_packer (\n\
+             \x20       .clk({clk_sv}),\n\
+             \x20       .rst({rst_sv}),\n\
+             \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+             \x20       .armed(1'b0),\n\
+             \x20       .flush_now(1'b0),\n\
+             \x20       .active_bytes(__alchitry_dbg_active_bytes),\n\
+             \x20       .tok_valid({stage_valid}),\n\
+             \x20       .tok_is_rle(1'b0),\n\
+             \x20       .tok_bytes(__alchitry_dbg_raw_tok),\n\
+             \x20       .tok_len(5'd0),\n\
+             \x20       .tok_trig({stage_trig}),\n\
+             \x20       .tok_sample({sample_w}'d0),\n\
+             \x20       .word_valid(__alchitry_dbg_wr_valid),\n\
+             \x20       .word_data(__alchitry_dbg_wr_data),\n\
+             \x20       .word_trig(__alchitry_dbg_wr_trig)\n\
+             \x20   );"
+        )
+        .unwrap();
+        (
+            "__alchitry_dbg_wr_valid",
+            "__alchitry_dbg_wr_data",
+            "__alchitry_dbg_wr_trig",
+        )
+    } else {
+        (stage_valid, stage_data, stage_trig)
+    };
+
+    // 5. Unified zero-bubble memory controller (+ optional zero-bubble word-RLE coalescer)
+    if uses_word_rle {
+        writeln!(out, "    {t_stream} __alchitry_dbg_mem_stream_unused;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_raw_valid;").unwrap();
+        writeln!(out, "    wire [{rw}-1:0] __alchitry_dbg_raw_data;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_raw_ready;").unwrap();
+        writeln!(out, "    wire __alchitry_dbg_mem_has_data;").unwrap();
+        writeln!(
+            out,
+            "    dbg_mem_ctrl #(\n\
+             \x20       .RAM_WIDTH({rw}),\n\
+             \x20       .RAM_DEPTH({rd}),\n\
+             \x20       .HYSTERESIS({hysteresis}),\n\
+             \x20       .USE_RAW_ENTRY(1),\n\
+             \x20       .ENABLE_STREAMING({en_stream})\n\
+             \x20   ) __alchitry_dbg_mem (\n\
+             \x20       .clk({clk_sv}),\n\
+             \x20       .rst({rst_sv}),\n\
+             \x20       .arm_pulse(__alchitry_dbg_arm_pulse),\n\
+             \x20       .force_pulse(__alchitry_dbg_force_pulse),\n\
+             \x20       .stop_pulse(__alchitry_dbg_stop_pulse),\n\
+             \x20       .stream_mode(__alchitry_dbg_stream_mode),\n\
+             \x20       .post_trigger_words(__alchitry_dbg_post_words),\n\
+             \x20       .wr_valid({wr_valid}),\n\
+             \x20       .wr_data({wr_data}),\n\
+             \x20       .trigger_fire({wr_trig}),\n\
+             \x20       .sample_in_valid(__alchitry_dbg_trig_valid),\n\
+             \x20       .sample_accept(__alchitry_dbg_sample_accept),\n\
+             \x20       .gap_pop(__alchitry_dbg_gap_pop),\n\
+             \x20       .gap_info(__alchitry_dbg_gap_info),\n\
+             \x20       .gap_delta(__alchitry_dbg_gap_delta),\n\
+             \x20       .gap_len(__alchitry_dbg_gap_len),\n\
+             \x20       .stream_out(__alchitry_dbg_mem_stream_unused),\n\
+             \x20       .stream_ready(1'b0),\n\
+             \x20       .raw_entry_valid(__alchitry_dbg_raw_valid),\n\
+             \x20       .raw_entry_data(__alchitry_dbg_raw_data),\n\
+             \x20       .raw_entry_ready(__alchitry_dbg_raw_ready),\n\
+             \x20       .fsm_state(__alchitry_dbg_fsm_state),\n\
+             \x20       .wrapped(__alchitry_dbg_wrapped),\n\
+             \x20       .overflow_seen(__alchitry_dbg_overflow),\n\
+             \x20       .has_data(__alchitry_dbg_mem_has_data),\n\
+             \x20       .wptr_out(__alchitry_dbg_wptr),\n\
+             \x20       .sample_cnt_lo(__alchitry_dbg_sample_cnt_lo),\n\
+             \x20       .sample_cnt_hi(__alchitry_dbg_sample_cnt_hi),\n\
+             \x20       .trig_pos_lo(__alchitry_dbg_trig_pos_lo),\n\
+             \x20       .dropped_total(__alchitry_dbg_dropped_total)\n\
+             \x20   );"
+        )
+        .unwrap();
+
+        writeln!(
+            out,
+            "    dbg_rle_coalescer #(\n\
+             \x20       .DATA_WIDTH({cw}),\n\
+             \x20       .TAG_WIDTH({tag_width})\n\
+             \x20   ) __alchitry_dbg_coalescer (\n\
+             \x20       .clk({clk_sv}),\n\
+             \x20       .rst({rst_sv}),\n\
+             \x20       .clear(__alchitry_dbg_clear_pulse),\n\
+             \x20       .mem_done(__alchitry_dbg_mem_done),\n\
+             \x20       .streaming(__alchitry_dbg_streaming),\n\
+             \x20       .mem_has_data(__alchitry_dbg_mem_has_data),\n\
+             \x20       .rle_valid({wr_valid}),\n\
+             \x20       .hb_tick(__alchitry_dbg_hb_tick),\n\
+             \x20       .entry_valid(__alchitry_dbg_raw_valid),\n\
+             \x20       .entry_data(__alchitry_dbg_raw_data),\n\
+             \x20       .entry_ready(__alchitry_dbg_raw_ready),\n\
+             \x20       .flags_in({{__alchitry_dbg_overflow, __alchitry_dbg_fsm_state}}),\n\
+             \x20       .has_data(__alchitry_dbg_has_data),\n\
+             \x20       .stream_out(__alchitry_dbg_stream_out),\n\
+             \x20       .stream_ready(__alchitry_dbg_stream_ready)\n\
+             \x20   );"
+        )
+        .unwrap();
+    } else {
+        writeln!(out, "    wire __alchitry_dbg_raw_valid_unused;").unwrap();
+        writeln!(out, "    wire [{rw}-1:0] __alchitry_dbg_raw_data_unused;").unwrap();
+        writeln!(
+            out,
+            "    dbg_mem_ctrl #(\n\
+             \x20       .RAM_WIDTH({rw}),\n\
+             \x20       .RAM_DEPTH({rd}),\n\
+             \x20       .HYSTERESIS({hysteresis}),\n\
+             \x20       .USE_RAW_ENTRY(0),\n\
+             \x20       .ENABLE_STREAMING({en_stream})\n\
+             \x20   ) __alchitry_dbg_mem (\n\
+             \x20       .clk({clk_sv}),\n\
+             \x20       .rst({rst_sv}),\n\
+             \x20       .arm_pulse(__alchitry_dbg_arm_pulse),\n\
+             \x20       .force_pulse(__alchitry_dbg_force_pulse),\n\
+             \x20       .stop_pulse(__alchitry_dbg_stop_pulse),\n\
+             \x20       .stream_mode(__alchitry_dbg_stream_mode),\n\
+             \x20       .post_trigger_words(__alchitry_dbg_post_words),\n\
+             \x20       .wr_valid({wr_valid}),\n\
+             \x20       .wr_data({wr_data}),\n\
+             \x20       .trigger_fire({wr_trig}),\n\
+             \x20       .sample_in_valid(__alchitry_dbg_trig_valid),\n\
+             \x20       .sample_accept(__alchitry_dbg_sample_accept),\n\
+             \x20       .gap_pop(__alchitry_dbg_gap_pop),\n\
+             \x20       .gap_info(__alchitry_dbg_gap_info),\n\
+             \x20       .gap_delta(__alchitry_dbg_gap_delta),\n\
+             \x20       .gap_len(__alchitry_dbg_gap_len),\n\
+             \x20       .stream_out(__alchitry_dbg_stream_out),\n\
+             \x20       .stream_ready(__alchitry_dbg_stream_ready),\n\
+             \x20       .raw_entry_valid(__alchitry_dbg_raw_valid_unused),\n\
+             \x20       .raw_entry_data(__alchitry_dbg_raw_data_unused),\n\
+             \x20       .raw_entry_ready(1'b0),\n\
+             \x20       .fsm_state(__alchitry_dbg_fsm_state),\n\
+             \x20       .wrapped(__alchitry_dbg_wrapped),\n\
+             \x20       .overflow_seen(__alchitry_dbg_overflow),\n\
+             \x20       .has_data(__alchitry_dbg_has_data),\n\
+             \x20       .wptr_out(__alchitry_dbg_wptr),\n\
+             \x20       .sample_cnt_lo(__alchitry_dbg_sample_cnt_lo),\n\
+             \x20       .sample_cnt_hi(__alchitry_dbg_sample_cnt_hi),\n\
+             \x20       .trig_pos_lo(__alchitry_dbg_trig_pos_lo),\n\
+             \x20       .dropped_total(__alchitry_dbg_dropped_total)\n\
+             \x20   );"
+        )
+        .unwrap();
+    }
+
+    // 6. Transport adapter
+    match transport {
+        InstrumentTransport::Jtag { chain } => {
+            writeln!(
+                out,
+                "    dbg_transport_jtag #(\n\
+                 \x20       .JTAG_CHAIN({chain})\n\
+                 \x20   ) __alchitry_dbg_transport (\n\
+                 \x20       .clk({clk_sv}),\n\
+                 \x20       .rst({rst_sv}),\n\
+                 \x20       .reg_req(__alchitry_dbg_reg_req),\n\
+                 \x20       .reg_resp(__alchitry_dbg_reg_resp),\n\
+                 \x20       .cfg_shift(__alchitry_dbg_cfg_shift),\n\
+                 \x20       .stream_out(__alchitry_dbg_stream_out),\n\
+                 \x20       .stream_ready(__alchitry_dbg_stream_ready)\n\
+                 \x20   );"
+            )
+            .unwrap();
+        }
+        InstrumentTransport::Spi => {
+            writeln!(
+                out,
+                "    dbg_transport_spi __alchitry_dbg_transport (\n\
+                 \x20       .clk({clk_sv}),\n\
+                 \x20       .rst({rst_sv}),\n\
+                 \x20       .sck(dbg_sck),\n\
+                 \x20       .mosi(dbg_mosi),\n\
+                 \x20       .miso(dbg_miso),\n\
+                 \x20       .cs_n(dbg_cs_n),\n\
+                 \x20       .reg_req(__alchitry_dbg_reg_req),\n\
+                 \x20       .reg_resp(__alchitry_dbg_reg_resp),\n\
+                 \x20       .cfg_shift(__alchitry_dbg_cfg_shift),\n\
+                 \x20       .stream_out(__alchitry_dbg_stream_out),\n\
+                 \x20       .stream_ready(__alchitry_dbg_stream_ready)\n\
+                 \x20   );"
+            )
+            .unwrap();
+        }
+        InstrumentTransport::Ft => {}
+    }
+
+    out
 }
 
 /// Reads a previously emitted `debug_manifest.json` from `build_dir`.
@@ -745,6 +1674,7 @@ mod tests {
                 path: "led".to_owned(),
                 width: Some(8),
                 radix: Some("hex".to_owned()),
+                triggerable: true,
             }],
         });
 
@@ -765,34 +1695,46 @@ mod tests {
             std::env::temp_dir().join(format!("alchitry-debug-build-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
 
-        // Artix-7 (Au) -> Auto resolves to Balanced + Jtag + Vivado XDC
+        // Artix-7 (Au) -> default PowerOfTwo + Word + Auto->Jtag + Vivado XDC
         let au_dir = dir.join("au");
         let mut tr_au = make_translation();
         let staged_au =
             stage_debug_instrumentation(&mut tr_au, "alchitry_top", Board::Au, &config, &au_dir)
                 .unwrap()
                 .expect("expected staged debug artifacts for Au");
-        assert_eq!(staged_au.manifest.profile, ResolvedDebugProfile::Balanced);
+        assert_eq!(
+            staged_au.manifest.flex_buffer,
+            FlexibleBufferMode::PowerOfTwo
+        );
+        assert_eq!(staged_au.manifest.rle_mode, DebugRleMode::Word);
         assert_eq!(staged_au.manifest.transport, DebugTransportChoice::Jtag);
         assert!(staged_au.xdc_path.as_ref().is_some_and(|p| p.is_file()));
         assert!(staged_au.manifest_path.is_file());
         let reloaded = load_debug_manifest(&au_dir).unwrap();
         assert_eq!(reloaded.schema_hash, staged_au.manifest.schema_hash);
-        assert!(tr_au.files[0].text.contains("dbg_core_balanced"));
+        assert!(tr_au.files[0].text.contains("dbg_reg_bank"));
+        assert!(tr_au.files[0].text.contains("dbg_word_rle"));
+        assert!(tr_au.files[0].text.contains("dbg_rle_coalescer"));
         assert!(tr_au.files[0].text.contains("dbg_transport_jtag"));
 
-        // iCE40 (Cu) -> Auto resolves to Simple + Spi (no Vivado XDC)
+        // iCE40 (Cu) -> None + Off + Auto->Spi (no Vivado XDC)
         let cu_dir = dir.join("cu");
+        let mut cu_cfg = config.clone();
+        cu_cfg.flex_buffer = FlexibleBufferMode::None;
+        cu_cfg.rle_mode = DebugRleMode::Off;
         let mut tr_cu = make_translation();
         let staged_cu =
-            stage_debug_instrumentation(&mut tr_cu, "alchitry_top", Board::Cu, &config, &cu_dir)
+            stage_debug_instrumentation(&mut tr_cu, "alchitry_top", Board::Cu, &cu_cfg, &cu_dir)
                 .unwrap()
                 .expect("expected staged debug artifacts for Cu");
-        assert_eq!(staged_cu.manifest.profile, ResolvedDebugProfile::Simple);
+        assert_eq!(staged_cu.manifest.flex_buffer, FlexibleBufferMode::None);
+        assert_eq!(staged_cu.manifest.rle_mode, DebugRleMode::Off);
         assert_eq!(staged_cu.manifest.transport, DebugTransportChoice::Spi);
         assert!(staged_cu.xdc_path.is_none());
-        assert!(tr_cu.files[0].text.contains("dbg_core_simple"));
+        assert!(tr_cu.files[0].text.contains("dbg_reg_bank"));
+        assert!(tr_cu.files[0].text.contains("dbg_mem_ctrl"));
         assert!(tr_cu.files[0].text.contains("dbg_transport_spi"));
+        assert!(!tr_cu.files[0].text.contains("dbg_compactor"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -802,7 +1744,8 @@ mod tests {
      {
         let mut config = DebugConfig {
             enabled: true,
-            profile: alchitry_project::DebugProfileChoice::Full,
+            flex_buffer: FlexibleBufferMode::ByteExact,
+            rle_mode: DebugRleMode::Byte,
             ram_depth: 65_536,
             page_words: 256,
             ..DebugConfig::default()
@@ -816,11 +1759,13 @@ mod tests {
                     path: "led".to_owned(),
                     width: None, // must infer 8 from `output logic [7:0] led`!
                     radix: Some("hex".to_owned()),
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "state".to_owned(),
                     width: None, // must infer 4 from `logic [3:0] D_state_q`!
                     radix: None,
+                    triggerable: true,
                 },
             ],
         });
@@ -900,8 +1845,12 @@ mod tests {
             "debugger XDC must be placed inside constraint/ so Vivado loads it"
         );
         assert!(
-            tr.files.iter().any(|f| f.name == "dbg_core_full.sv"),
+            tr.files.iter().any(|f| f.name == "dbg_delta_rle.sv"),
             "stage_debug_instrumentation did not translate required Debug RTL components"
+        );
+        assert!(
+            tr.files.iter().any(|f| f.name == "dbg_byte_packer.sv"),
+            "stage_debug_instrumentation did not translate dbg_byte_packer.sv"
         );
 
         // Explicit JTAG transport on iCE40 (Cu) must be rejected
@@ -929,7 +1878,155 @@ mod tests {
             "JTAG transport on iCE40 Board::Cu should return an error"
         );
 
+        // Unimplemented Ft transport must return a clear error
+        let mut ft_cfg = config;
+        ft_cfg.transport = DebugTransportChoice::Ft;
+        assert!(
+            stage_debug_instrumentation(
+                &mut tr_cu,
+                "alchitry_top",
+                Board::Au,
+                &ft_cfg,
+                &dir.join("au_ft")
+            )
+            .is_err(),
+            "Ft transport should return a clear not-yet-implemented error"
+        );
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_nine_composable_combinations_translate_and_analyze_cleanly() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-debug-9combos-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let flex_modes = [
+            FlexibleBufferMode::None,
+            FlexibleBufferMode::PowerOfTwo,
+            FlexibleBufferMode::ByteExact,
+        ];
+        let rle_modes = [DebugRleMode::Off, DebugRleMode::Word, DebugRleMode::Byte];
+
+        for flex in flex_modes {
+            for rle in rle_modes {
+                let case_dir = root.join(format!("{flex:?}_{rle:?}"));
+                let src_dir = case_dir.join("source");
+                let build_dir = case_dir.join("build");
+                fs::create_dir_all(&src_dir).unwrap();
+                fs::write(
+                    src_dir.join("alchitry_top.luc"),
+                    "module alchitry_top (\n    input clk,\n    input rst_n,\n    output led[8]\n) {\n    .clk(clk) {\n        dff ctr[12](#INIT(0))\n    }\n    always {\n        ctr.d = ctr.q + 1\n        led = ctr.q[7:0]\n    }\n}\n",
+                )
+                .unwrap();
+                let alp_path = case_dir.join("combo.alp");
+                let alp_text = serde_json::json!({
+                    "project": {
+                        "type": "V1.4",
+                        "projectName": "Combo",
+                        "board": "Alchitry Au",
+                        "sourceFiles": [
+                            { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true }
+                        ],
+                        "constraintFiles": []
+                    }
+                })
+                .to_string();
+                fs::write(&alp_path, &alp_text).unwrap();
+
+                let mut cfg = DebugConfig {
+                    enabled: true,
+                    flex_buffer: flex,
+                    rle_mode: rle,
+                    ram_depth: 256,
+                    ..DebugConfig::default()
+                };
+                cfg.domains.push(DebugProbeDomain {
+                    clock: "clk".to_owned(),
+                    reset: None,
+                    clock_freq_hz: None,
+                    signals: vec![DebugProbeSignal {
+                        path: "ctr.q".to_owned(),
+                        width: Some(12),
+                        radix: None,
+                        triggerable: true,
+                    }],
+                });
+                cfg.save_sidecar(&alp_path).unwrap();
+
+                let mut ws = Workspace::new_empty();
+                ws.load_project(&alp_path, alp_text, &ComponentLibrary::default());
+                let prepared = crate::prepare(&mut ws, &build_dir)
+                    .unwrap_or_else(|e| panic!("prepare failed for ({flex:?}, {rle:?}): {e}"));
+                verify_staged_sv_dir_clean(&prepared.source_directory);
+
+                if flex == FlexibleBufferMode::ByteExact && rle == DebugRleMode::Off {
+                    let bp_wrapper =
+                        fs::read_to_string(prepared.source_directory.join("dbg_byte_packer.sv"))
+                            .expect(
+                                "dbg_byte_packer.sv wrapper must be emitted for (ByteExact, Off)",
+                            );
+                    let top_sv =
+                        fs::read_to_string(prepared.source_directory.join("alchitry_top.sv"))
+                            .expect("alchitry_top.sv must exist");
+                    assert!(
+                        top_sv.contains(".PAGE_WORDS(8)") && bp_wrapper.contains("PAGE_WORDS == 8"),
+                        "dbg_byte_packer wrapper and alchitry_top.sv must agree on PAGE_WORDS == 8"
+                    );
+                }
+            }
+        }
+
+        // Also verify a narrow 4-bit probe pads cleanly to 8 bits in ByteExact mode without truncation
+        let narrow_dir = root.join("narrow_byte_exact");
+        let narrow_src = narrow_dir.join("source");
+        let narrow_build = narrow_dir.join("build");
+        fs::create_dir_all(&narrow_src).unwrap();
+        fs::write(
+            narrow_src.join("alchitry_top.luc"),
+            "module alchitry_top (\n    input clk,\n    output led[4]\n) {\n    .clk(clk) {\n        dff ctr[4](#INIT(0))\n    }\n    always {\n        ctr.d = ctr.q + 1\n        led = ctr.q\n    }\n}\n",
+        )
+        .unwrap();
+        let narrow_alp = narrow_dir.join("narrow.alp");
+        let narrow_text = serde_json::json!({
+            "template": { "name": "Narrow", "description": "Narrow ByteExact test", "boards": ["Alchitry Au"] },
+            "project": {
+                "type": "V1.3",
+                "projectName": "Narrow",
+                "board": "Alchitry Au",
+                "sourceFiles": [{ "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true }],
+                "constraintFiles": []
+            }
+        })
+        .to_string();
+        fs::write(&narrow_alp, &narrow_text).unwrap();
+        let mut narrow_cfg = DebugConfig {
+            enabled: true,
+            flex_buffer: FlexibleBufferMode::ByteExact,
+            rle_mode: DebugRleMode::Off,
+            ram_depth: 256,
+            ..DebugConfig::default()
+        };
+        narrow_cfg.domains.push(DebugProbeDomain {
+            clock: "clk".to_owned(),
+            reset: None,
+            clock_freq_hz: None,
+            signals: vec![DebugProbeSignal {
+                path: "ctr.q".to_owned(),
+                width: Some(4),
+                radix: None,
+                triggerable: true,
+            }],
+        });
+        narrow_cfg.save_sidecar(&narrow_alp).unwrap();
+        let mut ws = Workspace::new_empty();
+        ws.load_project(&narrow_alp, narrow_text, &ComponentLibrary::default());
+        let prepared = crate::prepare(&mut ws, &narrow_build).unwrap();
+        verify_staged_sv_dir_clean(&prepared.source_directory);
+        let top_sv = fs::read_to_string(prepared.source_directory.join("alchitry_top.sv")).unwrap();
+        assert!(top_sv.contains(".WIDTH(8)") && top_sv.contains(".CAPTURE_WIDTH(8)"));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -984,26 +2081,31 @@ mod tests {
                     path: "ctr".to_owned(), // DFF shorthand -> 8
                     width: None,
                     radix: Some("unsigned".to_owned()),
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "bank[1]".to_owned(), // 2D array indexed -> 4
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "ctr.q[3:1]".to_owned(), // explicit bit slice -> 3
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "cur_pkt".to_owned(), // struct (4 + 8) -> 12
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "worker.sub_cnt".to_owned(), // child instance DFF -> 6
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
             ],
         });
@@ -1018,12 +2120,8 @@ mod tests {
             tcl.contains(DEBUG_XDC_FILE),
             "Vivado project.tcl did not read_xdc {DEBUG_XDC_FILE}:\n{tcl}"
         );
-        assert!(
-            prepared
-                .source_directory
-                .join("dbg_core_balanced.sv")
-                .is_file()
-        );
+        assert!(prepared.source_directory.join("dbg_reg_bank.sv").is_file());
+        assert!(prepared.source_directory.join("dbg_word_rle.sv").is_file());
         assert!(
             prepared
                 .source_directory
@@ -1089,6 +2187,7 @@ mod tests {
                 path: "led".to_owned(),
                 width: Some(8),
                 radix: None,
+                triggerable: true,
             }],
         });
         let mut tr = Translation {
@@ -1442,11 +2541,13 @@ endmodule
                     path: "led".to_owned(),
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "u_cnt.signed_acc".to_owned(),
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
             ],
         });
@@ -1610,21 +2711,25 @@ endmodule
                     path: "led".to_owned(),
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "u_outer.stage_reg.q".to_owned(),
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "u_outer.u_mid.mid_s".to_owned(),
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
                 DebugProbeSignal {
                     path: "u_outer.u_mid.u_leaf.acc.q".to_owned(),
                     width: None,
                     radix: None,
+                    triggerable: true,
                 },
             ],
         });
@@ -1671,5 +2776,276 @@ endmodule
             super::resolve_clock_freq_from_constraints_and_native("missing", &empty, &native),
             None
         );
+    }
+
+    #[test]
+    fn prepare_injects_cu_spi_ports_and_pcf_constraints() {
+        let root =
+            std::env::temp_dir().join(format!("alchitry-debug-cu-spi-e2e-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let proj_dir = root.join("project");
+        let src_dir = proj_dir.join("source");
+        let build_dir = proj_dir.join("build");
+        fs::create_dir_all(&src_dir).unwrap();
+
+        fs::write(
+            src_dir.join("alchitry_top.luc"),
+            r#"module alchitry_top (
+    input clk,
+    output led[8]
+) {
+    .clk(clk) {
+        dff cnt[8](#INIT(0))
+    }
+    always {
+        cnt.d = cnt.q + 1
+        led = cnt.q
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        let alp_path = proj_dir.join("cu_spi.alp");
+        let alp_text = serde_json::json!({
+            "project": {
+                "type": "V1.3",
+                "projectName": "CuSpi",
+                "board": "Alchitry Cu",
+                "sourceFiles": [
+                    { "file": { "type": "DiskFile", "path": "source/alchitry_top.luc" }, "top": true }
+                ],
+                "constraintFiles": []
+            }
+        })
+        .to_string();
+        fs::write(&alp_path, &alp_text).unwrap();
+
+        let mut cfg = DebugConfig {
+            enabled: true,
+            ..DebugConfig::default()
+        };
+        cfg.domains.push(DebugProbeDomain {
+            clock: "clk".to_owned(),
+            reset: None,
+            clock_freq_hz: Some(100_000_000),
+            signals: vec![DebugProbeSignal {
+                path: "cnt.q".to_owned(),
+                width: None,
+                radix: None,
+                triggerable: true,
+            }],
+        });
+        cfg.save_sidecar(&alp_path).unwrap();
+
+        let mut ws = Workspace::new_empty();
+        ws.load_project(&alp_path, alp_text, &ComponentLibrary::default());
+
+        let prepared = crate::prepare(&mut ws, &build_dir).unwrap();
+        let manifest = load_debug_manifest(&build_dir).unwrap();
+        assert_eq!(manifest.transport, DebugTransportChoice::Spi);
+
+        let top_sv = fs::read_to_string(prepared.source_directory.join("alchitry_top.sv")).unwrap();
+        assert!(
+            top_sv.contains("input wire dbg_sck"),
+            "missing dbg_sck:\n{top_sv}"
+        );
+        assert!(
+            top_sv.contains("input wire dbg_mosi"),
+            "missing dbg_mosi:\n{top_sv}"
+        );
+        assert!(
+            top_sv.contains("output wire dbg_miso"),
+            "missing dbg_miso:\n{top_sv}"
+        );
+        assert!(
+            top_sv.contains("input wire dbg_cs_n"),
+            "missing dbg_cs_n:\n{top_sv}"
+        );
+
+        let spi_pcf =
+            fs::read_to_string(prepared.constraint_directory.join("alchitry_debug_spi.pcf"))
+                .expect("expected alchitry_debug_spi.pcf to be generated for Alchitry Cu");
+        assert!(
+            spi_pcf.contains("set_io dbg_sck P12"),
+            "unexpected PCF:\n{spi_pcf}"
+        );
+        assert!(
+            spi_pcf.contains("set_io dbg_mosi M11"),
+            "unexpected PCF:\n{spi_pcf}"
+        );
+        assert!(
+            spi_pcf.contains("set_io dbg_miso P11"),
+            "unexpected PCF:\n{spi_pcf}"
+        );
+        assert!(
+            spi_pcf.contains("set_io dbg_cs_n P13"),
+            "unexpected PCF:\n{spi_pcf}"
+        );
+
+        verify_staged_sv_dir_clean(&prepared.source_directory);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn inject_top_spi_ports_skips_comments_and_existing_ports() {
+        let mut files = vec![StagedSvFile {
+            staged_name: "alchitry_top.sv".to_owned(),
+            path: PathBuf::from("alchitry_top.sv"),
+            text: concat!(
+                "// module alchitry_top (input wire fake);\n",
+                "/* module alchitry_top (input wire fake2); */\n",
+                "module alchitry_top (\n",
+                "    input wire clk,\n",
+                "    input wire dbg_sck\n",
+                ");\n",
+                "endmodule\n"
+            )
+            .to_owned(),
+        }];
+
+        let injected = inject_top_spi_ports(&mut files, "alchitry_top");
+        assert_eq!(injected, vec!["dbg_mosi", "dbg_miso", "dbg_cs_n"]);
+        assert_eq!(files[0].text.matches("dbg_sck").count(), 1);
+        assert!(files[0].text.contains("input wire dbg_mosi"));
+        assert!(files[0].text.contains("output wire dbg_miso"));
+        assert!(files[0].text.contains("input wire dbg_cs_n"));
+    }
+
+    #[test]
+    fn stages_partial_trigger_subset_and_bypasses_trigger_when_none_triggerable() {
+        let make_translation = || {
+            Translation {
+            files: vec![SvFile {
+                name: "alchitry_top.sv".into(),
+                text: "module alchitry_top (\n    input logic clk,\n    input logic rst,\n    output logic [7:0] led,\n    input logic [3:0] sw,\n    output logic [1:0] flags\n);\nendmodule\n"
+                    .into(),
+            }],
+            name_map: NameMap::default(),
+            diagnostics: Vec::new(),
+            hls_reports: Vec::new(),
+        }
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "alchitry-debug-trig-subset-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        // 1. Partial trigger subset: led[7:0] (not triggerable), sw[3:0] (trig), flags[1:0] (trig) -> TW = 6
+        let mut partial_cfg = DebugConfig {
+            enabled: true,
+            flex_buffer: FlexibleBufferMode::None,
+            rle_mode: DebugRleMode::Off,
+            enable_streaming: false,
+            enable_decimation: false,
+            enable_holdoff: false,
+            ..DebugConfig::default()
+        };
+        partial_cfg.domains.push(DebugProbeDomain {
+            clock: "clk".to_owned(),
+            clock_freq_hz: Some(100_000_000),
+            reset: Some("rst".to_owned()),
+            signals: vec![
+                DebugProbeSignal {
+                    path: "led".to_owned(),
+                    width: Some(8),
+                    radix: None,
+                    triggerable: false,
+                },
+                DebugProbeSignal {
+                    path: "sw".to_owned(),
+                    width: Some(4),
+                    radix: None,
+                    triggerable: true,
+                },
+                DebugProbeSignal {
+                    path: "flags".to_owned(),
+                    width: Some(2),
+                    radix: None,
+                    triggerable: true,
+                },
+            ],
+        });
+        let mut tr_partial = make_translation();
+        let staged_partial = stage_debug_instrumentation(
+            &mut tr_partial,
+            "alchitry_top",
+            Board::Cu,
+            &partial_cfg,
+            &dir.join("partial"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(staged_partial.manifest.probe_width, 14);
+        assert_eq!(staged_partial.manifest.trigger_width, 6);
+        assert_eq!(
+            staged_partial.manifest.capabilities
+                & (alchitry_project::CAP_STREAMING
+                    | alchitry_project::CAP_DECIMATION
+                    | alchitry_project::CAP_HOLDOFF),
+            0
+        );
+        let top_partial = &tr_partial.files[0].text;
+        assert!(top_partial.contains(".TRIGGER_WIDTH(6)"));
+        assert!(top_partial.contains(".TRIG_WIDTH(6)"));
+        assert!(top_partial.contains(".ENABLE_STREAMING(0)"));
+        assert!(top_partial.contains(".ENABLE_DECIMATION(0)"));
+        assert!(top_partial.contains(".ENABLE_HOLDOFF(0)"));
+        assert!(
+            top_partial.contains(
+                "wire [6-1:0] __alchitry_dbg_trig_bus = {__alchitry_dbg_bus[13:12], __alchitry_dbg_bus[11:8]};"
+            ),
+            "unexpected trig bus:\n{top_partial}"
+        );
+
+        // 2. Zero triggerable signals (even with enable_holdoff=true) -> dbg_trigger_basic omitted,
+        //    CAP_HOLDOFF stripped, and both top glue & monomorphized dbg_reg_bank wrapper use ENABLE_HOLDOFF == 0!
+        let mut zero_cfg = partial_cfg.clone();
+        zero_cfg.enable_holdoff = true;
+        for s in &mut zero_cfg.domains[0].signals {
+            s.triggerable = false;
+        }
+        let mut tr_zero = make_translation();
+        let staged_zero = stage_debug_instrumentation(
+            &mut tr_zero,
+            "alchitry_top",
+            Board::Cu,
+            &zero_cfg,
+            &dir.join("zero"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(staged_zero.manifest.trigger_width, 0);
+        assert_eq!(
+            staged_zero.manifest.capabilities & alchitry_project::CAP_HOLDOFF,
+            0,
+            "CAP_HOLDOFF must be stripped when trigger_width == 0"
+        );
+        assert!(
+            !staged_zero
+                .instrumented
+                .required_components
+                .contains(&"Debug/dbg_trigger_basic.luc")
+        );
+        let top_zero = &tr_zero.files[0].text;
+        assert!(top_zero.contains(".TRIGGER_WIDTH(0)"));
+        assert!(top_zero.contains(".ENABLE_HOLDOFF(0)"));
+        assert!(!top_zero.contains("dbg_trigger_basic"));
+        assert!(top_zero.contains("wire __alchitry_dbg_trig_fire = 1'b0;"));
+        let reg_bank_sv = tr_zero
+            .files
+            .iter()
+            .find(|f| f.name.ends_with("dbg_reg_bank.sv"))
+            .expect("monomorphized dbg_reg_bank.sv staged");
+        assert!(
+            reg_bank_sv.text.contains("ENABLE_HOLDOFF == 0"),
+            "monomorphized dbg_reg_bank.sv must dispatch on ENABLE_HOLDOFF == 0 when TW == 0:\n{}",
+            reg_bank_sv.text
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
