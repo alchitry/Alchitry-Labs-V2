@@ -801,6 +801,7 @@ impl HardwareDebuggerPanel {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.live_follow = !this.live_follow;
                                     if this.live_follow {
+                                        this.canvas_interaction.borrow_mut().stop_momentum();
                                         this.snap_viewport_to_live_edge();
                                     }
                                     cx.notify();
@@ -813,6 +814,7 @@ impl HardwareDebuggerPanel {
                             .disabled_flat(!has_wave)
                             .tooltip("Zoom Out")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.canvas_interaction.borrow_mut().stop_momentum();
                                 this.waveform_viewport.borrow_mut().zoom_around(0.5, 1.35);
                                 cx.notify();
                             })),
@@ -823,6 +825,7 @@ impl HardwareDebuggerPanel {
                             .disabled_flat(!has_wave)
                             .tooltip("Zoom In")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.canvas_interaction.borrow_mut().stop_momentum();
                                 this.waveform_viewport.borrow_mut().zoom_around(0.5, 0.72);
                                 cx.notify();
                             })),
@@ -833,6 +836,7 @@ impl HardwareDebuggerPanel {
                             .disabled_flat(!has_wave)
                             .tooltip("Fit Waveform")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.canvas_interaction.borrow_mut().stop_momentum();
                                 this.waveform_viewport.borrow_mut().fit_to_duration();
                                 cx.notify();
                             })),
@@ -946,14 +950,22 @@ impl HardwareDebuggerPanel {
             })
             .sum();
         let total_content_h = visual_row_count as f32 * DEBUGGER_ROW_HEIGHT_PX;
-        let max_scroll = (total_content_h - 120.0).max(0.0);
+        let measured_viewport_h = self.capture_list_height.get();
+        let visible_h = if measured_viewport_h > 1.0 {
+            measured_viewport_h
+        } else {
+            120.0
+        };
+        let max_scroll = (total_content_h - visible_h).max(0.0);
+        self.capture_max_scroll_y.set(max_scroll);
         self.capture_scroll_y = self.capture_scroll_y.clamp(0.0, max_scroll);
         let scroll_y = self.capture_scroll_y;
         let has_any_trigger = self.state.has_any_trigger();
 
-        let viewport_h = {
-            let measured = self.capture_list_height.get();
-            if measured > 1.0 { measured } else { 900.0 }
+        let viewport_h = if measured_viewport_h > 1.0 {
+            measured_viewport_h
+        } else {
+            900.0
         };
         let first_visible = (scroll_y / DEBUGGER_ROW_HEIGHT_PX).floor().max(0.0) as usize;
         let visible_count = (viewport_h / DEBUGGER_ROW_HEIGHT_PX).ceil() as usize + 3;
@@ -1431,8 +1443,9 @@ impl HardwareDebuggerPanel {
             .bg(theme.background)
             .overflow_hidden()
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                this.canvas_interaction.borrow_mut().stop_momentum();
                 let delta = event.delta.pixel_delta(px(DEBUGGER_ROW_HEIGHT_PX));
-                let max_s = (total_content_h - 120.0).max(0.0);
+                let max_s = this.capture_max_scroll_y.get();
                 this.capture_scroll_y =
                     (this.capture_scroll_y - f32::from(delta.y)).clamp(0.0, max_s);
                 cx.notify();
@@ -1520,12 +1533,20 @@ impl HardwareDebuggerPanel {
             }
         });
         let panel_for_scroll = cx.entity().downgrade();
-        let on_scroll_y = Rc::new(move |delta_y: f32, cx: &mut App| {
-            let _ = panel_for_scroll.update(cx, |this, cx| {
-                let max_s = (total_content_h - 120.0).max(0.0);
-                this.capture_scroll_y = (this.capture_scroll_y + delta_y).clamp(0.0, max_s);
-                cx.notify();
-            });
+        let on_scroll_y = Rc::new(move |delta_y: f32, cx: &mut App| -> bool {
+            panel_for_scroll
+                .update(cx, |this, cx| {
+                    let max_s = this.capture_max_scroll_y.get();
+                    let old = this.capture_scroll_y.clamp(0.0, max_s);
+                    let next = (old + delta_y).clamp(0.0, max_s);
+                    this.capture_scroll_y = next;
+                    let moved = (next - old).abs() > 1e-4;
+                    if moved {
+                        cx.notify();
+                    }
+                    moved
+                })
+                .unwrap_or(false)
         });
 
         let canvas_el = DebuggerWaveformCanvas {

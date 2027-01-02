@@ -610,10 +610,12 @@ impl WaveformViewport {
         self.view_end_ps = end.max(start + min_span);
     }
 
-    pub(crate) fn pan_by_pixels(&mut self, dx_px: f32, width_px: f32) {
+    pub(crate) fn pan_by_pixels(&mut self, dx_px: f32, width_px: f32) -> bool {
         if width_px <= 0.0 {
-            return;
+            return false;
         }
+        let before_start = self.view_start_ps;
+        let before_end = self.view_end_ps;
         let span = self.visible_span_ps();
         let delta_ps = -(f64::from(dx_px) / f64::from(width_px)) * span;
         let (min_start, end_ps, total_span) = self.time_bounds();
@@ -631,6 +633,8 @@ impl WaveformViewport {
         }
         self.view_start_ps = start;
         self.view_end_ps = end.max(start + 1.0);
+        (self.view_start_ps - before_start).abs() > 1e-9
+            || (self.view_end_ps - before_end).abs() > 1e-9
     }
 
     /// Moves cursor to `time_ps` and recenters the viewport if `time_ps` is outside the visible span.

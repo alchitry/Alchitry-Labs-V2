@@ -1646,3 +1646,184 @@ fn register_interface_exports_captured_graph_samples_to_csv(cx: &mut TestAppCont
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn register_graph_canvas_drag_scrolls_both_axes_with_momentum(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt as _;
+
+    let (window_handle, _shell, panel) = open_register_interface_panel(cx);
+
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        panel.update(cx, |panel, cx| {
+            // Create 6 register rows with expanded graphs so the list overflows vertically.
+            for addr in 0..6u32 {
+                panel.add_register(addr, window, cx);
+                panel.toggle_graph(addr, cx);
+                let mut data = panel.rows[addr as usize].graph_data.borrow_mut();
+                for sample in 0..200 {
+                    data.push(sample as f64 * 0.1, sample * 10);
+                }
+            }
+        });
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // Let graph expand animations settle so all graphs have full height and vertical overflow.
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let drag_start = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+            let bounds = window.find(("register-graph-container", 0usize)).bounds();
+            // Aim inside the plot area below the 28px graph header.
+            gpui_kit::point(bounds.center().x, bounds.origin.y + gpui_kit::px(90.0))
+        })
+        .unwrap();
+
+    let read_state = |cx: &mut TestAppContext| -> (f64, f32) {
+        cx.update_window(window_handle.into(), |_, _, cx| {
+            let x_offset = panel.read(cx).graph_link.borrow().x_offset;
+            let scroll_y = f32::from(panel.read(cx).scroll_handle().offset().y);
+            (x_offset, scroll_y)
+        })
+        .unwrap()
+    };
+
+    let (initial_x_offset, initial_scroll_y) = read_state(cx);
+    assert!(
+        initial_x_offset > 5.0,
+        "expected graph to follow latest end initially, got x_offset={initial_x_offset}"
+    );
+    assert!(initial_scroll_y.abs() < 1.0);
+
+    // Diagonal fling (drag right & up): pans earlier in time (x_offset decreases)
+    // and scrolls the register list downward (scroll_y becomes negative).
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.pointer_move(drag_start, None, cx);
+        window.pointer_down(drag_start, gpui_kit::MouseButton::Left, cx);
+    })
+    .unwrap();
+    for step in 1..=3 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let pos = gpui_kit::point(
+            drag_start.x + gpui_kit::px(step as f32 * 24.0),
+            drag_start.y - gpui_kit::px(step as f32 * 20.0),
+        );
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.pointer_move(pos, Some(gpui_kit::MouseButton::Left), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let up_pos = gpui_kit::point(
+            drag_start.x + gpui_kit::px(72.0),
+            drag_start.y - gpui_kit::px(60.0),
+        );
+        window.pointer_up(up_pos, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    let (after_drag_x, after_drag_y) = read_state(cx);
+    assert!(
+        after_drag_x < initial_x_offset - 0.3,
+        "expected rightward drag to pan earlier in time (initial={initial_x_offset}, after={after_drag_x})"
+    );
+    assert!(
+        after_drag_y < -20.0,
+        "expected upward drag on register graph to scroll register list down (got {after_drag_y})"
+    );
+
+    for _ in 0..40 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    let (final_x, final_y) = read_state(cx);
+    assert!(
+        final_x < after_drag_x - 0.5,
+        "expected horizontal momentum coasting on register graph (drag={after_drag_x}, final={final_x})"
+    );
+    assert!(
+        final_y < after_drag_y - 25.0,
+        "expected vertical momentum coasting on register list (drag={after_drag_y}, final={final_y})"
+    );
+
+    // Discrete mouse-wheel scroll (`ScrollDelta::Lines`, handled in SmoothScrollArea capture phase)
+    // during an active diagonal graph fling must cancel both horizontal and vertical graph momentum.
+    let wheel_pos = cx
+        .update_window(window_handle.into(), |_, window, cx| {
+            let bounds = window.find(("register-graph-container", 1usize)).bounds();
+            let pos = gpui_kit::point(bounds.center().x, bounds.origin.y + gpui_kit::px(90.0));
+            window.pointer_move(pos, None, cx);
+            window.pointer_down(pos, gpui_kit::MouseButton::Left, cx);
+            pos
+        })
+        .unwrap();
+    for step in 1..=3 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        let pos = gpui_kit::point(
+            wheel_pos.x + gpui_kit::px(step as f32 * 24.0),
+            wheel_pos.y - gpui_kit::px(step as f32 * 20.0),
+        );
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.pointer_move(pos, Some(gpui_kit::MouseButton::Left), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        let up_pos = gpui_kit::point(
+            wheel_pos.x + gpui_kit::px(72.0),
+            wheel_pos.y - gpui_kit::px(60.0),
+        );
+        window.pointer_up(up_pos, gpui_kit::MouseButton::Left, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_millis(16));
+    cx.update_window(window_handle.into(), |_, window, cx| {
+        window.simulate_next_frame(cx);
+        window.render_frame(cx);
+        assert!(
+            panel.read(cx).is_graph_momentum_active(),
+            "expected diagonal fling to be actively coasting before wheel event"
+        );
+        // Dispatch a discrete line-based wheel event over the scrollable register list.
+        window.dispatch_event(
+            gpui_kit::InputEvent::to_platform_input(gpui_kit::ScrollEvent {
+                position: wheel_pos,
+                delta: gpui_kit::ScrollDelta::Lines(gpui_kit::point(0.0, -1.0)),
+                modifiers: window.modifiers(),
+                ..Default::default()
+            }),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(
+            !panel.read(cx).is_graph_momentum_active(),
+            "expected capture-phase SmoothScrollArea wheel event to stop graph fling momentum"
+        );
+    })
+    .unwrap();
+    let x_after_wheel = read_state(cx).0;
+    for _ in 0..10 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        cx.update_window(window_handle.into(), |_, window, cx| {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+    }
+    let x_after_frames = read_state(cx).0;
+    assert!(
+        (x_after_frames - x_after_wheel).abs() < 1e-6,
+        "expected discrete wheel event to cancel horizontal graph momentum (at_wheel={x_after_wheel}, after={x_after_frames})"
+    );
+}

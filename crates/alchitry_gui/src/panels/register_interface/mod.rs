@@ -120,7 +120,6 @@ struct RowRenderSnapshot {
     show_graph: bool,
     show_bits: bool,
     graph_data: Rc<RefCell<RealtimeGraphData>>,
-    graph_interaction: Rc<RefCell<DragPanInteraction>>,
 }
 
 pub(crate) struct RegisterRowState {
@@ -136,7 +135,6 @@ pub(crate) struct RegisterRowState {
     pub(crate) show_graph: bool,
     pub(crate) show_bits: bool,
     pub(crate) graph_data: Rc<RefCell<RealtimeGraphData>>,
-    pub(crate) graph_interaction: Rc<RefCell<DragPanInteraction>>,
     needs_value_sync: bool,
     needs_frac_sync: bool,
     _subscriptions: Vec<Subscription>,
@@ -157,6 +155,8 @@ pub(crate) struct RegisterInterfacePanel {
     next_connection_id: u64,
     pub(crate) rows: Vec<RegisterRowState>,
     pub(crate) graph_link: Rc<RefCell<GraphLinkState>>,
+    graph_interaction: Rc<RefCell<DragPanInteraction>>,
+    last_graph_scroll_y: Option<(u64, f32)>,
     pub(crate) collecting_values: bool,
     pub(crate) show_config: bool,
     pub(crate) show_labels: bool,
@@ -336,6 +336,8 @@ impl RegisterInterfacePanel {
             next_connection_id: 0,
             rows: Vec::new(),
             graph_link: Rc::new(RefCell::new(GraphLinkState::default())),
+            graph_interaction: Rc::new(RefCell::new(DragPanInteraction::default())),
+            last_graph_scroll_y: None,
             collecting_values: false,
             show_config: true,
             show_labels: false,
@@ -419,6 +421,11 @@ impl RegisterInterfacePanel {
     #[cfg(test)]
     pub(crate) fn scroll_handle(&self) -> &ScrollHandle {
         self.scroll.scroll_handle()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_graph_momentum_active(&self) -> bool {
+        self.graph_interaction.borrow().is_momentum_active()
     }
 
     #[cfg(test)]
@@ -1046,7 +1053,6 @@ impl RegisterInterfacePanel {
             show_graph: entry.show_graph,
             show_bits: entry.show_bits,
             graph_data: Rc::new(RefCell::new(RealtimeGraphData::default())),
-            graph_interaction: Rc::new(RefCell::new(DragPanInteraction::default())),
             needs_value_sync: false,
             needs_frac_sync: false,
             _subscriptions: vec![label_sub, val_sub, frac_sub],
@@ -1063,6 +1069,13 @@ impl RegisterInterfacePanel {
         }
         self.rows.retain(|row| row.address != address);
         self.drag_bounds.rows.borrow_mut().remove(&address);
+        if self
+            .graph_interaction
+            .borrow_mut()
+            .cancel_owner(u64::from(address))
+        {
+            self.graph_link.borrow_mut().dragging = false;
+        }
         self.graph_link.borrow_mut().remove_data_range(address);
         if !self.rows.iter().any(|row| row.watching) {
             self.collecting_values = false;
@@ -1077,7 +1090,11 @@ impl RegisterInterfacePanel {
         self.rows.clear();
         self.drag_bounds.rows.borrow_mut().clear();
         self.drag_bounds.clear_slots();
-        self.graph_link.borrow_mut().clear();
+        self.graph_interaction.borrow_mut().cancel();
+        let mut link = self.graph_link.borrow_mut();
+        link.dragging = false;
+        link.clear();
+        drop(link);
         self.collecting_values = false;
         self.sync_watch_state();
         self.auto_save_project_map(cx);
@@ -1117,6 +1134,7 @@ impl RegisterInterfacePanel {
         };
         let viewport_bounds = self.drag_bounds.viewport.get();
         let now = cx.background_executor().now();
+        self.graph_interaction.borrow_mut().stop_momentum();
         self.drag_bounds.clear_slots();
         self.drag = Some(ActiveReorderDrag::start(
             address,
@@ -1245,6 +1263,13 @@ impl RegisterInterfacePanel {
         };
         row.show_graph = !row.show_graph;
         if !row.show_graph {
+            if self
+                .graph_interaction
+                .borrow_mut()
+                .cancel_owner(u64::from(address))
+            {
+                self.graph_link.borrow_mut().dragging = false;
+            }
             self.graph_link.borrow_mut().remove_data_range(address);
         }
         self.auto_save_project_map(cx);
@@ -1306,6 +1331,7 @@ impl RegisterInterfacePanel {
         for row in &self.rows {
             row.graph_data.borrow_mut().clear();
         }
+        self.graph_interaction.borrow_mut().stop_momentum();
         self.graph_link.borrow_mut().clear();
         if let Some(connection) = &self.connection {
             let _ = connection.tx.try_send(RegisterCommand::ResetTime);
@@ -1399,7 +1425,11 @@ impl RegisterInterfacePanel {
         self.rows.clear();
         self.drag_bounds.rows.borrow_mut().clear();
         self.drag_bounds.clear_slots();
-        self.graph_link.borrow_mut().clear();
+        self.graph_interaction.borrow_mut().cancel();
+        let mut link = self.graph_link.borrow_mut();
+        link.dragging = false;
+        link.clear();
+        drop(link);
         self.show_labels = map.show_labels;
         self.show_config = map.show_config;
         self.address_state.set_radix(map.address_radix);
@@ -1851,7 +1881,6 @@ impl RegisterInterfacePanel {
             show_graph,
             show_bits,
             graph_data,
-            graph_interaction,
         } = snapshot;
 
         let panel_weak = cx.entity().downgrade();
@@ -2041,6 +2070,7 @@ impl RegisterInterfacePanel {
         };
 
         let graph_link = self.graph_link.clone();
+        let graph_interaction = self.graph_interaction.clone();
         let graph_border = theme.border;
         let graph_header_bg = theme.muted.alpha(0.32);
         let graph_header_fg = theme.muted_foreground;
@@ -2063,6 +2093,47 @@ impl RegisterInterfacePanel {
             let view = panel_weak.clone();
             Rc::new(move |cx| {
                 let _ = view.update(cx, |_, cx| cx.notify());
+            })
+        };
+        let on_graph_scroll_y: graph::GraphScrollCallback = {
+            let view = panel_weak.clone();
+            Rc::new(move |delta_y: f32, cx: &mut App| -> bool {
+                view.update(cx, |panel, cx| {
+                    let (is_dragging, generation) = {
+                        let interaction = panel.graph_interaction.borrow();
+                        (interaction.is_dragging(), interaction.momentum_generation())
+                    };
+                    if is_dragging {
+                        panel.scroll.stop();
+                    } else if panel.scroll.is_animating() {
+                        panel.last_graph_scroll_y = None;
+                        return false;
+                    }
+                    let handle = panel.scroll.scroll_handle();
+                    let current = handle.offset();
+                    let max_y = f32::from(handle.max_offset().y).max(0.0);
+                    let old_y = f32::from(current.y).clamp(-max_y, 0.0);
+                    if !is_dragging
+                        && let Some((last_gen, expected_y)) = panel.last_graph_scroll_y
+                        && last_gen == generation
+                        && (old_y - expected_y).abs() > 0.75
+                    {
+                        panel.last_graph_scroll_y = None;
+                        panel.graph_interaction.borrow_mut().stop_momentum();
+                        return false;
+                    }
+                    let next_y = (old_y + delta_y).clamp(-max_y, 0.0);
+                    let moved = (next_y - old_y).abs() > 1e-4;
+                    if moved {
+                        handle.set_offset(point(current.x, px(next_y)));
+                        if !is_dragging {
+                            panel.last_graph_scroll_y = Some((generation, next_y));
+                        }
+                        cx.notify();
+                    }
+                    moved
+                })
+                .unwrap_or(false)
             })
         };
         let graph_total_height = GRAPH_HEIGHT_PX + GRAPH_HEADER_HEIGHT_PX;
@@ -2122,6 +2193,7 @@ impl RegisterInterfacePanel {
                                                 .into(),
                                         ),
                                         address,
+                                        interactive: false,
                                         data: graph_data,
                                         link: graph_link,
                                         interaction: graph_interaction,
@@ -2129,6 +2201,7 @@ impl RegisterInterfacePanel {
                                         signed: row_signed,
                                         fractional_bits: row_frac_bits,
                                         on_change: on_graph_change,
+                                        on_scroll_y: on_graph_scroll_y,
                                     }),
                             ),
                     )
@@ -2207,6 +2280,7 @@ impl RegisterInterfacePanel {
                                             format!("register-graph-canvas-{address}").into(),
                                         ),
                                         address,
+                                        interactive: true,
                                         data: graph_data,
                                         link: graph_link,
                                         interaction: graph_interaction,
@@ -2214,6 +2288,7 @@ impl RegisterInterfacePanel {
                                         signed: row_signed,
                                         fractional_bits: row_frac_bits,
                                         on_change: on_graph_change,
+                                        on_scroll_y: on_graph_scroll_y,
                                     },
                                 )),
                         )
@@ -2805,7 +2880,6 @@ impl Render for RegisterInterfacePanel {
                 show_graph: row.show_graph,
                 show_bits: row.show_bits,
                 graph_data: row.graph_data.clone(),
-                graph_interaction: row.graph_interaction.clone(),
             })
             .collect::<Vec<_>>();
 
@@ -2958,6 +3032,7 @@ impl Render for RegisterInterfacePanel {
                 .child("Add a register address above to read, write, monitor, and plot live register values.")
                 .into_any_element()
         } else {
+            let graph_interaction_for_wheel = self.graph_interaction.clone();
             div()
                 .flex_1()
                 .min_h_0()
@@ -2982,7 +3057,10 @@ impl Render for RegisterInterfacePanel {
                                 .flex_col()
                                 .children(list_items),
                         )
-                        .smooth_scroll(&self.scroll),
+                        .smooth_scroll(&self.scroll)
+                        .on_wheel(move |_, _, _| {
+                            graph_interaction_for_wheel.borrow_mut().stop_momentum();
+                        }),
                 )
                 .children(overlay_element)
                 .children(drag_listener)

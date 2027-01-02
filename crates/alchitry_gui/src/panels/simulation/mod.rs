@@ -136,6 +136,7 @@ pub(crate) struct SimulationPanel {
     value_search_cache: RefCell<Option<ValueSearchCacheEntry>>,
     pending_lazy_jump: Option<PendingLazyJump>,
     signal_scroll_y: f32,
+    signal_max_scroll_y: Cell<f32>,
     pub(crate) console_editor: Entity<EditorState>,
     console_smooth_scroll: SmoothEditorScroll,
     console_decorations: TextDecorationCollection,
@@ -286,6 +287,7 @@ impl SimulationPanel {
                 if matches!(event, InputEvent::Change) {
                     let text = input.read(cx).value().to_string();
                     this.shared.simulation.borrow_mut().viewport.signal_filter = text;
+                    this.canvas_interaction.borrow_mut().stop_momentum();
                     this.signal_scroll_y = 0.0;
                     cx.notify();
                 }
@@ -356,6 +358,7 @@ impl SimulationPanel {
             value_search_cache: RefCell::new(None),
             pending_lazy_jump: None,
             signal_scroll_y: 0.0,
+            signal_max_scroll_y: Cell::new(0.0),
             console_editor,
             console_smooth_scroll,
             console_decorations,
@@ -539,6 +542,11 @@ impl SimulationPanel {
         cx.notify();
     }
 
+    #[cfg(test)]
+    pub(crate) fn signal_scroll_y(&self) -> f32 {
+        self.signal_scroll_y
+    }
+
     pub(crate) fn select_test(&mut self, index: usize, cx: &mut Context<Self>) {
         self.ensure_waveform_index_fresh(cx);
         let project_root = self.project_root();
@@ -565,6 +573,7 @@ impl SimulationPanel {
             }
         }
         self.pin_drag = None;
+        self.canvas_interaction.borrow_mut().stop_momentum();
         self.signal_scroll_y = 0.0;
         self.ensure_selected_waveform_loading(cx);
         cx.notify();
@@ -891,6 +900,10 @@ impl SimulationPanel {
             }
         }
 
+        if jumped {
+            self.canvas_interaction.borrow_mut().stop_momentum();
+        }
+
         if any_loaded || jumped {
             cx.notify();
         }
@@ -1123,6 +1136,7 @@ impl SimulationPanel {
             &query_text,
             forward,
         ) {
+            self.canvas_interaction.borrow_mut().stop_momentum();
             drop(sim);
             cx.notify();
             return true;
@@ -1192,6 +1206,7 @@ impl SimulationPanel {
         }
         self.pending_lazy_jump = None;
         if Self::execute_loaded_edge_jump(&mut sim.viewport, &signal, forward) {
+            self.canvas_interaction.borrow_mut().stop_momentum();
             drop(sim);
             cx.notify();
         }
@@ -1333,6 +1348,7 @@ impl SimulationPanel {
                         let mut sim = this.shared.simulation.borrow_mut();
                         let wave = sim.selected_waveform().cloned();
                         sim.viewport.set_scope_filter(filter, wave.as_deref());
+                        this.canvas_interaction.borrow_mut().stop_momentum();
                         this.signal_scroll_y = 0.0;
                         drop(sim);
                         this.persist_layout();
@@ -1486,6 +1502,7 @@ impl SimulationPanel {
                                     cx.listener(|this, _, _, cx| {
                                         let mut sim = this.shared.simulation.borrow_mut();
                                         sim.viewport.hide_static = !sim.viewport.hide_static;
+                                        this.canvas_interaction.borrow_mut().stop_momentum();
                                         this.signal_scroll_y = 0.0;
                                         drop(sim);
                                         this.persist_layout();
@@ -1613,6 +1630,7 @@ impl SimulationPanel {
                                     .gap_0p5()
                                     .child(small_btn("sim-zoom-out", "−").on_click(cx.listener(
                                         |this, _, _, cx| {
+                                            this.canvas_interaction.borrow_mut().stop_momentum();
                                             this.shared
                                                 .simulation
                                                 .borrow_mut()
@@ -1623,6 +1641,7 @@ impl SimulationPanel {
                                     )))
                                     .child(small_btn("sim-zoom-in", "+").on_click(cx.listener(
                                         |this, _, _, cx| {
+                                            this.canvas_interaction.borrow_mut().stop_momentum();
                                             this.shared
                                                 .simulation
                                                 .borrow_mut()
@@ -1633,6 +1652,7 @@ impl SimulationPanel {
                                     )))
                                     .child(small_btn("sim-zoom-fit", "Fit").on_click(cx.listener(
                                         |this, _, _, cx| {
+                                            this.canvas_interaction.borrow_mut().stop_momentum();
                                             this.shared
                                                 .simulation
                                                 .borrow_mut()
@@ -1927,7 +1947,10 @@ impl SimulationPanel {
         };
 
         let total_content_h = rows.len() as f32 * ROW_HEIGHT_PX;
-        let max_scroll = (total_content_h - 120.0).max(0.0);
+        let viewport_h = f32::from(self.pin_bounds.viewport.get().size.height);
+        let visible_h = if viewport_h > 1.0 { viewport_h } else { 120.0 };
+        let max_scroll = (total_content_h - visible_h).max(0.0);
+        self.signal_max_scroll_y.set(max_scroll);
         let scroll_y = self.signal_scroll_y.clamp(0.0, max_scroll);
         let view = cx.entity();
         let visible_pinned_count = rows
@@ -1951,7 +1974,6 @@ impl SimulationPanel {
 
         // Virtualize left signal/value rows identically to WaveformCanvas so large
         // waveforms only build GPUI elements for the visible viewport window.
-        let viewport_h = f32::from(self.pin_bounds.viewport.get().size.height);
         let effective_h = if viewport_h > 1.0 { viewport_h } else { 900.0 };
         let first_visible = ((scroll_y / ROW_HEIGHT_PX).floor().max(0.0) as usize).min(rows.len());
         let visible_count = (effective_h / ROW_HEIGHT_PX).ceil() as usize + 4;
@@ -2520,12 +2542,20 @@ impl SimulationPanel {
         });
 
         let panel_for_scroll = cx.entity().downgrade();
-        let on_scroll_y = Rc::new(move |delta_y: f32, cx: &mut App| {
-            let _ = panel_for_scroll.update(cx, |this, cx| {
-                let max_scroll = (total_content_h - 120.0).max(0.0);
-                this.signal_scroll_y = (this.signal_scroll_y + delta_y).clamp(0.0, max_scroll);
-                cx.notify();
-            });
+        let on_scroll_y = Rc::new(move |delta_y: f32, cx: &mut App| -> bool {
+            panel_for_scroll
+                .update(cx, |this, cx| {
+                    let max_scroll = this.signal_max_scroll_y.get();
+                    let old = this.signal_scroll_y.clamp(0.0, max_scroll);
+                    let next = (old + delta_y).clamp(0.0, max_scroll);
+                    this.signal_scroll_y = next;
+                    let moved = (next - old).abs() > 1e-4;
+                    if moved {
+                        cx.notify();
+                    }
+                    moved
+                })
+                .unwrap_or(false)
         });
 
         let drag_session_listener = self.pin_drag.is_some().then(|| {
@@ -2615,10 +2645,11 @@ impl SimulationPanel {
             .bg(theme.background)
             .overflow_hidden()
             .on_scroll(cx.listener(move |this, event: &ScrollEvent, _, cx| {
+                this.canvas_interaction.borrow_mut().stop_momentum();
                 let delta = event.delta.pixel_delta(px(26.0));
-                let max_scroll = (total_content_h - 120.0).max(0.0);
-                this.signal_scroll_y =
-                    (this.signal_scroll_y - f32::from(delta.y)).clamp(0.0, max_scroll);
+                let max_scroll = this.signal_max_scroll_y.get();
+                let old = this.signal_scroll_y.clamp(0.0, max_scroll);
+                this.signal_scroll_y = (old - f32::from(delta.y)).clamp(0.0, max_scroll);
                 cx.notify();
                 cx.stop_propagation();
             }))
@@ -2683,7 +2714,16 @@ impl SimulationPanel {
                     .size_range(px(180.0)..px(520.0))
                     .child(signal_list_pane),
             )
-            .child(resizable_panel().child(div().size_full().overflow_hidden().child(canvas)));
+            .child(
+                resizable_panel().child(
+                    div()
+                        .id("sim-waveform-pane")
+                        .test_support()
+                        .size_full()
+                        .overflow_hidden()
+                        .child(canvas),
+                ),
+            );
 
         div()
             .flex()
@@ -3046,6 +3086,7 @@ impl SimulationPanel {
                                     .small()
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
+                                            this.canvas_interaction.borrow_mut().stop_momentum();
                                             this.shared
                                                 .simulation
                                                 .borrow_mut()
@@ -3162,6 +3203,7 @@ impl SimulationPanel {
                         return;
                     }
                     if let Some((Some(ts), _)) = this.console_line_meta.borrow().get(line) {
+                        this.canvas_interaction.borrow_mut().stop_momentum();
                         this.shared
                             .simulation
                             .borrow_mut()
@@ -3242,6 +3284,7 @@ impl Render for SimulationPanel {
             .bg(theme.background)
             .text_color(theme.foreground)
             .on_action(cx.listener(|this, _: &SimZoomIn, _, cx| {
+                this.canvas_interaction.borrow_mut().stop_momentum();
                 this.shared
                     .simulation
                     .borrow_mut()
@@ -3250,6 +3293,7 @@ impl Render for SimulationPanel {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SimZoomOut, _, cx| {
+                this.canvas_interaction.borrow_mut().stop_momentum();
                 this.shared
                     .simulation
                     .borrow_mut()
@@ -3258,6 +3302,7 @@ impl Render for SimulationPanel {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &SimFitWaveform, _, cx| {
+                this.canvas_interaction.borrow_mut().stop_momentum();
                 this.shared
                     .simulation
                     .borrow_mut()
@@ -3286,6 +3331,7 @@ impl Render for SimulationPanel {
             .on_action(cx.listener(|this, _: &SimJumpConsoleTimestamp, _, cx| {
                 let line = this.console_editor.read(cx).cursor_position().line as usize;
                 if let Some((Some(ts), _)) = this.console_line_meta.borrow().get(line) {
+                    this.canvas_interaction.borrow_mut().stop_momentum();
                     this.shared
                         .simulation
                         .borrow_mut()

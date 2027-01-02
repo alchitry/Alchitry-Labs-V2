@@ -266,6 +266,10 @@ impl SmoothScrollHandle {
         &self.handle
     }
 
+    pub(crate) fn is_animating(&self) -> bool {
+        self.state.borrow().is_animating()
+    }
+
     pub(crate) fn stop(&self) {
         self.state.borrow_mut().stop();
     }
@@ -639,6 +643,7 @@ impl SmoothScrollExt for Stateful<Div> {
             handle: handle.handle.clone(),
             smooth: handle.state.clone(),
             map_vertical_wheel_to_horizontal: false,
+            on_wheel: None,
             child: self.track_scroll(&handle.handle).into_any_element(),
         }
     }
@@ -650,6 +655,7 @@ impl SmoothScrollExt for gpui_kit::component::VirtualList {
             handle: handle.handle.clone(),
             smooth: handle.state.clone(),
             map_vertical_wheel_to_horizontal: false,
+            on_wheel: None,
             child: self.into_any_element(),
         }
     }
@@ -670,6 +676,7 @@ impl SmoothUniformListExt for UniformList {
             handle: base_handle,
             smooth: handle.state.clone(),
             map_vertical_wheel_to_horizontal: false,
+            on_wheel: None,
             child: self.track_scroll(&handle.handle).into_any_element(),
         }
     }
@@ -679,12 +686,21 @@ pub(crate) struct SmoothScrollArea {
     handle: ScrollHandle,
     smooth: Rc<RefCell<SmoothScrollState>>,
     map_vertical_wheel_to_horizontal: bool,
+    on_wheel: Option<WheelObserver>,
     child: AnyElement,
 }
 
 impl SmoothScrollArea {
     pub(crate) fn map_vertical_wheel_to_horizontal(mut self) -> Self {
         self.map_vertical_wheel_to_horizontal = true;
+        self
+    }
+
+    pub(crate) fn on_wheel(
+        mut self,
+        callback: impl Fn(&ScrollEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_wheel = Some(Rc::new(callback));
         self
     }
 }
@@ -742,6 +758,7 @@ impl Element for SmoothScrollArea {
         };
         let smooth = self.smooth.clone();
         let map_vertical = self.map_vertical_wheel_to_horizontal;
+        let on_wheel = self.on_wheel.clone();
         let hitbox_id = hitbox.id;
         // Paint child first so nested SmoothScrollAreas register their capture
         // listeners ahead of outer scroll areas and get first crack at wheel
@@ -750,6 +767,9 @@ impl Element for SmoothScrollArea {
         self.child.paint(window, cx);
         window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
             if phase == DispatchPhase::Capture && hitbox_id.should_handle_scroll(window) {
+                if let Some(callback) = &on_wheel {
+                    callback(event, window, cx);
+                }
                 handle_wheel(
                     target.clone(),
                     &smooth,
