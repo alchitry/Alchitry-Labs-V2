@@ -1893,15 +1893,25 @@ STANDARD(LVCMOS33) {
 
     #[test]
     fn relative_alp_include_dirs_are_not_double_joined_when_staging() {
-        let cwd = std::env::current_dir().unwrap();
-        let rel_dir = PathBuf::from(format!("../../target/rel-inc-test-{}", std::process::id()));
-        let abs_dir = cwd.join(&rel_dir);
-        let _ = std::fs::remove_dir_all(&abs_dir);
+        let test_root_rel = PathBuf::from("..")
+            .join("..")
+            .join("target")
+            .join(format!("rel-inc-test-{}", std::process::id()));
+        // Nest one level deeper than `../..` so double-joining `rel_dir` onto itself cannot
+        // collapse back to `expected_inc` when Windows `std::path::absolute` resolves `..`.
+        let rel_dir = test_root_rel.join("proj");
+        let test_root_abs = std::path::absolute(&test_root_rel).unwrap();
+        let abs_dir = test_root_abs.join("proj");
+        let _ = std::fs::remove_dir_all(&test_root_abs);
         std::fs::create_dir_all(abs_dir.join("source")).unwrap();
         std::fs::create_dir_all(abs_dir.join("inc")).unwrap();
-        std::fs::write(abs_dir.join("inc/defs.svh"), "`define LED_VAL 8'hA5\n").unwrap();
         std::fs::write(
-            abs_dir.join("source/top.sv"),
+            abs_dir.join("inc").join("defs.svh"),
+            "`define LED_VAL 8'hA5\n",
+        )
+        .unwrap();
+        std::fs::write(
+            abs_dir.join("source").join("top.sv"),
             "`include \"defs.svh\"\nmodule top (output logic [7:0] led);\n    assign led = `LED_VAL;\nendmodule\n",
         )
         .unwrap();
@@ -1919,7 +1929,7 @@ STANDARD(LVCMOS33) {
         })
         .to_string();
         let rel_alp = rel_dir.join("rel_inc.alp");
-        std::fs::write(cwd.join(&rel_alp), &alp_text).unwrap();
+        std::fs::write(abs_dir.join("rel_inc.alp"), &alp_text).unwrap();
 
         let mut ws = Workspace::new_empty();
         ws.load_project(
@@ -1928,22 +1938,42 @@ STANDARD(LVCMOS33) {
             &alchitry_library::ComponentLibrary::default(),
         );
 
-        let expected_inc = abs_dir.join("inc");
+        let expected_inc = std::path::absolute(rel_dir.join("inc")).unwrap();
         let build_dir = abs_dir.join("build");
         let prepared = super::prepare(&mut ws, &build_dir).expect("prepare should succeed");
+        assert!(
+            prepared.include_dirs.iter().all(|dir| dir.is_absolute()),
+            "expected all include_dirs to be absolute: {:?}",
+            prepared.include_dirs
+        );
         assert!(
             prepared.include_dirs.contains(&expected_inc),
             "expected {} in {:?}",
             expected_inc.display(),
             prepared.include_dirs
         );
-        let doubled = abs_dir.join(&rel_dir).join("inc");
+        let canonical_expected = expected_inc.canonicalize().unwrap();
+        assert!(
+            prepared
+                .include_dirs
+                .iter()
+                .any(|dir| dir.canonicalize().ok().as_ref() == Some(&canonical_expected)),
+            "expected canonical {} in {:?}",
+            canonical_expected.display(),
+            prepared.include_dirs
+        );
+        let doubled = std::path::absolute(rel_dir.join(&rel_dir).join("inc")).unwrap();
+        assert_ne!(
+            super::normalize_path(&doubled),
+            super::normalize_path(&expected_inc),
+            "test setup must keep doubled include dir distinct from expected_inc"
+        );
         assert!(
             !prepared.include_dirs.contains(&doubled),
             "include_dirs must not double-join relative project root: {:?}",
             prepared.include_dirs
         );
-        let _ = std::fs::remove_dir_all(&abs_dir);
+        let _ = std::fs::remove_dir_all(&test_root_abs);
     }
 
     #[test]
